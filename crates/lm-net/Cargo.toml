@@ -1,0 +1,9 @@
+[package]
+name = "lm-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Limes multi-NIC UDP discovery, QUIC transport, TTL=1 bridge gossip, and zero-disk E2EE relay"
+
+[dependencies]

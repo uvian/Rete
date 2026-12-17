@@ -1,0 +1,75 @@
+# 重命名为 Cargo.toml 放置于仓库根目录（Session 0 使用）
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/lm-proto",
+    "crates/lm-crypto",
+    "crates/lm-storage",
+    "crates/lm-net",
+    "crates/lm-ocr",
+    "crates/lm-core",
+    "crates/lm-ffi",
+    "tools/cli-node",
+]
+exclude = [
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["uvian"]
+
+[workspace.dependencies]
+# 异步运行时与网络
+tokio = { version = "1", features = ["full"] }
+bytes = "1"
+quinn = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.13"
+socket2 = "0.5"
+if-addrs = "0.13"
+
+# 序列化、配置与标识
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["alloc"] }
+toml = "0.8"
+ulid = { version = "1", features = ["serde"] }
+
+# 密码学与哈希
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+blake3 = "1"
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+
+# 存储与日志
+rusqlite = { version = "0.32", features = ["bundled"] }
+r2d2 = "0.8"
+r2d2_sqlite = "0.25"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+thiserror = "2"
+anyhow = "1"
+
+# 离线 OCR（仅在 Session 7A 的 lm-ocr 启用；注意避免未固定预发布号导致 Session 0–6 构建拉取大体积二进制）
+# ort = { version = "=2.0.0-rc.10", default-features = false, features = ["ndarray"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+# Android 跨语言绑定（仅在 lm-ffi 引入）
+uniffi = "0.28"
+
+# 内部 Workspace Crates
+lm-proto = { path = "crates/lm-proto" }
+lm-crypto = { path = "crates/lm-crypto" }
+lm-storage = { path = "crates/lm-storage" }
+lm-net = { path = "crates/lm-net" }
+lm-ocr = { path = "crates/lm-ocr" }
+lm-core = { path = "crates/lm-core" }

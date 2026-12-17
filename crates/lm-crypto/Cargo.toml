@@ -1,0 +1,9 @@
+[package]
+name = "lm-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Limes dual-tier Ed25519 identity, DeviceCert, X25519/ChaCha20-Poly1305 E2EE, and BLAKE3 hashing"
+
+[dependencies]

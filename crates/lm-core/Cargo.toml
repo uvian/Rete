@@ -1,0 +1,10 @@
+[package]
+name = "lm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Limes headless application state machine, multi-device sync, group catch-up, and event bus"
+
+[dependencies]
+lm-proto.workspace = true

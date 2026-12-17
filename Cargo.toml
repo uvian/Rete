@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lm-proto",
+    "crates/lm-crypto",
+    "crates/lm-storage",
+    "crates/lm-net",
+    "crates/lm-ocr",
+    "crates/lm-core",
+    "crates/lm-ffi",
+    "tools/cli-node",
+]
+exclude = [
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["uvian"]
+
+# 按 Session 推进逐步引入外部依赖（版本基线参见 templates/Cargo.toml.template）
+[workspace.dependencies]
+anyhow = "1"
+
+# 内部 Workspace Crates
+lm-proto = { path = "crates/lm-proto" }
+lm-core = { path = "crates/lm-core" }

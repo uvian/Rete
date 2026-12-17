@@ -1,0 +1,31 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Frontend (Tauri)
+apps/desktop/node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+
+# Android
+apps/android/.gradle/
+apps/android/build/
+apps/android/app/build/
+apps/android/local.properties
+apps/android/app/src/main/jniLibs/
+
+# Offline OCR Models (large binaries, managed outside Git)
+assets/models/ocr/*.onnx
+
+# Local runtime data, keys, backups & logs
+*.db
+*.db-wal
+*.db-shm
+*.part
+*.limes-backup
+identity.key
+logs/
+.env
+.DS_Store
+Thumbs.db

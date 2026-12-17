@@ -1,0 +1,76 @@
+# Limes 运行时与模型配置文件模板（默认位于 <DataDir>/limes.toml）
+
+[profile]
+display_name = ""
+department = ""
+device_name = ""
+
+[network]
+# UDP 局域网发现端口与组播地址
+discovery_port = 47681
+multicast_addr = "239.255.76.77"
+# QUIC 监听端口（被占用时自动向后顺延）
+quic_port = 47682
+# 心跳与离线判定（毫秒）
+beacon_interval_ms = 5000
+peer_timeout_ms = 20000
+# 忽略的虚拟网卡名称关键词（不区分大小写）
+ignored_nic_keywords = ["wsl", "docker", "hyper-v", "vmware", "virtualbox", "tailscale", "clash", "meta", "zerotier", "wireguard", "radmin", "hamachi", "utun"]
+# 显式强制放行的物理网卡关键词（优先级高于 ignored_nic_keywords，用于特殊环境白名单覆盖）
+allow_nic_keywords = []
+# 静态种子/手动指定同事节点（用于禁用广播或跨三层 VLAN 路由的内网兜底，格式 "IP:QUIC_PORT"）
+static_peers = []
+
+[relay]
+# 是否允许本机在双网卡状态下为同事提供加密跃点穿透
+allow_relay = true
+# 中继转发总带宽上限（MB/s，0 表示不限速；建议 30-50 避免影响本机办公）
+max_relay_mb_per_sec = 40
+# 最大并发中继流数量（防止连接耗尽）
+max_relay_streams = 64
+# 单条中继流空闲超时（秒，防止半开连接泄漏）
+relay_idle_timeout_secs = 120
+# Gossip 广播周期（毫秒）
+gossip_interval_ms = 10000
+
+[storage]
+# 正式接收文件归档目录（留空则默认 <DataDir>/RecvFiles）
+recv_dir = ""
+# CAS 小媒体缓存上限（MB）与保留天数
+cas_max_size_mb = 2048
+cas_retention_days = 90
+# 单分片大小（默认 1MB）
+chunk_size_bytes = 1048576
+# 移动端自动接收文件上限（MB），超过则仅同步元数据卡片
+mobile_auto_download_max_mb = 20
+# 文件夹传输默认忽略规则
+folder_ignore_globs = ["~$*", ".DS_Store", "Thumbs.db", "desktop.ini"]
+
+[ocr]
+enabled = true
+# 本地 ONNX 模型目录（相对程序目录或绝对路径）
+model_dir = "assets/models/ocr"
+det_model = "ch_PP-OCRv4_det_infer.onnx"
+cls_model = "ch_ppocr_mobile_v2.0_cls_infer.onnx"
+rec_model = "ch_PP-OCRv4_rec_infer.onnx"
+dict_file = "ppocr_keys_v1.txt"
+# CPU 推理线程上限（0 表示自动取物理核数一半，最高 4）
+max_threads = 0
+# 空闲释放内存超时（秒）
+idle_unload_secs = 600
+
+[desktop]
+# 关闭主窗口时隐藏到托盘并销毁 WebView2 释放内存
+destroy_webview_on_close = true
+# 开机自启动与默认静默启动到系统托盘
+auto_start = false
+start_minimized = true
+# 输入发送快捷键：true 为 Enter 发送 / Shift+Enter 换行；false 为 Ctrl+Enter 发送
+send_on_enter = true
+# 新消息通知提示音与防窥屏（隐藏通知正文预览）
+notification_sound = true
+notification_hide_preview = false
+# 全局快捷键（可在设置页自定义）
+hotkey_toggle_window = "Ctrl+Alt+L"
+hotkey_screenshot = "Ctrl+Alt+A"
+hotkey_screenshot_hide_window = "Ctrl+Alt+Shift+A"
