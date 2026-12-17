@@ -34,7 +34,14 @@
    cargo ndk -t arm64-v8a -o apps/android/app/src/main/jniLibs build --release -p lm-ffi
    ```
 
-### 1.4 Windows 防火墙与内网联调说明
+### 1.4 Windows 磁盘与缓存路径统一规划（全量落盘 D 盘）
+为避免 Rust 编译产物、Gradle 与前端依赖撑爆系统盘，本工作站将所有工具与构建缓存统一收拢至 D 盘：
+- **Rust / Cargo**：`CARGO_HOME = D:\Cache\cargo`（`cargo install` 工具自动装入 `D:\Cache\cargo\bin`）、Limes 编译输出 `D:\Cache\limes\cargo-target`（由仓库内 `.gitignore` 忽略的 `.cargo/config.toml` 及 `scripts/verify.ps1` 兜底生效）。
+- **Node / pnpm / npm**：`PNPM_HOME = D:\Cache\pnpm\home`、`pnpm store` 位于 `D:\.pnpm-store`、`cache/state` 位于 `D:\Cache\pnpm\{cache,state}`、`npm_config_cache = D:\Cache\npm`。
+- **Android / JDK / Gradle**：`JAVA_HOME = D:\Android\jdk-17`、`ANDROID_HOME = D:\Android\Sdk`、`ANDROID_NDK_HOME = D:\Android\Sdk\ndk\27.2.12479018`、`GRADLE_USER_HOME = D:\Cache\gradle`、`ANDROID_USER_HOME = D:\Cache\android`。
+- **OCR 模型与开发数据**：`ORT_CACHE_DIR = D:\Cache\limes\ort`，本地联调数据目录默认 `D:\LimesData`。
+
+### 1.5 Windows 防火墙与内网联调说明
 - 局域网发现（UDP `47681`）与 QUIC 传输（UDP `47682`）在首次启动或两台电脑联调时可能触发 Windows Defender 防火墙入站拦截。开发期建议为 `cli-node.exe` / `limes.exe` 放行专用网络（Private）UDP 入站规则；桌面端正式安装包（Session 6 NSIS/WiX）应自动注册防火墙入站规则。
 
 ---

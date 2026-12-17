@@ -38,7 +38,15 @@
 - **桌面端性能与原生窗口**：聊天长列表必须使用虚拟滚动（Virtual List）；截图选区（含滚动长截屏与全套标注）和屏幕贴图（Pin to Screen）必须使用纯 Win32 原生透明窗口（`windows` + `tiny-skia`），不得每张贴图新建一个 WebView2。
 - **UI 交付视觉自检**：所有涉及 UI 或原生窗口的改动，在宣告完成前必须实际渲染核查明暗主题、不同窗口尺寸与 DPI 缩放下的布局、间距、图标与文字完整性，存在视觉瑕疵必须即时修复。
 
-## 4. 验收门禁（每次提交前必跑）
+## 4. 开发环境与磁盘路径纪律（严禁占用 C 盘）
+
+- 所有开发期工具安装、包管理器缓存、编译产物、模型缓存与运行测试数据**一律放置于 D 盘**（严禁向 C 盘写入新的大型构建产物或工具缓存）：
+  - Rust：`CARGO_HOME=D:\Cache\cargo`（含 `cargo install` 工具与 crates.io 索引）、Limes 编译产物 `D:\Cache\limes\cargo-target`（通过本地 `.cargo/config.toml` 与 `scripts/verify.ps1` 生效）
+  - Node / 前端：`PNPM_HOME=D:\Cache\pnpm\home`、`store-dir=D:\.pnpm-store`、`cache-dir=D:\Cache\pnpm\cache`、`npm_config_cache=D:\Cache\npm`
+  - Android：`ANDROID_HOME=D:\Android\Sdk`、`ANDROID_NDK_HOME=D:\Android\Sdk\ndk\27.2.12479018`、`JAVA_HOME=D:\Android\jdk-17`、`GRADLE_USER_HOME=D:\Cache\gradle`、`ANDROID_USER_HOME=D:\Cache\android`
+  - 离线 OCR / 运行测试数据：`ORT_CACHE_DIR=D:\Cache\limes\ort`、开发测试数据目录 `D:\LimesData`
+
+## 5. 验收门禁（每次提交前必跑）
 
 在宣告任何后端或核心模块任务完成前，必须执行并全部通过：
 - Windows：`powershell -ExecutionPolicy Bypass -File scripts/verify.ps1`（若安装了 PowerShell 7+ 亦可使用 `pwsh -File scripts/verify.ps1`）
