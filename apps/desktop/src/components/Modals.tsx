@@ -3,23 +3,18 @@ import {
   AlertTriangle,
   CalendarSearch,
   Check,
-  File,
+  FileText,
   FileUp,
   Folder,
   Forward,
   Image as ImageIcon,
-  Megaphone,
   RefreshCw,
   Search,
   Send,
   Users,
   X,
 } from "lucide-react";
-import {
-  formatBytes,
-  formatShortTime,
-  peerLabel,
-} from "../lib/format";
+import { formatBytes, formatShortTime, peerLabel } from "../lib/format";
 import { limesApi } from "../lib/ipc";
 import type {
   BroadcastResultDto,
@@ -91,7 +86,7 @@ export function BroadcastModal({
           : await limesApi.broadcastFile(selected, filePath ?? "");
       setResult(report);
       await onSent();
-      onNotify(`已完成向 ${report.outcomes.length} 位同事的免建群单聊群发`);
+      onNotify(`已完成向 ${report.outcomes.length} 位同事的免建群群发`);
     } catch (err) {
       onNotify(`批量群发失败：${String(err)}`, "error");
     } finally {
@@ -101,28 +96,28 @@ export function BroadcastModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
       onClick={onClose}
     >
       <div
-        className="flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        className="flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex h-14 shrink-0 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
+        <div className="flex h-13 shrink-0 items-center justify-between border-b border-[var(--lm-border)] px-5">
           <div className="flex items-center gap-2">
-            <Megaphone
-              size={18}
+            <Send
+              size={16}
               strokeWidth={1.75}
-              className="text-indigo-600 dark:text-indigo-400"
+              className="text-[var(--lm-brand)]"
             />
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              免建群批量群发（逐一独立 1v1 单聊投递）
+            <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+              免建群批量群发（逐一独立单聊投递）
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
             aria-label="关闭"
           >
             <X size={16} strokeWidth={1.75} />
@@ -130,11 +125,10 @@ export function BroadcastModal({
         </div>
 
         <div className="grid flex-1 grid-cols-1 overflow-hidden md:grid-cols-2">
-          {/* Left: Select colleagues */}
-          <div className="flex flex-col border-r border-slate-200 p-4 dark:border-slate-800">
+          <div className="flex flex-col border-r border-[var(--lm-border)] p-4">
             <div className="mb-2 flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                选择接收同事（已选 {selected.length} 人）
+              <span className="text-xs font-medium text-[var(--lm-text-secondary)]">
+                选择同事（已选 {selected.length} 人）
               </span>
               <button
                 type="button"
@@ -145,11 +139,11 @@ export function BroadcastModal({
                       : visiblePeers.map((p) => p.user_id),
                   )
                 }
-                className="text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                className="text-xs font-medium text-[var(--lm-brand)] hover:underline"
               >
                 {selected.length === visiblePeers.length && visiblePeers.length > 0
                   ? "取消全选"
-                  : "全选当前"}
+                  : "全选"}
               </button>
             </div>
 
@@ -157,19 +151,19 @@ export function BroadcastModal({
               <Search
                 size={14}
                 strokeWidth={1.75}
-                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-slate-400"
+                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[var(--lm-text-muted)]"
               />
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="按姓名或部门筛选..."
-                className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pr-2.5 pl-8 text-xs text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                placeholder="搜索姓名或部门..."
+                className="h-8 w-full rounded-md bg-[var(--lm-surface)] pr-2.5 pl-8 text-xs text-[var(--lm-text-primary)] focus:ring-1 focus:ring-[var(--lm-brand)] focus:outline-none"
               />
             </div>
 
-            <div className="flex-1 space-y-1 overflow-y-auto pr-1">
+            <div className="flex-1 space-y-0.5 overflow-y-auto pr-1">
               {visiblePeers.length === 0 ? (
-                <div className="py-8 text-center text-xs text-slate-400">
+                <div className="py-8 text-center text-xs text-[var(--lm-text-muted)]">
                   暂无可选同事
                 </div>
               ) : (
@@ -180,17 +174,17 @@ export function BroadcastModal({
                       key={peer.user_id}
                       type="button"
                       onClick={() => toggle(peer.user_id)}
-                      className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition ${
+                      className={`flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left transition ${
                         checked
-                          ? "bg-indigo-50 text-indigo-900 dark:bg-indigo-500/20 dark:text-indigo-100"
-                          : "hover:bg-slate-100 dark:hover:bg-slate-800"
+                          ? "bg-[var(--lm-active-row)]"
+                          : "hover:bg-[var(--lm-surface)]"
                       }`}
                     >
                       <span
                         className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
                           checked
-                            ? "border-indigo-600 bg-indigo-600 text-white"
-                            : "border-slate-300 dark:border-slate-600"
+                            ? "border-[var(--lm-brand)] bg-[var(--lm-brand)] text-white"
+                            : "border-[var(--lm-border)]"
                         }`}
                       >
                         {checked ? <Check size={11} strokeWidth={2.25} /> : null}
@@ -203,11 +197,11 @@ export function BroadcastModal({
                         showPresenceDot
                       />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-xs font-medium">
+                        <div className="truncate text-xs font-medium text-[var(--lm-text-primary)]">
                           {peerLabel(peer)}
                         </div>
-                        <div className="truncate text-[11px] text-slate-400">
-                          {peer.department || (peer.is_online ? "在线" : "离线将自动补发")}
+                        <div className="truncate text-[11px] text-[var(--lm-text-muted)]">
+                          {peer.department || (peer.is_online ? "在线" : "离线自动补发")}
                         </div>
                       </div>
                     </button>
@@ -217,27 +211,26 @@ export function BroadcastModal({
             </div>
           </div>
 
-          {/* Right: Compose content or report */}
           <div className="flex flex-col p-4">
-            <div className="mb-3 flex items-center gap-1.5 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+            <div className="mb-3 flex items-center gap-1 rounded-md bg-[var(--lm-surface)] p-1">
               <button
                 type="button"
                 onClick={() => setMode("text")}
-                className={`h-7 flex-1 rounded-md text-xs font-medium transition ${
+                className={`h-7 flex-1 rounded text-xs font-medium transition ${
                   mode === "text"
-                    ? "bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-slate-100"
-                    : "text-slate-500 dark:text-slate-400"
+                    ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-text-primary)] shadow-2xs"
+                    : "text-[var(--lm-text-secondary)]"
                 }`}
               >
-                群发文字通知
+                群发文字
               </button>
               <button
                 type="button"
                 onClick={() => setMode("file")}
-                className={`h-7 flex-1 rounded-md text-xs font-medium transition ${
+                className={`h-7 flex-1 rounded text-xs font-medium transition ${
                   mode === "file"
-                    ? "bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-slate-100"
-                    : "text-slate-500 dark:text-slate-400"
+                    ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-text-primary)] shadow-2xs"
+                    : "text-[var(--lm-text-secondary)]"
                 }`}
               >
                 群发文件
@@ -250,28 +243,28 @@ export function BroadcastModal({
                 onChange={(e) => setText(e.target.value)}
                 rows={6}
                 placeholder="输入通知正文（每位同事仅在各自单聊窗口收到，无需建临时群）..."
-                className="flex-1 resize-none rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs leading-relaxed text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                className="flex-1 resize-none rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] p-3 text-xs leading-relaxed text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
               />
             ) : (
-              <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-4 text-center dark:border-slate-700 dark:bg-slate-800/40">
+              <div className="flex flex-1 flex-col items-center justify-center rounded-md border border-dashed border-[var(--lm-border)] bg-[var(--lm-surface)] p-4 text-center">
                 <FileUp
-                  size={24}
+                  size={22}
                   strokeWidth={1.75}
-                  className="mb-2 text-indigo-500"
+                  className="mb-2 text-[var(--lm-brand)]"
                 />
                 {filePath ? (
-                  <p className="mb-3 max-w-full truncate font-mono text-xs text-slate-700 dark:text-slate-200">
+                  <p className="mb-3 max-w-full truncate font-mono text-xs text-[var(--lm-text-primary)]">
                     {filePath}
                   </p>
                 ) : (
-                  <p className="mb-3 text-xs text-slate-500 dark:text-slate-400">
-                    选择一个本地文件，分别加入每位在线同事的独立传输队列
+                  <p className="mb-3 text-xs text-[var(--lm-text-muted)]">
+                    选择本地文件，分别加入每位在线同事的独立传输队列
                   </p>
                 )}
                 <button
                   type="button"
                   onClick={() => void handlePickFile()}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-3 text-xs font-medium text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)]"
                 >
                   选择本地文件...
                 </button>
@@ -279,8 +272,8 @@ export function BroadcastModal({
             )}
 
             {result ? (
-              <div className="mt-3 max-h-36 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-xs dark:border-slate-700 dark:bg-slate-800/60">
-                <div className="mb-1.5 font-semibold text-slate-700 dark:text-slate-200">
+              <div className="mt-3 max-h-36 overflow-y-auto rounded-md bg-[var(--lm-surface)] p-2.5 text-xs">
+                <div className="mb-1.5 font-medium text-[var(--lm-text-primary)]">
                   本次投递明细
                 </div>
                 <div className="space-y-1">
@@ -289,14 +282,14 @@ export function BroadcastModal({
                       key={o.user_id}
                       className="flex items-center justify-between gap-2 text-[11px]"
                     >
-                      <span className="truncate font-medium text-slate-700 dark:text-slate-200">
+                      <span className="truncate text-[var(--lm-text-primary)]">
                         {o.display_name}
                       </span>
                       <span
                         className={
                           o.status === "failed"
-                            ? "text-rose-600 dark:text-rose-400"
-                            : "text-emerald-600 dark:text-emerald-400"
+                            ? "text-[#D83931] dark:text-[#FF827D]"
+                            : "text-[#1D7F14] dark:text-[#6CD368]"
                         }
                       >
                         {o.detail ?? o.status}
@@ -309,11 +302,11 @@ export function BroadcastModal({
           </div>
         </div>
 
-        <div className="flex h-14 shrink-0 items-center justify-end gap-2 border-t border-slate-200 px-5 dark:border-slate-800">
+        <div className="flex h-13 shrink-0 items-center justify-end gap-2 border-t border-[var(--lm-border)] px-5">
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex h-9 items-center justify-center rounded-lg border border-slate-200 bg-white px-4 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            className="inline-flex h-8 items-center justify-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
           >
             关闭
           </button>
@@ -325,9 +318,9 @@ export function BroadcastModal({
               (mode === "text" ? !text.trim() : !filePath)
             }
             onClick={() => void handleSend()}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-xs font-medium text-white transition hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-600"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
           >
-            <Send size={14} strokeWidth={1.75} />
+            <Send size={13} strokeWidth={1.75} />
             {sending ? "发送中..." : `独立发送给 ${selected.length} 人`}
           </button>
         </div>
@@ -337,7 +330,7 @@ export function BroadcastModal({
 }
 
 // ---------------------------------------------------------------------------
-// 2. Create Group Modal (新建去中心化群聊)
+// 2. Create Group Modal
 // ---------------------------------------------------------------------------
 
 interface CreateGroupModalProps {
@@ -382,28 +375,28 @@ export function CreateGroupModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex h-14 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
+        <div className="flex h-13 items-center justify-between border-b border-[var(--lm-border)] px-5">
           <div className="flex items-center gap-2">
             <Users
-              size={18}
+              size={16}
               strokeWidth={1.75}
-              className="text-indigo-600 dark:text-indigo-400"
+              className="text-[var(--lm-brand)]"
             />
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
               新建局域网群聊
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
             aria-label="关闭"
           >
             <X size={16} strokeWidth={1.75} />
@@ -412,7 +405,7 @@ export function CreateGroupModal({
 
         <div className="space-y-4 p-5">
           <label className="block">
-            <span className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            <span className="mb-1.5 block text-xs font-medium text-[var(--lm-text-secondary)]">
               群聊名称
             </span>
             <input
@@ -420,18 +413,18 @@ export function CreateGroupModal({
               onChange={(e) => setName(e.target.value)}
               placeholder="例如：结构施工图协同组"
               maxLength={40}
-              className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              className="h-9 w-full rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
             />
           </label>
 
           <div>
-            <div className="mb-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
-              邀请初始成员（已选 {selected.length} 人，含本人共 {selected.length + 1} 人）
+            <div className="mb-1.5 text-xs font-medium text-[var(--lm-text-secondary)]">
+              邀请初始成员（已选 {selected.length} 人）
             </div>
-            <div className="max-h-56 space-y-1 overflow-y-auto rounded-xl border border-slate-200 p-2 dark:border-slate-700">
+            <div className="max-h-56 space-y-0.5 overflow-y-auto rounded-md border border-[var(--lm-border)] p-1.5">
               {candidates.length === 0 ? (
-                <div className="py-6 text-center text-xs text-slate-400">
-                  当前未发现其他局域网同事，可先创建空群后续邀请
+                <div className="py-6 text-center text-xs text-[var(--lm-text-muted)]">
+                  当前未发现其他局域网同事，可先建群后续邀请
                 </div>
               ) : (
                 candidates.map((peer) => {
@@ -441,17 +434,17 @@ export function CreateGroupModal({
                       key={peer.user_id}
                       type="button"
                       onClick={() => toggle(peer.user_id)}
-                      className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-xs transition ${
+                      className={`flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-xs transition ${
                         checked
-                          ? "bg-indigo-50 text-indigo-900 dark:bg-indigo-500/20 dark:text-indigo-100"
-                          : "hover:bg-slate-100 dark:hover:bg-slate-800"
+                          ? "bg-[var(--lm-active-row)]"
+                          : "hover:bg-[var(--lm-surface)]"
                       }`}
                     >
                       <span
                         className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
                           checked
-                            ? "border-indigo-600 bg-indigo-600 text-white"
-                            : "border-slate-300 dark:border-slate-600"
+                            ? "border-[var(--lm-brand)] bg-[var(--lm-brand)] text-white"
+                            : "border-[var(--lm-border)]"
                         }`}
                       >
                         {checked ? <Check size={11} strokeWidth={2.25} /> : null}
@@ -463,7 +456,7 @@ export function CreateGroupModal({
                         presence={peer.presence}
                         showPresenceDot
                       />
-                      <span className="truncate font-medium">
+                      <span className="truncate font-medium text-[var(--lm-text-primary)]">
                         {peerLabel(peer)}
                       </span>
                     </button>
@@ -474,11 +467,11 @@ export function CreateGroupModal({
           </div>
         </div>
 
-        <div className="flex h-14 items-center justify-end gap-2 border-t border-slate-200 px-5 dark:border-slate-800">
+        <div className="flex h-13 items-center justify-end gap-2 border-t border-[var(--lm-border)] px-5">
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex h-9 items-center justify-center rounded-lg border border-slate-200 bg-white px-4 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            className="inline-flex h-8 items-center justify-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
           >
             取消
           </button>
@@ -486,7 +479,7 @@ export function CreateGroupModal({
             type="button"
             disabled={busy || !name.trim()}
             onClick={() => void handleCreate()}
-            className="inline-flex h-9 items-center justify-center rounded-lg bg-indigo-600 px-4 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-600"
+            className="inline-flex h-8 items-center justify-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
           >
             {busy ? "创建中..." : "创建群聊"}
           </button>
@@ -497,7 +490,7 @@ export function CreateGroupModal({
 }
 
 // ---------------------------------------------------------------------------
-// 3. Group Announcement & Members Modal (群公告与成员管理)
+// 3. Group Announcement & Members Modal
 // ---------------------------------------------------------------------------
 
 interface GroupManageModalProps {
@@ -541,7 +534,7 @@ export function GroupManageModal({
         announcement.trim(),
       );
       await onUpdated();
-      onNotify("已发布并置顶群公告，同步推送给群成员");
+      onNotify("已发布并置顶群公告");
       onClose();
     } catch (err) {
       onNotify(`发布群公告失败：${String(err)}`, "error");
@@ -555,7 +548,7 @@ export function GroupManageModal({
     try {
       await limesApi.updateGroupMembers(group.group_id, selectedMembers);
       await onUpdated();
-      onNotify("群成员名单已更新并签名同步");
+      onNotify("群成员名单已更新");
       onClose();
     } catch (err) {
       onNotify(`更新群成员失败：${String(err)}`, "error");
@@ -569,9 +562,9 @@ export function GroupManageModal({
     try {
       const n = await limesApi.syncGroup(group.group_id);
       await onUpdated();
-      onNotify(n > 0 ? `已向在线群友补齐 ${n} 条离线消息` : "当前群消息已是最新");
+      onNotify(n > 0 ? `已补齐 ${n} 条离线消息` : "当前群消息已是最新");
     } catch (err) {
-      onNotify(`同步群记录失败：${String(err)}`, "error");
+      onNotify(`同步失败：${String(err)}`, "error");
     } finally {
       setBusy(false);
     }
@@ -579,20 +572,20 @@ export function GroupManageModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        className="w-full max-w-lg overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex h-14 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
+        <div className="flex h-13 items-center justify-between border-b border-[var(--lm-border)] px-5">
           <div className="min-w-0">
-            <h2 className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+            <h2 className="truncate text-sm font-semibold text-[var(--lm-text-primary)]">
               {group.name}
             </h2>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              {group.members.length} 位成员 · 成员版本 v{group.member_version}
+            <p className="text-[11px] text-[var(--lm-text-muted)]">
+              {group.members.length} 人 · v{group.member_version}
             </p>
           </div>
           <div className="flex items-center gap-1.5">
@@ -600,15 +593,15 @@ export function GroupManageModal({
               type="button"
               disabled={busy}
               onClick={() => void handleSyncGroup()}
-              className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--lm-border)] px-2.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
             >
-              <RefreshCw size={13} strokeWidth={1.75} />
+              <RefreshCw size={12} strokeWidth={1.75} />
               补齐消息
             </button>
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
               aria-label="关闭"
             >
               <X size={16} strokeWidth={1.75} />
@@ -616,10 +609,10 @@ export function GroupManageModal({
           </div>
         </div>
 
-        <div className="flex gap-1 border-b border-slate-200 px-5 pt-2 dark:border-slate-800">
+        <div className="flex gap-1 border-b border-[var(--lm-border)] px-5 pt-2">
           {(
             [
-              { id: "announcement", label: "置顶群公告" },
+              { id: "announcement", label: "群公告" },
               { id: "members", label: `群成员 (${group.members.length})` },
             ] as const
           ).map((t) => (
@@ -627,10 +620,10 @@ export function GroupManageModal({
               key={t.id}
               type="button"
               onClick={() => setTab(t.id)}
-              className={`border-b-2 px-3 pb-2.5 text-xs font-medium transition ${
+              className={`border-b-2 px-3 pb-2 text-xs font-medium transition ${
                 tab === t.id
-                  ? "border-indigo-600 text-indigo-700 dark:border-indigo-400 dark:text-indigo-300"
-                  : "border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                  ? "border-[var(--lm-brand)] text-[var(--lm-brand)]"
+                  : "border-transparent text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
               }`}
             >
               {t.label}
@@ -644,14 +637,14 @@ export function GroupManageModal({
               value={announcement}
               onChange={(e) => setAnnouncement(e.target.value)}
               rows={5}
-              placeholder="输入群公告内容，发布后将置顶于聊天顶部并联动成员已读/未读回执..."
-              className="w-full resize-none rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs leading-relaxed text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              placeholder="输入群公告内容，发布后置顶于聊天顶部并联动成员已读回执..."
+              className="w-full resize-none rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] p-3 text-xs leading-relaxed text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
             />
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={onClose}
-                className="inline-flex h-9 items-center rounded-lg border border-slate-200 px-4 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
               >
                 取消
               </button>
@@ -659,27 +652,27 @@ export function GroupManageModal({
                 type="button"
                 disabled={busy || !announcement.trim()}
                 onClick={() => void handlePublishAnnouncement()}
-                className="inline-flex h-9 items-center rounded-lg bg-indigo-600 px-4 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-500"
+                className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
               >
-                {busy ? "发布中..." : "发布并置顶公告"}
+                {busy ? "发布中..." : "发布并置顶"}
               </button>
             </div>
           </div>
         ) : (
           <div className="space-y-4 p-5">
-            <div className="max-h-60 space-y-1.5 overflow-y-auto">
+            <div className="max-h-60 space-y-1 overflow-y-auto">
               {group.members.map((m) => (
                 <div
                   key={m.user_id}
-                  className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-800/50"
+                  className="flex items-center justify-between rounded-md bg-[var(--lm-surface)] px-3 py-2 text-xs"
                 >
                   <div className="flex items-center gap-2.5">
                     <Avatar name={m.display_name} size="sm" />
-                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                    <span className="font-medium text-[var(--lm-text-primary)]">
                       {m.display_name}
                     </span>
                     {m.role === "owner" ? (
-                      <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300">
+                      <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-brand)]">
                         群主
                       </span>
                     ) : null}
@@ -696,11 +689,11 @@ export function GroupManageModal({
                       }
                       className={`text-[11px] font-medium ${
                         selectedMembers.includes(m.user_id)
-                          ? "text-rose-600 hover:underline dark:text-rose-400"
-                          : "text-emerald-600 hover:underline dark:text-emerald-400"
+                          ? "text-[#D83931] hover:underline"
+                          : "text-[#1D7F14] hover:underline"
                       }`}
                     >
-                      {selectedMembers.includes(m.user_id) ? "移出" : "撤销移出"}
+                      {selectedMembers.includes(m.user_id) ? "移出" : "撤销"}
                     </button>
                   ) : null}
                 </div>
@@ -709,8 +702,8 @@ export function GroupManageModal({
 
             {isOwner && selectablePeers.length > 0 ? (
               <div>
-                <div className="mb-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  勾选邀请其他同事入群
+                <div className="mb-1.5 text-[11px] text-[var(--lm-text-muted)]">
+                  勾选邀请同事入群
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {selectablePeers
@@ -728,10 +721,10 @@ export function GroupManageModal({
                                 : [...prev, p.user_id],
                             )
                           }
-                          className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs transition ${
+                          className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition ${
                             added
-                              ? "border-indigo-500 bg-indigo-50 text-indigo-700 dark:border-indigo-400 dark:bg-indigo-500/20 dark:text-indigo-200"
-                              : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                              ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                              : "border-[var(--lm-border)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                           }`}
                         >
                           {added ? <Check size={12} strokeWidth={2} /> : null}
@@ -748,7 +741,7 @@ export function GroupManageModal({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="inline-flex h-9 items-center rounded-lg border border-slate-200 px-4 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                 >
                   关闭
                 </button>
@@ -756,9 +749,9 @@ export function GroupManageModal({
                   type="button"
                   disabled={busy}
                   onClick={() => void handleSaveMembers()}
-                  className="inline-flex h-9 items-center rounded-lg bg-indigo-600 px-4 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-500"
+                  className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
                 >
-                  {busy ? "保存中..." : "保存成员变更"}
+                  {busy ? "保存中..." : "保存成员"}
                 </button>
               </div>
             ) : null}
@@ -770,7 +763,7 @@ export function GroupManageModal({
 }
 
 // ---------------------------------------------------------------------------
-// 4. Forward Message Modal (转发)
+// 4. Forward Message Modal
 // ---------------------------------------------------------------------------
 
 interface ForwardModalProps {
@@ -814,28 +807,28 @@ export function ForwardModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex h-14 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
+        <div className="flex h-13 items-center justify-between border-b border-[var(--lm-border)] px-5">
           <div className="flex items-center gap-2">
             <Forward
-              size={17}
+              size={16}
               strokeWidth={1.75}
-              className="text-indigo-600 dark:text-indigo-400"
+              className="text-[var(--lm-brand)]"
             />
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              转发消息给会话
+            <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+              转发给
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
             aria-label="关闭"
           >
             <X size={16} strokeWidth={1.75} />
@@ -843,11 +836,11 @@ export function ForwardModal({
         </div>
 
         <div className="space-y-3 p-5">
-          <div className="rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+          <div className="rounded-md bg-[var(--lm-surface)] px-3 py-2 text-xs text-[var(--lm-text-secondary)]">
             <span className="line-clamp-2">{previewText}</span>
           </div>
 
-          <div className="max-h-60 space-y-1 overflow-y-auto">
+          <div className="max-h-60 space-y-0.5 overflow-y-auto">
             {conversations.map((c) => {
               const checked = selected.includes(c.conv_id);
               return (
@@ -855,17 +848,17 @@ export function ForwardModal({
                   key={c.conv_id}
                   type="button"
                   onClick={() => toggle(c.conv_id)}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition ${
+                  className={`flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-xs transition ${
                     checked
-                      ? "bg-indigo-50 text-indigo-900 dark:bg-indigo-500/20 dark:text-indigo-100"
-                      : "hover:bg-slate-100 dark:hover:bg-slate-800"
+                      ? "bg-[var(--lm-active-row)]"
+                      : "hover:bg-[var(--lm-surface)]"
                   }`}
                 >
                   <span
                     className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
                       checked
-                        ? "border-indigo-600 bg-indigo-600 text-white"
-                        : "border-slate-300 dark:border-slate-600"
+                        ? "border-[var(--lm-brand)] bg-[var(--lm-brand)] text-white"
+                        : "border-[var(--lm-border)]"
                     }`}
                   >
                     {checked ? <Check size={11} strokeWidth={2.25} /> : null}
@@ -881,18 +874,20 @@ export function ForwardModal({
                           : "user"
                     }
                   />
-                  <span className="truncate font-medium">{c.title}</span>
+                  <span className="truncate font-medium text-[var(--lm-text-primary)]">
+                    {c.title}
+                  </span>
                 </button>
               );
             })}
           </div>
         </div>
 
-        <div className="flex h-14 items-center justify-end gap-2 border-t border-slate-200 px-5 dark:border-slate-800">
+        <div className="flex h-13 items-center justify-end gap-2 border-t border-[var(--lm-border)] px-5">
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex h-9 items-center rounded-lg border border-slate-200 px-4 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
           >
             取消
           </button>
@@ -900,7 +895,7 @@ export function ForwardModal({
             type="button"
             disabled={busy || selected.length === 0}
             onClick={() => void handleConfirm()}
-            className="inline-flex h-9 items-center rounded-lg bg-indigo-600 px-4 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-500"
+            className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
           >
             {busy ? "转发中..." : `确认转发 (${selected.length})`}
           </button>
@@ -911,7 +906,7 @@ export function ForwardModal({
 }
 
 // ---------------------------------------------------------------------------
-// 5. Drag-Drop Confirmation Modal (防误拖文件夹 / 大文件确认)
+// 5. Drag-Drop Confirmation Modal
 // ---------------------------------------------------------------------------
 
 interface DropConfirmModalProps {
@@ -943,36 +938,36 @@ export function DropConfirmModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
       onClick={onCancel}
     >
       <div
-        className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex h-14 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
+        <div className="flex h-13 items-center justify-between border-b border-[var(--lm-border)] px-5">
           <div className="flex items-center gap-2">
             {hasDir ? (
               <AlertTriangle
-                size={18}
+                size={16}
                 strokeWidth={1.75}
-                className="text-amber-500"
+                className="text-[#E37318]"
               />
             ) : (
               <FileUp
-                size={18}
+                size={16}
                 strokeWidth={1.75}
-                className="text-indigo-600 dark:text-indigo-400"
+                className="text-[var(--lm-brand)]"
               />
             )}
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              发送给「{targetTitle}」前确认
+            <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+              发送给「{targetTitle}」
             </h2>
           </div>
           <button
             type="button"
             onClick={onCancel}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
             aria-label="取消"
           >
             <X size={16} strokeWidth={1.75} />
@@ -980,43 +975,43 @@ export function DropConfirmModal({
         </div>
 
         <div className="space-y-3 p-5">
-          <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/70 px-3.5 py-2.5 text-xs text-indigo-900 tabular-nums dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-200">
+          <div className="rounded-md bg-[var(--lm-brand-soft)] px-3 py-2 text-xs text-[var(--lm-text-primary)] tabular-nums">
             共 <span className="font-semibold">{totalFiles}</span> 个文件，总计{" "}
             <span className="font-semibold">{formatBytes(totalBytes)}</span>
-            {hasDir ? "（包含文件夹，将保留目录结构流式直传，无需压缩）" : ""}
+            {hasDir ? "（保留目录结构流式直传）" : ""}
           </div>
 
-          <div className="max-h-52 space-y-1.5 overflow-y-auto">
+          <div className="max-h-52 space-y-1 overflow-y-auto">
             {items.map((item) => (
               <div
                 key={item.path}
-                className="flex items-center justify-between gap-3 rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-800/50"
+                className="flex items-center justify-between gap-3 rounded-md bg-[var(--lm-surface)] px-3 py-2 text-xs"
               >
                 <div className="flex min-w-0 items-center gap-2">
                   {item.is_dir ? (
                     <Folder
-                      size={16}
+                      size={15}
                       strokeWidth={1.75}
-                      className="shrink-0 text-amber-500"
+                      className="shrink-0 text-[#E37318]"
                     />
                   ) : item.is_image ? (
                     <ImageIcon
-                      size={16}
+                      size={15}
                       strokeWidth={1.75}
-                      className="shrink-0 text-indigo-500"
+                      className="shrink-0 text-[var(--lm-brand)]"
                     />
                   ) : (
-                    <File
-                      size={16}
+                    <FileText
+                      size={15}
                       strokeWidth={1.75}
-                      className="shrink-0 text-slate-500"
+                      className="shrink-0 text-[var(--lm-text-secondary)]"
                     />
                   )}
-                  <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                  <span className="truncate font-medium text-[var(--lm-text-primary)]">
                     {item.name}
                   </span>
                 </div>
-                <span className="shrink-0 text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                <span className="shrink-0 text-[11px] text-[var(--lm-text-muted)] tabular-nums">
                   {item.is_dir
                     ? `${item.file_count} 项 · ${formatBytes(item.total_bytes)}`
                     : formatBytes(item.total_bytes)}
@@ -1026,11 +1021,11 @@ export function DropConfirmModal({
           </div>
         </div>
 
-        <div className="flex h-14 items-center justify-end gap-2 border-t border-slate-200 px-5 dark:border-slate-800">
+        <div className="flex h-13 items-center justify-end gap-2 border-t border-[var(--lm-border)] px-5">
           <button
             type="button"
             onClick={onCancel}
-            className="inline-flex h-9 items-center rounded-lg border border-slate-200 px-4 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
           >
             取消
           </button>
@@ -1038,10 +1033,10 @@ export function DropConfirmModal({
             type="button"
             disabled={sending}
             onClick={() => void handleConfirm()}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-500"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
           >
-            <Send size={14} strokeWidth={1.75} />
-            {sending ? "加入传输队列..." : "确认发送"}
+            <Send size={13} strokeWidth={1.75} />
+            {sending ? "发送中..." : "确认发送"}
           </button>
         </div>
       </div>
@@ -1050,7 +1045,7 @@ export function DropConfirmModal({
 }
 
 // ---------------------------------------------------------------------------
-// 6. Ctrl+V Clipboard Image Preview Modal (防误发确认)
+// 6. Ctrl+V Clipboard Image Preview Modal
 // ---------------------------------------------------------------------------
 
 interface PasteImageModalProps {
@@ -1087,28 +1082,28 @@ export function PasteImageModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
       onClick={onCancel}
     >
       <div
-        className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex h-14 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
+        <div className="flex h-13 items-center justify-between border-b border-[var(--lm-border)] px-5">
           <div className="flex items-center gap-2">
             <ImageIcon
-              size={18}
+              size={16}
               strokeWidth={1.75}
-              className="text-indigo-600 dark:text-indigo-400"
+              className="text-[var(--lm-brand)]"
             />
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              发送剪贴板图片给「{targetTitle}」
+            <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+              发送图片给「{targetTitle}」
             </h2>
           </div>
           <button
             type="button"
             onClick={onCancel}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
             aria-label="取消"
           >
             <X size={16} strokeWidth={1.75} />
@@ -1116,26 +1111,26 @@ export function PasteImageModal({
         </div>
 
         <div className="p-5">
-          <div className="flex max-h-72 items-center justify-center overflow-hidden rounded-xl border border-slate-200 bg-slate-100/70 p-2 dark:border-slate-700 dark:bg-slate-800/70">
+          <div className="flex max-h-72 items-center justify-center overflow-hidden rounded-lg bg-[var(--lm-surface)] p-2">
             <img
               src={previewUrl}
               alt={fileName}
-              className="max-h-64 rounded-lg object-contain"
+              className="max-h-64 rounded object-contain"
             />
           </div>
-          <div className="mt-2.5 flex items-center justify-between text-xs text-slate-500 tabular-nums dark:text-slate-400">
+          <div className="mt-2.5 flex items-center justify-between text-xs text-[var(--lm-text-muted)] tabular-nums">
             <span className="truncate">{fileName}</span>
             <span className="shrink-0">{formatBytes(sizeBytes)}</span>
           </div>
         </div>
 
-        <div className="flex h-14 items-center justify-end gap-2 border-t border-slate-200 px-5 dark:border-slate-800">
+        <div className="flex h-13 items-center justify-end gap-2 border-t border-[var(--lm-border)] px-5">
           <button
             type="button"
             onClick={onCancel}
-            className="inline-flex h-9 items-center rounded-lg border border-slate-200 px-4 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
           >
-            取消 (Esc)
+            取消
           </button>
           <button
             type="button"
@@ -1144,9 +1139,8 @@ export function PasteImageModal({
               setSending(true);
               void onConfirm().finally(() => setSending(false));
             }}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-500"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
           >
-            <Send size={14} strokeWidth={1.75} />
             {sending ? "发送中..." : "发送图片 (Enter)"}
           </button>
         </div>
@@ -1156,7 +1150,7 @@ export function PasteImageModal({
 }
 
 // ---------------------------------------------------------------------------
-// 7. Group Read Receipts Modal (群消息已读/未读名单)
+// 7. Group Read Receipts Modal
 // ---------------------------------------------------------------------------
 
 interface GroupReadStatusModalProps {
@@ -1172,21 +1166,21 @@ export function GroupReadStatusModal({
 }: GroupReadStatusModalProps) {
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex h-13 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
-          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            群消息已读明细
+        <div className="flex h-12 items-center justify-between border-b border-[var(--lm-border)] px-5">
+          <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+            消息已读状态
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
             aria-label="关闭"
           >
             <X size={16} strokeWidth={1.75} />
@@ -1194,28 +1188,30 @@ export function GroupReadStatusModal({
         </div>
 
         {loading || !status ? (
-          <div className="py-12 text-center text-xs text-slate-500">
-            正在读取已读回执统计...
+          <div className="py-12 text-center text-xs text-[var(--lm-text-muted)]">
+            正在读取已读统计...
           </div>
         ) : (
-          <div className="grid grid-cols-2 divide-x divide-slate-200 dark:divide-slate-800">
+          <div className="grid grid-cols-2 divide-x divide-[var(--lm-border)]">
             <div className="p-4">
-              <div className="mb-2 text-xs font-semibold text-emerald-700 tabular-nums dark:text-emerald-400">
+              <div className="mb-2 text-xs font-medium text-[#1D7F14] tabular-nums dark:text-[#6CD368]">
                 已读 ({status.read_count})
               </div>
               <div className="max-h-60 space-y-1.5 overflow-y-auto">
                 {status.read_members.length === 0 ? (
-                  <p className="text-[11px] text-slate-400">暂无已读成员</p>
+                  <p className="text-[11px] text-[var(--lm-text-muted)]">
+                    暂无已读
+                  </p>
                 ) : (
                   status.read_members.map((m) => (
                     <div
                       key={m.user_id}
                       className="flex items-center justify-between gap-2 text-xs"
                     >
-                      <span className="truncate text-slate-800 dark:text-slate-200">
+                      <span className="truncate text-[var(--lm-text-primary)]">
                         {m.display_name}
                       </span>
-                      <span className="shrink-0 text-[10px] text-slate-400 tabular-nums">
+                      <span className="shrink-0 text-[10px] text-[var(--lm-text-muted)] tabular-nums">
                         {m.read_at ? formatShortTime(m.read_at) : ""}
                       </span>
                     </div>
@@ -1225,19 +1221,19 @@ export function GroupReadStatusModal({
             </div>
 
             <div className="p-4">
-              <div className="mb-2 text-xs font-semibold text-slate-600 tabular-nums dark:text-slate-400">
+              <div className="mb-2 text-xs font-medium text-[var(--lm-text-secondary)] tabular-nums">
                 未读 ({status.unread_count})
               </div>
               <div className="max-h-60 space-y-1.5 overflow-y-auto">
                 {status.unread_members.length === 0 ? (
-                  <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
-                    全部成员已读
+                  <p className="text-[11px] text-[#1D7F14] dark:text-[#6CD368]">
+                    全部已读
                   </p>
                 ) : (
                   status.unread_members.map((m) => (
                     <div
                       key={m.user_id}
-                      className="truncate text-xs text-slate-600 dark:text-slate-300"
+                      className="truncate text-xs text-[var(--lm-text-secondary)]"
                     >
                       {m.display_name}
                     </div>
@@ -1253,7 +1249,7 @@ export function GroupReadStatusModal({
 }
 
 // ---------------------------------------------------------------------------
-// 8. Global Search & Calendar Jump Placeholder Modal (Ctrl+K, Session 6B)
+// 8. Global Search Placeholder Modal (Ctrl+K)
 // ---------------------------------------------------------------------------
 
 interface GlobalSearchPlaceholderModalProps {
@@ -1285,36 +1281,40 @@ export function GlobalSearchPlaceholderModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/40 pt-20 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/35 p-4 pt-20"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        className="w-full max-w-lg overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex h-12 items-center gap-2.5 border-b border-slate-200 px-4 dark:border-slate-800">
-          <Search size={16} strokeWidth={1.75} className="text-slate-400" />
+        <div className="flex h-12 items-center gap-2.5 border-b border-[var(--lm-border)] px-4">
+          <Search
+            size={15}
+            strokeWidth={1.75}
+            className="text-[var(--lm-text-muted)]"
+          />
           <input
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="快速跳转会话...（FTS5 中文全文检索与日历跳转将于 Session 6B 接入）"
-            className="flex-1 bg-transparent text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+            placeholder="跳转会话...（FTS5 全文与日历检索将于 Session 6B 接入）"
+            className="flex-1 bg-transparent text-xs text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:outline-none"
           />
-          <kbd className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:border-slate-700 dark:bg-slate-800">
+          <kbd className="rounded bg-[var(--lm-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--lm-text-muted)]">
             Esc
           </kbd>
         </div>
 
-        <div className="p-3">
-          <div className="mb-2 flex items-center justify-between px-1 text-[11px] font-medium text-slate-400">
-            <span>会话快速跳转</span>
-            <span className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400">
+        <div className="p-2.5">
+          <div className="mb-1.5 flex items-center justify-between px-2 text-[11px] text-[var(--lm-text-muted)]">
+            <span>最近会话</span>
+            <span className="inline-flex items-center gap-1 text-[var(--lm-brand)]">
               <CalendarSearch size={12} strokeWidth={1.75} />
               全文 FTS5 & 日历检索：Session 6B
             </span>
           </div>
-          <div className="max-h-60 space-y-1 overflow-y-auto">
+          <div className="max-h-60 space-y-0.5 overflow-y-auto">
             {matches.map((c) => (
               <button
                 key={c.conv_id}
@@ -1323,12 +1323,12 @@ export function GlobalSearchPlaceholderModal({
                   onSelectConversation(c.conv_id);
                   onClose();
                 }}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-xs hover:bg-[var(--lm-surface)]"
               >
-                <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                <span className="truncate font-medium text-[var(--lm-text-primary)]">
                   {c.title}
                 </span>
-                <span className="ml-3 truncate text-[11px] text-slate-400">
+                <span className="ml-3 truncate text-[11px] text-[var(--lm-text-muted)]">
                   {c.last_msg_preview || "打开会话"}
                 </span>
               </button>

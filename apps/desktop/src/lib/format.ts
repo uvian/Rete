@@ -54,7 +54,7 @@ export function formatTimestamp(ms: number): string {
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   if (date.getFullYear() === now.getFullYear()) {
-    return `${month}/${day} ${hh}:${mm}`;
+    return `${month}/${day}`;
   }
   return `${date.getFullYear()}/${month}/${day}`;
 }
@@ -76,6 +76,10 @@ export function peerLabel(peer: PeerDto): string {
 export function initialsOf(name: string): string {
   const clean = name.trim();
   if (!clean) return "LM";
+  // For Chinese names (2-4 chars), Feishu/DingTalk displays the last 2 characters cleanly
+  if (/^[\u4e00-\u9fa5]{2,4}$/.test(clean)) {
+    return clean.slice(-2);
+  }
   const parts = clean.split(/\s+/);
   if (parts.length >= 2) {
     return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
@@ -89,27 +93,27 @@ export const PRESENCE_META: Record<
 > = {
   online: {
     label: "在线",
-    dotClass: "bg-emerald-500",
+    dotClass: "bg-[#2EA121]",
     badgeClass:
-      "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30",
+      "bg-[#E8F7EA] text-[#1D7F14] dark:bg-[#1E3A24] dark:text-[#6CD368]",
   },
   busy: {
     label: "忙碌",
-    dotClass: "bg-rose-500",
+    dotClass: "bg-[#F54A45]",
     badgeClass:
-      "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30",
+      "bg-[#FEECEB] text-[#D83931] dark:bg-[#422325] dark:text-[#FF827D]",
   },
   away: {
     label: "离开",
-    dotClass: "bg-amber-500",
+    dotClass: "bg-[#FF8800]",
     badgeClass:
-      "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30",
+      "bg-[#FFF3E5] text-[#C86600] dark:bg-[#3F2E1A] dark:text-[#FFB156]",
   },
   do_not_disturb: {
     label: "勿扰",
-    dotClass: "bg-rose-600",
+    dotClass: "bg-[#D83931]",
     badgeClass:
-      "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30",
+      "bg-[#FEECEB] text-[#D83931] dark:bg-[#422325] dark:text-[#FF827D]",
   },
 };
 
@@ -121,19 +125,19 @@ export const CONNECTION_META: Record<
     label: "局域网直连",
     shortLabel: "直连",
     pillClass:
-      "bg-emerald-50 text-emerald-700 border-emerald-200/80 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30",
+      "bg-[#E8F7EA] text-[#1D7F14] dark:bg-[#1E3A24] dark:text-[#6CD368]",
   },
   relayed: {
-    label: "双网卡跃点穿透 (E2EE)",
+    label: "跃点穿透 (E2EE)",
     shortLabel: "跃点",
     pillClass:
-      "bg-indigo-50 text-indigo-700 border-indigo-200/80 dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-500/30",
+      "bg-[#EBF1FF] text-[#245BDB] dark:bg-[#203354] dark:text-[#7AA3FF]",
   },
   offline: {
-    label: "当前离线",
+    label: "离线",
     shortLabel: "离线",
     pillClass:
-      "bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700",
+      "bg-[#F2F3F5] text-[#8F959E] dark:bg-[#2A2C32] dark:text-[#8E949E]",
   },
 };
 
@@ -142,39 +146,39 @@ export const TRANSFER_STATE_META: Record<
   { label: string; badgeClass: string }
 > = {
   pending_manual: {
-    label: "待确认接收",
+    label: "待确认",
     badgeClass:
-      "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30",
+      "bg-[#FFF3E5] text-[#C86600] dark:bg-[#3F2E1A] dark:text-[#FFB156]",
   },
   queued: {
-    label: "队列等待中",
+    label: "等待中",
     badgeClass:
-      "bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700",
+      "bg-[#F2F3F5] text-[#646A73] dark:bg-[#2A2C32] dark:text-[#9AA0A6]",
   },
   transferring: {
     label: "传输中",
     badgeClass:
-      "bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-500/30",
+      "bg-[#EBF1FF] text-[#245BDB] dark:bg-[#203354] dark:text-[#7AA3FF]",
   },
   paused: {
     label: "已暂停",
     badgeClass:
-      "bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700",
+      "bg-[#F2F3F5] text-[#646A73] dark:bg-[#2A2C32] dark:text-[#9AA0A6]",
   },
   done: {
     label: "已完成",
     badgeClass:
-      "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30",
+      "bg-[#E8F7EA] text-[#1D7F14] dark:bg-[#1E3A24] dark:text-[#6CD368]",
   },
   failed: {
-    label: "传输失败",
+    label: "失败",
     badgeClass:
-      "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30",
+      "bg-[#FEECEB] text-[#D83931] dark:bg-[#422325] dark:text-[#FF827D]",
   },
   canceled: {
-    label: "已取消/拒收",
+    label: "已取消",
     badgeClass:
-      "bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700",
+      "bg-[#F2F3F5] text-[#8F959E] dark:bg-[#2A2C32] dark:text-[#8E949E]",
   },
 };
 

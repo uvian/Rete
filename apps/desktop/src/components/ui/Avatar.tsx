@@ -1,4 +1,4 @@
-import { Laptop, Users } from "lucide-react";
+import { FolderSync, Users } from "lucide-react";
 import { initialsOf, PRESENCE_META } from "../../lib/format";
 import type { UiPresence } from "../../types/limes";
 
@@ -12,17 +12,18 @@ interface AvatarProps {
 }
 
 const SIZE_CLASSES = {
-  sm: "h-8 w-8 text-xs rounded-lg",
-  md: "h-10 w-10 text-sm rounded-xl",
-  lg: "h-12 w-12 text-base rounded-xl",
+  sm: "h-8 w-8 text-[11px]",
+  md: "h-9 w-9 text-xs",
+  lg: "h-12 w-12 text-sm",
 };
 
+// Authentic enterprise corporate avatar palette (Feishu / DingTalk restrained hues)
 const PALETTES = [
-  "bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300",
-  "bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200",
-  "bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300",
-  "bg-teal-100 text-teal-700 dark:bg-teal-500/20 dark:text-teal-300",
-  "bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300",
+  "bg-[#3370FF] text-white",
+  "bg-[#00A870] text-white",
+  "bg-[#0097A7] text-white",
+  "bg-[#E37318] text-white",
+  "bg-[#4E5969] text-white",
 ];
 
 function paletteFor(name: string): string {
@@ -41,23 +42,23 @@ export function Avatar({
   online = true,
   showPresenceDot = false,
 }: AvatarProps) {
-  const dotColor = online ? PRESENCE_META[presence].dotClass : "bg-slate-400";
+  const dotColor = online ? PRESENCE_META[presence].dotClass : "bg-[#BBBFD0]";
 
   return (
     <div className="relative inline-flex shrink-0 items-center justify-center">
       <div
-        className={`inline-flex items-center justify-center font-semibold select-none ${SIZE_CLASSES[size]} ${
+        className={`inline-flex items-center justify-center rounded-full font-medium tracking-tight select-none ${SIZE_CLASSES[size]} ${
           variant === "self"
-            ? "bg-indigo-600 text-white dark:bg-indigo-500"
+            ? "bg-[#3370FF] text-white dark:bg-[#3A75F5]"
             : variant === "group"
-              ? "bg-slate-700 text-white dark:bg-slate-600"
+              ? "bg-[#0097A7] text-white dark:bg-[#0D8A99]"
               : paletteFor(name)
         }`}
       >
         {variant === "self" ? (
-          <Laptop size={size === "sm" ? 16 : 18} strokeWidth={1.75} />
+          <FolderSync size={size === "sm" ? 15 : 17} strokeWidth={1.75} />
         ) : variant === "group" ? (
-          <Users size={size === "sm" ? 16 : 18} strokeWidth={1.75} />
+          <Users size={size === "sm" ? 15 : 17} strokeWidth={1.75} />
         ) : (
           initialsOf(name)
         )}
@@ -65,7 +66,7 @@ export function Avatar({
 
       {showPresenceDot ? (
         <span
-          className={`absolute -right-0.5 -bottom-0.5 h-3 w-3 rounded-full border-2 border-white dark:border-slate-900 ${dotColor}`}
+          className={`absolute right-0 bottom-0 h-2.5 w-2.5 rounded-full border-2 border-[var(--lm-sidebar-bg)] ${dotColor}`}
         />
       ) : null}
     </div>

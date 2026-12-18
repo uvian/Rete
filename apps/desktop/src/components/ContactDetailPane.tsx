@@ -6,12 +6,12 @@ import {
   Globe,
   MessageSquare,
   Monitor,
-  Network,
   RefreshCw,
   Send,
   ShieldCheck,
   Smartphone,
   UserCheck,
+  Users,
 } from "lucide-react";
 import { CONNECTION_META, peerLabel, PRESENCE_META } from "../lib/format";
 import { limesApi } from "../lib/ipc";
@@ -40,7 +40,6 @@ export function ContactDetailPane({
   const [remark, setRemark] = useState(peer?.remark ?? "");
   const [savingRemark, setSavingRemark] = useState(false);
 
-  // Manual IP fallback state
   const [manualAddr, setManualAddr] = useState("");
   const [manualText, setManualText] = useState("");
   const [manualBusy, setManualBusy] = useState(false);
@@ -83,19 +82,19 @@ export function ContactDetailPane({
     };
 
     return (
-      <main className="flex flex-1 flex-col overflow-y-auto bg-slate-50/70 p-8 dark:bg-slate-950/60">
-        <div className="mx-auto w-full max-w-2xl space-y-6">
+      <main className="flex flex-1 flex-col overflow-y-auto bg-[var(--lm-canvas-subtle)] p-8">
+        <div className="mx-auto w-full max-w-xl space-y-5">
           <div className="flex items-start justify-between gap-4">
             <div className="flex items-center gap-3">
-              <div className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300">
-                <Globe size={20} strokeWidth={1.75} />
+              <div className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+                <Globe size={18} strokeWidth={1.75} />
               </div>
               <div>
-                <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+                <h1 className="text-base font-semibold text-[var(--lm-text-primary)]">
                   手动 IP 兜底直连
                 </h1>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  适用于交换机禁广播或跨三层 VLAN 路由且暂无桥接节点的办公网络环境，默认端口 47682
+                <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                  适用于禁广播或跨三层 VLAN 环境，默认 QUIC 端口 47682
                 </p>
               </div>
             </div>
@@ -103,48 +102,48 @@ export function ContactDetailPane({
             <button
               type="button"
               onClick={() => void onRefreshDiscovery()}
-              className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-3 text-xs font-medium text-[var(--lm-text-primary)] transition hover:bg-[var(--lm-hover)]"
             >
-              <RefreshCw size={15} strokeWidth={1.75} />
+              <RefreshCw size={14} strokeWidth={1.75} />
               重新扫描局域网
             </button>
           </div>
 
-          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+          <div className="rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-5">
             <div className="space-y-4">
               <label className="block">
-                <span className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  目标主机 IP 或 IP:端口
+                <span className="mb-1.5 block text-xs font-medium text-[var(--lm-text-secondary)]">
+                  目标 IP 或 IP:端口
                 </span>
                 <input
                   value={manualAddr}
                   onChange={(e) => setManualAddr(e.target.value)}
                   placeholder="例如：192.168.10.28 或 10.20.1.15:47682"
-                  className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  className="h-9 w-full rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 font-mono text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
                 />
               </label>
 
               <label className="block">
-                <span className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  即时消息内容（经 QUIC mTLS 加密直传）
+                <span className="mb-1.5 block text-xs font-medium text-[var(--lm-text-secondary)]">
+                  即时消息（QUIC mTLS 端到端加密）
                 </span>
                 <textarea
                   value={manualText}
                   onChange={(e) => setManualText(e.target.value)}
                   rows={3}
-                  placeholder="输入要直发给该 IP 的文本消息..."
-                  className="w-full resize-none rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  placeholder="输入要直发给该地址的文本消息..."
+                  className="w-full resize-none rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] p-3 text-[13px] text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
                 />
               </label>
 
-              <div className="flex items-center justify-between border-t border-slate-100 pt-4 dark:border-slate-800">
+              <div className="flex items-center justify-between border-t border-[var(--lm-border-subtle)] pt-4">
                 <button
                   type="button"
                   disabled={manualBusy || !manualAddr.trim()}
                   onClick={() => void handleManualSendFile()}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--lm-border)] bg-transparent px-3 text-xs font-medium text-[var(--lm-text-primary)] transition hover:bg-[var(--lm-hover)] disabled:opacity-50"
                 >
-                  <FileUp size={15} strokeWidth={1.75} />
+                  <FileUp size={14} strokeWidth={1.75} />
                   直连发送文件...
                 </button>
 
@@ -152,10 +151,10 @@ export function ContactDetailPane({
                   type="button"
                   disabled={manualBusy || !manualAddr.trim() || !manualText.trim()}
                   onClick={() => void handleManualSendText()}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-xs font-medium text-white transition hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-600"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
                 >
-                  <Send size={15} strokeWidth={1.75} />
-                  {manualBusy ? "连接发送中..." : "直连发送消息"}
+                  <Send size={14} strokeWidth={1.75} />
+                  {manualBusy ? "发送中..." : "发送消息"}
                 </button>
               </div>
             </div>
@@ -167,15 +166,17 @@ export function ContactDetailPane({
 
   if (!peer) {
     return (
-      <main className="flex flex-1 flex-col items-center justify-center bg-slate-50/70 p-8 text-center dark:bg-slate-950/60">
-        <div className="mb-3 inline-flex h-12 w-12 items-center justify-center rounded-2xl border border-slate-200 bg-white text-slate-400 dark:border-slate-800 dark:bg-slate-900">
-          <Network size={22} strokeWidth={1.75} />
-        </div>
-        <h2 className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-          选择同事查看网络路径与名片详情
-        </h2>
-        <p className="mt-1 max-w-sm text-xs text-slate-500 dark:text-slate-400">
-          可直观查看每位同事当前走局域网千兆直连还是双网卡跃点穿透，或切换到左侧「手动 IP 兜底直连」。
+      <main className="flex flex-1 flex-col items-center justify-center bg-[var(--lm-canvas-bg)] p-8 text-center">
+        <Users
+          size={32}
+          strokeWidth={1.5}
+          className="mb-3 text-[var(--lm-text-muted)] opacity-50"
+        />
+        <p className="text-sm font-medium text-[var(--lm-text-secondary)]">
+          选择联系人查看资料与局域网路由
+        </p>
+        <p className="mt-1 text-xs text-[var(--lm-text-muted)]">
+          也可点击左侧「手动 IP 兜底直连」进行跨网段直传
         </p>
       </main>
     );
@@ -194,10 +195,10 @@ export function ContactDetailPane({
   };
 
   return (
-    <main className="flex flex-1 flex-col overflow-y-auto bg-slate-50/70 p-8 dark:bg-slate-950/60">
-      <div className="mx-auto w-full max-w-2xl space-y-5">
-        {/* Identity Header Card */}
-        <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+    <main className="flex flex-1 flex-col overflow-y-auto bg-[var(--lm-canvas-subtle)] p-8">
+      <div className="mx-auto w-full max-w-xl space-y-4">
+        {/* Identity Header */}
+        <div className="rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-6">
           <div className="flex items-start justify-between gap-4">
             <div className="flex items-center gap-4">
               <Avatar
@@ -208,37 +209,37 @@ export function ContactDetailPane({
                 showPresenceDot
               />
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <h1 className="truncate text-lg font-semibold text-slate-900 dark:text-slate-100">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="truncate text-base font-semibold text-[var(--lm-text-primary)]">
                     {peerLabel(peer)}
                   </h1>
                   <span
-                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                    className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
                       peer.is_online
                         ? presenceMeta.badgeClass
-                        : "border-slate-200 bg-slate-100 text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400"
+                        : "bg-[var(--lm-surface)] text-[var(--lm-text-muted)]"
                     }`}
                   >
                     {peer.is_online ? presenceMeta.label : "离线"}
                   </span>
                   <span
-                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${routeMeta.pillClass}`}
+                    className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${routeMeta.pillClass}`}
                   >
                     {routeMeta.label}
                   </span>
                 </div>
 
-                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-                  <span>原名：{peer.display_name}</span>
+                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[var(--lm-text-muted)]">
+                  <span>姓名：{peer.display_name}</span>
                   {peer.department ? <span>部门：{peer.department}</span> : null}
                   <span className="font-mono text-[11px]">
-                    ID: {peer.user_id.slice(0, 12)}
+                    {peer.user_id.slice(0, 12)}
                   </span>
                 </div>
 
                 {peer.status_text ? (
-                  <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
-                    签名：{peer.status_text}
+                  <p className="mt-2 text-xs text-[var(--lm-text-secondary)]">
+                    {peer.status_text}
                   </p>
                 ) : null}
               </div>
@@ -247,22 +248,20 @@ export function ContactDetailPane({
             <div className="flex shrink-0 items-center gap-2">
               <button
                 type="button"
-                onClick={() => void onToggleBlocked(peer.user_id, !peer.is_blocked)}
-                className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition ${
-                  peer.is_blocked
-                    ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
-                    : "border-slate-200 bg-white text-slate-600 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
-                }`}
+                onClick={() =>
+                  void onToggleBlocked(peer.user_id, !peer.is_blocked)
+                }
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[var(--lm-border)] px-3 text-xs font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
               >
                 {peer.is_blocked ? (
                   <>
-                    <UserCheck size={15} strokeWidth={1.75} />
+                    <UserCheck size={14} strokeWidth={1.75} />
                     解除屏蔽
                   </>
                 ) : (
                   <>
-                    <Ban size={15} strokeWidth={1.75} />
-                    本地屏蔽
+                    <Ban size={14} strokeWidth={1.75} />
+                    屏蔽
                   </>
                 )}
               </button>
@@ -271,26 +270,26 @@ export function ContactDetailPane({
                 type="button"
                 disabled={peer.is_blocked}
                 onClick={() => void onStartChat(peer.user_id)}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-xs font-medium text-white transition hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-600"
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
               >
-                <MessageSquare size={15} strokeWidth={1.75} />
+                <MessageSquare size={14} strokeWidth={1.75} />
                 发消息
               </button>
             </div>
           </div>
 
           {peer.offline_notice ? (
-            <div className="mt-4 rounded-xl border border-amber-200/80 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
-              <span className="font-semibold">预设离线提示语：</span>
+            <div className="mt-4 rounded-lg bg-[#FFF7EB] px-3 py-2 text-xs text-[#A85500] dark:bg-[#3A2B18] dark:text-[#FFBE73]">
+              <span className="font-medium">离线留言：</span>
               {peer.offline_notice}
             </div>
           ) : null}
         </div>
 
-        {/* Remark editor */}
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-          <div className="mb-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
-            同事备注名
+        {/* Remark */}
+        <div className="rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-5">
+          <div className="mb-2 text-xs font-medium text-[var(--lm-text-secondary)]">
+            备注名
           </div>
           <div className="flex items-center gap-2">
             <input
@@ -298,35 +297,35 @@ export function ContactDetailPane({
               onChange={(e) => setRemark(e.target.value)}
               placeholder="设置本地备注名（如：王工-结构组）"
               maxLength={32}
-              className="h-9 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              className="h-8 flex-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
             />
             <button
               type="button"
               disabled={savingRemark}
               onClick={() => void handleSaveRemark()}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--lm-border)] px-3 text-xs font-medium text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)] disabled:opacity-50"
             >
               <Check size={14} strokeWidth={1.75} />
-              保存备注
+              保存
             </button>
           </div>
         </div>
 
-        {/* Online devices & routing details */}
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+        {/* Online devices */}
+        <div className="rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-5">
           <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-              在线设备与连接路由 ({peer.online_devices.length})
+            <h2 className="text-xs font-semibold text-[var(--lm-text-primary)]">
+              在线设备 ({peer.online_devices.length})
             </h2>
-            <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
-              <ShieldCheck size={13} strokeWidth={1.75} className="text-emerald-600 dark:text-emerald-400" />
-              mTLS + E2EE 端到端加密
+            <span className="inline-flex items-center gap-1 text-[11px] text-[var(--lm-text-muted)]">
+              <ShieldCheck size={13} strokeWidth={1.75} className="text-[#2EA121]" />
+              端到端加密
             </span>
           </div>
 
           {peer.online_devices.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-200 p-4 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-              对方当前无在线设备；发送文本消息将自动进入离线补发队列，上线即达。
+            <div className="rounded-lg bg-[var(--lm-surface)] p-4 text-center text-xs text-[var(--lm-text-muted)]">
+              当前无在线设备；发送文本消息将自动进入离线补发队列。
             </div>
           ) : (
             <div className="space-y-2">
@@ -335,30 +334,30 @@ export function ContactDetailPane({
                 return (
                   <div
                     key={dev.device_id}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/80 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-800/50"
+                    className="flex items-center justify-between gap-3 rounded-lg bg-[var(--lm-surface)] px-3 py-2.5"
                   >
-                    <div className="flex min-w-0 items-center gap-3">
-                      <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white text-slate-600 shadow-2xs dark:bg-slate-800 dark:text-slate-300">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--lm-surface-elevated)] text-[var(--lm-text-secondary)]">
                         {dev.device_type === "android" ? (
-                          <Smartphone size={16} strokeWidth={1.75} />
+                          <Smartphone size={15} strokeWidth={1.75} />
                         ) : (
-                          <Monitor size={16} strokeWidth={1.75} />
+                          <Monitor size={15} strokeWidth={1.75} />
                         )}
                       </span>
                       <div className="min-w-0">
-                        <div className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
+                        <div className="truncate text-xs font-medium text-[var(--lm-text-primary)]">
                           {dev.device_name}
                         </div>
-                        <div className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        <div className="truncate font-mono text-[11px] text-[var(--lm-text-muted)]">
                           {dev.connection_kind === "direct"
                             ? `直连 ${dev.address}`
-                            : `经桥接 ${dev.bridge_addr ?? dev.address} · ${dev.rtt_ms ?? 0}ms · 负载 ${dev.bridge_load ?? 0}%`}
+                            : `跃点 ${dev.bridge_addr ?? dev.address} · ${dev.rtt_ms ?? 0}ms`}
                         </div>
                       </div>
                     </div>
 
                     <span
-                      className={`shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium ${devRoute.pillClass}`}
+                      className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ${devRoute.pillClass}`}
                     >
                       {devRoute.shortLabel}
                     </span>

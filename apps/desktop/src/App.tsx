@@ -60,19 +60,26 @@ function applyThemeClass(mode: ThemeMode) {
 }
 
 /**
- * Fallback preview snapshot used ONLY when opening `vite` directly in a browser
- * without the Tauri Rust backend (never used inside Tauri runtime).
+ * Local UI preview dataset used ONLY when opening Vite directly in a web browser
+ * without the Tauri Rust backend. Never used inside the Tauri desktop app.
  */
-function buildBrowserPreviewSnapshot(): WorkbenchSnapshotDto {
+function buildBrowserPreviewData(): {
+  snapshot: WorkbenchSnapshotDto;
+  messages: Record<string, MessageDto[]>;
+} {
   const now = Date.now();
-  return {
+  const selfUid = "0000000000000000000000000000000000000000000000000000000000000001";
+  const peer1Uid = "0000000000000000000000000000000000000000000000000000000000000002";
+  const peer2Uid = "0000000000000000000000000000000000000000000000000000000000000003";
+
+  const snapshot: WorkbenchSnapshotDto = {
     self_profile: {
-      user_id: "0000000000000000000000000000000000000000000000000000000000000001",
+      user_id: selfUid,
       device_id: "000000000000000000000000000000000000000000000000000000000000000a",
-      device_name: "DESKTOP-PREVIEW",
-      display_name: "办公终端预览",
-      department: "研发部",
-      status_text: "预览模式（请使用 Tauri 桌面端连接真实 lm-core）",
+      device_name: "WORKSTATION-01",
+      display_name: "林工",
+      department: "总工办",
+      status_text: "办公室在线（浏览器预览态）",
       offline_notice: "",
       presence: "online",
       has_master_user_key: true,
@@ -82,26 +89,150 @@ function buildBrowserPreviewSnapshot(): WorkbenchSnapshotDto {
       {
         conv_id: "self",
         conv_type: "self_chat",
-        title: "我的设备（文件传输助手）",
+        title: "文件传输助手",
         peer_user_id: null,
         group_id: null,
         is_pinned: true,
         is_muted: false,
         unread_count: 0,
         last_msg_id: null,
-        last_msg_preview: "跨设备秒传文件、截图与备忘",
-        last_msg_at: now,
+        last_msg_preview: "跨设备互传文件、图片与备忘",
+        last_msg_at: now - 3600_000,
+        draft_content: null,
+      },
+      {
+        conv_id: `dm:${peer1Uid}`,
+        conv_type: "dm",
+        title: "张建国",
+        peer_user_id: peer1Uid,
+        group_id: null,
+        is_pinned: false,
+        is_muted: false,
+        unread_count: 0,
+        last_msg_id: "preview-m3",
+        last_msg_preview: "收到，我这边核对完地下室配筋图马上发你。",
+        last_msg_at: now - 120_000,
+        draft_content: null,
+      },
+      {
+        conv_id: "grp:preview-group-1",
+        conv_type: "group",
+        title: "施工图会审协同组",
+        peer_user_id: null,
+        group_id: "preview-group-1",
+        is_pinned: false,
+        is_muted: false,
+        unread_count: 2,
+        last_msg_id: "preview-g2",
+        last_msg_preview: "[文件] A3地块结构终版图纸.dwg",
+        last_msg_at: now - 600_000,
         draft_content: null,
       },
     ],
-    peers: [],
-    groups: [],
+    peers: [
+      {
+        user_id: peer1Uid,
+        display_name: "张建国",
+        remark: "",
+        department: "结构设计一组",
+        status_text: "审查施工图中",
+        offline_notice: "",
+        is_blocked: false,
+        is_self: false,
+        is_online: true,
+        presence: "online",
+        connection_kind: "direct",
+        primary_address: "192.168.10.24:47682",
+        bridge_summary: null,
+        online_devices: [
+          {
+            device_id: "dev-p1",
+            device_name: "CAD-WIN11-04",
+            device_type: "desktop",
+            presence: "online",
+            connection_kind: "direct",
+            address: "192.168.10.24:47682",
+            bridge_id: null,
+            bridge_addr: null,
+            bridge_load: null,
+            rtt_ms: null,
+          },
+        ],
+        updated_at: now,
+      },
+      {
+        user_id: peer2Uid,
+        display_name: "陈思雨",
+        remark: "",
+        department: "机电暖通组",
+        status_text: "现场踏勘",
+        offline_notice: "下午在工地现场，急事请直接发图纸留言",
+        is_blocked: false,
+        is_self: false,
+        is_online: true,
+        presence: "away",
+        connection_kind: "relayed",
+        primary_address: "192.168.20.8:47682",
+        bridge_summary: "192.168.10.2:47682 · 2ms · 负载 4%",
+        online_devices: [
+          {
+            device_id: "dev-p2",
+            device_name: "Pixel-Android",
+            device_type: "android",
+            presence: "away",
+            connection_kind: "relayed",
+            address: "192.168.10.2:47682",
+            bridge_id: "bridge-1",
+            bridge_addr: "192.168.10.2:47682",
+            bridge_load: 4,
+            rtt_ms: 2,
+          },
+        ],
+        updated_at: now,
+      },
+    ],
+    groups: [
+      {
+        group_id: "preview-group-1",
+        conv_id: "grp:preview-group-1",
+        name: "施工图会审协同组",
+        owner_uid: selfUid,
+        member_version: 2,
+        announcement: "请各专业于今日 17:30 前将终版 DWG 图纸与核对清单发至本群，大文件请直接拖拽发送。",
+        announcement_at: now - 3600_000,
+        members: [
+          { user_id: selfUid, display_name: "林工", role: "owner", joined_at: now - 86400_000 },
+          { user_id: peer1Uid, display_name: "张建国", role: "member", joined_at: now - 86400_000 },
+          { user_id: peer2Uid, display_name: "陈思雨", role: "member", joined_at: now - 86400_000 },
+        ],
+        updated_at: now - 600_000,
+      },
+    ],
     drafts: [],
-    transfers: [],
+    transfers: [
+      {
+        transfer_id: "preview-tr-1",
+        msg_id: "preview-m2",
+        direction: "recv",
+        peer_did: "dev-p1",
+        peer_name: "张建国",
+        file_name: "B2地下室配筋校审意见_20261218.pdf",
+        rel_path: "",
+        total_size: 28_450_120,
+        chunk_size: 1_048_576,
+        blake3_hash: null,
+        local_path: "",
+        transferred: 28_450_120,
+        state: "done",
+        connection_kind: "direct",
+        is_image: false,
+        updated_at: now - 180_000,
+      },
+    ],
     network_status: {
-      online_peer_count: 0,
-      online_device_count: 0,
-      is_bridge: false,
+      online_peer_count: 2,
+      online_device_count: 2,
+      is_bridge: true,
       relay_enabled: true,
       relay_bytes_per_sec: 0,
       relay_active_streams: 0,
@@ -110,10 +241,104 @@ function buildBrowserPreviewSnapshot(): WorkbenchSnapshotDto {
       relay_bridge_load: 0,
       quic_addr: "0.0.0.0:47682",
       discovery_addr: "0.0.0.0:47681",
-      nics: [],
+      nics: [
+        {
+          name: "以太网 (内网千兆)",
+          ip: "192.168.10.12",
+          netmask: "255.255.255.0",
+          subnet: "192.168.10.0/24",
+          prefix_len: 24,
+        },
+        {
+          name: "WLAN (办公无线)",
+          ip: "192.168.20.15",
+          netmask: "255.255.255.0",
+          subnet: "192.168.20.0/24",
+          prefix_len: 24,
+        },
+      ],
     },
     app_lock: { enabled: false, locked: false },
   };
+
+  const messages: Record<string, MessageDto[]> = {
+    [`dm:${peer1Uid}`]: [
+      {
+        msg_id: "preview-m1",
+        conv_id: `dm:${peer1Uid}`,
+        sender_uid: selfUid,
+        sender_did: "dev-self",
+        sender_name: "林工",
+        msg_type: "text",
+        content: "张工，今天下午会审的地下室配筋校审意见整理好了吗？方便的话直接发一下。",
+        reply_to_id: null,
+        status: "read",
+        created_at: now - 300_000,
+        read_count: 1,
+        transfers: [],
+      },
+      {
+        msg_id: "preview-m2",
+        conv_id: `dm:${peer1Uid}`,
+        sender_uid: peer1Uid,
+        sender_did: "dev-p1",
+        sender_name: "张建国",
+        msg_type: "file",
+        content: "B2地下室配筋校审意见_20261218.pdf",
+        reply_to_id: null,
+        status: "delivered",
+        created_at: now - 180_000,
+        read_count: 1,
+        transfers: snapshot.transfers,
+      },
+      {
+        msg_id: "preview-m3",
+        conv_id: `dm:${peer1Uid}`,
+        sender_uid: selfUid,
+        sender_did: "dev-self",
+        sender_name: "林工",
+        msg_type: "text",
+        content: "收到，我这边核对完地下室配筋图马上发你。",
+        reply_to_id: "preview-m2",
+        status: "delivered",
+        created_at: now - 120_000,
+        read_count: 0,
+        transfers: [],
+      },
+    ],
+    "grp:preview-group-1": [
+      {
+        msg_id: "preview-g1",
+        conv_id: "grp:preview-group-1",
+        sender_uid: selfUid,
+        sender_did: "dev-self",
+        sender_name: "林工",
+        msg_type: "system",
+        content: "[群公告] 请各专业于今日 17:30 前将终版 DWG 图纸与核对清单发至本群，大文件请直接拖拽发送。",
+        reply_to_id: null,
+        status: "delivered",
+        created_at: now - 3600_000,
+        read_count: 2,
+        transfers: [],
+      },
+      {
+        msg_id: "preview-g2",
+        conv_id: "grp:preview-group-1",
+        sender_uid: peer1Uid,
+        sender_did: "dev-p1",
+        sender_name: "张建国",
+        msg_type: "text",
+        content: "结构专业图纸已整理完毕，下午三点前通过内网直传发给大家。",
+        reply_to_id: null,
+        status: "delivered",
+        created_at: now - 600_000,
+        read_count: 1,
+        transfers: [],
+      },
+    ],
+  };
+
+  return { snapshot, messages };
 }
 
 export function App() {
@@ -136,13 +361,11 @@ export function App() {
     Record<string, string>
   >({});
 
-  // Contacts view state
   const [selectedContactId, setSelectedContactId] = useState<string | null>(
     null,
   );
   const [manualIpMode, setManualIpMode] = useState(false);
 
-  // Modals state
   const [broadcastOpen, setBroadcastOpen] = useState(false);
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [groupManageState, setGroupManageState] = useState<{
@@ -156,7 +379,6 @@ export function App() {
     status: GroupReadStatusDto | null;
   } | null>(null);
 
-  // Subtle toast notifications
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const toastIdRef = useRef(1);
   const activeConvIdRef = useRef<string | null>(null);
@@ -173,7 +395,6 @@ export function App() {
     [],
   );
 
-  // Apply light/dark theme immediately & react to system preference changes
   useEffect(() => {
     applyThemeClass(themeMode);
     try {
@@ -196,7 +417,12 @@ export function App() {
 
   const refreshSnapshot = useCallback(async () => {
     if (!isTauriRuntime()) {
-      setSnapshot(buildBrowserPreviewSnapshot());
+      const preview = buildBrowserPreviewData();
+      setSnapshot((prev) => prev ?? preview.snapshot);
+      setMessagesByConv((prev) =>
+        Object.keys(prev).length > 0 ? prev : preview.messages,
+      );
+      setActiveConvId((prev) => prev ?? preview.snapshot.conversations[1]?.conv_id ?? "self");
       return;
     }
     try {
@@ -251,19 +477,16 @@ export function App() {
     [notify, refreshSnapshot, snapshot],
   );
 
-  // Initial state snapshot hydration from lm-core (also runs after tray WebView rebuild!)
   useEffect(() => {
     void refreshSnapshot();
   }, [refreshSnapshot]);
 
-  // Load messages when activeConvId changes
   useEffect(() => {
     if (activeConvId) {
       void loadConversationMessages(activeConvId, true);
     }
   }, [activeConvId, loadConversationMessages]);
 
-  // Periodic light refresh of network/relay telemetry (every 3s)
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const timer = window.setInterval(() => {
@@ -279,7 +502,6 @@ export function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Subscribe to live `limes://core-event` bus from Rust `LimesCore`
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let active = true;
@@ -338,7 +560,7 @@ export function App() {
           break;
         }
         case "file_offer_pending": {
-          notify(`收到大文件「${ev.file_name}」，请点击接收或另存为`);
+          notify(`收到大文件「${ev.file_name}」，请确认接收或另存为`);
           void refreshSnapshot();
           if (activeConvIdRef.current) {
             void loadConversationMessages(activeConvIdRef.current, false);
@@ -372,7 +594,7 @@ export function App() {
         }
         case "nudge_received": {
           notify(
-            `收到即时呼唤：${ev.message || "对方提醒您查看消息"}（独立置顶弹窗将于 Session 6B 上线）`,
+            `收到呼唤：${ev.message || "对方提醒您查看消息"}（独立置顶弹窗将于 Session 6B 上线）`,
           );
           break;
         }
@@ -411,7 +633,6 @@ export function App() {
     };
   }, [loadConversationMessages, notify, refreshSnapshot]);
 
-  // Global keyboard shortcuts (Ctrl+K, Alt+1..5)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
@@ -433,7 +654,6 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Derived lookups
   const peersById = useMemo(() => {
     const map = new Map<string, PeerDto>();
     for (const p of snapshot?.peers ?? []) map.set(p.user_id, p);
@@ -441,7 +661,7 @@ export function App() {
   }, [snapshot?.peers]);
 
   const groupsById = useMemo(() => {
-    const map = new Map<string, (typeof snapshot extends null ? never : NonNullable<typeof snapshot>["groups"][number])>();
+    const map = new Map<string, NonNullable<typeof snapshot>["groups"][number]>();
     for (const g of snapshot?.groups ?? []) map.set(g.group_id, g);
     return map;
   }, [snapshot?.groups]);
@@ -482,28 +702,51 @@ export function App() {
     [snapshot?.transfers],
   );
 
-  // Action handlers
   const handleToggleRelay = async (enabled: boolean) => {
+    if (!isTauriRuntime()) {
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              network_status: { ...prev.network_status, relay_enabled: enabled },
+            }
+          : prev,
+      );
+      notify(enabled ? "已恢复跃点中继（预览）" : "已暂停跃点中继（预览）");
+      return;
+    }
     try {
       const net = await limesApi.setRelayEnabled(enabled);
       setSnapshot((prev) => (prev ? { ...prev, network_status: net } : prev));
-      notify(enabled ? "已恢复双网卡 E2EE 跃点中继转发" : "已暂停本机跃点中继转发");
+      notify(enabled ? "已恢复双网卡 E2EE 跃点中继" : "已暂停本机跃点中继");
     } catch (err) {
-      notify(`切换中继状态失败：${String(err)}`, "error");
+      notify(`切换中继失败：${String(err)}`, "error");
     }
   };
 
   const handleRefreshDiscovery = async () => {
+    if (!isTauriRuntime()) {
+      notify("浏览器预览态无需网络扫描，桌面端运行后将自动发现局域网节点");
+      return;
+    }
     try {
       await limesApi.triggerDiscoveryBurst();
-      notify("已广播局域网发现脉冲，正在刷新在线节点");
+      notify("已触发局域网发现刷新");
       window.setTimeout(() => void refreshSnapshot(), 600);
     } catch (err) {
-      notify(`刷新网络发现失败：${String(err)}`, "error");
+      notify(`刷新网络失败：${String(err)}`, "error");
     }
   };
 
   const handleChangePresence = async (presence: UiPresence) => {
+    if (!isTauriRuntime()) {
+      setSnapshot((prev) =>
+        prev
+          ? { ...prev, self_profile: { ...prev.self_profile, presence } }
+          : prev,
+      );
+      return;
+    }
     try {
       await limesApi.setPresence(presence);
       await refreshSnapshot();
@@ -518,12 +761,30 @@ export function App() {
     statusText: string;
     offlineNotice: string;
   }) => {
+    if (!isTauriRuntime()) {
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              self_profile: {
+                ...prev.self_profile,
+                display_name: payload.displayName,
+                department: payload.department,
+                status_text: payload.statusText,
+                offline_notice: payload.offlineNotice,
+              },
+            }
+          : prev,
+      );
+      notify("资料已更新（预览）");
+      return;
+    }
     try {
       await limesApi.updateProfile(payload);
       await refreshSnapshot();
-      notify("个人资料与离线提示语已同步至在线同事");
+      notify("个人资料已同步至在线同事");
     } catch (err) {
-      notify(`更新个人资料失败：${String(err)}`, "error");
+      notify(`更新资料失败：${String(err)}`, "error");
     }
   };
 
@@ -532,6 +793,39 @@ export function App() {
     text: string,
     replyToId: string | null,
   ) => {
+    if (!isTauriRuntime()) {
+      const msg: MessageDto = {
+        msg_id: `preview-${Date.now()}`,
+        conv_id: convId,
+        sender_uid: snapshot?.self_profile.user_id ?? "self",
+        sender_did: "dev-self",
+        sender_name: snapshot?.self_profile.display_name ?? "我",
+        msg_type: "text",
+        content: text,
+        reply_to_id: replyToId,
+        status: "delivered",
+        created_at: Date.now(),
+        read_count: 0,
+        transfers: [],
+      };
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [convId]: [...(prev[convId] ?? []), msg],
+      }));
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              conversations: prev.conversations.map((c) =>
+                c.conv_id === convId
+                  ? { ...c, last_msg_preview: text, last_msg_at: msg.created_at }
+                  : c,
+              ),
+            }
+          : prev,
+      );
+      return;
+    }
     try {
       if (convId === "self") {
         await limesApi.sendSelfNote(text);
@@ -558,7 +852,7 @@ export function App() {
   const handleSendFiles = async (convId: string, paths: string[]) => {
     try {
       const count = await limesApi.sendFilesToConversation(convId, paths);
-      notify(`已将 ${count} 项文件/文件夹加入高速流式传输队列`);
+      notify(`已将 ${count} 项加入流式传输队列`);
       await refreshSnapshot();
       await loadConversationMessages(convId, false);
     } catch (err) {
@@ -576,11 +870,30 @@ export function App() {
       await refreshSnapshot();
       await loadConversationMessages(convId, false);
     } catch (err) {
-      notify(`发送粘贴图片失败：${String(err)}`, "error");
+      notify(`发送图片失败：${String(err)}`, "error");
     }
   };
 
   const handleOpenGroupReadStatus = async (groupId: string, msgId: string) => {
+    if (!isTauriRuntime()) {
+      setGroupReadModal({
+        loading: false,
+        status: {
+          group_id: groupId,
+          msg_id: msgId,
+          read_members: [
+            { user_id: "p1", display_name: "张建国", read_at: Date.now() - 300_000 },
+          ],
+          unread_members: [
+            { user_id: "p2", display_name: "陈思雨", read_at: null },
+          ],
+          read_count: 1,
+          unread_count: 1,
+          total_target_count: 2,
+        },
+      });
+      return;
+    }
     setGroupReadModal({ loading: true, status: null });
     try {
       const status = await limesApi.getGroupMessageReadStatus(groupId, msgId);
@@ -593,18 +906,18 @@ export function App() {
 
   if (loadError) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center bg-slate-50 p-6 text-center dark:bg-slate-950">
-        <AlertCircle size={32} strokeWidth={1.75} className="mb-3 text-rose-500" />
-        <h1 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--lm-canvas-bg)] p-6 text-center">
+        <AlertCircle size={28} strokeWidth={1.75} className="mb-3 text-[#D83931]" />
+        <h1 className="text-sm font-semibold text-[var(--lm-text-primary)]">
           无法连接到 Limes 本地引擎
         </h1>
-        <p className="mt-1 max-w-md text-xs text-slate-500 dark:text-slate-400">
+        <p className="mt-1 max-w-md text-xs text-[var(--lm-text-muted)]">
           {loadError}
         </p>
         <button
           type="button"
           onClick={() => void refreshSnapshot()}
-          className="mt-4 inline-flex h-9 items-center rounded-lg bg-indigo-600 px-4 text-xs font-medium text-white hover:bg-indigo-700"
+          className="mt-4 inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)]"
         >
           重试连接
         </button>
@@ -614,8 +927,8 @@ export function App() {
 
   if (!snapshot) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-slate-50 text-xs text-slate-500 dark:bg-slate-950 dark:text-slate-400">
-        正在从 Limes 核心引擎恢复工作台状态...
+      <div className="flex h-screen w-screen items-center justify-center bg-[var(--lm-canvas-bg)] text-xs text-[var(--lm-text-muted)]">
+        正在恢复 Limes 工作台状态...
       </div>
     );
   }
@@ -625,8 +938,7 @@ export function App() {
     : null;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      {/* Column 1: Left Navigation Rail */}
+    <div className="flex h-screen w-screen overflow-hidden bg-[var(--lm-canvas-bg)] text-[var(--lm-text-primary)]">
       <NavRail
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -638,11 +950,10 @@ export function App() {
         onChangePresence={handleChangePresence}
         onUpdateProfile={handleUpdateProfile}
         onClickLockPlaceholder={() =>
-          notify("客户端访问密码锁屏与 24 位恢复码界面将于 Session 6B 上线")
+          notify("访问密码锁屏与 24 位恢复码将于 Session 6B 上线")
         }
       />
 
-      {/* Columns 2 & 3 by active tab */}
       {activeTab === "messages" ? (
         <>
           <ConversationSidebar
@@ -651,18 +962,57 @@ export function App() {
             activeConvId={activeConvId}
             onSelectConversation={(cid) => setActiveConvId(cid)}
             onTogglePin={(cid, pinned) => {
+              if (!isTauriRuntime()) {
+                setSnapshot((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        conversations: prev.conversations.map((c) =>
+                          c.conv_id === cid ? { ...c, is_pinned: pinned } : c,
+                        ),
+                      }
+                    : prev,
+                );
+                return;
+              }
               void limesApi
                 .setConversationPinned(cid, pinned)
                 .then(() => refreshSnapshot())
                 .catch((err) => notify(String(err), "error"));
             }}
             onToggleMute={(cid, muted) => {
+              if (!isTauriRuntime()) {
+                setSnapshot((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        conversations: prev.conversations.map((c) =>
+                          c.conv_id === cid ? { ...c, is_muted: muted } : c,
+                        ),
+                      }
+                    : prev,
+                );
+                return;
+              }
               void limesApi
                 .setConversationMuted(cid, muted)
                 .then(() => refreshSnapshot())
                 .catch((err) => notify(String(err), "error"));
             }}
             onDeleteConversation={(cid) => {
+              if (!isTauriRuntime()) {
+                setSnapshot((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        conversations: prev.conversations.filter(
+                          (c) => c.conv_id !== cid,
+                        ),
+                      }
+                    : prev,
+                );
+                return;
+              }
               void limesApi
                 .deleteConversation(cid)
                 .then(() => refreshSnapshot())
@@ -693,7 +1043,7 @@ export function App() {
             onRetryMessage={async (msgId) => {
               try {
                 await limesApi.retryMessage(msgId);
-                notify("已重新尝试发送消息");
+                notify("已重新尝试发送");
                 await refreshSnapshot();
                 if (activeConvId) {
                   await loadConversationMessages(activeConvId, false);
@@ -703,6 +1053,15 @@ export function App() {
               }
             }}
             onRecallMessage={async (msgId) => {
+              if (!isTauriRuntime() && activeConvId) {
+                setMessagesByConv((prev) => ({
+                  ...prev,
+                  [activeConvId]: (prev[activeConvId] ?? []).map((m) =>
+                    m.msg_id === msgId ? { ...m, status: "recalled" } : m,
+                  ),
+                }));
+                return;
+              }
               try {
                 await limesApi.recallMessage(msgId);
                 await refreshSnapshot();
@@ -714,6 +1073,15 @@ export function App() {
               }
             }}
             onDeleteMessage={async (msgId) => {
+              if (!isTauriRuntime() && activeConvId) {
+                setMessagesByConv((prev) => ({
+                  ...prev,
+                  [activeConvId]: (prev[activeConvId] ?? []).filter(
+                    (m) => m.msg_id !== msgId,
+                  ),
+                }));
+                return;
+              }
               try {
                 await limesApi.deleteMessage(msgId);
                 if (activeConvId) {
@@ -736,16 +1104,16 @@ export function App() {
             onAcceptTransfer={async (tid, customPath) => {
               try {
                 await limesApi.acceptPendingTransfer(tid, customPath);
-                notify("已同意接收大文件，开始校验并高速传输");
+                notify("已同意接收大文件");
                 await refreshSnapshot();
               } catch (err) {
-                notify(`接收文件失败：${String(err)}`, "error");
+                notify(`接收失败：${String(err)}`, "error");
               }
             }}
             onRejectTransfer={async (tid) => {
               try {
                 await limesApi.rejectPendingTransfer(tid);
-                notify("已拒收该大文件");
+                notify("已拒收大文件");
                 await refreshSnapshot();
                 if (activeConvId) {
                   await loadConversationMessages(activeConvId, false);
@@ -757,7 +1125,7 @@ export function App() {
             onCancelTransfer={async (tid) => {
               try {
                 await limesApi.cancelTransfer(tid);
-                notify("已取消传输任务");
+                notify("已取消传输");
                 await refreshSnapshot();
               } catch (err) {
                 notify(`取消失败：${String(err)}`, "error");
@@ -833,6 +1201,11 @@ export function App() {
             }
             manualIpMode={manualIpMode}
             onStartChat={async (uid) => {
+              if (!isTauriRuntime()) {
+                setActiveConvId(`dm:${uid}`);
+                setActiveTab("messages");
+                return;
+              }
               try {
                 const convId = await limesApi.openDmConversation(uid);
                 await refreshSnapshot();
@@ -843,6 +1216,10 @@ export function App() {
               }
             }}
             onSaveRemark={async (uid, remark) => {
+              if (!isTauriRuntime()) {
+                notify("备注已保存（预览）");
+                return;
+              }
               try {
                 await limesApi.setPeerRemark(uid, remark);
                 await refreshSnapshot();
@@ -852,6 +1229,10 @@ export function App() {
               }
             }}
             onToggleBlocked={async (uid, blocked) => {
+              if (!isTauriRuntime()) {
+                notify(blocked ? "已屏蔽（预览）" : "已解除屏蔽（预览）");
+                return;
+              }
               try {
                 await limesApi.setPeerBlocked(uid, blocked);
                 await refreshSnapshot();
@@ -932,7 +1313,6 @@ export function App() {
         />
       )}
 
-      {/* Modals */}
       {broadcastOpen ? (
         <BroadcastModal
           peers={snapshot.peers}
@@ -1006,16 +1386,15 @@ export function App() {
         />
       ) : null}
 
-      {/* Non-intrusive Toast Stack */}
       {toasts.length > 0 ? (
         <div className="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-2">
           {toasts.map((t) => (
             <div
               key={t.id}
-              className={`pointer-events-auto flex max-w-sm items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-lg ${
+              className={`pointer-events-auto flex max-w-sm items-center gap-2 rounded-lg border px-3.5 py-2.5 text-xs font-medium shadow-lg ${
                 t.tone === "error"
-                  ? "border-rose-200 bg-white text-rose-700 dark:border-rose-500/30 dark:bg-slate-900 dark:text-rose-300"
-                  : "border-slate-200 bg-white text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  ? "border-[#F9C6C4] bg-[var(--lm-surface-elevated)] text-[#D83931] dark:border-[#5C2B2C] dark:text-[#FF827D]"
+                  : "border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-primary)]"
               }`}
             >
               {t.tone === "error" ? (
@@ -1024,7 +1403,7 @@ export function App() {
                 <CheckCircle2
                   size={15}
                   strokeWidth={1.75}
-                  className="shrink-0 text-indigo-600 dark:text-indigo-400"
+                  className="shrink-0 text-[var(--lm-brand)]"
                 />
               )}
               <span className="flex-1">{t.message}</span>
@@ -1033,7 +1412,7 @@ export function App() {
                 onClick={() =>
                   setToasts((prev) => prev.filter((item) => item.id !== t.id))
                 }
-                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                className="text-[var(--lm-text-muted)] hover:text-[var(--lm-text-primary)]"
                 aria-label="关闭通知"
               >
                 <X size={13} strokeWidth={1.75} />

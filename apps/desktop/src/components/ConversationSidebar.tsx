@@ -1,13 +1,13 @@
 import { useMemo, useState } from "react";
 import {
   BellOff,
-  Megaphone,
   Monitor,
   Pin,
+  Plus,
   Search,
+  Send,
   Smartphone,
   Trash2,
-  UserPlus,
 } from "lucide-react";
 import { CONNECTION_META, formatTimestamp } from "../lib/format";
 import type {
@@ -70,14 +70,14 @@ export function ConversationSidebar({
   }, [conversations, query]);
 
   return (
-    <section className="flex h-full w-76 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/70">
-      {/* Top search & quick actions */}
-      <div className="flex h-14 shrink-0 items-center gap-2 border-b border-slate-200 px-3 dark:border-slate-800">
+    <section className="flex h-full w-72 shrink-0 flex-col border-r border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)]">
+      {/* Feishu-style flat search bar + borderless ghost actions */}
+      <div className="flex h-13 shrink-0 items-center gap-1.5 border-b border-[var(--lm-border-subtle)] px-3">
         <div className="relative flex-1">
           <Search
-            size={15}
+            size={14}
             strokeWidth={1.75}
-            className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-slate-400"
+            className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[var(--lm-text-muted)]"
           />
           <input
             value={query}
@@ -88,8 +88,8 @@ export function ConversationSidebar({
                 onOpenGlobalSearch();
               }
             }}
-            placeholder="筛选会话 (Ctrl+K 全局检索)"
-            className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pr-2.5 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-100 dark:focus:border-indigo-400"
+            placeholder="搜索 (Ctrl+K)"
+            className="h-8 w-full rounded-md bg-[var(--lm-surface)] pr-2.5 pl-8 text-xs text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:bg-[var(--lm-canvas-bg)] focus:ring-1 focus:ring-[var(--lm-brand)] focus:outline-none"
           />
         </div>
 
@@ -97,10 +97,10 @@ export function ConversationSidebar({
           <button
             type="button"
             onClick={onOpenCreateGroup}
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700 dark:hover:text-slate-100"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
             aria-label="新建群聊"
           >
-            <UserPlus size={16} strokeWidth={1.75} />
+            <Plus size={17} strokeWidth={1.75} />
           </button>
         </Tooltip>
 
@@ -108,24 +108,24 @@ export function ConversationSidebar({
           <button
             type="button"
             onClick={onOpenBroadcast}
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700 dark:hover:text-slate-100"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
             aria-label="免建群批量群发"
           >
-            <Megaphone size={16} strokeWidth={1.75} />
+            <Send size={15} strokeWidth={1.75} />
           </button>
         </Tooltip>
       </div>
 
       {/* Conversation list */}
-      <div className="flex-1 overflow-y-auto p-2">
+      <div className="flex-1 overflow-y-auto px-2 py-1.5">
         {filtered.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-4 py-12 text-center">
-            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            <p className="text-xs text-[var(--lm-text-muted)]">
               {query ? "未找到匹配的会话" : "暂无会话，可从通讯录发起聊天"}
             </p>
           </div>
         ) : (
-          <div className="space-y-1">
+          <div className="space-y-0.5">
             {filtered.map((conv) => {
               const isActive = conv.conv_id === activeConvId;
               const peer = conv.peer_user_id
@@ -160,10 +160,10 @@ export function ConversationSidebar({
                       onSelectConversation(conv.conv_id);
                     }
                   }}
-                  className={`group relative flex items-center gap-3 rounded-xl px-2.5 py-2.5 transition select-none ${
+                  className={`group relative flex h-15 items-center gap-2.5 rounded-lg px-2.5 transition select-none ${
                     isActive
-                      ? "bg-indigo-50/90 ring-1 ring-indigo-200/80 dark:bg-indigo-500/15 dark:ring-indigo-500/30"
-                      : "hover:bg-slate-100/80 dark:hover:bg-slate-800/70"
+                      ? "bg-[var(--lm-active-row)]"
+                      : "hover:bg-[var(--lm-surface)]"
                   }`}
                 >
                   <Avatar
@@ -180,56 +180,92 @@ export function ConversationSidebar({
 
                   <div className="min-w-0 flex-1">
                     <div className="mb-0.5 flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span
-                          className={`truncate text-[13px] font-semibold ${
-                            isActive
-                              ? "text-indigo-950 dark:text-indigo-100"
-                              : "text-slate-900 dark:text-slate-100"
-                          }`}
-                        >
+                      <div className="flex min-w-0 items-center gap-1">
+                        <span className="truncate text-[13px] font-medium text-[var(--lm-text-primary)]">
                           {conv.title}
                         </span>
                         {conv.is_pinned ? (
                           <Pin
                             size={11}
                             strokeWidth={1.75}
-                            className="shrink-0 text-slate-400"
+                            className="shrink-0 text-[var(--lm-text-muted)]"
                           />
                         ) : null}
                         {hasDesktop ? (
                           <Monitor
-                            size={12}
+                            size={11}
                             strokeWidth={1.75}
-                            className="shrink-0 text-slate-400"
+                            className="shrink-0 text-[var(--lm-text-muted)]"
                           />
                         ) : null}
                         {hasAndroid ? (
                           <Smartphone
-                            size={12}
+                            size={11}
                             strokeWidth={1.75}
-                            className="shrink-0 text-slate-400"
+                            className="shrink-0 text-[var(--lm-text-muted)]"
                           />
                         ) : null}
                         {routeMeta ? (
                           <span
-                            className={`shrink-0 rounded border px-1 py-0 text-[10px] font-medium leading-4 ${routeMeta.pillClass}`}
+                            className={`shrink-0 rounded px-1 py-0 text-[10px] leading-4 font-medium ${routeMeta.pillClass}`}
                           >
                             {routeMeta.shortLabel}
                           </span>
                         ) : null}
                       </div>
 
-                      <span className="shrink-0 text-[11px] text-slate-400 tabular-nums">
+                      {/* Timestamp swaps cleanly to hover actions */}
+                      <span className="shrink-0 text-[11px] text-[var(--lm-text-muted)] tabular-nums group-hover:hidden">
                         {formatTimestamp(conv.last_msg_at)}
                       </span>
+                      <div
+                        className="hidden shrink-0 items-center gap-0.5 group-hover:flex"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <Tooltip label={conv.is_pinned ? "取消置顶" : "置顶"} side="top">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onTogglePin(conv.conv_id, !conv.is_pinned)
+                            }
+                            className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                            aria-label={conv.is_pinned ? "取消置顶" : "置顶"}
+                          >
+                            <Pin size={12} strokeWidth={1.75} />
+                          </button>
+                        </Tooltip>
+                        <Tooltip label={conv.is_muted ? "取消免打扰" : "免打扰"} side="top">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onToggleMute(conv.conv_id, !conv.is_muted)
+                            }
+                            className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                            aria-label={conv.is_muted ? "取消免打扰" : "免打扰"}
+                          >
+                            <BellOff size={12} strokeWidth={1.75} />
+                          </button>
+                        </Tooltip>
+                        {conv.conv_type !== "self_chat" ? (
+                          <Tooltip label="删除会话" side="top">
+                            <button
+                              type="button"
+                              onClick={() => onDeleteConversation(conv.conv_id)}
+                              className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--lm-text-secondary)] hover:bg-[#FEECEB] hover:text-[#D83931] dark:hover:bg-[#422325] dark:hover:text-[#FF827D]"
+                              aria-label="删除会话"
+                            >
+                              <Trash2 size={12} strokeWidth={1.75} />
+                            </button>
+                          </Tooltip>
+                        ) : null}
+                      </div>
                     </div>
 
                     <div className="flex items-center justify-between gap-2">
-                      <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                      <p className="truncate text-xs text-[var(--lm-text-muted)]">
                         {conv.draft_content ? (
                           <>
-                            <span className="mr-1 font-medium text-rose-600 dark:text-rose-400">
+                            <span className="mr-1 font-medium text-[#F54A45]">
                               [草稿]
                             </span>
                             {conv.draft_content}
@@ -237,23 +273,25 @@ export function ConversationSidebar({
                         ) : (
                           conv.last_msg_preview ||
                           (conv.conv_type === "self_chat"
-                            ? "跨设备秒传文件、截图与备忘"
-                            : "点击开始会话")
+                            ? "跨设备互传文件、图片与备忘"
+                            : "点击开始对话")
                         )}
                       </p>
 
                       <div className="flex shrink-0 items-center gap-1.5">
                         {conv.is_muted ? (
                           <BellOff
-                            size={13}
+                            size={12}
                             strokeWidth={1.75}
-                            className="text-slate-400"
+                            className="text-[var(--lm-text-muted)]"
                           />
                         ) : null}
                         {conv.unread_count > 0 ? (
                           <span
-                            className={`inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-full px-1 text-[10px] font-semibold text-white tabular-nums ${
-                              conv.is_muted ? "bg-slate-400" : "bg-indigo-600 dark:bg-indigo-500"
+                            className={`inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-medium text-white tabular-nums ${
+                              conv.is_muted
+                                ? "bg-[#BBBFD0] dark:bg-[#525660]"
+                                : "bg-[#F54A45]"
                             }`}
                           >
                             {conv.unread_count > 99 ? "99+" : conv.unread_count}
@@ -262,45 +300,6 @@ export function ConversationSidebar({
                       </div>
                     </div>
                   </div>
-
-                  {/* Subtle hover actions */}
-                  <div
-                    className="absolute top-1.5 right-1.5 hidden items-center gap-0.5 rounded-lg border border-slate-200 bg-white/95 p-0.5 shadow-sm group-hover:flex dark:border-slate-700 dark:bg-slate-800/95"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <Tooltip label={conv.is_pinned ? "取消置顶" : "置顶会话"} side="top">
-                      <button
-                        type="button"
-                        onClick={() => onTogglePin(conv.conv_id, !conv.is_pinned)}
-                        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100"
-                        aria-label={conv.is_pinned ? "取消置顶" : "置顶会话"}
-                      >
-                        <Pin size={12} strokeWidth={1.75} />
-                      </button>
-                    </Tooltip>
-                    <Tooltip label={conv.is_muted ? "取消免打扰" : "设为免打扰"} side="top">
-                      <button
-                        type="button"
-                        onClick={() => onToggleMute(conv.conv_id, !conv.is_muted)}
-                        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100"
-                        aria-label={conv.is_muted ? "取消免打扰" : "设为免打扰"}
-                      >
-                        <BellOff size={12} strokeWidth={1.75} />
-                      </button>
-                    </Tooltip>
-                    {conv.conv_type !== "self_chat" ? (
-                      <Tooltip label="删除会话" side="top">
-                        <button
-                          type="button"
-                          onClick={() => onDeleteConversation(conv.conv_id)}
-                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-500 hover:bg-rose-50 hover:text-rose-600 dark:text-slate-400 dark:hover:bg-rose-500/20 dark:hover:text-rose-300"
-                          aria-label="删除会话"
-                        >
-                          <Trash2 size={12} strokeWidth={1.75} />
-                        </button>
-                      </Tooltip>
-                    ) : null}
-                  </div>
                 </div>
               );
             })}
@@ -308,7 +307,7 @@ export function ConversationSidebar({
         )}
       </div>
 
-      {/* Left-bottom compact Network & Relay status capsule */}
+      {/* Left-bottom restrained Network & Relay capsule */}
       <NetworkCapsule
         status={networkStatus}
         onToggleRelay={onToggleRelay}

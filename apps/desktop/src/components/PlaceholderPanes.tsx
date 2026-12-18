@@ -1,7 +1,6 @@
 import {
-  BellRing,
+  Bell,
   CalendarSearch,
-  Camera,
   FolderSync,
   Lock,
   Monitor,
@@ -9,6 +8,7 @@ import {
   Pin,
   QrCode,
   ScanText,
+  Scissors,
   Shield,
   SlidersHorizontal,
   Sun,
@@ -43,61 +43,58 @@ export function SettingsPlaceholderPane({
   const upcomingModules = [
     {
       icon: FolderSync,
-      title: "接收路径修改与数据目录一键搬家",
-      desc: "修改默认文件接收目录、将 DataDir 一键安全搬迁至 D 盘、查看 CAS 占用与加密备份恢复。",
+      title: "接收路径修改与数据目录搬家",
+      desc: "自定义文件接收目录、DataDir 一键迁移、CAS 清理与加密备份恢复。",
       tag: "Session 6B",
     },
     {
       icon: Lock,
-      title: "客户端访问密码锁屏与 24 位恢复码",
-      desc: `离线 Argon2id 访问密码、闲置自动锁屏、老板键一键锁屏（当前锁屏状态：${appLock.enabled ? "已开启" : "未启用"}）。`,
+      title: "访问密码锁屏与 24 位恢复码",
+      desc: `离线 Argon2id 访问密码、闲置自动锁屏与老板键（当前：${appLock.enabled ? "已开启" : "未启用"}）。`,
       tag: "Session 6B",
     },
     {
-      icon: BellRing,
-      title: "震动独立置顶弹窗与自动回复",
-      desc: "自定义文案即时呼唤置顶提醒、离开/忙碌自动回复（防循环冷却）、系统通知与防窥屏隐私模式。",
+      icon: Bell,
+      title: "震动置顶弹窗与离开自动回复",
+      desc: "自定义文案即时呼唤置顶提醒、离开/忙碌防循环自动回复与通知预览保护。",
       tag: "Session 6B",
     },
     {
       icon: Shield,
-      title: "团队暗号隔离、扫码配对与设备吊销",
-      desc: "配置团队暗号 (network_id) 隔离跨部门广播、生成一次性配对二维码、管理我的设备并吊销遗失设备。",
+      title: "团队暗号隔离与我的设备管理",
+      desc: "配置团队暗号 (network_id)、生成一次性扫码配对二维码及吊销遗失设备。",
       tag: "Session 6B",
     },
     {
       icon: CalendarSearch,
-      title: "FTS5 中文全文检索与日历日期跳转",
-      desc: "Ctrl+K 毫秒级检索联系人、群聊、中文聊天记录与文件，按日历高亮日期一键定位上下文。",
+      title: "FTS5 中文全文检索与日历跳转",
+      desc: "Ctrl+K 统一检索消息、联系人与文件，按日历高亮日期一键定位上下文。",
       tag: "Session 6B",
     },
   ];
 
   return (
     <div className="flex h-full flex-1 overflow-hidden">
-      <aside className="flex h-full w-64 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/70">
-        <div className="flex h-14 items-center border-b border-slate-200 px-4 dark:border-slate-800">
-          <h1 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            设置中心
+      <aside className="flex h-full w-60 shrink-0 flex-col border-r border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)]">
+        <div className="flex h-13 items-center border-b border-[var(--lm-border-subtle)] px-4">
+          <h1 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+            系统设置
           </h1>
         </div>
-        <div className="flex-1 space-y-1 p-2 text-xs">
-          <div className="flex h-9 items-center gap-2 rounded-lg bg-indigo-50 px-3 font-medium text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-200">
+        <div className="flex-1 space-y-0.5 p-2 text-xs">
+          <div className="flex h-9 items-center gap-2 rounded-md bg-[var(--lm-brand-soft)] px-3 font-medium text-[var(--lm-brand)]">
             <SlidersHorizontal size={15} strokeWidth={1.75} />
-            外观与工作台总览
+            外观与常规
           </div>
-          <div className="px-3 pt-3 text-[11px] font-medium text-slate-400">
-            Session 6B 预留模块
+          <div className="px-3 pt-3 pb-1 text-[11px] text-[var(--lm-text-muted)]">
+            Session 6B 预留项
           </div>
           {upcomingModules.map((m) => (
             <div
               key={m.title}
-              className="flex h-8 items-center justify-between rounded-lg px-3 text-slate-500 dark:text-slate-400"
+              className="flex h-8 items-center justify-between rounded-md px-3 text-[var(--lm-text-secondary)]"
             >
-              <span className="truncate">{m.title.slice(0, 10)}...</span>
-              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] dark:bg-slate-800">
-                6B
-              </span>
+              <span className="truncate">{m.title}</span>
             </div>
           ))}
         </div>
@@ -108,27 +105,26 @@ export function SettingsPlaceholderPane({
         />
       </aside>
 
-      <main className="flex-1 overflow-y-auto bg-slate-50/70 p-8 dark:bg-slate-950/60">
-        <div className="mx-auto max-w-3xl space-y-6">
+      <main className="flex-1 overflow-y-auto bg-[var(--lm-canvas-subtle)] p-8">
+        <div className="mx-auto max-w-2xl space-y-5">
           <div>
-            <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-              外观主题与本机环境
+            <h2 className="text-base font-semibold text-[var(--lm-text-primary)]">
+              外观与运行环境
             </h2>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Session 6A 已就绪基础主题切换与引擎状态概览；完整设置中心与数据迁移将在 Session 6B 补齐。
+            <p className="mt-1 text-xs text-[var(--lm-text-muted)]">
+              当前为 Session 6A 主工作台版本；数据迁移、锁屏与完整设置中心将在 Session 6B 接入。
             </p>
           </div>
 
-          {/* Theme Switcher */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
-            <div className="mb-3 text-xs font-semibold text-slate-800 dark:text-slate-200">
-              界面配色模式（Slate / Indigo 办公视觉体系）
+          <div className="rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-5">
+            <div className="mb-3 text-xs font-semibold text-[var(--lm-text-primary)]">
+              外观主题
             </div>
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-3 gap-2.5">
               {(
                 [
-                  { id: "light", label: "精致浅色（默认）", icon: Sun },
-                  { id: "dark", label: "沉稳深色", icon: Moon },
+                  { id: "light", label: "浅色模式（默认）", icon: Sun },
+                  { id: "dark", label: "深色模式", icon: Moon },
                   { id: "system", label: "跟随系统", icon: Monitor },
                 ] as const
               ).map((opt) => {
@@ -139,13 +135,13 @@ export function SettingsPlaceholderPane({
                     key={opt.id}
                     type="button"
                     onClick={() => onSelectTheme(opt.id)}
-                    className={`flex h-11 items-center justify-center gap-2 rounded-xl border text-xs font-medium transition ${
+                    className={`flex h-10 items-center justify-center gap-2 rounded-lg border text-xs font-medium transition ${
                       active
-                        ? "border-indigo-500 bg-indigo-50 text-indigo-700 dark:border-indigo-400 dark:bg-indigo-500/20 dark:text-indigo-200"
-                        : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300 dark:hover:bg-slate-800"
+                        ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                        : "border-[var(--lm-border)] bg-transparent text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                     }`}
                   >
-                    <Icon size={16} strokeWidth={1.75} />
+                    <Icon size={15} strokeWidth={1.75} />
                     {opt.label}
                   </button>
                 );
@@ -153,55 +149,55 @@ export function SettingsPlaceholderPane({
             </div>
           </div>
 
-          {/* Current Runtime Summary */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
-            <div className="mb-3 text-xs font-semibold text-slate-800 dark:text-slate-200">
-              当前桌面节点运行时信息
+          <div className="rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-5">
+            <div className="mb-3 text-xs font-semibold text-[var(--lm-text-primary)]">
+              本地节点信息
             </div>
             <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="rounded-xl bg-slate-50 p-3 dark:bg-slate-800/60">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              <div className="rounded-lg bg-[var(--lm-surface)] p-3">
+                <div className="text-[11px] text-[var(--lm-text-muted)]">
                   数据目录 (DataDir)
                 </div>
-                <div className="mt-1 truncate font-mono text-slate-800 dark:text-slate-200">
+                <div className="mt-1 truncate font-mono text-[var(--lm-text-primary)]">
                   {selfProfile.data_dir}
                 </div>
               </div>
-              <div className="rounded-xl bg-slate-50 p-3 dark:bg-slate-800/60">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  账户角色与设备名
+              <div className="rounded-lg bg-[var(--lm-surface)] p-3">
+                <div className="text-[11px] text-[var(--lm-text-muted)]">
+                  本机设备
                 </div>
-                <div className="mt-1 truncate text-slate-800 dark:text-slate-200">
+                <div className="mt-1 truncate text-[var(--lm-text-primary)]">
                   {selfProfile.device_name} ·{" "}
-                  {selfProfile.has_master_user_key ? "主控桌面端" : "配对附属设备"}
+                  {selfProfile.has_master_user_key ? "主控桌面端" : "附属设备"}
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Reserved Session 6B cards */}
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="divide-y divide-[var(--lm-border-subtle)] rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)]">
             {upcomingModules.map((mod) => {
               const Icon = mod.icon;
               return (
                 <div
                   key={mod.title}
-                  className="rounded-2xl border border-slate-200/90 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/80"
+                  className="flex items-start justify-between gap-4 px-5 py-3.5"
                 >
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                  <div className="flex items-start gap-3">
+                    <span className="mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--lm-surface)] text-[var(--lm-text-secondary)]">
                       <Icon size={16} strokeWidth={1.75} />
                     </span>
-                    <span className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-medium text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400">
-                      {mod.tag} 预留入口
-                    </span>
+                    <div>
+                      <div className="text-[13px] font-medium text-[var(--lm-text-primary)]">
+                        {mod.title}
+                      </div>
+                      <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                        {mod.desc}
+                      </p>
+                    </div>
                   </div>
-                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    {mod.title}
-                  </div>
-                  <p className="mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-                    {mod.desc}
-                  </p>
+                  <span className="shrink-0 rounded bg-[var(--lm-surface)] px-2 py-0.5 text-[11px] text-[var(--lm-text-muted)]">
+                    {mod.tag}
+                  </span>
                 </div>
               );
             })}
@@ -226,40 +222,40 @@ export function ToolsPlaceholderPane({
   const tools = [
     {
       icon: ScanText,
-      title: "纯离线本地 OCR (PP-OCRv4)",
-      desc: "基于 ONNX Runtime 与纯 Rust 图像前/后处理，零外网依赖毫秒级识别中英文与表格文本，10 分钟空闲自动释放内存。",
+      title: "离线 OCR 文字识别 (PP-OCRv4)",
+      desc: "纯本地 ONNX 模型毫秒级识别中英文与表格文字，零外网依赖，空闲 10 分钟自动释放内存。",
       phase: "Session 7A",
     },
     {
       icon: QrCode,
       title: "iOS 扫码局域网临时互传",
-      desc: "按需启停轻量局域网 HTTP 服务，携带 128-bit 一次性随机 Token 与 15 分钟自动过期，iPhone 扫码即可双向传文件。",
+      desc: "按需开启一次性 128-bit Token 局域网网页，iPhone 扫码即可免安装双向传文件。",
       phase: "Session 7A",
     },
     {
-      icon: Camera,
+      icon: Scissors,
       title: "Win32 原生超级截图与滚动长截屏",
-      desc: "多显示器 Per-Monitor V2 DPI 感知、DWM 窗口吸附、全套矢量标注（含中文文字与自动序号）与 NCC 抗重复滚动长截屏。",
+      desc: "多屏 DPI 感知、DWM 窗口吸附、全套矢量标注及 NCC 抗重复滚动长截屏。",
       phase: "Session 7B / 7C",
     },
     {
       icon: Pin,
-      title: "轻量桌面贴图 (Pin to Screen)",
-      desc: "纯 Win32 透明置顶浮窗（单张 < 5MB，不增 WebView2 进程），支持滚轮缩放、半透明调节与右键一键复制 / OCR。",
+      title: "桌面贴图 (Pin to Screen)",
+      desc: "纯 Win32 透明置顶浮窗（单张 < 5MB），支持滚轮缩放、半透明调节与右键 OCR。",
       phase: "Session 7B",
     },
   ];
 
   return (
     <div className="flex h-full flex-1 overflow-hidden">
-      <aside className="flex h-full w-64 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/70">
-        <div className="flex h-14 items-center border-b border-slate-200 px-4 dark:border-slate-800">
-          <h1 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            效率工具套件
+      <aside className="flex h-full w-60 shrink-0 flex-col border-r border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)]">
+        <div className="flex h-13 items-center border-b border-[var(--lm-border-subtle)] px-4">
+          <h1 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+            办公工作台
           </h1>
         </div>
-        <div className="flex-1 p-4 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-          效率工具将在 Session 7 阶段作为原生零外网插件集成到此工作台入口中。
+        <div className="flex-1 p-4 text-xs leading-relaxed text-[var(--lm-text-muted)]">
+          离线 OCR、原生截图与 iOS 扫码临时互传将于 Session 7 阶段集成于此。
         </div>
         <NetworkCapsule
           status={networkStatus}
@@ -268,39 +264,41 @@ export function ToolsPlaceholderPane({
         />
       </aside>
 
-      <main className="flex-1 overflow-y-auto bg-slate-50/70 p-8 dark:bg-slate-950/60">
-        <div className="mx-auto max-w-3xl space-y-6">
+      <main className="flex-1 overflow-y-auto bg-[var(--lm-canvas-subtle)] p-8">
+        <div className="mx-auto max-w-2xl space-y-5">
           <div>
-            <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-              办公效率工具（预留导航入口）
+            <h2 className="text-base font-semibold text-[var(--lm-text-primary)]">
+              效率工具（预留入口）
             </h2>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              所有工具均坚持 100% 局域网离线可用与低内存原生渲染原则。
+            <p className="mt-1 text-xs text-[var(--lm-text-muted)]">
+              所有工具坚持 100% 局域网离线运行与低内存原生渲染。
             </p>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div className="divide-y divide-[var(--lm-border-subtle)] rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)]">
             {tools.map((item) => {
               const Icon = item.icon;
               return (
                 <div
                   key={item.title}
-                  className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900"
+                  className="flex items-start justify-between gap-4 px-5 py-4"
                 >
-                  <div className="mb-3 flex items-center justify-between">
-                    <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-300">
-                      <Icon size={20} strokeWidth={1.75} />
+                  <div className="flex items-start gap-3">
+                    <span className="mt-0.5 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+                      <Icon size={18} strokeWidth={1.75} />
                     </span>
-                    <span className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400">
-                      {item.phase}
-                    </span>
+                    <div>
+                      <h3 className="text-[13px] font-medium text-[var(--lm-text-primary)]">
+                        {item.title}
+                      </h3>
+                      <p className="mt-0.5 text-xs leading-relaxed text-[var(--lm-text-muted)]">
+                        {item.desc}
+                      </p>
+                    </div>
                   </div>
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    {item.title}
-                  </h3>
-                  <p className="mt-1.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                    {item.desc}
-                  </p>
+                  <span className="shrink-0 rounded bg-[var(--lm-surface)] px-2 py-0.5 text-[11px] text-[var(--lm-text-muted)]">
+                    {item.phase}
+                  </span>
                 </div>
               );
             })}

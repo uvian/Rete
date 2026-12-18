@@ -95,12 +95,12 @@ export function ImageLightbox({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-slate-950/90 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex flex-col bg-black/88 backdrop-blur-xs"
       onClick={onClose}
     >
       {/* Top toolbar */}
       <div
-        className="flex h-14 shrink-0 items-center justify-between border-b border-slate-800/90 bg-slate-900/90 px-4 text-slate-200"
+        className="flex h-13 shrink-0 items-center justify-between border-b border-white/10 bg-[#18191C]/95 px-4 text-[#E8EAED]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex min-w-0 items-center gap-3">
