@@ -316,6 +316,8 @@ pub struct MessageRecord {
     pub reply_to_id: Option<String>,
     pub status: MessageStatus,
     pub created_at: i64,
+    #[serde(default)]
+    pub extra_json: Option<String>,
 }
 
 /// Full-text search hit joining `messages_fts` and `messages`.
@@ -452,4 +454,27 @@ pub struct MediaTransferRow {
     pub conv_id: String,
     pub created_at: i64,
     pub sender_uid: String,
+}
+
+/// Telegram-style emoji reaction record (`message_reactions` table, Schema v2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReactionRecord {
+    pub msg_id: String,
+    pub user_id: String,
+    pub emoji: String,
+    pub removed: bool,
+    pub updated_at: i64,
+}
+
+/// Custom sticker metadata backed by a pinned CAS object (`custom_stickers` table, Schema v2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomStickerRecord {
+    pub sticker_id: String,
+    pub cas_hash: String,
+    pub name: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub sort_order: i64,
+    pub created_at: i64,
 }

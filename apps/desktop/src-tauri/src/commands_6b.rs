@@ -214,7 +214,7 @@ pub async fn global_search(
     let routes = core.routes();
     let mut online_presence: HashMap<String, UiPresence> = HashMap::new();
     for r in &routes {
-        if r.device_id != core.device_id() {
+        if r.device_id != core.device_id() && r.presence != PresenceStatus::Invisible {
             online_presence
                 .entry(id_to_hex(&r.user_id))
                 .or_insert_with(|| r.presence.into());

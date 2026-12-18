@@ -28,6 +28,8 @@ pub enum PresenceStatus {
     Away = 2,
     /// Do Not Disturb / in a meeting (silences sounds and nudge popups).
     DoNotDisturb = 3,
+    /// Invisible / appear offline (gray avatar; still receives messages seamlessly).
+    Invisible = 4,
 }
 
 /// Certificate authorizing a device sub-identity under a user's Ed25519 master identity.

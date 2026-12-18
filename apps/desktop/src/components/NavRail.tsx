@@ -19,7 +19,7 @@ import type {
   ThemeMode,
   UiPresence,
 } from "../types/limes";
-import { Avatar } from "./ui/Avatar";
+import { Avatar, PresenceBadge } from "./ui/Avatar";
 import { Tooltip } from "./ui/Tooltip";
 
 interface NavRailProps {
@@ -47,6 +47,7 @@ const PRESENCE_OPTIONS: UiPresence[] = [
   "busy",
   "away",
   "do_not_disturb",
+  "invisible",
 ];
 
 export function NavRail({
@@ -164,6 +165,7 @@ export function NavRail({
           <Tooltip
             label={`${selfProfile.display_name} · ${PRESENCE_META[selfProfile.presence].label}`}
             side="right"
+            disabled={profileOpen}
           >
             <button
               type="button"
@@ -183,7 +185,7 @@ export function NavRail({
           </Tooltip>
 
           {profileOpen ? (
-            <div className="absolute top-0 left-15 z-50 w-80 max-w-[calc(100vw-76px)] rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl">
+            <div className="absolute top-0 left-15 z-50 w-[336px] max-w-[calc(100vw-76px)] rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl">
               <div className="mb-3 flex items-center gap-3">
                 <button
                   type="button"
@@ -243,7 +245,7 @@ export function NavRail({
                 <div className="mb-1.5 text-[11px] font-medium text-[var(--lm-text-secondary)]">
                   个人状态
                 </div>
-                <div className="grid grid-cols-4 gap-1.5">
+                <div className="grid grid-cols-5 gap-1">
                   {PRESENCE_OPTIONS.map((p) => {
                     const active = selfProfile.presence === p;
                     return (
@@ -251,15 +253,13 @@ export function NavRail({
                         key={p}
                         type="button"
                         onClick={() => void onChangePresence(p)}
-                        className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-md border text-xs font-medium transition ${
+                        className={`inline-flex h-8 items-center justify-center gap-1 rounded-md border px-1 text-[11.5px] font-medium whitespace-nowrap transition ${
                           active
-                            ? "border-[#3370FF] bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                            ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
                             : "border-[var(--lm-border)] bg-transparent text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                         }`}
                       >
-                        <span
-                          className={`h-2 w-2 rounded-full ${PRESENCE_META[p].dotClass}`}
-                        />
+                        <PresenceBadge presence={p} size={10} />
                         {PRESENCE_META[p].label}
                       </button>
                     );

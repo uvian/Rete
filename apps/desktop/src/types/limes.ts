@@ -1,4 +1,4 @@
-export type UiPresence = "online" | "busy" | "away" | "do_not_disturb";
+export type UiPresence = "online" | "busy" | "away" | "do_not_disturb" | "invisible";
 
 export type UiDeviceType = "desktop" | "android";
 
@@ -155,6 +155,33 @@ export interface ReplyPreviewDto {
   is_deleted: boolean;
 }
 
+export interface MessageReactionDto {
+  emoji: string;
+  count: number;
+  reacted_by_me: boolean;
+  reactor_names: string[];
+  reactor_uids: string[];
+}
+
+export interface StickerMetaDto {
+  cas_hash: string;
+  mime_type: string;
+  width: number;
+  height: number;
+  name: string;
+}
+
+export interface CustomStickerDto {
+  sticker_id: string;
+  cas_hash: string;
+  name: string;
+  mime_type: string;
+  width: number;
+  height: number;
+  sort_order: number;
+  created_at: number;
+}
+
 export interface MessageDto {
   msg_id: string;
   conv_id: string;
@@ -163,12 +190,15 @@ export interface MessageDto {
   sender_name: string;
   msg_type: MessageType;
   content: string;
+  extra_json: string | null;
+  sticker: StickerMetaDto | null;
   reply_to_id: string | null;
   reply_preview: ReplyPreviewDto | null;
   status: MessageStatus;
   created_at: number;
   read_count: number;
   transfers: TransferDto[];
+  reactions: MessageReactionDto[];
 }
 
 export interface GroupReadMemberDto {
@@ -330,6 +360,15 @@ export type UiCoreEvent =
       msg_id: string;
       conv_id: string;
       sender_uid: string;
+    }
+  | {
+      type: "message_reaction_updated";
+      msg_id: string;
+      conv_id: string;
+      user_id: string;
+      emoji: string;
+      removed: boolean;
+      updated_at_ms: number;
     }
   | {
       type: "offline_notice_shown";

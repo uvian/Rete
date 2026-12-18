@@ -65,6 +65,14 @@ pub enum UiCoreEvent {
         conv_id: String,
         sender_uid: String,
     },
+    MessageReactionUpdated {
+        msg_id: String,
+        conv_id: String,
+        user_id: String,
+        emoji: String,
+        removed: bool,
+        updated_at_ms: i64,
+    },
     OfflineNoticeShown {
         user_id: String,
         notice: String,
@@ -273,6 +281,21 @@ fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
             msg_id,
             conv_id,
             sender_uid: id_to_hex(&sender_uid),
+        }),
+        CoreEvent::MessageReactionUpdated {
+            msg_id,
+            conv_id,
+            user_id,
+            emoji,
+            removed,
+            updated_at_ms,
+        } => Some(UiCoreEvent::MessageReactionUpdated {
+            msg_id,
+            conv_id,
+            user_id: id_to_hex(&user_id),
+            emoji,
+            removed,
+            updated_at_ms,
         }),
         CoreEvent::OfflineNoticeShown { user_id, notice } => {
             Some(UiCoreEvent::OfflineNoticeShown {
@@ -729,6 +752,14 @@ fn truncate_single_line(raw: &str, max_chars: usize) -> String {
 fn format_notification_message_preview(msg: &MessageRecord) -> String {
     if msg.status == MessageStatus::Recalled {
         return "[消息已撤回]".to_string();
+    }
+    if msg
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::StickerExtra::parse)
+        .is_some()
+    {
+        return "[表情]".to_string();
     }
     match msg.msg_type {
         MessageType::Text | MessageType::System => truncate_single_line(&msg.content, 44),

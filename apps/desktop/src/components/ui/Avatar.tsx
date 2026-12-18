@@ -1,8 +1,80 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { FolderSync, Users } from "lucide-react";
 import { useAvatarSrc } from "../../lib/avatarCache";
-import { initialsOf, PRESENCE_META } from "../../lib/format";
+import { initialsOf } from "../../lib/format";
 import type { UiPresence } from "../../types/limes";
+
+interface PresenceBadgeProps {
+  presence: UiPresence;
+  size?: number;
+  className?: string;
+}
+
+/**
+ * Crisp vector presence indicator shared across Avatars and status selectors.
+ * - `do_not_disturb` renders the traditional red prohibition / no-entry sign (红底白横杠禁止标志).
+ * - `invisible` renders a restrained muted gray ring for selector menus.
+ */
+export function PresenceBadge({
+  presence,
+  size = 10,
+  className = "",
+}: PresenceBadgeProps) {
+  if (presence === "do_not_disturb") {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 16 16"
+        aria-hidden="true"
+        className={`shrink-0 ${className}`}
+      >
+        <circle cx="8" cy="8" r="8" fill="#D83931" />
+        <rect x="3.2" y="6.6" width="9.6" height="2.8" rx="1.4" fill="#FFFFFF" />
+      </svg>
+    );
+  }
+
+  if (presence === "invisible") {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 16 16"
+        aria-hidden="true"
+        className={`shrink-0 ${className}`}
+      >
+        <circle
+          cx="8"
+          cy="8"
+          r="6"
+          fill="none"
+          stroke="#8F959E"
+          strokeWidth="2.4"
+        />
+      </svg>
+    );
+  }
+
+  const fill =
+    presence === "online"
+      ? "#2EA121"
+      : presence === "busy"
+        ? "#F54A45"
+        : "#FF8800";
+
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      aria-hidden="true"
+      className={`shrink-0 ${className}`}
+    >
+      <circle cx="8" cy="8" r="8" fill={fill} />
+    </svg>
+  );
+}
 
 interface AvatarProps {
   name: string;
@@ -23,19 +95,19 @@ const SIZE_CLASSES = {
 
 const DOT_SPEC = {
   sm: {
-    sizeClass: "h-2.5 w-2.5",
+    badgeSize: 11,
     cutoutMask:
-      "radial-gradient(circle 6.5px at calc(100% - 5px) calc(100% - 5px), transparent 6.5px, #000 7px)",
+      "radial-gradient(circle 7px at calc(100% - 5.5px) calc(100% - 5.5px), transparent 7px, #000 7.5px)",
   },
   md: {
-    sizeClass: "h-2.5 w-2.5",
+    badgeSize: 11,
     cutoutMask:
-      "radial-gradient(circle 6.5px at calc(100% - 5px) calc(100% - 5px), transparent 6.5px, #000 7px)",
+      "radial-gradient(circle 7px at calc(100% - 5.5px) calc(100% - 5.5px), transparent 7px, #000 7.5px)",
   },
   lg: {
-    sizeClass: "h-3 w-3",
+    badgeSize: 13,
     cutoutMask:
-      "radial-gradient(circle 8px at calc(100% - 6px) calc(100% - 6px), transparent 8px, #000 8.5px)",
+      "radial-gradient(circle 8.5px at calc(100% - 6.5px) calc(100% - 6.5px), transparent 8.5px, #000 9px)",
   },
 };
 
@@ -75,9 +147,13 @@ export function Avatar({
   }, [effectiveSrc]);
 
   const showImage = Boolean(effectiveSrc && !broken);
-  const dotColor = online ? PRESENCE_META[presence].dotClass : "bg-[#BBBFD0]";
+  // Invisible or offline user avatars directly turn gray without an active status dot.
+  const isGrayedOut =
+    variant === "user" && (!online || presence === "invisible");
+  const showActiveBadge = showPresenceDot && !isGrayedOut;
+
   const dotSpec = DOT_SPEC[size];
-  const maskStyle: CSSProperties | undefined = showPresenceDot
+  const maskStyle: CSSProperties | undefined = showActiveBadge
     ? {
         maskImage: dotSpec.cutoutMask,
         WebkitMaskImage: dotSpec.cutoutMask,
@@ -88,14 +164,16 @@ export function Avatar({
     <div className="relative inline-flex shrink-0 items-center justify-center">
       <div
         style={maskStyle}
-        className={`inline-flex items-center justify-center overflow-hidden rounded-full font-medium tracking-tight select-none ${SIZE_CLASSES[size]} ${
+        className={`inline-flex items-center justify-center overflow-hidden rounded-full font-medium tracking-tight transition-[filter,opacity,background-color] duration-150 select-none ${SIZE_CLASSES[size]} ${
           showImage
             ? "bg-[var(--lm-surface)]"
             : variant === "self"
               ? "bg-[var(--lm-brand)] text-white"
               : variant === "group"
                 ? "bg-[#0097A7] text-white dark:bg-[#0D8A99]"
-                : paletteFor(name)
+                : isGrayedOut
+                  ? "bg-[#9AA0A6] text-white dark:bg-[#5F6368] dark:text-[#E5E7EB]"
+                  : paletteFor(name)
         }`}
       >
         {showImage && effectiveSrc ? (
@@ -104,7 +182,9 @@ export function Avatar({
             alt={name}
             draggable={false}
             onError={() => setBroken(true)}
-            className="h-full w-full object-cover"
+            className={`h-full w-full object-cover transition-[filter,opacity] duration-150 ${
+              isGrayedOut ? "grayscale opacity-75" : ""
+            }`}
           />
         ) : variant === "self" ? (
           <FolderSync size={size === "sm" ? 15 : 17} strokeWidth={1.75} />
@@ -115,10 +195,10 @@ export function Avatar({
         )}
       </div>
 
-      {showPresenceDot ? (
-        <span
-          className={`pointer-events-none absolute right-0 bottom-0 rounded-full ${dotSpec.sizeClass} ${dotColor}`}
-        />
+      {showActiveBadge ? (
+        <span className="pointer-events-none absolute right-0 bottom-0 inline-flex items-center justify-center">
+          <PresenceBadge presence={presence} size={dotSpec.badgeSize} />
+        </span>
       ) : null}
     </div>
   );

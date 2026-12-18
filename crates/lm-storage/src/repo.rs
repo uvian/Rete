@@ -9,11 +9,12 @@ use crate::StorageError;
 use crate::calendar::{day_of_month_local, month_range_utc_ms};
 use crate::fts::{build_fts_query, extract_searchable_source, prepare_fts_text};
 use crate::models::{
-    CasObjectRecord, ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceKind,
-    DeviceRecord, DraftRecord, FileTransferRecord, GroupMemberRecord, GroupReadMember,
-    GroupReadStatus, GroupRecord, MediaKindFilter, MediaQuery, MediaTransferRow, MessageRecord,
-    MessageSearchFilter, MessageStatus, MessageType, PeerRecord, ReadReceiptRecord, SearchHit,
-    SyncCursorRecord, TransferDirection, TransferState,
+    CasObjectRecord, ConversationRecord, ConversationType, CustomStickerRecord,
+    DeliveryOutboxRecord, DeviceKind, DeviceRecord, DraftRecord, FileTransferRecord,
+    GroupMemberRecord, GroupReadMember, GroupReadStatus, GroupRecord, MediaKindFilter, MediaQuery,
+    MediaTransferRow, MessageReactionRecord, MessageRecord, MessageSearchFilter, MessageStatus,
+    MessageType, PeerRecord, ReadReceiptRecord, SearchHit, SyncCursorRecord, TransferDirection,
+    TransferState,
 };
 use crate::part_transfer::part_path_for;
 
@@ -102,6 +103,7 @@ fn map_message(row: &Row<'_>) -> Result<MessageRecord, StorageError> {
         reply_to_id: row.get(6)?,
         status: MessageStatus::from_db(&status_raw)?,
         created_at: row.get(8)?,
+        extra_json: row.get(9)?,
     })
 }
 
@@ -736,8 +738,8 @@ pub fn insert_message(
     let tx = conn.transaction()?;
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO messages (
-            msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             msg.msg_id,
             msg.conv_id,
@@ -748,6 +750,7 @@ pub fn insert_message(
             msg.reply_to_id,
             msg.status.as_str(),
             msg.created_at,
+            msg.extra_json,
         ],
     )?;
 
@@ -790,8 +793,8 @@ pub fn insert_messages_batch(
     {
         let mut insert_msg_stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO messages (
-                msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         let mut update_conv_stmt = tx.prepare_cached(
             "UPDATE conversations
@@ -814,6 +817,7 @@ pub fn insert_messages_batch(
                 msg.reply_to_id,
                 msg.status.as_str(),
                 msg.created_at,
+                msg.extra_json,
             ])?;
             if inserted > 0 {
                 inserted_count += 1;
@@ -835,7 +839,7 @@ pub fn insert_messages_batch(
 
 pub fn get_message(conn: &Connection, msg_id: &str) -> Result<Option<MessageRecord>, StorageError> {
     let mut stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
          FROM messages WHERE msg_id = ?1",
     )?;
     let mut rows = stmt.query(params![msg_id])?;
@@ -855,7 +859,7 @@ pub fn list_messages(
     match before_ts {
         Some(ts) => {
             let stmt = conn.prepare(
-                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
                  FROM messages
                  WHERE conv_id = ?1 AND created_at < ?2
                  ORDER BY created_at DESC, msg_id DESC
@@ -865,7 +869,7 @@ pub fn list_messages(
         }
         None => {
             let stmt = conn.prepare(
-                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
                  FROM messages
                  WHERE conv_id = ?1
                  ORDER BY created_at DESC, msg_id DESC
@@ -884,7 +888,7 @@ pub fn list_messages_since(
 ) -> Result<Vec<MessageRecord>, StorageError> {
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
          FROM messages
          WHERE conv_id = ?1 AND created_at >= ?2
          ORDER BY created_at ASC, msg_id ASC
@@ -900,7 +904,7 @@ pub fn list_all_messages_since(
 ) -> Result<Vec<MessageRecord>, StorageError> {
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
          FROM messages
          WHERE created_at >= ?1
          ORDER BY created_at ASC, msg_id ASC
@@ -916,7 +920,7 @@ pub fn list_messages_in_range(
     end_ts_ms_exclusive: i64,
 ) -> Result<Vec<MessageRecord>, StorageError> {
     let stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
          FROM messages
          WHERE conv_id = ?1 AND created_at >= ?2 AND created_at < ?3
          ORDER BY created_at ASC, msg_id ASC",
@@ -941,7 +945,7 @@ pub fn list_messages_around(
     let after_i64 = i64::try_from(after_limit).unwrap_or(i64::MAX);
 
     let before_stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
          FROM messages
          WHERE conv_id = ?1 AND created_at <= ?2
          ORDER BY created_at DESC, msg_id DESC
@@ -954,7 +958,7 @@ pub fn list_messages_around(
     )?;
 
     let after_stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
          FROM messages
          WHERE conv_id = ?1 AND created_at > ?2
          ORDER BY created_at ASC, msg_id ASC
@@ -997,7 +1001,7 @@ pub fn update_message_status(
 pub fn recall_message(conn: &mut Connection, msg_id: &str) -> Result<bool, StorageError> {
     let tx = conn.transaction()?;
     let changed = tx.execute(
-        "UPDATE messages SET status = 'recalled', content = '' WHERE msg_id = ?1",
+        "UPDATE messages SET status = 'recalled', content = '', extra_json = NULL WHERE msg_id = ?1",
         params![msg_id],
     )?;
     tx.execute(
@@ -1088,7 +1092,7 @@ pub fn search_messages(
         Some(cid) => {
             let stmt = conn.prepare(
                 "SELECT m.msg_id, m.conv_id, m.sender_uid, m.sender_did,
-                        m.msg_type, m.content, m.reply_to_id, m.status, m.created_at
+                        m.msg_type, m.content, m.reply_to_id, m.status, m.created_at, m.extra_json
                  FROM messages_fts f
                  INNER JOIN messages m ON m.msg_id = f.msg_id
                  WHERE messages_fts MATCH ?1 AND f.conv_id = ?2
@@ -1104,7 +1108,7 @@ pub fn search_messages(
         None => {
             let stmt = conn.prepare(
                 "SELECT m.msg_id, m.conv_id, m.sender_uid, m.sender_did,
-                        m.msg_type, m.content, m.reply_to_id, m.status, m.created_at
+                        m.msg_type, m.content, m.reply_to_id, m.status, m.created_at, m.extra_json
                  FROM messages_fts f
                  INNER JOIN messages m ON m.msg_id = f.msg_id
                  WHERE messages_fts MATCH ?1
@@ -1151,7 +1155,7 @@ pub fn search_messages_filtered(
     if let Some(q) = fts_query {
         sql.push_str(
             "SELECT m.msg_id, m.conv_id, m.sender_uid, m.sender_did,
-                    m.msg_type, m.content, m.reply_to_id, m.status, m.created_at
+                    m.msg_type, m.content, m.reply_to_id, m.status, m.created_at, m.extra_json
              FROM messages_fts f
              INNER JOIN messages m ON m.msg_id = f.msg_id",
         );
@@ -1165,7 +1169,7 @@ pub fn search_messages_filtered(
     } else {
         sql.push_str(
             "SELECT m.msg_id, m.conv_id, m.sender_uid, m.sender_did,
-                    m.msg_type, m.content, m.reply_to_id, m.status, m.created_at
+                    m.msg_type, m.content, m.reply_to_id, m.status, m.created_at, m.extra_json
              FROM messages m",
         );
         conditions.push("m.status != 'recalled'".to_string());
@@ -1272,7 +1276,7 @@ pub fn find_first_message_in_range(
     day_end_ms_exclusive: i64,
 ) -> Result<Option<MessageRecord>, StorageError> {
     let mut stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
          FROM messages
          WHERE conv_id = ?1 AND created_at >= ?2 AND created_at < ?3
          ORDER BY created_at ASC, msg_id ASC
@@ -2122,4 +2126,280 @@ pub fn get_group_message_read_status(
         unread_count,
         total_target_count: read_count + unread_count,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 13. Message Reactions (Schema v2)
+// ---------------------------------------------------------------------------
+
+fn map_message_reaction(row: &Row<'_>) -> Result<MessageReactionRecord, StorageError> {
+    Ok(MessageReactionRecord {
+        msg_id: row.get(0)?,
+        user_id: row.get(1)?,
+        emoji: row.get(2)?,
+        removed: row.get::<_, i64>(3)? != 0,
+        updated_at: row.get(4)?,
+    })
+}
+
+/// Inserts or updates a message reaction using last-write-wins (`updated_at`) semantics.
+///
+/// Returns `Ok(true)` if the row was inserted or mutated, or `Ok(false)` if an equal or newer
+/// state already existed.
+pub fn upsert_message_reaction(
+    conn: &Connection,
+    rec: &MessageReactionRecord,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "INSERT INTO message_reactions (msg_id, user_id, emoji, removed, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(msg_id, user_id, emoji) DO UPDATE SET
+            removed = excluded.removed,
+            updated_at = excluded.updated_at
+         WHERE excluded.updated_at > message_reactions.updated_at
+            OR (excluded.updated_at = message_reactions.updated_at
+                AND excluded.removed != message_reactions.removed)",
+        params![
+            rec.msg_id,
+            rec.user_id,
+            rec.emoji,
+            i64::from(rec.removed),
+            rec.updated_at,
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Returns whether `(msg_id, user_id, emoji)` is currently active (`removed = 0`).
+pub fn has_active_reaction(
+    conn: &Connection,
+    msg_id: &str,
+    user_id: &str,
+    emoji: &str,
+) -> Result<bool, StorageError> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT removed FROM message_reactions WHERE msg_id = ?1 AND user_id = ?2 AND emoji = ?3",
+            params![msg_id, user_id, emoji],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(existing == Some(0))
+}
+
+/// Lists active (`removed = 0`) reactions for a batch of `msg_ids`, ordered by `updated_at ASC`.
+pub fn list_reactions_for_messages(
+    conn: &Connection,
+    msg_ids: &[String],
+) -> Result<Vec<MessageReactionRecord>, StorageError> {
+    if msg_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders: Vec<String> = (1..=msg_ids.len()).map(|i| format!("?{i}")).collect();
+    let sql = format!(
+        "SELECT msg_id, user_id, emoji, removed, updated_at
+         FROM message_reactions
+         WHERE removed = 0 AND msg_id IN ({})
+         ORDER BY updated_at ASC, user_id ASC",
+        placeholders.join(", ")
+    );
+    let values: Vec<SqlValue> = msg_ids.iter().map(|s| SqlValue::Text(s.clone())).collect();
+    let stmt = conn.prepare(&sql)?;
+    collect_rows(
+        stmt,
+        rusqlite::params_from_iter(values),
+        map_message_reaction,
+    )
+}
+
+/// Lists reactions (including tombstones `removed = 1`) updated at or after `since_ts` for
+/// incremental `SyncBatch` synchronization.
+pub fn list_reactions_since(
+    conn: &Connection,
+    conv_id: Option<&str>,
+    since_ts: i64,
+    limit: usize,
+) -> Result<Vec<(String, MessageReactionRecord)>, StorageError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    match conv_id {
+        Some(cid) => {
+            let stmt = conn.prepare(
+                "SELECT m.conv_id, r.msg_id, r.user_id, r.emoji, r.removed, r.updated_at
+                 FROM message_reactions r
+                 INNER JOIN messages m ON m.msg_id = r.msg_id
+                 WHERE m.conv_id = ?1 AND r.updated_at >= ?2
+                 ORDER BY r.updated_at ASC
+                 LIMIT ?3",
+            )?;
+            collect_rows(stmt, params![cid, since_ts, limit_i64], |row| {
+                let cid: String = row.get(0)?;
+                Ok((
+                    cid,
+                    MessageReactionRecord {
+                        msg_id: row.get(1)?,
+                        user_id: row.get(2)?,
+                        emoji: row.get(3)?,
+                        removed: row.get::<_, i64>(4)? != 0,
+                        updated_at: row.get(5)?,
+                    },
+                ))
+            })
+        }
+        None => {
+            let stmt = conn.prepare(
+                "SELECT m.conv_id, r.msg_id, r.user_id, r.emoji, r.removed, r.updated_at
+                 FROM message_reactions r
+                 INNER JOIN messages m ON m.msg_id = r.msg_id
+                 WHERE r.updated_at >= ?1
+                 ORDER BY r.updated_at ASC
+                 LIMIT ?2",
+            )?;
+            collect_rows(stmt, params![since_ts, limit_i64], |row| {
+                let cid: String = row.get(0)?;
+                Ok((
+                    cid,
+                    MessageReactionRecord {
+                        msg_id: row.get(1)?,
+                        user_id: row.get(2)?,
+                        emoji: row.get(3)?,
+                        removed: row.get::<_, i64>(4)? != 0,
+                        updated_at: row.get(5)?,
+                    },
+                ))
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. Custom Stickers (Schema v2)
+// ---------------------------------------------------------------------------
+
+fn map_custom_sticker(row: &Row<'_>) -> Result<CustomStickerRecord, StorageError> {
+    let w: i64 = row.get(4)?;
+    let h: i64 = row.get(5)?;
+    Ok(CustomStickerRecord {
+        sticker_id: row.get(0)?,
+        cas_hash: row.get(1)?,
+        name: row.get(2)?,
+        mime_type: row.get(3)?,
+        width: u32::try_from(w).unwrap_or(0),
+        height: u32::try_from(h).unwrap_or(0),
+        sort_order: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
+/// Inserts a custom sticker (deduplicated by `cas_hash`), returning the persisted record.
+pub fn upsert_custom_sticker(
+    conn: &Connection,
+    sticker: &CustomStickerRecord,
+) -> Result<CustomStickerRecord, StorageError> {
+    if let Some(existing) = get_custom_sticker_by_hash(conn, &sticker.cas_hash)? {
+        if !sticker.name.trim().is_empty() && existing.name.is_empty() {
+            conn.execute(
+                "UPDATE custom_stickers SET name = ?1 WHERE sticker_id = ?2",
+                params![sticker.name, existing.sticker_id],
+            )?;
+            if let Some(updated) = get_custom_sticker_by_hash(conn, &sticker.cas_hash)? {
+                return Ok(updated);
+            }
+        }
+        return Ok(existing);
+    }
+
+    let next_order = if sticker.sort_order > 0 {
+        sticker.sort_order
+    } else {
+        let max_order: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) FROM custom_stickers",
+            [],
+            |r| r.get(0),
+        )?;
+        max_order.saturating_add(1)
+    };
+
+    conn.execute(
+        "INSERT INTO custom_stickers (
+            sticker_id, cas_hash, name, mime_type, width, height, sort_order, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            sticker.sticker_id,
+            sticker.cas_hash,
+            sticker.name,
+            sticker.mime_type,
+            i64::from(sticker.width),
+            i64::from(sticker.height),
+            next_order,
+            sticker.created_at,
+        ],
+    )?;
+
+    Ok(CustomStickerRecord {
+        sort_order: next_order,
+        ..sticker.clone()
+    })
+}
+
+pub fn get_custom_sticker_by_hash(
+    conn: &Connection,
+    cas_hash: &str,
+) -> Result<Option<CustomStickerRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT sticker_id, cas_hash, name, mime_type, width, height, sort_order, created_at
+         FROM custom_stickers WHERE cas_hash = ?1",
+    )?;
+    let mut rows = stmt.query(params![cas_hash])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(map_custom_sticker(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn get_custom_sticker(
+    conn: &Connection,
+    sticker_id: &str,
+) -> Result<Option<CustomStickerRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT sticker_id, cas_hash, name, mime_type, width, height, sort_order, created_at
+         FROM custom_stickers WHERE sticker_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![sticker_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(map_custom_sticker(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn list_custom_stickers(conn: &Connection) -> Result<Vec<CustomStickerRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT sticker_id, cas_hash, name, mime_type, width, height, sort_order, created_at
+         FROM custom_stickers
+         ORDER BY sort_order ASC, created_at DESC",
+    )?;
+    collect_rows(stmt, [], map_custom_sticker)
+}
+
+pub fn delete_custom_sticker(conn: &Connection, sticker_id: &str) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "DELETE FROM custom_stickers WHERE sticker_id = ?1",
+        params![sticker_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn reorder_custom_stickers(
+    conn: &mut Connection,
+    ordered_ids: &[String],
+) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    for (idx, sticker_id) in ordered_ids.iter().enumerate() {
+        let sort_order = i64::try_from(idx + 1).unwrap_or(i64::MAX);
+        tx.execute(
+            "UPDATE custom_stickers SET sort_order = ?1 WHERE sticker_id = ?2",
+            params![sort_order, sticker_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }

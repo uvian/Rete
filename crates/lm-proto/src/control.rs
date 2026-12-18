@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     DOMAIN_GROUP_MEMBERS_V1, DeviceCert, DeviceId, DeviceRevocation, HashBytes,
     MAX_ANNOUNCEMENT_BYTES, MAX_APP_VERSION_BYTES, MAX_DEPARTMENT_BYTES, MAX_DISPLAY_NAME_BYTES,
-    MAX_NUDGE_MESSAGE_CHARS, MAX_OFFLINE_NOTICE_BYTES, MAX_STATUS_TEXT_BYTES, PresenceStatus,
-    ProtoError, SignatureBytes, UserId,
+    MAX_NUDGE_MESSAGE_CHARS, MAX_OFFLINE_NOTICE_BYTES, MAX_REACTION_EMOJI_BYTES,
+    MAX_STATUS_TEXT_BYTES, PresenceStatus, ProtoError, SignatureBytes, UserId,
 };
 
 /// Top-level enum for all frames exchanged over Stream `0x01` (Control & Chat).
@@ -27,6 +27,8 @@ pub enum ControlFrame {
     SyncRequest(SyncRequest),
     SyncBatch(SyncBatch),
     DeviceRevocation(DeviceRevocation),
+    /// Appended at end for backward compatibility (gated by `CAP_REACTIONS`).
+    MessageReaction(MessageReaction),
 }
 
 /// Initial control handshake carrying `network_hash` isolation and `DeviceCert`.
@@ -332,7 +334,43 @@ pub struct SyncRequest {
     pub limit: u32,
 }
 
-/// Batch of messages, read receipts, and recalls returned in response to `SyncRequest`.
+/// Telegram-style emoji reaction toggle on a message (with tombstone support for multi-device sync).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReaction {
+    pub msg_id: String,
+    pub conv_id: String,
+    pub user_id: UserId,
+    pub emoji: String,
+    pub removed: bool,
+    pub updated_at_ms: u64,
+}
+
+impl MessageReaction {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.msg_id.is_empty() {
+            return Err(ProtoError::InvalidField {
+                field: "msg_id",
+                reason: "must not be empty",
+            });
+        }
+        if self.emoji.trim().is_empty() {
+            return Err(ProtoError::InvalidField {
+                field: "emoji",
+                reason: "must not be empty",
+            });
+        }
+        if self.emoji.len() > MAX_REACTION_EMOJI_BYTES {
+            return Err(ProtoError::FieldTooLong {
+                field: "emoji",
+                actual: self.emoji.len(),
+                max: MAX_REACTION_EMOJI_BYTES,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Batch of messages, read receipts, recalls, and reactions returned in response to `SyncRequest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncBatch {
     pub scope: SyncScope,
@@ -341,4 +379,6 @@ pub struct SyncBatch {
     pub recalls: Vec<MessageRecall>,
     pub has_more: bool,
     pub next_since_ts_ms: u64,
+    #[serde(default)]
+    pub reactions: Vec<MessageReaction>,
 }

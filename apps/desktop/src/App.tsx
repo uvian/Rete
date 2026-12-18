@@ -31,6 +31,7 @@ import { primeAvatarCache } from "./lib/avatarCache";
 import { isTauriRuntime, limesApi } from "./lib/ipc";
 import type {
   AppSettingsDto,
+  CustomStickerDto,
   DraftDto,
   GroupReadStatusDto,
   LiveTransferProgress,
@@ -310,12 +311,15 @@ function buildBrowserPreviewData(): {
         msg_type: "text",
         content:
           "昨天的归档哈希先发你备查：https://intranet.design-institute.local/projects/2026/b2-basement/rebar-review/sha256_9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        extra_json: null,
+        sticker: null,
         reply_to_id: null,
         reply_preview: null,
         status: "read",
         created_at: now - 86_400_000,
         read_count: 1,
         transfers: [],
+        reactions: [],
       },
       {
         msg_id: "preview-m1",
@@ -325,12 +329,15 @@ function buildBrowserPreviewData(): {
         sender_name: "林工",
         msg_type: "text",
         content: "张工，今天下午会审的地下室配筋校审意见整理好了吗？方便的话直接发一下。",
+        extra_json: null,
+        sticker: null,
         reply_to_id: null,
         reply_preview: null,
         status: "read",
         created_at: now - 300_000,
         read_count: 1,
         transfers: [],
+        reactions: [],
       },
       {
         msg_id: "preview-m1b",
@@ -340,12 +347,15 @@ function buildBrowserPreviewData(): {
         sender_name: "林工",
         msg_type: "text",
         content: "顺便把图纸核对清单也带一下，我一起归档。",
+        extra_json: null,
+        sticker: null,
         reply_to_id: null,
         reply_preview: null,
         status: "read",
         created_at: now - 260_000,
         read_count: 1,
         transfers: [],
+        reactions: [],
       },
       {
         msg_id: "preview-m2",
@@ -355,12 +365,30 @@ function buildBrowserPreviewData(): {
         sender_name: "张建国",
         msg_type: "file",
         content: "B2地下室配筋校审意见_20261218.pdf",
+        extra_json: null,
+        sticker: null,
         reply_to_id: null,
         reply_preview: null,
         status: "delivered",
         created_at: now - 180_000,
         read_count: 1,
         transfers: snapshot.transfers,
+        reactions: [
+          {
+            emoji: "👍",
+            count: 2,
+            reacted_by_me: true,
+            reactor_names: ["我", "张建国"],
+            reactor_uids: [selfUid, peer1Uid],
+          },
+          {
+            emoji: "🙏",
+            count: 1,
+            reacted_by_me: false,
+            reactor_names: ["张建国"],
+            reactor_uids: [peer1Uid],
+          },
+        ],
       },
       {
         msg_id: "preview-m3",
@@ -370,6 +398,8 @@ function buildBrowserPreviewData(): {
         sender_name: "林工",
         msg_type: "text",
         content: "收到，我这边核对完地下室配筋图马上发你。",
+        extra_json: null,
+        sticker: null,
         reply_to_id: "preview-m2",
         reply_preview: {
           msg_id: "preview-m2",
@@ -386,6 +416,7 @@ function buildBrowserPreviewData(): {
         created_at: now - 120_000,
         read_count: 0,
         transfers: [],
+        reactions: [],
       },
     ],
     "grp:preview-group-1": [
@@ -397,12 +428,15 @@ function buildBrowserPreviewData(): {
         sender_name: "林工",
         msg_type: "system",
         content: "[群公告] 请各专业于今日 17:30 前将终版 DWG 图纸与核对清单发至本群，大文件请直接拖拽发送。",
+        extra_json: null,
+        sticker: null,
         reply_to_id: null,
         reply_preview: null,
         status: "delivered",
         created_at: now - 3600_000,
         read_count: 2,
         transfers: [],
+        reactions: [],
       },
       {
         msg_id: "preview-g2",
@@ -412,12 +446,23 @@ function buildBrowserPreviewData(): {
         sender_name: "张建国",
         msg_type: "text",
         content: "结构专业图纸已整理完毕，下午三点前通过内网直传发给大家。",
+        extra_json: null,
+        sticker: null,
         reply_to_id: null,
         reply_preview: null,
         status: "delivered",
         created_at: now - 600_000,
         read_count: 1,
         transfers: [],
+        reactions: [
+          {
+            emoji: "🎉",
+            count: 1,
+            reacted_by_me: false,
+            reactor_names: ["张建国"],
+            reactor_uids: [peer1Uid],
+          },
+        ],
       },
     ],
   };
@@ -541,6 +586,8 @@ export function App() {
     tab: UnifiedSearchTab;
   } | null>(null);
   const [avatarCropOpen, setAvatarCropOpen] = useState(false);
+  const [customStickers, setCustomStickers] = useState<CustomStickerDto[]>([]);
+  const [uploadingSticker, setUploadingSticker] = useState(false);
   const [groupReadModal, setGroupReadModal] = useState<{
     loading: boolean;
     status: GroupReadStatusDto | null;
@@ -664,6 +711,20 @@ export function App() {
     },
     [activeTab, compactView, isCompact],
   );
+
+  const refreshCustomStickers = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const list = await limesApi.listCustomStickers();
+      setCustomStickers(list);
+    } catch {
+      // Ignore transient sticker fetch error
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshCustomStickers();
+  }, [refreshCustomStickers]);
 
   const refreshSnapshot = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -982,6 +1043,12 @@ export function App() {
           notify(ev.message, ev.tone);
           break;
         }
+        case "message_reaction_updated": {
+          if (activeConvIdRef.current === ev.conv_id) {
+            void loadConversationMessages(ev.conv_id, false);
+          }
+          break;
+        }
         case "peer_discovered":
         case "peer_updated":
         case "peer_offline":
@@ -1246,6 +1313,8 @@ export function App() {
         sender_name: snapshot?.self_profile.display_name ?? "我",
         msg_type: "text",
         content: text,
+        extra_json: null,
+        sticker: null,
         reply_to_id: replyToId,
         reply_preview: quotedTarget
           ? {
@@ -1269,6 +1338,7 @@ export function App() {
         created_at: Date.now(),
         read_count: 0,
         transfers: [],
+        reactions: [],
       };
       setMessagesByConv((prev) => ({
         ...prev,
@@ -1333,6 +1403,181 @@ export function App() {
       await loadConversationMessages(convId, false);
     } catch (err) {
       notify(`发送图片失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleToggleReaction = async (msgId: string, emoji: string) => {
+    const selfUid = snapshot?.self_profile.user_id ?? "self";
+    if (!isTauriRuntime()) {
+      setMessagesByConv((prev) => {
+        const next: Record<string, MessageDto[]> = {};
+        for (const [cid, list] of Object.entries(prev)) {
+          next[cid] = list.map((m) => {
+            if (m.msg_id !== msgId) return m;
+            const existing = m.reactions.find((r) => r.emoji === emoji);
+            if (existing) {
+              if (existing.reacted_by_me) {
+                const remainingCount = existing.count - 1;
+                return {
+                  ...m,
+                  reactions:
+                    remainingCount <= 0
+                      ? m.reactions.filter((r) => r.emoji !== emoji)
+                      : m.reactions.map((r) =>
+                          r.emoji === emoji
+                            ? {
+                                ...r,
+                                count: remainingCount,
+                                reacted_by_me: false,
+                                reactor_names: r.reactor_names.filter(
+                                  (n) => n !== "我",
+                                ),
+                                reactor_uids: r.reactor_uids.filter(
+                                  (u) => u !== selfUid,
+                                ),
+                              }
+                            : r,
+                        ),
+                };
+              }
+              return {
+                ...m,
+                reactions: m.reactions.map((r) =>
+                  r.emoji === emoji
+                    ? {
+                        ...r,
+                        count: r.count + 1,
+                        reacted_by_me: true,
+                        reactor_names: ["我", ...r.reactor_names],
+                        reactor_uids: [selfUid, ...r.reactor_uids],
+                      }
+                    : r,
+                ),
+              };
+            }
+            return {
+              ...m,
+              reactions: [
+                ...m.reactions,
+                {
+                  emoji,
+                  count: 1,
+                  reacted_by_me: true,
+                  reactor_names: ["我"],
+                  reactor_uids: [selfUid],
+                },
+              ],
+            };
+          });
+        }
+        return next;
+      });
+      return;
+    }
+
+    try {
+      await limesApi.toggleMessageReaction(msgId, emoji);
+      if (activeConvIdRef.current) {
+        await loadConversationMessages(activeConvIdRef.current, false);
+      }
+    } catch (err) {
+      notify(`表情评论失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleUploadSticker = async () => {
+    if (!isTauriRuntime()) {
+      notify("添加自定义表情需在桌面客户端中运行");
+      return;
+    }
+    setUploadingSticker(true);
+    try {
+      const picked = await limesApi.pickImageFile("选择本地表情图片（PNG/JPG/WebP/GIF）");
+      if (!picked) return;
+      await limesApi.uploadCustomSticker({ path: picked });
+      await refreshCustomStickers();
+      notify("已添加到自定义表情库");
+    } catch (err) {
+      notify(`添加表情失败：${String(err)}`, "error");
+    } finally {
+      setUploadingSticker(false);
+    }
+  };
+
+  const handleDeleteSticker = async (stickerId: string) => {
+    if (!isTauriRuntime()) return;
+    try {
+      await limesApi.deleteCustomSticker(stickerId);
+      setCustomStickers((prev) => prev.filter((s) => s.sticker_id !== stickerId));
+      notify("已删除自定义表情");
+    } catch (err) {
+      notify(`删除表情失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleReorderStickers = async (orderedIds: string[]) => {
+    setCustomStickers((prev) => {
+      const byId = new Map(prev.map((s) => [s.sticker_id, s]));
+      return orderedIds
+        .map((id, idx) => {
+          const item = byId.get(id);
+          return item ? { ...item, sort_order: idx + 1 } : null;
+        })
+        .filter((x): x is CustomStickerDto => x !== null);
+    });
+    if (!isTauriRuntime()) return;
+    try {
+      await limesApi.reorderCustomStickers(orderedIds);
+    } catch (err) {
+      notify(`保存排序失败：${String(err)}`, "error");
+      await refreshCustomStickers();
+    }
+  };
+
+  const handleSendSticker = async (
+    convId: string,
+    sticker: CustomStickerDto,
+    replyToId: string | null,
+  ) => {
+    if (!isTauriRuntime()) {
+      notify("发送自定义表情需在桌面客户端中运行");
+      return;
+    }
+    try {
+      const report = await limesApi.sendCustomSticker(
+        convId,
+        sticker.sticker_id,
+        replyToId,
+      );
+      if (report.offline_notice && convId.startsWith("dm:")) {
+        const uid = convId.slice(3);
+        setOfflineNoticesByUser((prev) => ({
+          ...prev,
+          [uid]: report.offline_notice!,
+        }));
+      }
+      await refreshSnapshot();
+      await loadConversationMessages(convId, false);
+    } catch (err) {
+      notify(`发送表情失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleSaveMessageAsSticker = async (payload: {
+    casHash?: string | null;
+    localPath?: string | null;
+    name?: string | null;
+  }) => {
+    if (!isTauriRuntime()) {
+      notify("保存到表情库需在桌面客户端中运行");
+      return;
+    }
+    try {
+      await limesApi.saveMessageImageAsSticker(payload);
+      await refreshCustomStickers();
+      notify("已保存到自定义表情库");
+    } catch (err) {
+      notify(`保存到表情库失败：${String(err)}`, "error");
     }
   };
 
@@ -1672,6 +1917,14 @@ export function App() {
               onSendText={handleSendText}
             onSendFiles={handleSendFiles}
             onSendPastedImage={handleSendPastedImage}
+            customStickers={customStickers}
+            uploadingSticker={uploadingSticker}
+            onSendSticker={handleSendSticker}
+            onUploadSticker={handleUploadSticker}
+            onDeleteSticker={handleDeleteSticker}
+            onReorderStickers={handleReorderStickers}
+            onSaveMessageAsSticker={handleSaveMessageAsSticker}
+            onToggleReaction={handleToggleReaction}
             onRetryMessage={async (msgId) => {
               try {
                 await limesApi.retryMessage(msgId);

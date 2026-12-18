@@ -8,7 +8,7 @@ use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::StorageError;
-use crate::migrations::run_migrations;
+use crate::migrations::run_migrations_with_backup;
 
 /// Required SQLite PRAGMAs applied to every writer connection.
 const WRITER_PRAGMAS: &str = "
@@ -69,7 +69,7 @@ impl DbHandle {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         apply_writer_pragmas(&writer_conn)?;
-        run_migrations(&mut writer_conn)?;
+        run_migrations_with_backup(&mut writer_conn, Some(db_path))?;
 
         let manager = SqliteConnectionManager::file(db_path);
         let readers = Pool::builder()

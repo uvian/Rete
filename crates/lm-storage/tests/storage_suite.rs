@@ -92,6 +92,7 @@ fn make_text_msg(
         reply_to_id: None,
         status: MessageStatus::Delivered,
         created_at,
+        extra_json: None,
     }
 }
 
@@ -378,6 +379,7 @@ async fn fts5_1000_bilingual_messages_and_calendar_date_jump() {
         reply_to_id: None,
         status: MessageStatus::Delivered,
         created_at: dec18_start + 998_000,
+        extra_json: None,
     });
 
     // 1 message on Dec 25 UTC+8
@@ -633,6 +635,7 @@ async fn resumable_part_transfer_50pct_restart_atomic_rename_and_instant_match()
         reply_to_id: None,
         status: MessageStatus::Delivered,
         created_at: 1_766_000_000_000,
+        extra_json: None,
     };
     storage
         .insert_message(msg, None)
@@ -1408,6 +1411,7 @@ async fn extended_limes_config_and_search_media_jump_queries() {
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: ts,
+                    extra_json: None,
                 },
                 None,
             )
@@ -1545,6 +1549,7 @@ async fn fix3_filtered_search_and_media_wall_queries() {
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: *ts,
+                    extra_json: None,
                 },
                 None,
             )
@@ -1668,4 +1673,324 @@ async fn fix3_filtered_search_and_media_wall_queries() {
         .await
         .expect("active dates global");
     assert_eq!(active_global, vec![10, 15]);
+}
+
+#[tokio::test]
+async fn schema_v1_to_v2_lossless_upgrade_with_auto_backup_and_v1_backup_merge() {
+    let tmp_v1 = TestDir::new("v1-upgrade");
+    let layout = lm_storage::DataDirLayout::new(tmp_v1.path());
+    layout.ensure_dirs().expect("ensure dirs");
+    let db_path = layout.db_path();
+
+    // 1. Construct an authentic Schema v1 SQLite database using ONLY frozen 0001_init.sql.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw v1 db");
+        lm_storage::db::apply_writer_pragmas(&conn).expect("pragmas");
+        conn.execute_batch(lm_storage::MIGRATIONS[0].1)
+            .expect("apply 0001_init.sql");
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1765000000000)",
+            [],
+        )
+        .expect("record v1");
+
+        conn.execute(
+            "INSERT INTO peers (user_id, display_name, department, updated_at)
+             VALUES ('u_alice', '林工', '规划所', 1765000001000)",
+            [],
+        )
+        .expect("insert peer");
+        conn.execute(
+            "INSERT INTO conversations (conv_id, conv_type, title, last_msg_id, last_msg_at)
+             VALUES ('dm:u_alice', 'dm', '林工', 'm_v1_2', 1765000003000)",
+            [],
+        )
+        .expect("insert conv");
+
+        // Populate v1 messages (without extra_json column) + FTS5 entries + file_transfers.
+        let msgs = [
+            (
+                "m_v1_1",
+                "text",
+                "地下室抗浮设计复核意见已上传",
+                1765000002000i64,
+            ),
+            ("m_v1_2", "file", "控规总图_v1.dwg", 1765000003000i64),
+        ];
+        for (mid, mtype, content, ts) in msgs {
+            conn.execute(
+                "INSERT INTO messages (msg_id, conv_id, sender_uid, sender_did, msg_type, content, status, created_at)
+                 VALUES (?1, 'dm:u_alice', 'u_alice', 'd_alice', ?2, ?3, 'delivered', ?4)",
+                rusqlite::params![mid, mtype, content, ts],
+            )
+            .expect("insert v1 msg");
+            let indexed = lm_storage::prepare_fts_text(content);
+            conn.execute(
+                "INSERT INTO messages_fts (msg_id, conv_id, searchable_text)
+                 VALUES (?1, 'dm:u_alice', ?2)",
+                rusqlite::params![mid, indexed],
+            )
+            .expect("insert v1 fts");
+        }
+        conn.execute(
+            "INSERT INTO file_transfers (
+                transfer_id, msg_id, direction, peer_did, file_name, rel_path,
+                total_size, chunk_size, local_path, transferred, state, updated_at
+             ) VALUES (
+                'tr_v1_1', 'm_v1_2', 'recv', 'd_alice', '控规总图_v1.dwg', '',
+                4096, 1048576, 'D:\\LimesData\\RecvFiles\\控规总图_v1.dwg', 4096, 'done', 1765000003000
+             )",
+            [],
+        )
+        .expect("insert v1 transfer");
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("checkpoint v1");
+    }
+
+    // Export a raw v1 `.limes-backup` snapshot BEFORE upgrading so we can also test v1 backup merge into v2!
+    let v1_backup_path = tmp_v1.path().join("legacy_v1.limes-backup");
+    {
+        let raw_v1_bytes = std::fs::read(&db_path).expect("read v1 db bytes");
+        // Wrap using Limes backup container format (unencrypted LMBU + LMBP v1)
+        let mut inner = Vec::new();
+        inner.extend_from_slice(b"LMBP");
+        inner.extend_from_slice(&1u32.to_le_bytes());
+        inner.extend_from_slice(&1_765_000_005_000i64.to_le_bytes());
+        inner.extend_from_slice(&(raw_v1_bytes.len() as u64).to_le_bytes());
+        inner.extend_from_slice(&raw_v1_bytes);
+        inner.push(0); // no identity key
+        inner.extend_from_slice(&0u32.to_le_bytes()); // 0 cas entries
+
+        let mut container = Vec::with_capacity(4 + inner.len());
+        container.extend_from_slice(b"LMBU");
+        container.extend_from_slice(&inner);
+        std::fs::write(&v1_backup_path, container).expect("write v1 backup");
+    }
+
+    // 2. Open with Storage::open -> MUST automatically create `limes.db.v1.bak` and upgrade losslessly to v2.
+    let upgraded = Storage::open(tmp_v1.path()).expect("upgrade v1 -> v2");
+    let bak_path = lm_storage::pre_migration_backup_path(&db_path, 1);
+    assert!(
+        bak_path.is_file(),
+        "automatic pre-migration backup limes.db.v1.bak must exist"
+    );
+
+    // Verify backup is still valid v1 SQLite database.
+    {
+        let bak_conn = rusqlite::Connection::open(&bak_path).expect("open v1 bak");
+        let bak_ver: i64 = bak_conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .expect("bak version");
+        assert_eq!(bak_ver, 1);
+    }
+
+    // Verify upgraded DB is at schema v2 and all original messages, transfers, and FTS5 hits are 100% intact.
+    let ver: i64 = upgraded
+        .db()
+        .with_reader(|conn| {
+            Ok(
+                conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .expect("v2 version");
+    assert_eq!(ver, LATEST_SCHEMA_VERSION);
+    assert_eq!(ver, 2);
+
+    let msgs = upgraded
+        .list_messages("dm:u_alice".into(), None, 50)
+        .await
+        .expect("list upgraded msgs");
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].msg_id, "m_v1_2");
+    assert_eq!(msgs[1].msg_id, "m_v1_1");
+    assert_eq!(msgs[1].content, "地下室抗浮设计复核意见已上传");
+    assert_eq!(msgs[1].extra_json, None);
+
+    let fts_hits = upgraded
+        .search_messages("抗浮设计".into(), Some("dm:u_alice".into()), 20, 0)
+        .await
+        .expect("fts hit after upgrade");
+    assert_eq!(fts_hits.len(), 1);
+    assert_eq!(fts_hits[0].message.msg_id, "m_v1_1");
+
+    let transfers = upgraded
+        .list_file_transfers_for_message("m_v1_2".into())
+        .await
+        .expect("transfers intact");
+    assert_eq!(transfers.len(), 1);
+    assert_eq!(transfers[0].file_name, "控规总图_v1.dwg");
+
+    // 3. Exercise v2 tables: extra_json, message_reactions (with tombstone LWW), and custom_stickers.
+    upgraded
+        .insert_message(
+            MessageRecord {
+                msg_id: "m_v2_sticker".into(),
+                conv_id: "dm:u_alice".into(),
+                sender_uid: "u_alice".into(),
+                sender_did: "d_alice".into(),
+                msg_type: MessageType::Image,
+                content: "点赞小猫".into(),
+                reply_to_id: None,
+                status: MessageStatus::Delivered,
+                created_at: 1_765_000_010_000,
+                extra_json: Some(r#"{"kind":"sticker","cas_hash":"deadbeef"}"#.into()),
+            },
+            None,
+        )
+        .await
+        .expect("insert v2 sticker msg");
+    let loaded_sticker_msg = upgraded
+        .get_message("m_v2_sticker".into())
+        .await
+        .expect("get v2 msg")
+        .expect("exists");
+    assert_eq!(
+        loaded_sticker_msg.extra_json.as_deref(),
+        Some(r#"{"kind":"sticker","cas_hash":"deadbeef"}"#)
+    );
+
+    assert!(
+        upgraded
+            .upsert_message_reaction(lm_storage::MessageReactionRecord {
+                msg_id: "m_v1_1".into(),
+                user_id: "u_me".into(),
+                emoji: "👍".into(),
+                removed: false,
+                updated_at: 1_765_000_020_000,
+            })
+            .await
+            .expect("add reaction")
+    );
+    assert!(
+        upgraded
+            .has_active_reaction("m_v1_1".into(), "u_me".into(), "👍".into())
+            .await
+            .expect("active reaction")
+    );
+    let active_reactions = upgraded
+        .list_reactions_for_messages(vec!["m_v1_1".into()])
+        .await
+        .expect("list reactions");
+    assert_eq!(active_reactions.len(), 1);
+    assert_eq!(active_reactions[0].emoji, "👍");
+
+    // Stale tombstone MUST NOT overwrite newer active reaction.
+    assert!(
+        !upgraded
+            .upsert_message_reaction(lm_storage::MessageReactionRecord {
+                msg_id: "m_v1_1".into(),
+                user_id: "u_me".into(),
+                emoji: "👍".into(),
+                removed: true,
+                updated_at: 1_765_000_019_000,
+            })
+            .await
+            .expect("stale tombstone ignored")
+    );
+    assert!(
+        upgraded
+            .has_active_reaction("m_v1_1".into(), "u_me".into(), "👍".into())
+            .await
+            .expect("still active")
+    );
+
+    // Newer tombstone removes active reaction, while list_reactions_since still returns it for sync.
+    assert!(
+        upgraded
+            .upsert_message_reaction(lm_storage::MessageReactionRecord {
+                msg_id: "m_v1_1".into(),
+                user_id: "u_me".into(),
+                emoji: "👍".into(),
+                removed: true,
+                updated_at: 1_765_000_025_000,
+            })
+            .await
+            .expect("newer tombstone")
+    );
+    assert!(
+        upgraded
+            .list_reactions_for_messages(vec!["m_v1_1".into()])
+            .await
+            .expect("empty active")
+            .is_empty()
+    );
+    let sync_reactions = upgraded
+        .list_reactions_since(Some("dm:u_alice".into()), 1_765_000_000_000, 100)
+        .await
+        .expect("sync reactions");
+    assert_eq!(sync_reactions.len(), 1);
+    assert!(sync_reactions[0].1.removed);
+
+    // Custom stickers CRUD + deduplication + reorder.
+    let s1 = upgraded
+        .upsert_custom_sticker(lm_storage::CustomStickerRecord {
+            sticker_id: "st_1".into(),
+            cas_hash: "11".repeat(32),
+            name: "收到".into(),
+            mime_type: "image/png".into(),
+            width: 128,
+            height: 128,
+            sort_order: 0,
+            created_at: 1_765_000_030_000,
+        })
+        .await
+        .expect("insert s1");
+    let s2 = upgraded
+        .upsert_custom_sticker(lm_storage::CustomStickerRecord {
+            sticker_id: "st_2".into(),
+            cas_hash: "22".repeat(32),
+            name: "加油".into(),
+            mime_type: "image/gif".into(),
+            width: 140,
+            height: 140,
+            sort_order: 0,
+            created_at: 1_765_000_031_000,
+        })
+        .await
+        .expect("insert s2");
+    upgraded
+        .reorder_custom_stickers(vec![s2.sticker_id.clone(), s1.sticker_id.clone()])
+        .await
+        .expect("reorder stickers");
+    let listed = upgraded
+        .list_custom_stickers()
+        .await
+        .expect("list stickers");
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].sticker_id, s2.sticker_id);
+    assert_eq!(listed[1].sticker_id, s1.sticker_id);
+    assert!(
+        upgraded
+            .delete_custom_sticker(s1.sticker_id.clone())
+            .await
+            .expect("delete sticker")
+    );
+    assert_eq!(
+        upgraded
+            .list_custom_stickers()
+            .await
+            .expect("after del")
+            .len(),
+        1
+    );
+
+    // 4. Verify merging a legacy v1 `.limes-backup` into a brand-new v2 database succeeds losslessly.
+    let tmp_v2 = TestDir::new("v2-target");
+    let fresh_v2 = Storage::open(tmp_v2.path()).expect("open fresh v2");
+    let report = fresh_v2
+        .merge_backup(v1_backup_path, None)
+        .await
+        .expect("merge v1 backup into v2");
+    assert_eq!(report.merged_messages, 2);
+    assert_eq!(report.merged_file_transfers, 1);
+
+    let merged_hits = fresh_v2
+        .search_messages("抗浮设计".into(), Some("dm:u_alice".into()), 20, 0)
+        .await
+        .expect("fts after v1 backup merge");
+    assert_eq!(merged_hits.len(), 1);
 }

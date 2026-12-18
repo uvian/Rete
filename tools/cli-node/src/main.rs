@@ -347,6 +347,20 @@ fn print_core_event(ev: CoreEvent, last_pct: &AtomicU64, started: Instant) {
         } => {
             println!("[CHAT] recalled conv={conv_id} msg_id={msg_id}");
         }
+        CoreEvent::MessageReactionUpdated {
+            msg_id,
+            conv_id,
+            user_id,
+            emoji,
+            removed,
+            ..
+        } => {
+            let op = if removed { "-" } else { "+" };
+            println!(
+                "[REACTION] {op}{emoji} conv={conv_id} msg_id={msg_id} by={}",
+                short_id_hex(&user_id)
+            );
+        }
         CoreEvent::OfflineNoticeShown { user_id, notice } => {
             println!("[OFFLINE NOTICE] uid={}: {notice}", short_id_hex(&user_id));
         }
@@ -902,6 +916,7 @@ async fn handle_repl_command(line: &str, core: &LimesCore, args: &CliArgs) -> Re
                 "busy" => PresenceStatus::Busy,
                 "away" => PresenceStatus::Away,
                 "dnd" => PresenceStatus::DoNotDisturb,
+                "invisible" => PresenceStatus::Invisible,
                 other => bail!("invalid presence '{other}'"),
             };
             core.set_presence(p).await?;

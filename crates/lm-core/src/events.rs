@@ -61,6 +61,14 @@ pub enum CoreEvent {
         conv_id: String,
         sender_uid: UserId,
     },
+    MessageReactionUpdated {
+        msg_id: String,
+        conv_id: String,
+        user_id: UserId,
+        emoji: String,
+        removed: bool,
+        updated_at_ms: i64,
+    },
     /// Emitted when sending a DM to a currently offline colleague who pre-synced an `offline_notice`.
     OfflineNoticeShown {
         user_id: UserId,

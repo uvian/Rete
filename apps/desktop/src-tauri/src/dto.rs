@@ -10,13 +10,14 @@ use lm_storage::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiPresence {
     Online,
     Busy,
     Away,
     DoNotDisturb,
+    Invisible,
 }
 
 impl From<PresenceStatus> for UiPresence {
@@ -26,6 +27,7 @@ impl From<PresenceStatus> for UiPresence {
             PresenceStatus::Busy => Self::Busy,
             PresenceStatus::Away => Self::Away,
             PresenceStatus::DoNotDisturb => Self::DoNotDisturb,
+            PresenceStatus::Invisible => Self::Invisible,
         }
     }
 }
@@ -37,6 +39,7 @@ impl From<UiPresence> for PresenceStatus {
             UiPresence::Busy => Self::Busy,
             UiPresence::Away => Self::Away,
             UiPresence::DoNotDisturb => Self::DoNotDisturb,
+            UiPresence::Invisible => Self::Invisible,
         }
     }
 }
@@ -161,14 +164,23 @@ impl PeerDto {
             UiConnectionKind::Offline => 2u8,
         });
 
-        let is_online = !online_devices.is_empty();
-        let best = online_devices.first();
+        let visible_devices: Vec<OnlineDeviceDto> = online_devices
+            .iter()
+            .filter(|d| !matches!(d.presence, UiPresence::Invisible))
+            .cloned()
+            .collect();
+        let all_invisible = !online_devices.is_empty() && visible_devices.is_empty();
+        let is_online = !visible_devices.is_empty();
+        let best = visible_devices.first();
         let connection_kind = best
             .map(|d| d.connection_kind.clone())
             .unwrap_or(UiConnectionKind::Offline);
-        let presence = best
-            .map(|d| d.presence.clone())
-            .unwrap_or(UiPresence::Online);
+        let presence = if all_invisible {
+            UiPresence::Invisible
+        } else {
+            best.map(|d| d.presence.clone())
+                .unwrap_or(UiPresence::Online)
+        };
         let primary_address = best.map(|d| d.address.clone());
         let bridge_summary = best.and_then(|d| {
             d.bridge_addr.as_ref().map(|addr| {
@@ -177,6 +189,11 @@ impl PeerDto {
                 format!("{addr} · {rtt}ms · 负载 {load}%")
             })
         });
+        let exposed_devices = if all_invisible {
+            Vec::new()
+        } else {
+            visible_devices
+        };
 
         Self {
             user_id: record.user_id.clone(),
@@ -193,7 +210,7 @@ impl PeerDto {
             connection_kind,
             primary_address,
             bridge_summary,
-            online_devices,
+            online_devices: exposed_devices,
             updated_at: record.updated_at,
         }
     }
@@ -359,6 +376,36 @@ pub struct ReplyPreviewDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageReactionDto {
+    pub emoji: String,
+    pub count: usize,
+    pub reacted_by_me: bool,
+    pub reactor_names: Vec<String>,
+    pub reactor_uids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StickerMetaDto {
+    pub cas_hash: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomStickerDto {
+    pub sticker_id: String,
+    pub cas_hash: String,
+    pub name: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub sort_order: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageDto {
     pub msg_id: String,
     pub conv_id: String,
@@ -367,12 +414,15 @@ pub struct MessageDto {
     pub sender_name: String,
     pub msg_type: MessageType,
     pub content: String,
+    pub extra_json: Option<String>,
+    pub sticker: Option<StickerMetaDto>,
     pub reply_to_id: Option<String>,
     pub reply_preview: Option<ReplyPreviewDto>,
     pub status: MessageStatus,
     pub created_at: i64,
     pub read_count: usize,
     pub transfers: Vec<TransferDto>,
+    pub reactions: Vec<MessageReactionDto>,
 }
 
 impl MessageDto {
@@ -382,7 +432,19 @@ impl MessageDto {
         read_count: usize,
         transfers: Vec<TransferDto>,
         reply_preview: Option<ReplyPreviewDto>,
+        reactions: Vec<MessageReactionDto>,
     ) -> Self {
+        let sticker = rec
+            .extra_json
+            .as_deref()
+            .and_then(lm_core::StickerExtra::parse)
+            .map(|s| StickerMetaDto {
+                cas_hash: s.cas_hash,
+                mime_type: s.mime_type,
+                width: s.width,
+                height: s.height,
+                name: s.name,
+            });
         Self {
             msg_id: rec.msg_id,
             conv_id: rec.conv_id,
@@ -391,12 +453,15 @@ impl MessageDto {
             sender_name,
             msg_type: rec.msg_type,
             content: rec.content,
+            extra_json: rec.extra_json,
+            sticker,
             reply_to_id: rec.reply_to_id,
             reply_preview,
             status: rec.status,
             created_at: rec.created_at,
             read_count,
             transfers,
+            reactions,
         }
     }
 }

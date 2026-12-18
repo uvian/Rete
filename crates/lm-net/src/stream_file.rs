@@ -1341,6 +1341,7 @@ async fn ensure_transfer_record_in_storage(
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: now_ms,
+                    extra_json: None,
                 },
                 Some(offer.file_name.clone()),
             )

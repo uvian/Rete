@@ -14,19 +14,19 @@ use lm_net::{
     RelayStats, Route, RouteEvent, SendFileRequest,
 };
 use lm_proto::{
-    CAP_ALLOW_RELAY, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP, CAP_NUDGE, ChatMessage,
-    ClipboardPayload, ClipboardSync, ControlFrame, DeliveryAck, DeviceCert, DeviceId,
+    CAP_ALLOW_RELAY, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP, CAP_NUDGE, CAP_REACTIONS,
+    ChatMessage, ClipboardPayload, ClipboardSync, ControlFrame, DeliveryAck, DeviceCert, DeviceId,
     DeviceRevocation, DeviceType, EphemeralFrame, FileRejectReason, GroupAnnouncement,
-    GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MessageKind, MessageRecall, NudgeAck, NudgeFrame,
-    PROTO_VERSION, PairingQrPayload, PairingRequest, PairingResponse, PresenceStatus,
-    ProfileRequest, ProfileSync, PublicKeyBytes, ReadReceipt, SYNC_OVERLAP_WINDOW_MS, SyncRequest,
-    SyncScope, TypingIndicator, UserId,
+    GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MAX_REACTION_EMOJI_BYTES, MessageKind, MessageReaction,
+    MessageRecall, NudgeAck, NudgeFrame, PROTO_VERSION, PairingQrPayload, PairingRequest,
+    PairingResponse, PresenceStatus, ProfileRequest, ProfileSync, PublicKeyBytes, ReadReceipt,
+    SYNC_OVERLAP_WINDOW_MS, SyncRequest, SyncScope, TypingIndicator, UserId,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceRecord, FileTransferRecord,
-    GroupMemberRecord, GroupReadStatus, GroupRecord, GroupRole, MessageRecord, MessageStatus,
-    MessageType, PeerRecord, ReadReceiptRecord, Storage, StorageError, TransferDirection,
-    TransferState, disable_app_lock as storage_disable_app_lock,
+    GroupMemberRecord, GroupReadStatus, GroupRecord, GroupRole, MessageReactionRecord,
+    MessageRecord, MessageStatus, MessageType, PeerRecord, ReadReceiptRecord, Storage,
+    StorageError, TransferDirection, TransferState, disable_app_lock as storage_disable_app_lock,
     is_app_lock_enabled as storage_is_app_lock_enabled,
     reset_app_lock_with_recovery_code as storage_reset_app_lock,
     setup_app_lock as storage_setup_app_lock, verify_app_lock_password as storage_verify_app_lock,
@@ -49,8 +49,8 @@ use crate::identity::{
     CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms,
 };
 use crate::state::{
-    ActivePairingSession, LocalProfileState, QueuedSendJob, SharedCoreState, detect_avatar_mime,
-    device_type_to_kind,
+    ActivePairingSession, LocalProfileState, MAX_STICKER_BYTES, QueuedSendJob, SharedCoreState,
+    StickerExtra, StickerWireEnvelope, detect_avatar_mime, device_type_to_kind, encode_base64,
 };
 
 const OUTBOX_MAX_BACKOFF_MS: i64 = 30_000;
@@ -823,6 +823,7 @@ impl LimesCore {
             reply_to_id: reply_to_id.clone(),
             status: MessageStatus::Sent,
             created_at: now_ms as i64,
+            extra_json: None,
         };
         self.state.storage.insert_message(rec, None).await?;
 
@@ -949,6 +950,7 @@ impl LimesCore {
             reply_to_id: reply_to_id.clone(),
             status: MessageStatus::Sending,
             created_at: now_ms as i64,
+            extra_json: None,
         };
         self.state.storage.insert_message(rec, None).await?;
 
@@ -1480,6 +1482,7 @@ impl LimesCore {
             reply_to_id: reply_to_id.clone(),
             status: MessageStatus::Sent,
             created_at: now_ms as i64,
+            extra_json: None,
         };
         self.state.storage.insert_message(rec, None).await?;
 
@@ -1583,6 +1586,7 @@ impl LimesCore {
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: now_ms as i64,
+                    extra_json: None,
                 },
                 None,
             )
@@ -1768,6 +1772,7 @@ impl LimesCore {
                     reply_to_id: None,
                     status: MessageStatus::Sending,
                     created_at: now_ms,
+                    extra_json: None,
                 },
                 Some(file_name.clone()),
             )
@@ -1898,6 +1903,7 @@ impl LimesCore {
                     reply_to_id: None,
                     status: MessageStatus::Sending,
                     created_at: now_ms,
+                    extra_json: None,
                 },
                 Some(folder_name.clone()),
             )
@@ -2171,6 +2177,414 @@ impl LimesCore {
             .storage
             .get_group_message_read_status(group_id, msg_id, None)
             .await?)
+    }
+
+    // -----------------------------------------------------------------------
+    // 6B. Telegram-Style Message Reactions & Custom CAS Stickers (Fix-4)
+    // -----------------------------------------------------------------------
+
+    /// Toggles an emoji reaction by the local user on `msg_id`, persisting the state (with
+    /// tombstone on cancel), emitting `CoreEvent::MessageReactionUpdated`, and broadcasting
+    /// `ControlFrame::MessageReaction` ONLY to peers advertising `CAP_REACTIONS`.
+    pub async fn toggle_message_reaction(
+        &self,
+        msg_id: String,
+        emoji: String,
+    ) -> Result<MessageReactionRecord, CoreError> {
+        let trimmed = emoji.trim().to_string();
+        if trimmed.is_empty() || trimmed.len() > MAX_REACTION_EMOJI_BYTES {
+            return Err(CoreError::InvalidArgument(
+                "reaction emoji must be 1..=32 UTF-8 bytes".to_string(),
+            ));
+        }
+
+        let Some(msg) = self.state.storage.get_message(msg_id.clone()).await? else {
+            return Err(CoreError::InvalidArgument(format!(
+                "message not found: {msg_id}"
+            )));
+        };
+
+        let local_uid = self.user_id();
+        let local_uid_hex = id_to_hex(&local_uid);
+        let currently_active = self
+            .state
+            .storage
+            .has_active_reaction(msg_id.clone(), local_uid_hex.clone(), trimmed.clone())
+            .await?;
+        let removed = currently_active;
+        let now_ms = now_unix_ms();
+
+        let rec = MessageReactionRecord {
+            msg_id: msg_id.clone(),
+            user_id: local_uid_hex,
+            emoji: trimmed.clone(),
+            removed,
+            updated_at: now_ms as i64,
+        };
+        self.state
+            .storage
+            .upsert_message_reaction(rec.clone())
+            .await?;
+
+        self.state.emit(CoreEvent::MessageReactionUpdated {
+            msg_id: msg_id.clone(),
+            conv_id: msg.conv_id.clone(),
+            user_id: local_uid,
+            emoji: trimmed.clone(),
+            removed,
+            updated_at_ms: now_ms as i64,
+        });
+
+        let wire = MessageReaction {
+            msg_id,
+            conv_id: msg.conv_id.clone(),
+            user_id: local_uid,
+            emoji: trimmed,
+            removed,
+            updated_at_ms: now_ms,
+        };
+
+        let mut target_users = Vec::new();
+        if let Some(uid_hex) = msg.conv_id.strip_prefix("dm:") {
+            if let Ok(uid) = hex_to_id(uid_hex)
+                && uid != local_uid
+            {
+                target_users.push(uid);
+            }
+        } else if let Some(gid) = msg.conv_id.strip_prefix("grp:") {
+            for m in self
+                .state
+                .storage
+                .list_group_members(gid.to_string())
+                .await?
+            {
+                if let Ok(uid) = hex_to_id(&m.user_id)
+                    && uid != local_uid
+                {
+                    target_users.push(uid);
+                }
+            }
+        }
+
+        if let Ok(net) = self.state.net() {
+            for uid in target_users {
+                if self.state.is_user_blocked(&uid) {
+                    continue;
+                }
+                for did in self.state.online_devices_for_user(&uid) {
+                    let _ = net
+                        .send_control_frame_to_peer_if_capable(
+                            did,
+                            CAP_REACTIONS,
+                            ControlFrame::MessageReaction(wire.clone()),
+                            false,
+                        )
+                        .await;
+                }
+            }
+            for own_did in self.state.own_other_online_devices() {
+                let _ = net
+                    .send_control_frame_to_peer_if_capable(
+                        own_did,
+                        CAP_REACTIONS,
+                        ControlFrame::MessageReaction(wire.clone()),
+                        false,
+                    )
+                    .await;
+            }
+        }
+
+        Ok(rec)
+    }
+
+    /// Sends a custom sticker (backed by pinned CAS `cas_hash`) into `conv_id` (`self`, `dm:*`,
+    /// or `grp:*`), persisting compact `extra_json` locally and delivering an E2EE wire envelope
+    /// over Stream `0x01` (with offline outbox support for DMs).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_sticker_message(
+        &self,
+        conv_id: String,
+        cas_hash: String,
+        name: String,
+        mime_type: String,
+        width: u32,
+        height: u32,
+        reply_to_id: Option<String>,
+    ) -> Result<SendMessageReport, CoreError> {
+        let now_ms = now_unix_ms();
+        let Some((_, bytes)) = self
+            .state
+            .storage
+            .get_cas_object(cas_hash.clone(), now_ms as i64)
+            .await?
+        else {
+            return Err(CoreError::InvalidArgument(format!(
+                "sticker CAS object not found: {cas_hash}"
+            )));
+        };
+        if bytes.is_empty() || bytes.len() > MAX_STICKER_BYTES {
+            return Err(CoreError::InvalidArgument(
+                "sticker payload exceeds 2 MiB limit".to_string(),
+            ));
+        }
+
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+        let clean_name = name.trim().to_string();
+        let display_content = if clean_name.is_empty() {
+            "自定义表情".to_string()
+        } else {
+            clean_name.clone()
+        };
+        let extra = StickerExtra {
+            kind: "sticker".to_string(),
+            cas_hash: cas_hash.clone(),
+            mime_type: mime_type.clone(),
+            width,
+            height,
+            name: clean_name.clone(),
+        };
+        let extra_json =
+            serde_json::to_string(&extra).map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+
+        let wire_content = serde_json::to_string(&StickerWireEnvelope {
+            limes_kind: "sticker".to_string(),
+            cas_hash,
+            mime_type,
+            width,
+            height,
+            name: clean_name,
+            data_b64: encode_base64(&bytes),
+        })
+        .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+
+        let msg_id = ulid::Ulid::new().to_string();
+
+        if conv_id == SELF_CONV_ID {
+            let cid = self.state.ensure_self_conversation(now_ms as i64).await?;
+            let rec = MessageRecord {
+                msg_id: msg_id.clone(),
+                conv_id: cid.clone(),
+                sender_uid: id_to_hex(&local_uid),
+                sender_did: id_to_hex(&local_did),
+                msg_type: MessageType::Image,
+                content: display_content,
+                reply_to_id: reply_to_id.clone(),
+                status: MessageStatus::Delivered,
+                created_at: now_ms as i64,
+                extra_json: Some(extra_json),
+            };
+            self.state.storage.insert_message(rec, None).await?;
+
+            let wire = ChatMessage {
+                msg_id: msg_id.clone(),
+                conv_id: cid.clone(),
+                group_id: None,
+                sender_uid: local_uid,
+                sender_did: local_did,
+                msg_type: MessageKind::Image,
+                content: wire_content,
+                reply_to_id,
+                mentions: Vec::new(),
+                mention_all: false,
+                is_auto_reply: false,
+                created_at_ms: now_ms,
+            };
+            let mut delivered = 0usize;
+            if let Ok(net) = self.state.net() {
+                for own_did in self.state.own_other_online_devices() {
+                    if net.send_chat_to_peer(own_did, wire.clone()).await.is_ok() {
+                        delivered += 1;
+                    }
+                }
+            }
+            return Ok(SendMessageReport {
+                msg_id,
+                conv_id: cid,
+                delivered_devices: delivered,
+                queued_offline: false,
+                offline_notice: None,
+            });
+        }
+
+        if let Some(uid_hex) = conv_id.strip_prefix("dm:") {
+            let target_uid = hex_to_id(uid_hex)?;
+            if self.state.is_user_blocked(&target_uid) {
+                return Err(CoreError::PeerBlocked);
+            }
+            let cid = self
+                .state
+                .ensure_dm_conversation(&target_uid, None, now_ms as i64)
+                .await?;
+            let rec = MessageRecord {
+                msg_id: msg_id.clone(),
+                conv_id: cid.clone(),
+                sender_uid: id_to_hex(&local_uid),
+                sender_did: id_to_hex(&local_did),
+                msg_type: MessageType::Image,
+                content: display_content,
+                reply_to_id: reply_to_id.clone(),
+                status: MessageStatus::Sending,
+                created_at: now_ms as i64,
+                extra_json: Some(extra_json),
+            };
+            self.state.storage.insert_message(rec, None).await?;
+
+            let wire = ChatMessage {
+                msg_id: msg_id.clone(),
+                conv_id: cid.clone(),
+                group_id: None,
+                sender_uid: local_uid,
+                sender_did: local_did,
+                msg_type: MessageKind::Image,
+                content: wire_content,
+                reply_to_id,
+                mentions: Vec::new(),
+                mention_all: false,
+                is_auto_reply: false,
+                created_at_ms: now_ms,
+            };
+
+            let net = self.state.net()?;
+            let target_devices = self.state.online_devices_for_user(&target_uid);
+            let mut delivered_devices = 0usize;
+            for did in &target_devices {
+                if net.send_chat_to_peer(*did, wire.clone()).await.is_ok() {
+                    delivered_devices += 1;
+                }
+            }
+            for own_did in self.state.own_other_online_devices() {
+                let _ = net.send_chat_to_peer(own_did, wire.clone()).await;
+            }
+
+            let mut queued_offline = false;
+            let mut offline_notice = None;
+            if delivered_devices > 0 {
+                let _ = self
+                    .state
+                    .storage
+                    .update_message_status(msg_id.clone(), MessageStatus::Delivered)
+                    .await;
+                self.state.emit(CoreEvent::MessageStatusUpdated {
+                    msg_id: msg_id.clone(),
+                    conv_id: cid.clone(),
+                    status: MessageStatus::Delivered,
+                });
+            } else {
+                queued_offline = true;
+                let _ = self
+                    .state
+                    .storage
+                    .update_message_status(msg_id.clone(), MessageStatus::Sent)
+                    .await;
+                self.state
+                    .storage
+                    .enqueue_outbox(DeliveryOutboxRecord {
+                        msg_id: msg_id.clone(),
+                        target_user_id: id_to_hex(&target_uid),
+                        attempts: 0,
+                        next_retry_at: now_ms as i64,
+                        created_at: now_ms as i64,
+                    })
+                    .await?;
+                if let Ok(Some(peer_rec)) =
+                    self.state.storage.get_peer(id_to_hex(&target_uid)).await
+                    && !peer_rec.offline_notice.trim().is_empty()
+                {
+                    let notice = peer_rec.offline_notice;
+                    self.state.emit(CoreEvent::OfflineNoticeShown {
+                        user_id: target_uid,
+                        notice: notice.clone(),
+                    });
+                    offline_notice = Some(notice);
+                }
+            }
+
+            return Ok(SendMessageReport {
+                msg_id,
+                conv_id: cid,
+                delivered_devices,
+                queued_offline,
+                offline_notice,
+            });
+        }
+
+        if let Some(gid) = conv_id.strip_prefix("grp:") {
+            let group_id = gid.to_string();
+            let Some(group) = self.state.storage.get_group(group_id.clone()).await? else {
+                return Err(CoreError::GroupNotFound(group_id));
+            };
+            let members = self
+                .state
+                .storage
+                .list_group_members(group_id.clone())
+                .await?;
+            let rec = MessageRecord {
+                msg_id: msg_id.clone(),
+                conv_id: group.conv_id.clone(),
+                sender_uid: id_to_hex(&local_uid),
+                sender_did: id_to_hex(&local_did),
+                msg_type: MessageType::Image,
+                content: display_content,
+                reply_to_id: reply_to_id.clone(),
+                status: MessageStatus::Sent,
+                created_at: now_ms as i64,
+                extra_json: Some(extra_json),
+            };
+            self.state.storage.insert_message(rec, None).await?;
+
+            let wire = ChatMessage {
+                msg_id: msg_id.clone(),
+                conv_id: group.conv_id.clone(),
+                group_id: Some(group_id),
+                sender_uid: local_uid,
+                sender_did: local_did,
+                msg_type: MessageKind::Image,
+                content: wire_content,
+                reply_to_id,
+                mentions: Vec::new(),
+                mention_all: false,
+                is_auto_reply: false,
+                created_at_ms: now_ms,
+            };
+
+            let net = self.state.net()?;
+            let mut delivered_devices = 0usize;
+            for m in members {
+                let Ok(member_uid) = hex_to_id(&m.user_id) else {
+                    continue;
+                };
+                if member_uid == local_uid || self.state.is_user_blocked(&member_uid) {
+                    continue;
+                }
+                for did in self.state.online_devices_for_user(&member_uid) {
+                    if net.send_chat_to_peer(did, wire.clone()).await.is_ok() {
+                        delivered_devices += 1;
+                    }
+                }
+            }
+            for own_did in self.state.own_other_online_devices() {
+                let _ = net.send_chat_to_peer(own_did, wire.clone()).await;
+            }
+            if delivered_devices > 0 {
+                let _ = self
+                    .state
+                    .storage
+                    .update_message_status(msg_id.clone(), MessageStatus::Delivered)
+                    .await;
+            }
+            return Ok(SendMessageReport {
+                msg_id,
+                conv_id: group.conv_id,
+                delivered_devices,
+                queued_offline: false,
+                offline_notice: None,
+            });
+        }
+
+        Err(CoreError::InvalidArgument(format!(
+            "unknown conversation id: {conv_id}"
+        )))
     }
 
     // -----------------------------------------------------------------------
@@ -3045,7 +3459,7 @@ async fn drain_outbox_once(
                 .await;
             continue;
         };
-        let Some(wire) = SharedCoreState::record_to_wire_message(&msg_rec) else {
+        let Some(wire) = state.record_to_wire_message_with_cas(&msg_rec).await else {
             let _ = state
                 .storage
                 .remove_outbox_entry(entry.msg_id, entry.target_user_id)

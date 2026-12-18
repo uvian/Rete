@@ -96,7 +96,9 @@ pub fn resolve_effective_notification_policy(
             };
             (downgraded, false)
         }
-        PresenceStatus::Online | PresenceStatus::Away => (base_style, notify_sound),
+        PresenceStatus::Online | PresenceStatus::Away | PresenceStatus::Invisible => {
+            (base_style, notify_sound)
+        }
     }
 }
 

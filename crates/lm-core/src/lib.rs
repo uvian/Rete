@@ -20,6 +20,7 @@ pub use events::{
 pub use identity::{
     CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, short_id_hex,
 };
+pub use state::{MAX_STICKER_BYTES, StickerExtra};
 
 /// Returns the wire protocol version compiled into `lm-core`.
 pub fn protocol_version() -> u16 {

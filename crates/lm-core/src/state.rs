@@ -10,12 +10,14 @@ use lm_crypto::verify_device_cert;
 use lm_net::{DirectNetNode, FileOfferDecision};
 use lm_proto::{
     ChatMessage, DeviceCert, DeviceId, DeviceType, GroupMetaSync, HashBytes, MessageKind,
-    PresenceStatus, ProfileSync, PublicKeyBytes, ReadReceipt, SyncBatch, SyncScope, UserId,
+    MessageReaction, PresenceStatus, ProfileSync, PublicKeyBytes, ReadReceipt, SyncBatch,
+    SyncScope, UserId,
 };
 use lm_storage::{
-    ConversationRecord, ConversationType, DeviceKind, DeviceRecord, MessageRecord, MessageStatus,
-    MessageType, PeerRecord, Storage, SyncCursorRecord,
+    ConversationRecord, ConversationType, DeviceKind, DeviceRecord, MessageReactionRecord,
+    MessageRecord, MessageStatus, MessageType, PeerRecord, Storage, SyncCursorRecord,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::debug;
 use zeroize::Zeroizing;
@@ -595,17 +597,10 @@ impl SharedCoreState {
             if created_at > max_ts {
                 max_ts = created_at;
             }
-            records.push(MessageRecord {
-                msg_id: msg.msg_id.clone(),
-                conv_id,
-                sender_uid: id_to_hex(&msg.sender_uid),
-                sender_did: id_to_hex(&msg.sender_did),
-                msg_type: msg_kind_to_type(msg.msg_type),
-                content: msg.content.clone(),
-                reply_to_id: msg.reply_to_id.clone(),
-                status: MessageStatus::Delivered,
-                created_at,
-            });
+            let rec = self
+                .hydrate_incoming_chat_record(msg, conv_id, now_ms)
+                .await;
+            records.push(rec);
         }
 
         let messages_inserted = if records.is_empty() {
@@ -639,6 +634,35 @@ impl SharedCoreState {
             }
         }
 
+        for rxn in &batch.reactions {
+            if rxn.validate().is_err() {
+                continue;
+            }
+            if let Ok(Some(msg)) = self.storage.get_message(rxn.msg_id.clone()).await {
+                let updated_at = rxn.updated_at_ms as i64;
+                if let Ok(true) = self
+                    .storage
+                    .upsert_message_reaction(MessageReactionRecord {
+                        msg_id: rxn.msg_id.clone(),
+                        user_id: id_to_hex(&rxn.user_id),
+                        emoji: rxn.emoji.clone(),
+                        removed: rxn.removed,
+                        updated_at,
+                    })
+                    .await
+                {
+                    self.emit(CoreEvent::MessageReactionUpdated {
+                        msg_id: rxn.msg_id.clone(),
+                        conv_id: msg.conv_id,
+                        user_id: rxn.user_id,
+                        emoji: rxn.emoji.clone(),
+                        removed: rxn.removed,
+                        updated_at_ms: updated_at,
+                    });
+                }
+            }
+        }
+
         let cursor_ts = max_ts.max(batch.next_since_ts_ms as i64);
         if cursor_ts > 0 {
             self.storage
@@ -666,6 +690,98 @@ impl SharedCoreState {
         });
 
         Ok((messages_inserted, receipts_recorded, recalls_applied))
+    }
+
+    /// Converts stored `MessageRecord`s into wire `ChatMessage` frames, automatically
+    /// embedding CAS bytes into a sticker wire envelope when `extra_json` identifies a sticker.
+    pub async fn record_to_wire_message_with_cas(
+        &self,
+        rec: &MessageRecord,
+    ) -> Option<ChatMessage> {
+        let mut wire = Self::record_to_wire_message(rec)?;
+        if let Some(extra) = rec.extra_json.as_deref().and_then(StickerExtra::parse)
+            && let Ok(Some((_, bytes))) = self
+                .storage
+                .get_cas_object(extra.cas_hash.clone(), now_unix_ms() as i64)
+                .await
+            && bytes.len() <= MAX_STICKER_BYTES
+            && let Ok(envelope_json) = serde_json::to_string(&StickerWireEnvelope {
+                limes_kind: "sticker".to_string(),
+                cas_hash: extra.cas_hash,
+                mime_type: extra.mime_type,
+                width: extra.width,
+                height: extra.height,
+                name: extra.name,
+                data_b64: encode_base64(&bytes),
+            })
+        {
+            wire.content = envelope_json;
+        }
+        Some(wire)
+    }
+
+    /// Converts an incoming wire `ChatMessage` into a local `MessageRecord`, transparently
+    /// extracting embedded custom sticker payloads into local CAS + compact `extra_json`.
+    pub async fn hydrate_incoming_chat_record(
+        &self,
+        msg: &ChatMessage,
+        conv_id: String,
+        now_ms: i64,
+    ) -> MessageRecord {
+        let mut content = msg.content.clone();
+        let mut extra_json: Option<String> = None;
+
+        if msg.msg_type == MessageKind::Image
+            && let Ok(env) = serde_json::from_str::<StickerWireEnvelope>(&msg.content)
+            && env.limes_kind == "sticker"
+            && let Some(bytes) = decode_base64(&env.data_b64)
+            && !bytes.is_empty()
+            && bytes.len() <= MAX_STICKER_BYTES
+        {
+            let actual_hash = blake3::hash(&bytes).to_hex().to_string();
+            if actual_hash == env.cas_hash {
+                let mime = if env.mime_type.starts_with("image/") {
+                    env.mime_type.clone()
+                } else {
+                    detect_avatar_mime(&bytes).to_string()
+                };
+                if self
+                    .storage
+                    .put_cas_object(bytes, mime.clone(), false, now_ms)
+                    .await
+                    .is_ok()
+                {
+                    let clean_name = env.name.trim().to_string();
+                    content = if clean_name.is_empty() {
+                        "自定义表情".to_string()
+                    } else {
+                        clean_name.clone()
+                    };
+                    let extra = StickerExtra {
+                        kind: "sticker".to_string(),
+                        cas_hash: env.cas_hash,
+                        mime_type: mime,
+                        width: env.width,
+                        height: env.height,
+                        name: clean_name,
+                    };
+                    extra_json = serde_json::to_string(&extra).ok();
+                }
+            }
+        }
+
+        MessageRecord {
+            msg_id: msg.msg_id.clone(),
+            conv_id,
+            sender_uid: id_to_hex(&msg.sender_uid),
+            sender_did: id_to_hex(&msg.sender_did),
+            msg_type: msg_kind_to_type(msg.msg_type),
+            content,
+            reply_to_id: msg.reply_to_id.clone(),
+            status: MessageStatus::Delivered,
+            created_at: msg.created_at_ms as i64,
+            extra_json,
+        }
     }
 
     /// Converts stored `MessageRecord`s into wire `ChatMessage` frames for `SyncBatch` responses.
@@ -714,6 +830,127 @@ impl SharedCoreState {
         }
         out
     }
+
+    /// Converts stored `(conv_id, MessageReactionRecord)` rows into wire `MessageReaction` frames.
+    pub fn reactions_for_wire(rows: Vec<(String, MessageReactionRecord)>) -> Vec<MessageReaction> {
+        let mut out = Vec::with_capacity(rows.len());
+        for (conv_id, rec) in rows {
+            if let Ok(user_id) = hex_to_id(&rec.user_id) {
+                out.push(MessageReaction {
+                    msg_id: rec.msg_id,
+                    conv_id,
+                    user_id,
+                    emoji: rec.emoji,
+                    removed: rec.removed,
+                    updated_at_ms: rec.updated_at.max(0) as u64,
+                });
+            }
+        }
+        out
+    }
+}
+
+/// Maximum accepted raw sticker payload size (2 MiB, fits safely under Stream 0x01 4 MiB frame cap).
+pub const MAX_STICKER_BYTES: usize = 2 * 1024 * 1024;
+
+/// Structured JSON metadata persisted in `messages.extra_json` for custom sticker messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickerExtra {
+    pub kind: String,
+    pub cas_hash: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub name: String,
+}
+
+impl StickerExtra {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let parsed: Self = serde_json::from_str(raw).ok()?;
+        if parsed.kind == "sticker" && !parsed.cas_hash.is_empty() {
+            Some(parsed)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct StickerWireEnvelope {
+    pub limes_kind: String,
+    pub cas_hash: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub name: String,
+    pub data_b64: String,
+}
+
+pub(crate) fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, remainder) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+    match remainder {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+pub(crate) fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for quad in bytes.as_chunks::<4>().0 {
+        let a = val(quad[0])?;
+        let b = val(quad[1])?;
+        out.push((a << 2) | (b >> 4));
+        if quad[2] != b'=' {
+            let c = val(quad[2])?;
+            out.push((b << 4) | (c >> 2));
+            if quad[3] != b'=' {
+                let d = val(quad[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if quad[3] != b'=' {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 pub fn device_type_to_kind(dt: DeviceType) -> DeviceKind {

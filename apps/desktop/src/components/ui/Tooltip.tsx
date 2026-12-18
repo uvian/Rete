@@ -12,6 +12,7 @@ interface TooltipProps {
   label: string;
   shortcut?: string;
   side?: "top" | "bottom" | "right" | "left";
+  disabled?: boolean;
   className?: string;
   children: ReactNode;
 }
@@ -23,6 +24,7 @@ export function Tooltip({
   label,
   shortcut,
   side = "top",
+  disabled = false,
   className = "",
   children,
 }: TooltipProps) {
@@ -107,6 +109,12 @@ export function Tooltip({
     setPos({ left, top, ready: true });
   }, [side]);
 
+  useEffect(() => {
+    if (disabled && open) {
+      hide();
+    }
+  }, [disabled, open, hide]);
+
   useLayoutEffect(() => {
     if (!open) return;
     computePosition();
@@ -132,16 +140,20 @@ export function Tooltip({
     <>
       <span
         ref={triggerRef}
-        onMouseEnter={() => setOpen(true)}
+        onMouseEnter={() => {
+          if (!disabled) setOpen(true);
+        }}
         onMouseLeave={hide}
-        onFocus={() => setOpen(true)}
+        onFocus={() => {
+          if (!disabled) setOpen(true);
+        }}
         onBlur={hide}
         onMouseDown={hide}
         className={`relative inline-flex items-center justify-center ${className}`}
       >
         {children}
       </span>
-      {open && typeof document !== "undefined"
+      {open && !disabled && typeof document !== "undefined"
         ? createPortal(
             <div
               ref={tipRef}

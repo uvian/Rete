@@ -11,6 +11,7 @@ import type {
   BroadcastResultDto,
   CleanupResultDto,
   ConversationMediaItemDto,
+  CustomStickerDto,
   DataDirMigrationDto,
   DateJumpResultDto,
   DesktopNotificationDto,
@@ -314,6 +315,64 @@ export const limesApi = {
     message: string,
   ): Promise<string> {
     return invoke<string>("send_nudge", { targetUserId, convId, message });
+  },
+
+  // --- Fix-4: Telegram-Style Reactions & Offline Custom Sticker Library ---
+
+  toggleMessageReaction(msgId: string, emoji: string): Promise<boolean> {
+    return invoke<boolean>("toggle_message_reaction", { msgId, emoji });
+  },
+
+  listCustomStickers(): Promise<CustomStickerDto[]> {
+    return invoke<CustomStickerDto[]>("list_custom_stickers");
+  },
+
+  uploadCustomSticker(payload: {
+    path?: string | null;
+    bytes?: number[] | null;
+    name?: string | null;
+  }): Promise<CustomStickerDto> {
+    return invoke<CustomStickerDto>("upload_custom_sticker", {
+      path: payload.path ?? null,
+      bytes: payload.bytes ?? null,
+      name: payload.name ?? null,
+    });
+  },
+
+  saveMessageImageAsSticker(payload: {
+    casHash?: string | null;
+    localPath?: string | null;
+    name?: string | null;
+  }): Promise<CustomStickerDto> {
+    return invoke<CustomStickerDto>("save_message_image_as_sticker", {
+      casHash: payload.casHash ?? null,
+      localPath: payload.localPath ?? null,
+      name: payload.name ?? null,
+    });
+  },
+
+  deleteCustomSticker(stickerId: string): Promise<boolean> {
+    return invoke<boolean>("delete_custom_sticker", { stickerId });
+  },
+
+  reorderCustomStickers(orderedIds: string[]): Promise<void> {
+    return invoke<void>("reorder_custom_stickers", { orderedIds });
+  },
+
+  sendCustomSticker(
+    convId: string,
+    stickerId: string,
+    replyToId: string | null = null,
+  ): Promise<SendMessageReport> {
+    return invoke<SendMessageReport>("send_custom_sticker", {
+      convId,
+      stickerId,
+      replyToId,
+    });
+  },
+
+  readCasMediaByHash(hash: string): Promise<string | null> {
+    return invoke<string | null>("read_cas_media_by_hash", { hash });
   },
 
   // --- Session 6B: Global Search, Media & Calendar Jump ---

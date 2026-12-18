@@ -16,6 +16,7 @@ import {
   AlertCircle,
   ArrowDown,
   Bell,
+  BookmarkPlus,
   Check,
   CheckCheck,
   ChevronLeft,
@@ -39,6 +40,8 @@ import {
   Search,
   Send,
   Smartphone,
+  Smile,
+  SmilePlus,
   Trash2,
   Undo2,
   Upload,
@@ -50,6 +53,7 @@ import {
   getWallpaperPresetStyle,
   WALLPAPER_PRESETS,
 } from "../lib/appearance";
+import { useCasMediaSrc } from "../lib/casMediaCache";
 import {
   CONNECTION_META,
   formatBytes,
@@ -65,6 +69,7 @@ import { getCachedThumbnail } from "../lib/imageThumbCache";
 import { isTauriRuntime, limesApi } from "../lib/ipc";
 import type {
   ConversationDto,
+  CustomStickerDto,
   DraftDto,
   DroppedItemInfoDto,
   FontSizePreset,
@@ -73,10 +78,16 @@ import type {
   MessageDto,
   PeerDto,
   ReplyPreviewDto,
+  StickerMetaDto,
   TransferDto,
 } from "../types/limes";
+import { EmojiStickerPicker } from "./EmojiStickerPicker";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox";
 import { DropConfirmModal, PasteImageModal } from "./Modals";
+import {
+  FloatingReactionPopover,
+  QuickReactionCapsule,
+} from "./ReactionPickerBar";
 import { Avatar } from "./ui/Avatar";
 import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
 import { LazyThumbImage } from "./ui/LazyThumbImage";
@@ -140,6 +151,22 @@ interface ChatPaneProps {
     fileName: string,
     bytes: number[],
   ) => Promise<void>;
+  customStickers: CustomStickerDto[];
+  uploadingSticker?: boolean;
+  onSendSticker: (
+    convId: string,
+    sticker: CustomStickerDto,
+    replyToId: string | null,
+  ) => Promise<void>;
+  onUploadSticker: () => Promise<void>;
+  onDeleteSticker: (stickerId: string) => Promise<void>;
+  onReorderStickers: (orderedIds: string[]) => Promise<void>;
+  onSaveMessageAsSticker: (payload: {
+    casHash?: string | null;
+    localPath?: string | null;
+    name?: string | null;
+  }) => Promise<void>;
+  onToggleReaction: (msgId: string, emoji: string) => Promise<void>;
   onRetryMessage: (msgId: string) => Promise<void>;
   onRecallMessage: (msgId: string) => Promise<void>;
   onDeleteMessage: (msgId: string) => Promise<void>;
@@ -224,7 +251,10 @@ function buildReplyPreviewFromMessage(msg: MessageDto): ReplyPreviewDto {
   let imagePath: string | null = null;
   let resolvedType = msg.msg_type;
 
-  if (msg.msg_type === "folder") {
+  if (msg.sticker) {
+    resolvedType = "image";
+    summary = msg.sticker.name ? `[表情] ${msg.sticker.name}` : "[表情]";
+  } else if (msg.msg_type === "folder") {
     const info = parseFolderSummary(msg.content);
     fileName = info.folderName;
     summary =
@@ -297,6 +327,14 @@ export function ChatPane({
   onSendText,
   onSendFiles,
   onSendPastedImage,
+  customStickers,
+  uploadingSticker = false,
+  onSendSticker,
+  onUploadSticker,
+  onDeleteSticker,
+  onReorderStickers,
+  onSaveMessageAsSticker,
+  onToggleReaction,
   onRetryMessage,
   onRecallMessage,
   onDeleteMessage,
@@ -344,6 +382,12 @@ export function ChatPane({
     y: number;
     selectedText: string;
   } | null>(null);
+  const [contextReactionExpanded, setContextReactionExpanded] = useState(false);
+  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const [floatingReaction, setFloatingReaction] = useState<{
+    msgId: string;
+    rect: { left: number; top: number; right: number; bottom: number };
+  } | null>(null);
 
   const [isDragging, setIsDragging] = useState(false);
   const [pendingDropItems, setPendingDropItems] = useState<
@@ -358,6 +402,8 @@ export function ChatPane({
 
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const wallpaperPopoverRef = useRef<HTMLDivElement>(null);
+  const emojiBtnRef = useRef<HTMLButtonElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const draftTimerRef = useRef<number | null>(null);
   const activeConvIdRef = useRef<string | null>(null);
   const isNearBottomRef = useRef(true);
@@ -483,6 +529,9 @@ export function ChatPane({
       setNudgePopoverOpen(false);
       setWallpaperPopoverOpen(false);
       setMsgContextMenu(null);
+      setContextReactionExpanded(false);
+      setEmojiPickerOpen(false);
+      setFloatingReaction(null);
       setUnreadBelowCount(0);
       setShowScrollBottomBtn(false);
       isNearBottomRef.current = true;
@@ -663,6 +712,29 @@ export function ChatPane({
     });
     return () => cancelAnimationFrame(rafId);
   }, [fontSize, fontFamily, remeasureVisibleRows]);
+
+  // Re-measure virtualized rows whenever reaction badges change height
+  const reactionsSignature = useMemo(
+    () =>
+      messages
+        .map((m) =>
+          m.reactions.length > 0
+            ? `${m.msg_id}:${m.reactions.map((r) => `${r.emoji}${r.count}`).join(",")}`
+            : "",
+        )
+        .filter(Boolean)
+        .join("|"),
+    [messages],
+  );
+  const prevReactionsSigRef = useRef(reactionsSignature);
+  useEffect(() => {
+    if (prevReactionsSigRef.current === reactionsSignature) return;
+    prevReactionsSigRef.current = reactionsSignature;
+    const rafId = requestAnimationFrame(() => {
+      remeasureVisibleRows();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [reactionsSignature, remeasureVisibleRows]);
 
   // Preserve scroll viewport position when older messages are prepended
   useLayoutEffect(() => {
@@ -1017,11 +1089,59 @@ export function ChatPane({
     return () => window.removeEventListener("keydown", onGlobalKey);
   }, [conversation, handlePickFiles]);
 
+  const handleInsertEmojiAtCursor = useCallback(
+    (emoji: string) => {
+      if (!conversation) return;
+      const el = textareaRef.current;
+      if (el) {
+        const start = el.selectionStart ?? inputText.length;
+        const end = el.selectionEnd ?? inputText.length;
+        const next = `${inputText.slice(0, start)}${emoji}${inputText.slice(end)}`;
+        setInputText(next);
+        persistDraftDebounced(
+          conversation.conv_id,
+          next,
+          replyTo?.msg_id ?? null,
+        );
+        requestAnimationFrame(() => {
+          el.focus();
+          const caret = start + emoji.length;
+          el.setSelectionRange(caret, caret);
+        });
+      } else {
+        const next = `${inputText}${emoji}`;
+        setInputText(next);
+        persistDraftDebounced(
+          conversation.conv_id,
+          next,
+          replyTo?.msg_id ?? null,
+        );
+      }
+    },
+    [conversation, inputText, persistDraftDebounced, replyTo?.msg_id],
+  );
+
+  const handleSendStickerClick = useCallback(
+    async (sticker: CustomStickerDto) => {
+      if (!conversation) return;
+      await onSendSticker(
+        conversation.conv_id,
+        sticker,
+        replyTo?.msg_id ?? null,
+      );
+      setReplyTo(null);
+      onSaveDraftLocal(conversation.conv_id, inputText, null);
+    },
+    [conversation, inputText, onSaveDraftLocal, onSendSticker, replyTo?.msg_id],
+  );
+
   const handleOpenMessageContextMenu = useCallback(
     (e: ReactMouseEvent<HTMLElement>, msg: MessageDto) => {
       e.preventDefault();
       e.stopPropagation();
       const selectedText = window.getSelection()?.toString().trim() ?? "";
+      setContextReactionExpanded(false);
+      setFloatingReaction(null);
       setMsgContextMenu({
         msgId: msg.msg_id,
         x: e.clientX,
@@ -1045,6 +1165,12 @@ export function ChatPane({
     const hasSelection = msgContextMenu.selectedText.length > 0;
     const doneLocalTransfer = msg.transfers.find(
       (ft) => ft.local_path && (ft.state === "done" || ft.direction === "send"),
+    );
+    const doneImageTransfer = msg.transfers.find(
+      (ft) =>
+        ft.local_path &&
+        (ft.is_image || msg.msg_type === "image" || isImageName(ft.file_name)) &&
+        (ft.state === "done" || ft.direction === "send"),
     );
 
     const primaryItems: ContextMenuGroup["items"] = [];
@@ -1094,6 +1220,30 @@ export function ChatPane({
         label: "转发",
         icon: Forward,
         onSelect: () => onOpenForward(msg),
+      });
+    }
+
+    if (
+      msg.status !== "recalled" &&
+      (msg.sticker || doneImageTransfer)
+    ) {
+      primaryItems.push({
+        id: "save-to-stickers",
+        label: "保存到表情库",
+        icon: BookmarkPlus,
+        onSelect: () => {
+          if (msg.sticker) {
+            void onSaveMessageAsSticker({
+              casHash: msg.sticker.cas_hash,
+              name: msg.sticker.name || null,
+            });
+          } else if (doneImageTransfer) {
+            void onSaveMessageAsSticker({
+              localPath: doneImageTransfer.local_path,
+              name: doneImageTransfer.file_name.replace(/\.[^.]+$/, ""),
+            });
+          }
+        },
       });
     }
 
@@ -1161,6 +1311,7 @@ export function ChatPane({
     persistDraftDebounced,
     onNotify,
     onOpenForward,
+    onSaveMessageAsSticker,
     onOpenFile,
     onRevealFile,
     onRetryMessage,
@@ -1736,7 +1887,7 @@ export function ChatPane({
                             onContextMenu={(e) =>
                               handleOpenMessageContextMenu(e, msg)
                             }
-                            className={`relative flex min-w-0 max-w-full items-start gap-2.5 rounded-lg px-1.5 py-0.5 transition-colors ${
+                            className={`group/msg relative flex min-w-0 max-w-full items-start gap-2.5 rounded-lg px-1.5 py-0.5 transition-colors ${
                               isSelf ? "flex-row-reverse" : "flex-row"
                             } ${
                               isHighlighted
@@ -1789,11 +1940,11 @@ export function ChatPane({
 
                               {/* Bubble container with strict narrow-window constraints */}
                               <div
-                                className={`flex min-w-0 max-w-full items-center gap-1.5 ${
+                                className={`flex min-w-0 max-w-full items-end gap-1.5 ${
                                   isSelf ? "flex-row-reverse" : "flex-row"
                                 }`}
                               >
-                                <div className="min-w-0 max-w-full sm:max-w-[82%]">
+                                <div className="relative min-w-0 max-w-[calc(100%-28px)] sm:max-w-[82%]">
                                   {msg.msg_type === "text" ? (
                                     <div
                                       style={{
@@ -1826,6 +1977,29 @@ export function ChatPane({
                                       <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
                                         {msg.content}
                                       </p>
+                                    </div>
+                                  ) : msg.sticker ? (
+                                    <div
+                                      className={`flex min-w-0 max-w-full flex-col ${
+                                        isSelf ? "items-end" : "items-start"
+                                      }`}
+                                    >
+                                      {msg.reply_to_id ? (
+                                        <div className="w-full max-w-[220px]">
+                                          <ReplyQuoteCard
+                                            replyToId={msg.reply_to_id}
+                                            preview={replyPreview}
+                                            onJump={() => {
+                                              if (replyPreview?.is_deleted) {
+                                                onNotify("原消息已被删除");
+                                                return;
+                                              }
+                                              jumpToMessage(msg.reply_to_id!);
+                                            }}
+                                          />
+                                        </div>
+                                      ) : null}
+                                      <StickerBubble sticker={msg.sticker} />
                                     </div>
                                   ) : (
                                     <div className="min-w-0 max-w-full space-y-2">
@@ -2089,8 +2263,80 @@ export function ChatPane({
                                       ) : null}
                                     </div>
                                   )}
+
+                                  {/* Minimalist hover quick-reaction circular button outside bubble corner (never squeezes layout) */}
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      const r = e.currentTarget.getBoundingClientRect();
+                                      setFloatingReaction((cur) =>
+                                        cur?.msgId === msg.msg_id
+                                          ? null
+                                          : {
+                                              msgId: msg.msg_id,
+                                              rect: {
+                                                left: r.left,
+                                                top: r.top,
+                                                right: r.right,
+                                                bottom: r.bottom,
+                                              },
+                                            },
+                                      );
+                                    }}
+                                    title="添加表情评论"
+                                    aria-label="添加表情评论"
+                                    className={`absolute bottom-0.5 z-10 inline-flex h-6 w-6 items-center justify-center rounded-full border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-muted)] shadow-xs transition-opacity duration-150 hover:border-[var(--lm-brand)]/45 hover:text-[var(--lm-brand)] ${
+                                      isSelf ? "-left-7" : "-right-7"
+                                    } ${
+                                      floatingReaction?.msgId === msg.msg_id
+                                        ? "opacity-100"
+                                        : "opacity-0 pointer-events-none group-hover/msg:opacity-100 group-hover/msg:pointer-events-auto"
+                                    }`}
+                                  >
+                                    <SmilePlus size={13} strokeWidth={1.75} />
+                                  </button>
                                 </div>
                               </div>
+
+                              {/* Telegram-style Reaction Capsule Badges */}
+                              {msg.reactions.length > 0 ? (
+                                <div
+                                  className={`mt-1 flex max-w-full flex-wrap items-center gap-1 ${
+                                    isSelf ? "justify-end" : "justify-start"
+                                  }`}
+                                >
+                                  {msg.reactions.map((rxn) => (
+                                    <Tooltip
+                                      key={`${msg.msg_id}-rxn-${rxn.emoji}`}
+                                      label={rxn.reactor_names.join("、")}
+                                      side="top"
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void onToggleReaction(
+                                            msg.msg_id,
+                                            rxn.emoji,
+                                          )
+                                        }
+                                        className={`inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[12px] leading-none transition ${
+                                          rxn.reacted_by_me
+                                            ? "border-[var(--lm-brand)]/45 bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand)]"
+                                            : "border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+                                        }`}
+                                      >
+                                        <span className="text-[13px] leading-none">
+                                          {rxn.emoji}
+                                        </span>
+                                        <span className="text-[11px] tabular-nums">
+                                          {rxn.count}
+                                        </span>
+                                      </button>
+                                    </Tooltip>
+                                  ))}
+                                </div>
+                              ) : null}
 
                               {/* Read / Unread Receipt Line */}
                               {isSelf && conversation.conv_type !== "self_chat" ? (
@@ -2278,6 +2524,26 @@ export function ChatPane({
           {/* Composer icon strip */}
           <div className="flex h-9 items-center justify-between px-3">
             <div className="flex items-center gap-0.5">
+              <Tooltip
+                label="表情与自定义表情"
+                side="top"
+                disabled={emojiPickerOpen}
+              >
+                <button
+                  ref={emojiBtnRef}
+                  type="button"
+                  onClick={() => setEmojiPickerOpen((v) => !v)}
+                  className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition ${
+                    emojiPickerOpen
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                  }`}
+                  aria-label="表情与自定义表情"
+                >
+                  <Smile size={16} strokeWidth={1.75} />
+                </button>
+              </Tooltip>
+
               <Tooltip label="发送文件" shortcut="Ctrl+O" side="top">
                 <button
                   type="button"
@@ -2303,7 +2569,11 @@ export function ChatPane({
               <div className="mx-1 h-3.5 w-px bg-[var(--lm-border)]" />
 
               <div className="relative">
-                <Tooltip label="发送震动提醒" side="top">
+                <Tooltip
+                  label="发送震动提醒"
+                  side="top"
+                  disabled={nudgePopoverOpen}
+                >
                   <button
                     type="button"
                     onClick={() => {
@@ -2384,6 +2654,7 @@ export function ChatPane({
           {/* Borderless transparent textarea with resizable height */}
           <div className="px-4">
             <textarea
+              ref={textareaRef}
               value={inputText}
               onChange={(e) => {
                 const next = e.target.value;
@@ -2476,13 +2747,97 @@ export function ChatPane({
         ) : null}
       </main>
 
+      <EmojiStickerPicker
+        open={emojiPickerOpen}
+        anchorRef={emojiBtnRef}
+        stickers={customStickers}
+        uploadingSticker={uploadingSticker}
+        onClose={() => setEmojiPickerOpen(false)}
+        onSelectEmoji={handleInsertEmojiAtCursor}
+        onSelectSticker={(st) => void handleSendStickerClick(st)}
+        onUploadSticker={onUploadSticker}
+        onDeleteSticker={onDeleteSticker}
+        onReorderStickers={onReorderStickers}
+      />
+
+      <FloatingReactionPopover
+        open={floatingReaction !== null}
+        anchorRect={floatingReaction?.rect ?? null}
+        reactedByMeEmojis={
+          new Set(
+            (floatingReaction
+              ? messagesById.get(floatingReaction.msgId)?.reactions ?? []
+              : []
+            )
+              .filter((r) => r.reacted_by_me)
+              .map((r) => r.emoji),
+          )
+        }
+        onPick={(emoji) => {
+          if (floatingReaction) {
+            void onToggleReaction(floatingReaction.msgId, emoji);
+          }
+        }}
+        onClose={() => setFloatingReaction(null)}
+      />
+
       <ContextMenu
         open={msgContextMenu !== null && contextMenuMsg !== null}
         x={msgContextMenu?.x ?? 0}
         y={msgContextMenu?.y ?? 0}
         groups={msgContextMenuGroups}
-        onClose={() => setMsgContextMenu(null)}
+        headerSlot={
+          contextMenuMsg &&
+          contextMenuMsg.status !== "recalled" &&
+          contextMenuMsg.msg_type !== "system" ? (
+            <QuickReactionCapsule
+              reactedByMeEmojis={
+                new Set(
+                  contextMenuMsg.reactions
+                    .filter((r) => r.reacted_by_me)
+                    .map((r) => r.emoji),
+                )
+              }
+              expanded={contextReactionExpanded}
+              onToggleExpand={() => setContextReactionExpanded((v) => !v)}
+              onPick={(emoji) => {
+                const mid = contextMenuMsg.msg_id;
+                setMsgContextMenu(null);
+                setContextReactionExpanded(false);
+                void onToggleReaction(mid, emoji);
+              }}
+            />
+          ) : null
+        }
+        onClose={() => {
+          setMsgContextMenu(null);
+          setContextReactionExpanded(false);
+        }}
       />
+    </div>
+  );
+}
+
+function StickerBubble({ sticker }: { sticker: StickerMetaDto }) {
+  const src = useCasMediaSrc(sticker.cas_hash);
+
+  return (
+    <div
+      title={sticker.name || "自定义表情"}
+      className="inline-flex max-h-[140px] max-w-[140px] items-center justify-center overflow-hidden rounded-lg border border-black/[0.05] bg-transparent p-0.5 transition hover:border-[var(--lm-border)] dark:border-white/[0.06]"
+    >
+      {src ? (
+        <img
+          src={src}
+          alt={sticker.name || "自定义表情"}
+          draggable={false}
+          className="max-h-[136px] max-w-[136px] rounded-md object-contain"
+        />
+      ) : (
+        <div className="flex h-24 w-24 items-center justify-center rounded-md bg-[var(--lm-surface)] text-[11px] text-[var(--lm-text-muted)]">
+          加载表情...
+        </div>
+      )}
     </div>
   );
 }

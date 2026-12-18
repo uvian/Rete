@@ -1766,3 +1766,161 @@ async fn fix3_custom_avatar_sync_pinned_cas_and_clear() {
     alice.shutdown().await;
     bob.shutdown().await;
 }
+
+// ===========================================================================
+// Test 11: Fix-4 Custom CAS Stickers, Telegram Reactions & Invisible Presence
+// ===========================================================================
+
+#[tokio::test]
+async fn fix4_custom_stickers_telegram_reactions_and_invisible_presence() {
+    let dir_a = TempDir::new("fix4-alice");
+    let dir_b = TempDir::new("fix4-bob");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "Alice",
+            "Alice-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_b.path(),
+            "Bob",
+            "Bob-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    let alice_uid = alice.user_id();
+    let bob_uid = bob.user_id();
+    wait_for_user_online(&alice, bob_uid, Duration::from_secs(5)).await;
+    wait_for_user_online(&bob, alice_uid, Duration::from_secs(5)).await;
+
+    let mut alice_ev = alice.subscribe();
+    let mut bob_ev = bob.subscribe();
+
+    // 1. Alice stores a custom GIF sticker in pinned CAS and sends it to Bob.
+    let fake_gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec();
+    let (cas_rec, _) = alice
+        .storage()
+        .put_cas_object(
+            fake_gif.clone(),
+            "image/gif".into(),
+            true,
+            1_766_000_000_000,
+        )
+        .await
+        .expect("put sticker cas");
+
+    let conv_id = dm_conv_id(&bob_uid);
+    let sent = alice
+        .send_sticker_message(
+            conv_id,
+            cas_rec.hash.clone(),
+            "鼓掌".into(),
+            "image/gif".into(),
+            128,
+            128,
+            None,
+        )
+        .await
+        .expect("send sticker");
+    assert_eq!(sent.delivered_devices, 1);
+
+    let bob_msg = wait_event(&mut bob_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == sent.msg_id => {
+            Some(message)
+        }
+        _ => None,
+    })
+    .await;
+    let extra = bob_msg
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::StickerExtra::parse)
+        .expect("bob received StickerExtra");
+    assert_eq!(extra.cas_hash, cas_rec.hash);
+    assert_eq!(extra.mime_type, "image/gif");
+    assert_eq!(extra.name, "鼓掌");
+
+    let (_, bob_bytes) = bob
+        .storage()
+        .get_cas_object(cas_rec.hash.clone(), 1_766_000_001_000)
+        .await
+        .unwrap()
+        .expect("bob cached sticker bytes in CAS");
+    assert_eq!(bob_bytes, fake_gif);
+
+    // 2. Bob reacts with 👍 -> Alice receives real-time reaction update; then Bob toggles 👍 off.
+    let add_rec = bob
+        .toggle_message_reaction(sent.msg_id.clone(), "👍".into())
+        .await
+        .expect("bob toggle add");
+    assert!(!add_rec.removed);
+
+    let rxn_added = wait_event(&mut alice_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::MessageReactionUpdated {
+            msg_id,
+            user_id,
+            emoji,
+            removed,
+            ..
+        } if msg_id == sent.msg_id && user_id == bob_uid && emoji == "👍" && !removed => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(rxn_added, ());
+
+    let alice_rxns = alice
+        .storage()
+        .list_reactions_for_messages(vec![sent.msg_id.clone()])
+        .await
+        .unwrap();
+    assert_eq!(alice_rxns.len(), 1);
+    assert_eq!(alice_rxns[0].emoji, "👍");
+
+    let remove_rec = bob
+        .toggle_message_reaction(sent.msg_id.clone(), "👍".into())
+        .await
+        .expect("bob toggle remove");
+    assert!(remove_rec.removed);
+
+    let _ = wait_event(&mut alice_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::MessageReactionUpdated {
+            msg_id,
+            user_id,
+            emoji,
+            removed,
+            ..
+        } if msg_id == sent.msg_id && user_id == bob_uid && emoji == "👍" && removed => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let alice_rxns_after = alice
+        .storage()
+        .list_reactions_for_messages(vec![sent.msg_id.clone()])
+        .await
+        .unwrap();
+    assert!(alice_rxns_after.is_empty());
+
+    // 3. Invisible presence switches cleanly and stays deliverable.
+    bob.set_presence(PresenceStatus::Invisible)
+        .await
+        .expect("bob invisible");
+    assert_eq!(bob.presence(), PresenceStatus::Invisible);
+
+    let dm_while_inv = alice
+        .send_direct_message(bob_uid, "隐身时也能收到消息".into(), None)
+        .await
+        .expect("dm to invisible peer");
+    assert_eq!(dm_while_inv.delivered_devices, 1);
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+}

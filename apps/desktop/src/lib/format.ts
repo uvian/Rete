@@ -147,6 +147,12 @@ export const PRESENCE_META: Record<
     badgeClass:
       "bg-[#FEECEB] text-[#D83931] dark:bg-[#422325] dark:text-[#FF827D]",
   },
+  invisible: {
+    label: "隐身",
+    dotClass: "bg-[#9AA0A6]",
+    badgeClass:
+      "bg-[#F2F3F5] text-[#646A73] dark:bg-[#2A2C32] dark:text-[#9AA0A6]",
+  },
 };
 
 export const CONNECTION_META: Record<

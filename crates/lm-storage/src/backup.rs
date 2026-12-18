@@ -522,9 +522,9 @@ pub fn merge_backup_sync(
 
             let merged_messages = tx.execute(
                 "INSERT OR IGNORE INTO main.messages (
-                    msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+                    msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
                  )
-                 SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+                 SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
                  FROM src.messages",
                 [],
             )?;
@@ -566,6 +566,46 @@ pub fn merge_backup_sync(
             let merged_read_receipts = tx.execute(
                 "INSERT OR IGNORE INTO main.message_read_receipts (msg_id, user_id, read_at)
                  SELECT msg_id, user_id, read_at FROM src.message_read_receipts",
+                [],
+            )?;
+
+            tx.execute(
+                "INSERT INTO main.message_reactions (msg_id, user_id, emoji, removed, updated_at)
+                 SELECT msg_id, user_id, emoji, removed, updated_at FROM src.message_reactions
+                 WHERE 1
+                 ON CONFLICT(msg_id, user_id, emoji) DO UPDATE SET
+                    removed = excluded.removed,
+                    updated_at = excluded.updated_at
+                 WHERE excluded.updated_at > main.message_reactions.updated_at",
+                [],
+            )?;
+
+            tx.execute(
+                "INSERT OR IGNORE INTO main.custom_stickers (
+                    sticker_id, cas_hash, name, mime_type, width, height, sort_order, created_at
+                 )
+                 SELECT sticker_id, cas_hash, name, mime_type, width, height, sort_order, created_at
+                 FROM src.custom_stickers",
+                [],
+            )?;
+
+            tx.execute(
+                "INSERT OR IGNORE INTO main.clipboard_history (
+                    entry_id, content_kind, text_content, cas_hash, content_hash,
+                    byte_size, is_pinned, created_at, updated_at
+                 )
+                 SELECT entry_id, content_kind, text_content, cas_hash, content_hash,
+                        byte_size, is_pinned, created_at, updated_at
+                 FROM src.clipboard_history",
+                [],
+            )?;
+
+            tx.execute(
+                "INSERT OR IGNORE INTO main.quick_phrases (
+                    phrase_id, category, title, content, sort_order, use_count, created_at, updated_at
+                 )
+                 SELECT phrase_id, category, title, content, sort_order, use_count, created_at, updated_at
+                 FROM src.quick_phrases",
                 [],
             )?;
 

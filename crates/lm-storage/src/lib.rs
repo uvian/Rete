@@ -54,13 +54,17 @@ pub use migration_ops::{
     CleanupReport, DataDirMigrationReport, MigrationProgress, RecvDirMigrationReport, StorageStats,
     migrate_data_dir,
 };
-pub use migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS, run_migrations};
+pub use migrations::{
+    LATEST_SCHEMA_VERSION, MIGRATIONS, pre_migration_backup_path, run_migrations,
+    run_migrations_with_backup,
+};
 pub use models::{
-    CasObjectRecord, ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceKind,
-    DeviceRecord, DraftRecord, FileTransferRecord, GroupMemberRecord, GroupReadMember,
-    GroupReadStatus, GroupRecord, GroupRole, MediaKindFilter, MediaQuery, MediaTransferRow,
-    MessageRecord, MessageSearchFilter, MessageStatus, MessageType, PeerRecord, ReadReceiptRecord,
-    SearchHit, SyncCursorRecord, TransferDirection, TransferState,
+    CasObjectRecord, ConversationRecord, ConversationType, CustomStickerRecord,
+    DeliveryOutboxRecord, DeviceKind, DeviceRecord, DraftRecord, FileTransferRecord,
+    GroupMemberRecord, GroupReadMember, GroupReadStatus, GroupRecord, GroupRole, MediaKindFilter,
+    MediaQuery, MediaTransferRow, MessageReactionRecord, MessageRecord, MessageSearchFilter,
+    MessageStatus, MessageType, PeerRecord, ReadReceiptRecord, SearchHit, SyncCursorRecord,
+    TransferDirection, TransferState,
 };
 pub use part_transfer::{
     PartTransferWriter, expected_chunk_len, missing_chunk_count, part_path_for,
@@ -623,6 +627,91 @@ impl Storage {
                     exclude_sender_uid.as_deref(),
                 )
             })
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Message Reactions & Custom Stickers (Schema v2, async)
+    // -----------------------------------------------------------------------
+
+    pub async fn upsert_message_reaction(
+        &self,
+        rec: MessageReactionRecord,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::upsert_message_reaction(conn, &rec))
+            .await
+    }
+
+    pub async fn has_active_reaction(
+        &self,
+        msg_id: String,
+        user_id: String,
+        emoji: String,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::has_active_reaction(conn, &msg_id, &user_id, &emoji)
+            })
+            .await
+    }
+
+    pub async fn list_reactions_for_messages(
+        &self,
+        msg_ids: Vec<String>,
+    ) -> Result<Vec<MessageReactionRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::list_reactions_for_messages(conn, &msg_ids))
+            .await
+    }
+
+    pub async fn list_reactions_since(
+        &self,
+        conv_id: Option<String>,
+        since_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<(String, MessageReactionRecord)>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::list_reactions_since(conn, conv_id.as_deref(), since_ts, limit)
+            })
+            .await
+    }
+
+    pub async fn upsert_custom_sticker(
+        &self,
+        sticker: CustomStickerRecord,
+    ) -> Result<CustomStickerRecord, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::upsert_custom_sticker(conn, &sticker))
+            .await
+    }
+
+    pub async fn get_custom_sticker(
+        &self,
+        sticker_id: String,
+    ) -> Result<Option<CustomStickerRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_custom_sticker(conn, &sticker_id))
+            .await
+    }
+
+    pub async fn list_custom_stickers(&self) -> Result<Vec<CustomStickerRecord>, StorageError> {
+        self.db.with_reader_async(repo::list_custom_stickers).await
+    }
+
+    pub async fn delete_custom_sticker(&self, sticker_id: String) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::delete_custom_sticker(conn, &sticker_id))
+            .await
+    }
+
+    pub async fn reorder_custom_stickers(
+        &self,
+        ordered_ids: Vec<String>,
+    ) -> Result<(), StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::reorder_custom_stickers(conn, &ordered_ids))
             .await
     }
 

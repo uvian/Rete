@@ -17,15 +17,15 @@ use lm_net::{
     PairingFuture, PairingHandler, PeerCertIdentity,
 };
 use lm_proto::{
-    ChatMessage, ControlFrame, DeliveryAck, DeviceId, EphemeralFrame, FileOffer, FileRejectReason,
-    HandshakeRejectReason, MessageKind, MessageRecall, NudgeAck, NudgeAckStatus,
-    PairingClientHello, PairingRequest, PairingResponse, PairingServerHello, PresenceStatus,
-    SyncBatch, SyncScope, UserId,
+    CAP_REACTIONS, ChatMessage, ControlFrame, DeliveryAck, DeviceId, EphemeralFrame, FileOffer,
+    FileRejectReason, HandshakeRejectReason, MessageKind, MessageReaction, MessageRecall, NudgeAck,
+    NudgeAckStatus, PairingClientHello, PairingRequest, PairingResponse, PairingServerHello,
+    PresenceStatus, SyncBatch, SyncScope, UserId, has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeviceRecord, FileTransferRecord, GroupMemberRecord,
-    GroupRecord, GroupRole, MessageRecord, MessageStatus, MessageType, TransferDirection,
-    TransferState,
+    GroupRecord, GroupRole, MessageReactionRecord, MessageRecord, MessageStatus, MessageType,
+    TransferDirection, TransferState,
 };
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
@@ -34,7 +34,6 @@ use crate::events::CoreEvent;
 use crate::identity::{dm_conv_id, group_conv_id, id_to_hex, now_unix_ms};
 use crate::state::{
     PendingTransferEntry, SharedCoreState, detect_avatar_mime, device_type_to_kind,
-    msg_kind_to_type,
 };
 
 // ---------------------------------------------------------------------------
@@ -145,6 +144,10 @@ async fn handle_control_frame(
             handle_incoming_device_revocation(state, peer, rev).await;
             None
         }
+        ControlFrame::MessageReaction(rxn) => {
+            handle_incoming_reaction(state, peer, rxn).await;
+            None
+        }
         ControlFrame::Hello(_)
         | ControlFrame::HelloAck(_)
         | ControlFrame::DeliveryAck(_)
@@ -172,17 +175,9 @@ async fn handle_incoming_chat(
         return None;
     }
 
-    let record = MessageRecord {
-        msg_id: msg.msg_id.clone(),
-        conv_id: conv_id.clone(),
-        sender_uid: id_to_hex(&msg.sender_uid),
-        sender_did: id_to_hex(&msg.sender_did),
-        msg_type: msg_kind_to_type(msg.msg_type),
-        content: msg.content.clone(),
-        reply_to_id: msg.reply_to_id.clone(),
-        status: MessageStatus::Delivered,
-        created_at: msg.created_at_ms as i64,
-    };
+    let record = state
+        .hydrate_incoming_chat_record(&msg, conv_id.clone(), now_ms)
+        .await;
 
     let inserted = match state.storage.insert_message(record.clone(), None).await {
         Ok(b) => b,
@@ -271,6 +266,7 @@ async fn send_auto_reply_bg(
         reply_to_id: None,
         status: MessageStatus::Sent,
         created_at: now_ms as i64,
+        extra_json: None,
     };
     let _ = state.storage.insert_message(rec, None).await;
 
@@ -695,6 +691,7 @@ async fn handle_incoming_group_announcement(
         reply_to_id: None,
         status: MessageStatus::Delivered,
         created_at: ann_at,
+        extra_json: None,
     };
     let _ = state.storage.insert_message(linked_msg, None).await;
 
@@ -748,7 +745,7 @@ async fn handle_incoming_sync_request(
                         recalled_at_ms: rec.created_at.max(0) as u64,
                     });
                 }
-                if let Some(wire) = SharedCoreState::record_to_wire_message(rec) {
+                if let Some(wire) = state.record_to_wire_message_with_cas(rec).await {
                     messages.push(wire);
                 }
             }
@@ -760,6 +757,17 @@ async fn handle_incoming_sync_request(
                 .unwrap_or_default();
             let read_receipts = SharedCoreState::group_receipts_for_wire(receipt_rows);
 
+            let reactions = if has_capability(peer.capability_flags, CAP_REACTIONS) {
+                let reaction_rows = state
+                    .storage
+                    .list_reactions_since(None, since_ts, 500)
+                    .await
+                    .unwrap_or_default();
+                SharedCoreState::reactions_for_wire(reaction_rows)
+            } else {
+                Vec::new()
+            };
+
             Some(SyncBatch {
                 scope: req.scope,
                 messages,
@@ -767,6 +775,7 @@ async fn handle_incoming_sync_request(
                 recalls,
                 has_more,
                 next_since_ts_ms: next_since,
+                reactions,
             })
         }
         SyncScope::Group { group_id } => {
@@ -806,17 +815,28 @@ async fn handle_incoming_sync_request(
                         recalled_at_ms: rec.created_at.max(0) as u64,
                     });
                 }
-                if let Some(wire) = SharedCoreState::record_to_wire_message(rec) {
+                if let Some(wire) = state.record_to_wire_message_with_cas(rec).await {
                     messages.push(wire);
                 }
             }
 
             let receipt_rows = state
                 .storage
-                .list_read_receipts_since(Some(conv_id), since_ts, 500)
+                .list_read_receipts_since(Some(conv_id.clone()), since_ts, 500)
                 .await
                 .unwrap_or_default();
             let read_receipts = SharedCoreState::group_receipts_for_wire(receipt_rows);
+
+            let reactions = if has_capability(peer.capability_flags, CAP_REACTIONS) {
+                let reaction_rows = state
+                    .storage
+                    .list_reactions_since(Some(conv_id), since_ts, 500)
+                    .await
+                    .unwrap_or_default();
+                SharedCoreState::reactions_for_wire(reaction_rows)
+            } else {
+                Vec::new()
+            };
 
             Some(SyncBatch {
                 scope: req.scope,
@@ -825,6 +845,7 @@ async fn handle_incoming_sync_request(
                 recalls,
                 has_more,
                 next_since_ts_ms: next_since,
+                reactions,
             })
         }
     }
@@ -848,6 +869,48 @@ async fn handle_incoming_device_revocation(
         user_id: rev_uid,
         device_id: rev.revoked_device_id,
     });
+}
+
+async fn handle_incoming_reaction(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    rxn: MessageReaction,
+) {
+    if rxn.validate().is_err() {
+        warn!("dropped invalid MessageReaction frame");
+        return;
+    }
+    let local_uid = state.local_user_id();
+    if peer.peer_user_id != local_uid && rxn.user_id != peer.peer_user_id {
+        warn!("dropped MessageReaction with spoofed user_id");
+        return;
+    }
+    let Ok(Some(msg)) = state.storage.get_message(rxn.msg_id.clone()).await else {
+        debug!(msg_id = %rxn.msg_id, "ignoring MessageReaction for unknown local message");
+        return;
+    };
+
+    let updated_at = rxn.updated_at_ms as i64;
+    if let Ok(true) = state
+        .storage
+        .upsert_message_reaction(MessageReactionRecord {
+            msg_id: rxn.msg_id.clone(),
+            user_id: id_to_hex(&rxn.user_id),
+            emoji: rxn.emoji.clone(),
+            removed: rxn.removed,
+            updated_at,
+        })
+        .await
+    {
+        state.emit(CoreEvent::MessageReactionUpdated {
+            msg_id: rxn.msg_id,
+            conv_id: msg.conv_id,
+            user_id: rxn.user_id,
+            emoji: rxn.emoji,
+            removed: rxn.removed,
+            updated_at_ms: updated_at,
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,6 +1191,7 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                             reply_to_id: None,
                             status: MessageStatus::Delivered,
                             created_at: now_ms,
+                            extra_json: None,
                         },
                         Some(offer.file_name.clone()),
                     )

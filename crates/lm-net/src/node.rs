@@ -532,6 +532,37 @@ impl DirectNetNode {
         frame: ControlFrame,
         expect_reply: bool,
     ) -> Result<Option<ControlFrame>, NetError> {
+        self.send_control_frame_to_peer_if_capable(target_device_id, 0, frame, expect_reply)
+            .await
+    }
+
+    /// Smart-routed delivery of any `ControlFrame` gated by `required_capability` negotiated in
+    /// the peer's `ControlHelloAck.capability_flags`. If `required_capability != 0` and the peer
+    /// does not advertise that bit, the stream is closed cleanly without writing `frame` and
+    /// `Ok(None)` is returned (preventing unknown frames from reaching legacy nodes).
+    pub async fn send_control_frame_to_peer_if_capable(
+        &self,
+        target_device_id: DeviceId,
+        required_capability: u32,
+        frame: ControlFrame,
+        expect_reply: bool,
+    ) -> Result<Option<ControlFrame>, NetError> {
+        if required_capability != 0
+            && let Some(dp) = self
+                .discovery
+                .peers()
+                .into_iter()
+                .find(|p| p.device_id == target_device_id)
+            && !has_capability(dp.capability_flags, required_capability)
+        {
+            debug!(
+                required_capability,
+                peer_caps = dp.capability_flags,
+                "skipping gated ControlFrame for peer lacking required capability"
+            );
+            return Ok(None);
+        }
+
         let candidates = self.discovery.candidate_routes(&target_device_id);
         if candidates.is_empty() {
             return Err(NetError::PeerUnreachable {
@@ -550,6 +581,7 @@ impl DirectNetNode {
                             target_device_id,
                             addr,
                             target_dev_pk,
+                            required_capability,
                             frame.clone(),
                             expect_reply,
                         )
@@ -577,6 +609,7 @@ impl DirectNetNode {
                             bridge_dev_pk,
                             bridge_addr,
                             target_device_id,
+                            required_capability,
                             frame.clone(),
                             expect_reply,
                         )
@@ -989,6 +1022,7 @@ impl DirectNetNode {
         target_device_id: DeviceId,
         addr: SocketAddr,
         expected_dev_pk: Option<PublicKeyBytes>,
+        required_capability: u32,
         frame: ControlFrame,
         expect_reply: bool,
     ) -> Result<Option<ControlFrame>, NetError> {
@@ -1004,6 +1038,12 @@ impl DirectNetNode {
         let profile = self.local_profile();
         match open_control_stream(&conn, peer_mtls, &profile).await {
             Ok(mut ctrl) => {
+                if required_capability != 0
+                    && !has_capability(ctrl.peer().capability_flags, required_capability)
+                {
+                    let _ = ctrl.finish();
+                    return Ok(None);
+                }
                 ctrl.send_frame(&frame).await?;
                 let _ = ctrl.finish();
                 if expect_reply {
@@ -1021,12 +1061,14 @@ impl DirectNetNode {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_control_via_bridge(
         &self,
         bridge_id: DeviceId,
         bridge_dev_pk: PublicKeyBytes,
         bridge_addr: SocketAddr,
         target_device_id: DeviceId,
+        required_capability: u32,
         frame: ControlFrame,
         expect_reply: bool,
     ) -> Result<Option<ControlFrame>, NetError> {
@@ -1063,6 +1105,12 @@ impl DirectNetNode {
             device_id: verified_c.device_id,
         };
         let mut ctrl = open_control_stream_on(e2ee_send, e2ee_recv, peer_id, &profile).await?;
+        if required_capability != 0
+            && !has_capability(ctrl.peer().capability_flags, required_capability)
+        {
+            let _ = ctrl.shutdown().await;
+            return Ok(None);
+        }
         ctrl.send_frame(&frame).await?;
         let _ = ctrl.shutdown().await;
         if expect_reply {
