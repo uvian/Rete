@@ -1,0 +1,1715 @@
+import { useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Archive,
+  Check,
+  Copy,
+  Download,
+  FolderCog,
+  HardDrive,
+  KeyRound,
+  Laptop,
+  Lock,
+  MessageSquareReply,
+  QrCode,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
+import { formatBytes, formatShortTime } from "../lib/format";
+import { isTauriRuntime, limesApi } from "../lib/ipc";
+import type {
+  AppLockStatusDto,
+  AppSettingsDto,
+  ConversationDto,
+  DataDirMigrationDto,
+  MyDeviceDto,
+  PairingQrDto,
+  StorageStatsDto,
+  UpdateAppSettingsPatch,
+} from "../types/limes";
+
+const modalOverlayClass =
+  "fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4";
+const modalCardClass =
+  "flex max-h-[84vh] w-full flex-col overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl";
+const inputClass =
+  "h-8 w-full rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2.5 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none";
+const secondaryBtnClass =
+  "inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-[var(--lm-border)] px-3 text-xs font-medium text-[var(--lm-text-primary)] transition hover:bg-[var(--lm-hover)] disabled:opacity-45";
+const primaryBtnClass =
+  "inline-flex h-8 items-center justify-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45";
+
+function useEscapeClose(onClose: () => void) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+}
+
+// ---------------------------------------------------------------------------
+// 1. My Devices & One-Time 120s QR Pairing Modal
+// ---------------------------------------------------------------------------
+
+export function DevicesAndPairingModal({
+  hasMasterUserKey,
+  onClose,
+  onNotify,
+}: {
+  hasMasterUserKey: boolean;
+  onClose: () => void;
+  onNotify: (msg: string, tone?: "info" | "error") => void;
+}) {
+  const [devices, setDevices] = useState<MyDeviceDto[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [qr, setQr] = useState<PairingQrDto | null>(null);
+  const [qrBusy, setQrBusy] = useState(false);
+  const [remainingSecs, setRemainingSecs] = useState(0);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  useEscapeClose(onClose);
+
+  const loadDevices = async () => {
+    if (!isTauriRuntime()) {
+      setDevices([
+        {
+          device_id: "0000000000000000000000000000000a",
+          device_name: "WORKSTATION-01",
+          device_type: "desktop",
+          is_current: true,
+          is_online: true,
+          is_revoked: false,
+          connection_kind: "direct",
+          address: "192.168.10.12:47682",
+          issued_at: Date.now() - 86400_000,
+          last_seen_at: Date.now(),
+        },
+      ]);
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    try {
+      const list = await limesApi.listMyDevices();
+      setDevices(list);
+    } catch (err) {
+      onNotify(`获取设备列表失败：${String(err)}`, "error");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadDevices();
+    return () => {
+      if (isTauriRuntime()) {
+        void limesApi.cancelPairingQr().catch(() => {});
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!qr) return;
+    const update = () => {
+      const rem = Math.max(0, Math.ceil((qr.expires_at_ms - Date.now()) / 1000));
+      setRemainingSecs(rem);
+    };
+    update();
+    const timer = window.setInterval(update, 500);
+    return () => window.clearInterval(timer);
+  }, [qr]);
+
+  const handleGenerateQr = async () => {
+    if (!isTauriRuntime()) {
+      onNotify("二维码配对需要在桌面端运行时生成");
+      return;
+    }
+    setQrBusy(true);
+    try {
+      const res = await limesApi.createPairingQr();
+      setQr(res);
+    } catch (err) {
+      onNotify(`生成配对二维码失败：${String(err)}`, "error");
+    } finally {
+      setQrBusy(false);
+    }
+  };
+
+  const handleRevoke = async (dev: MyDeviceDto) => {
+    if (!isTauriRuntime()) return;
+    setRevokingId(dev.device_id);
+    try {
+      await limesApi.revokeDevice(dev.device_id);
+      onNotify(`已吊销设备「${dev.device_name}」并广播至局域网`);
+      await loadDevices();
+    } catch (err) {
+      onNotify(`吊销设备失败：${String(err)}`, "error");
+    } finally {
+      setRevokingId(null);
+    }
+  };
+
+  return (
+    <div className={modalOverlayClass} onClick={onClose}>
+      <div
+        className={`${modalCardClass} max-w-2xl`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex h-13 shrink-0 items-center justify-between border-b border-[var(--lm-border)] px-5">
+          <div className="flex items-center gap-2">
+            <QrCode size={16} strokeWidth={1.75} className="text-[var(--lm-brand)]" />
+            <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+              我的设备与扫码配对
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+            aria-label="关闭"
+          >
+            <X size={16} strokeWidth={1.75} />
+          </button>
+        </div>
+
+        <div className="grid flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 md:grid-cols-2">
+          {/* Left: QR Pairing */}
+          <div className="flex flex-col rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-4">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-[var(--lm-text-primary)]">
+                一次性扫码配对（120 秒有效）
+              </span>
+              {qr && remainingSecs > 0 ? (
+                <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--lm-brand)] tabular-nums">
+                  剩余 {remainingSecs}s
+                </span>
+              ) : null}
+            </div>
+            <p className="mt-1 text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
+              新设备仅获取最小权限设备证书（DeviceCert），永不传输主账号私钥，配对后自动同步聊天记录。
+            </p>
+
+            <div className="my-4 flex flex-1 flex-col items-center justify-center">
+              {!hasMasterUserKey ? (
+                <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 text-center text-xs text-[var(--lm-text-muted)]">
+                  当前设备为附属设备，仅主控桌面端可签发新设备证书。
+                </div>
+              ) : qr ? (
+                <div className="flex flex-col items-center">
+                  <div className="relative overflow-hidden rounded-lg border border-[var(--lm-border)] bg-white p-2.5 shadow-xs">
+                    <div
+                      className={`h-44 w-44 ${remainingSecs === 0 ? "opacity-20 blur-[1px]" : ""}`}
+                      dangerouslySetInnerHTML={{ __html: qr.qr_svg }}
+                    />
+                    {remainingSecs === 0 ? (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/35 text-white">
+                        <span className="text-xs font-medium">二维码已过期</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleGenerateQr()}
+                          className="mt-2 rounded-md bg-[var(--lm-brand)] px-3 py-1 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)]"
+                        >
+                          重新生成
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="mt-2.5 max-w-full text-center font-mono text-[10px] text-[var(--lm-text-muted)]">
+                    直连：{qr.direct_addrs.slice(0, 2).join(" / ")}
+                    {qr.bridge_addrs.length > 0
+                      ? ` · 中继 ${qr.bridge_addrs.length} 个`
+                      : ""}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex h-44 w-44 flex-col items-center justify-center rounded-lg border border-dashed border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-center">
+                  <QrCode
+                    size={28}
+                    strokeWidth={1.5}
+                    className="mb-2 text-[var(--lm-text-muted)]"
+                  />
+                  <span className="px-3 text-[11px] text-[var(--lm-text-muted)]">
+                    点击下方按钮生成一次性配对二维码
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {hasMasterUserKey ? (
+              <div className="flex items-center justify-end gap-2">
+                {qr ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQr(null);
+                      if (isTauriRuntime()) void limesApi.cancelPairingQr();
+                    }}
+                    className={secondaryBtnClass}
+                  >
+                    作废二维码
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  disabled={qrBusy}
+                  onClick={() => void handleGenerateQr()}
+                  className={primaryBtnClass}
+                >
+                  <RefreshCw size={13} strokeWidth={1.75} />
+                  {qrBusy ? "生成中..." : qr ? "刷新二维码" : "生成配对二维码"}
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Right: Bound Devices List */}
+          <div className="flex flex-col">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-semibold text-[var(--lm-text-primary)]">
+                本账号已绑定设备 ({devices.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => void loadDevices()}
+                className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+              >
+                <RefreshCw size={11} strokeWidth={1.75} />
+                刷新
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-2 overflow-y-auto pr-0.5">
+              {loading ? (
+                <div className="py-10 text-center text-xs text-[var(--lm-text-muted)]">
+                  正在加载设备列表...
+                </div>
+              ) : devices.length === 0 ? (
+                <div className="py-10 text-center text-xs text-[var(--lm-text-muted)]">
+                  暂无已绑定设备记录
+                </div>
+              ) : (
+                devices.map((dev) => (
+                  <div
+                    key={dev.device_id}
+                    className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] p-3"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex min-w-0 items-start gap-2.5">
+                        <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--lm-surface)] text-[var(--lm-text-secondary)]">
+                          {dev.device_type === "android" ? (
+                            <Smartphone size={16} strokeWidth={1.75} />
+                          ) : (
+                            <Laptop size={16} strokeWidth={1.75} />
+                          )}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-xs font-medium text-[var(--lm-text-primary)]">
+                              {dev.device_name}
+                            </span>
+                            {dev.is_current ? (
+                              <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-brand)]">
+                                本机
+                              </span>
+                            ) : null}
+                            {dev.is_revoked ? (
+                              <span className="rounded bg-[#FEECEB] px-1.5 py-0.5 text-[10px] font-medium text-[#D83931] dark:bg-[#422325] dark:text-[#FF827D]">
+                                已吊销
+                              </span>
+                            ) : dev.is_online ? (
+                              <span className="rounded bg-[#E8F8E7] px-1.5 py-0.5 text-[10px] font-medium text-[#1D7F14] dark:bg-[#1D3521] dark:text-[#6CD368]">
+                                在线
+                              </span>
+                            ) : (
+                              <span className="rounded bg-[var(--lm-surface)] px-1.5 py-0.5 text-[10px] text-[var(--lm-text-muted)]">
+                                离线
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 font-mono text-[10px] text-[var(--lm-text-muted)]">
+                            ID: {dev.device_id.slice(0, 12)} · 最近活跃{" "}
+                            {formatShortTime(dev.last_seen_at)}
+                          </div>
+                        </div>
+                      </div>
+
+                      {!dev.is_current && !dev.is_revoked && hasMasterUserKey ? (
+                        <button
+                          type="button"
+                          disabled={revokingId === dev.device_id}
+                          onClick={() => void handleRevoke(dev)}
+                          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[#F9C6C4] px-2 text-[11px] font-medium text-[#D83931] hover:bg-[#FEECEB] disabled:opacity-45 dark:border-[#5C2B2C] dark:text-[#FF827D] dark:hover:bg-[#422325]"
+                        >
+                          <ShieldAlert size={12} strokeWidth={1.75} />
+                          {revokingId === dev.device_id ? "吊销中" : "吊销"}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 2. App Lock Management Modal (Password + 24-Char Recovery Code + Auto-Lock)
+// ---------------------------------------------------------------------------
+
+export function AppLockManageModal({
+  appLock,
+  settings,
+  onUpdateSettings,
+  onRefreshSnapshot,
+  onClose,
+  onNotify,
+}: {
+  appLock: AppLockStatusDto;
+  settings: AppSettingsDto;
+  onUpdateSettings: (patch: UpdateAppSettingsPatch) => Promise<void>;
+  onRefreshSnapshot: () => Promise<void>;
+  onClose: () => void;
+  onNotify: (msg: string, tone?: "info" | "error") => void;
+}) {
+  const [subMode, setSubMode] = useState<"setup" | "change" | "disable" | "recovery">(
+    appLock.enabled ? "change" : "setup",
+  );
+  const [currentPw, setCurrentPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confirmPw, setConfirmPw] = useState("");
+  const [recoveryInput, setRecoveryInput] = useState("");
+  const [generatedCode, setGeneratedCode] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEscapeClose(onClose);
+
+  const handleSetup = async () => {
+    if (newPw.trim().length < 4) {
+      setError("访问密码至少需要 4 位字符");
+      return;
+    }
+    if (newPw !== confirmPw) {
+      setError("两次输入的密码不一致");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const code = await limesApi.setupAppLock(newPw);
+      setGeneratedCode(code);
+      setNewPw("");
+      setConfirmPw("");
+      await onRefreshSnapshot();
+      onNotify("已开启客户端访问密码保护，请务必保存 24 位恢复码");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleChange = async () => {
+    if (!currentPw) {
+      setError("请输入当前密码");
+      return;
+    }
+    if (newPw.trim().length < 4) {
+      setError("新密码至少需要 4 位字符");
+      return;
+    }
+    if (newPw !== confirmPw) {
+      setError("两次输入的新密码不一致");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const code = await limesApi.changeAppLockPassword(currentPw, newPw);
+      setGeneratedCode(code);
+      setCurrentPw("");
+      setNewPw("");
+      setConfirmPw("");
+      await onRefreshSnapshot();
+      onNotify("访问密码已修改，并已轮换新的一次性 24 位恢复码");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDisable = async () => {
+    if (!currentPw) {
+      setError("请输入当前密码以确认关闭锁屏");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const ok = await limesApi.disableAppLock(currentPw);
+      if (!ok) {
+        setError("当前密码不正确");
+        return;
+      }
+      setCurrentPw("");
+      await onRefreshSnapshot();
+      onNotify("已关闭客户端访问密码锁屏");
+      onClose();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRecoveryReset = async () => {
+    if (!recoveryInput.trim()) {
+      setError("请输入 24 位恢复码");
+      return;
+    }
+    if (newPw.trim() && newPw !== confirmPw) {
+      setError("两次输入的新密码不一致");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await limesApi.resetAppLockWithRecoveryCode(
+        recoveryInput.trim(),
+        newPw.trim() || null,
+      );
+      if (!res.valid) {
+        setError("恢复码无效，请核对后重试");
+        return;
+      }
+      await onRefreshSnapshot();
+      if (res.new_recovery_code) {
+        setGeneratedCode(res.new_recovery_code);
+        onNotify("已通过恢复码重置密码并生成新恢复码");
+      } else {
+        onNotify("已通过恢复码关闭访问密码锁屏");
+        onClose();
+      }
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyCode = async () => {
+    if (!generatedCode) return;
+    await navigator.clipboard.writeText(generatedCode);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className={modalOverlayClass} onClick={onClose}>
+      <div
+        className={`${modalCardClass} max-w-lg`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex h-13 shrink-0 items-center justify-between border-b border-[var(--lm-border)] px-5">
+          <div className="flex items-center gap-2">
+            <Lock size={16} strokeWidth={1.75} className="text-[var(--lm-brand)]" />
+            <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+              应用安全锁屏与恢复码
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+            aria-label="关闭"
+          >
+            <X size={16} strokeWidth={1.75} />
+          </button>
+        </div>
+
+        <div className="space-y-4 overflow-y-auto p-5">
+          {/* Recovery Code Display Banner */}
+          {generatedCode ? (
+            <div className="rounded-lg border border-[#F5D0A9] bg-[#FFF7EB] p-4 text-xs text-[#9A4D00] dark:border-[#6B4A23] dark:bg-[#3A2B18] dark:text-[#FFBE73]">
+              <div className="flex items-center gap-1.5 font-semibold">
+                <KeyRound size={14} strokeWidth={1.75} />
+                一次性 24 位恢复码（仅展示这一次，请立即保存）
+              </div>
+              <p className="mt-1 leading-relaxed opacity-90">
+                Limes 为 100% 离线软件，无云端找回密码渠道。若忘记密码，可使用此恢复码安全重置锁屏且不丢失任何聊天记录。
+              </p>
+              <div className="mt-2.5 flex items-center justify-between gap-2 rounded-md bg-white/85 px-3 py-2 font-mono text-[12px] font-semibold tracking-wider text-[#1F2329] select-all dark:bg-black/30 dark:text-[#F3F4F6]">
+                <span className="break-all">{generatedCode}</span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyCode()}
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-2 text-[11px] font-medium text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)]"
+                >
+                  {copied ? (
+                    <>
+                      <Check size={12} strokeWidth={2} className="text-[#2EA121]" />
+                      已复制
+                    </>
+                  ) : (
+                    <>
+                      <Copy size={12} strokeWidth={1.75} />
+                      复制
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Lock Policy Controls */}
+          <div className="space-y-3 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-3.5 text-xs">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="font-medium text-[var(--lm-text-primary)]">
+                  无操作自动锁屏
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--lm-text-muted)]">
+                  通过 Windows 键鼠活动监测，闲置超时后自动锁屏（后台传输与中继照常运行）
+                </div>
+              </div>
+              <select
+                value={settings.auto_lock_minutes}
+                onChange={(e) =>
+                  void onUpdateSettings({
+                    auto_lock_minutes: Number(e.target.value),
+                  })
+                }
+                className="h-8 min-w-24 shrink-0 whitespace-nowrap rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-2 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+              >
+                <option value={0}>关闭</option>
+                <option value={5}>5 分钟</option>
+                <option value={10}>10 分钟</option>
+                <option value={15}>15 分钟</option>
+                <option value={30}>30 分钟</option>
+                <option value={60}>60 分钟</option>
+              </select>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 border-t border-[var(--lm-border-subtle)] pt-3">
+              <div>
+                <div className="font-medium text-[var(--lm-text-primary)]">
+                  启动软件时要求输入密码
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--lm-text-muted)]">
+                  开启后每次启动 Limes 将先展示锁屏界面
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.lock_on_startup}
+                onChange={(e) =>
+                  void onUpdateSettings({ lock_on_startup: e.target.checked })
+                }
+                className="h-4 w-4 accent-[var(--lm-brand)]"
+              />
+            </div>
+
+            {appLock.enabled ? (
+              <div className="flex items-center justify-between border-t border-[var(--lm-border-subtle)] pt-3">
+                <span className="text-[11px] text-[var(--lm-text-secondary)]">
+                  快捷键 <kbd className="rounded bg-[var(--lm-surface)] px-1 font-mono">{settings.shortcut_quick_lock}</kbd> 或托盘右键均可一键锁屏
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    void limesApi.lockApp().catch((e) => onNotify(String(e), "error"));
+                  }}
+                  className={secondaryBtnClass}
+                >
+                  <Lock size={12} strokeWidth={1.75} />
+                  立即锁屏
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Password Action Tabs */}
+          {appLock.enabled ? (
+            <div className="flex gap-1 border-b border-[var(--lm-border-subtle)] pb-2 text-xs">
+              {(
+                [
+                  { id: "change", label: "修改密码" },
+                  { id: "disable", label: "关闭锁屏" },
+                  { id: "recovery", label: "恢复码重置" },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => {
+                    setSubMode(t.id);
+                    setError(null);
+                  }}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                    subMode === t.id
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-surface)]"
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          {!appLock.enabled ? (
+            <div className="space-y-3">
+              <label className="block">
+                <span className="mb-1 block text-xs text-[var(--lm-text-secondary)]">
+                  设置访问密码 / PIN（至少 4 位，本地 Argon2id 哈希存储）
+                </span>
+                <input
+                  type="password"
+                  value={newPw}
+                  onChange={(e) => setNewPw(e.target.value)}
+                  placeholder="输入访问密码"
+                  className={inputClass}
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-xs text-[var(--lm-text-secondary)]">
+                  确认密码
+                </span>
+                <input
+                  type="password"
+                  value={confirmPw}
+                  onChange={(e) => setConfirmPw(e.target.value)}
+                  placeholder="再次输入访问密码"
+                  className={inputClass}
+                />
+              </label>
+              {error ? <p className="text-xs text-[#D83931]">{error}</p> : null}
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" onClick={onClose} className={secondaryBtnClass}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || !newPw}
+                  onClick={() => void handleSetup()}
+                  className={primaryBtnClass}
+                >
+                  {busy ? "生成密钥..." : "开启访问密码并生成恢复码"}
+                </button>
+              </div>
+            </div>
+          ) : subMode === "change" ? (
+            <div className="space-y-3">
+              <label className="block">
+                <span className="mb-1 block text-xs text-[var(--lm-text-secondary)]">
+                  当前密码
+                </span>
+                <input
+                  type="password"
+                  value={currentPw}
+                  onChange={(e) => setCurrentPw(e.target.value)}
+                  className={inputClass}
+                />
+              </label>
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--lm-text-secondary)]">
+                    新密码
+                  </span>
+                  <input
+                    type="password"
+                    value={newPw}
+                    onChange={(e) => setNewPw(e.target.value)}
+                    className={inputClass}
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--lm-text-secondary)]">
+                    确认新密码
+                  </span>
+                  <input
+                    type="password"
+                    value={confirmPw}
+                    onChange={(e) => setConfirmPw(e.target.value)}
+                    className={inputClass}
+                  />
+                </label>
+              </div>
+              {error ? <p className="text-xs text-[#D83931]">{error}</p> : null}
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" onClick={onClose} className={secondaryBtnClass}>
+                  关闭
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleChange()}
+                  className={primaryBtnClass}
+                >
+                  {busy ? "更新中..." : "修改密码并轮换恢复码"}
+                </button>
+              </div>
+            </div>
+          ) : subMode === "disable" ? (
+            <div className="space-y-3">
+              <label className="block">
+                <span className="mb-1 block text-xs text-[var(--lm-text-secondary)]">
+                  验证当前密码以关闭锁屏保护
+                </span>
+                <input
+                  type="password"
+                  value={currentPw}
+                  onChange={(e) => setCurrentPw(e.target.value)}
+                  className={inputClass}
+                />
+              </label>
+              {error ? <p className="text-xs text-[#D83931]">{error}</p> : null}
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" onClick={onClose} className={secondaryBtnClass}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleDisable()}
+                  className="inline-flex h-8 items-center justify-center rounded-md bg-[#D83931] px-3.5 text-xs font-medium text-white hover:bg-[#B92D26] disabled:opacity-45"
+                >
+                  {busy ? "验证中..." : "确认关闭锁屏"}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <label className="block">
+                <span className="mb-1 block text-xs text-[var(--lm-text-secondary)]">
+                  输入 24 位一次性恢复码
+                </span>
+                <input
+                  value={recoveryInput}
+                  onChange={(e) => setRecoveryInput(e.target.value)}
+                  placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
+                  className={`${inputClass} font-mono`}
+                />
+              </label>
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--lm-text-secondary)]">
+                    新密码（留空则直接关闭）
+                  </span>
+                  <input
+                    type="password"
+                    value={newPw}
+                    onChange={(e) => setNewPw(e.target.value)}
+                    className={inputClass}
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--lm-text-secondary)]">
+                    确认新密码
+                  </span>
+                  <input
+                    type="password"
+                    value={confirmPw}
+                    onChange={(e) => setConfirmPw(e.target.value)}
+                    className={inputClass}
+                  />
+                </label>
+              </div>
+              {error ? <p className="text-xs text-[#D83931]">{error}</p> : null}
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" onClick={onClose} className={secondaryBtnClass}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleRecoveryReset()}
+                  className={primaryBtnClass}
+                >
+                  {busy ? "重置中..." : "使用恢复码重置"}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Storage Analytics, Cleanup, Encrypted Backup & Readable Export Modal
+// ---------------------------------------------------------------------------
+
+export function StorageAndBackupModal({
+  conversations,
+  onRefreshSnapshot,
+  onClose,
+  onNotify,
+}: {
+  conversations: ConversationDto[];
+  onRefreshSnapshot: () => Promise<void>;
+  onClose: () => void;
+  onNotify: (msg: string, tone?: "info" | "error") => void;
+}) {
+  const [tab, setTab] = useState<"stats" | "backup" | "export">("stats");
+  const [stats, setStats] = useState<StorageStatsDto | null>(null);
+  const [loadingStats, setLoadingStats] = useState(true);
+  const [clearCas, setClearCas] = useState(true);
+  const [clearLogs, setClearLogs] = useState(true);
+  const [vacuumDb, setVacuumDb] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  // Backup state
+  const [includeIdentity, setIncludeIdentity] = useState(false);
+  const [backupPass, setBackupPass] = useState("");
+  const [importPass, setImportPass] = useState("");
+  const [restoreResult, setRestoreResult] = useState<DataDirMigrationDto | null>(null);
+
+  // Readable export state
+  const [exportConvId, setExportConvId] = useState(
+    conversations[0]?.conv_id ?? "self",
+  );
+  const [exportFormat, setExportFormat] = useState<"markdown" | "txt">("markdown");
+  useEscapeClose(onClose);
+
+  const loadStats = async () => {
+    if (!isTauriRuntime()) {
+      setStats({
+        data_dir: "D:\\LimesData",
+        recv_dir: "D:\\LimesData\\RecvFiles",
+        db_bytes: 2_450_000,
+        cas_bytes: 18_200_000,
+        cas_pinned_bytes: 4_100_000,
+        cas_unpinned_bytes: 14_100_000,
+        logs_bytes: 320_000,
+        recv_files_bytes: 152_000_000,
+        total_bytes: 172_970_000,
+        data_disk_free_bytes: 180_000_000_000,
+        recv_disk_free_bytes: 180_000_000_000,
+      });
+      setLoadingStats(false);
+      return;
+    }
+    setLoadingStats(true);
+    try {
+      const s = await limesApi.getStorageStats();
+      setStats(s);
+    } catch (err) {
+      onNotify(`读取存储空间统计失败：${String(err)}`, "error");
+    } finally {
+      setLoadingStats(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadStats();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleCleanup = async () => {
+    if (!isTauriRuntime()) return;
+    setBusy(true);
+    try {
+      const rep = await limesApi.cleanupStorage(clearCas, clearLogs, vacuumDb);
+      const freed = rep.cas_freed_bytes + rep.logs_freed_bytes;
+      onNotify(
+        `清理完成：释放 ${formatBytes(freed)}（缓存 ${rep.cas_removed_objects} 项，日志 ${rep.logs_removed_files} 份${rep.vacuumed ? "，已完成数据库瘦身" : ""}）`,
+      );
+      await loadStats();
+    } catch (err) {
+      onNotify(`清理失败：${String(err)}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportBackup = async () => {
+    if (!isTauriRuntime()) return;
+    if (includeIdentity && !backupPass.trim()) {
+      onNotify("包含主身份密钥时必须设置加密口令", "error");
+      return;
+    }
+    const day = new Date().toISOString().slice(0, 10);
+    const outPath = await limesApi.pickSaveWithFilter(
+      `limes-backup-${day}.limes-backup`,
+      "导出聊天记录备份包",
+      "Limes 备份包",
+      ["limes-backup"],
+    );
+    if (!outPath) return;
+    setBusy(true);
+    try {
+      const rep = await limesApi.exportEncryptedBackup(
+        outPath,
+        includeIdentity,
+        backupPass.trim() || null,
+      );
+      onNotify(
+        `备份导出成功（${formatBytes(rep.total_backup_bytes)}，含 ${rep.cas_file_count} 项媒体${rep.encrypted ? "，已加密" : ""}）`,
+      );
+    } catch (err) {
+      onNotify(`导出备份失败：${String(err)}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportMerge = async () => {
+    if (!isTauriRuntime()) return;
+    const path = await limesApi.pickBackupFile();
+    if (!path) return;
+    setBusy(true);
+    try {
+      const rep = await limesApi.importBackupMerge(path, importPass.trim() || null);
+      await onRefreshSnapshot();
+      await loadStats();
+      onNotify(
+        `合并完成：新增 ${rep.merged_messages} 条消息、${rep.merged_conversations} 个会话、${rep.merged_cas_objects} 项媒体，已重建全文索引`,
+      );
+    } catch (err) {
+      onNotify(`合并恢复失败：${String(err)}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFullRestore = async () => {
+    if (!isTauriRuntime()) return;
+    const backupPath = await limesApi.pickBackupFile();
+    if (!backupPath) return;
+    const targetDir = await limesApi.pickDirectory("选择换机完整恢复的目标数据目录");
+    if (!targetDir) return;
+    setBusy(true);
+    try {
+      const rep = await limesApi.restoreBackupFull(
+        backupPath,
+        targetDir,
+        importPass.trim() || null,
+      );
+      setRestoreResult(rep);
+      onNotify("完整恢复已写入目标目录并更新启动引导，重启应用后生效");
+    } catch (err) {
+      onNotify(`完整恢复失败：${String(err)}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportReadable = async () => {
+    if (!isTauriRuntime()) return;
+    const conv = conversations.find((c) => c.conv_id === exportConvId);
+    const ext = exportFormat === "markdown" ? "md" : "txt";
+    const safeTitle = (conv?.title || "chat").replace(/[\\/:*?"<>|]/g, "_");
+    const outPath = await limesApi.pickSaveWithFilter(
+      `${safeTitle}-记录归档.${ext}`,
+      "导出会话聊天记录",
+      exportFormat === "markdown" ? "Markdown 文档" : "纯文本文件",
+      [ext],
+    );
+    if (!outPath) return;
+    setBusy(true);
+    try {
+      const count = await limesApi.exportConversationReadable(
+        exportConvId,
+        exportFormat,
+        outPath,
+      );
+      onNotify(`已导出 ${count} 条记录至 ${outPath}`);
+    } catch (err) {
+      onNotify(`导出失败：${String(err)}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className={modalOverlayClass} onClick={onClose}>
+      <div
+        className={`${modalCardClass} max-w-xl`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex h-13 shrink-0 items-center justify-between border-b border-[var(--lm-border)] px-5">
+          <div className="flex items-center gap-2">
+            <HardDrive size={16} strokeWidth={1.75} className="text-[var(--lm-brand)]" />
+            <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+              存储空间与记录备份
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+            aria-label="关闭"
+          >
+            <X size={16} strokeWidth={1.75} />
+          </button>
+        </div>
+
+        <div className="flex shrink-0 gap-1 border-b border-[var(--lm-border-subtle)] px-5 pt-2 text-xs">
+          {(
+            [
+              { id: "stats", label: "空间统计与清理" },
+              { id: "backup", label: "加密备份与跨机恢复" },
+              { id: "export", label: "会话导出 (MD/TXT)" },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id)}
+              className={`border-b-2 px-3 pb-2 font-medium transition ${
+                tab === t.id
+                  ? "border-[var(--lm-brand)] text-[var(--lm-brand)]"
+                  : "border-transparent text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5">
+          {tab === "stats" ? (
+            loadingStats || !stats ? (
+              <div className="py-10 text-center text-xs text-[var(--lm-text-muted)]">
+                正在统计本地目录占用...
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 gap-2.5 text-xs">
+                  <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-3">
+                    <div className="text-[11px] text-[var(--lm-text-muted)]">
+                      数据库 (SQLite WAL + FTS5)
+                    </div>
+                    <div className="mt-1 text-sm font-semibold text-[var(--lm-text-primary)] tabular-nums">
+                      {formatBytes(stats.db_bytes)}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-3">
+                    <div className="text-[11px] text-[var(--lm-text-muted)]">
+                      小媒体缓存 (CAS)
+                    </div>
+                    <div className="mt-1 text-sm font-semibold text-[var(--lm-text-primary)] tabular-nums">
+                      {formatBytes(stats.cas_bytes)}
+                    </div>
+                    <div className="mt-0.5 text-[10px] text-[var(--lm-text-muted)] tabular-nums">
+                      可清理 {formatBytes(stats.cas_unpinned_bytes)} · 收藏保护{" "}
+                      {formatBytes(stats.cas_pinned_bytes)}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-3">
+                    <div className="text-[11px] text-[var(--lm-text-muted)]">
+                      已接收正式文件归档
+                    </div>
+                    <div className="mt-1 text-sm font-semibold text-[var(--lm-text-primary)] tabular-nums">
+                      {formatBytes(stats.recv_files_bytes)}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-3">
+                    <div className="text-[11px] text-[var(--lm-text-muted)]">
+                      运行日志 · 目标盘剩余空间
+                    </div>
+                    <div className="mt-1 text-sm font-semibold text-[var(--lm-text-primary)] tabular-nums">
+                      {formatBytes(stats.logs_bytes)}
+                    </div>
+                    <div className="mt-0.5 text-[10px] text-[#1D7F14] tabular-nums dark:text-[#6CD368]">
+                      可用 {formatBytes(stats.data_disk_free_bytes)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 rounded-lg border border-[var(--lm-border)] p-3.5 text-xs">
+                  <div className="font-medium text-[var(--lm-text-primary)]">
+                    一键空间清理（绝不删除您的正式接收文件与收藏媒体）
+                  </div>
+                  <label className="flex items-center gap-2 text-[var(--lm-text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={clearCas}
+                      onChange={(e) => setClearCas(e.target.checked)}
+                      className="accent-[var(--lm-brand)]"
+                    />
+                    清理未收藏的 CAS 图片/小媒体缓存 ({formatBytes(stats.cas_unpinned_bytes)})
+                  </label>
+                  <label className="flex items-center gap-2 text-[var(--lm-text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={clearLogs}
+                      onChange={(e) => setClearLogs(e.target.checked)}
+                      className="accent-[var(--lm-brand)]"
+                    />
+                    清理历史运行日志（保留最近 1 份）
+                  </label>
+                  <label className="flex items-center gap-2 text-[var(--lm-text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={vacuumDb}
+                      onChange={(e) => setVacuumDb(e.target.checked)}
+                      className="accent-[var(--lm-brand)]"
+                    />
+                    执行 SQLite 数据库 VACUUM 压缩瘦身
+                  </label>
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      disabled={busy || (!clearCas && !clearLogs && !vacuumDb)}
+                      onClick={() => void handleCleanup()}
+                      className={primaryBtnClass}
+                    >
+                      <Trash2 size={13} strokeWidth={1.75} />
+                      {busy ? "清理中..." : "立即清理"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )
+          ) : tab === "backup" ? (
+            <div className="space-y-4 text-xs">
+              {/* Export Backup */}
+              <div className="space-y-3 rounded-lg border border-[var(--lm-border)] p-4">
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--lm-text-primary)]">
+                  <Archive size={14} strokeWidth={1.75} className="text-[var(--lm-brand)]" />
+                  导出完整备份包 (.limes-backup)
+                </div>
+                <p className="text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
+                  通过 SQLite 在线快照导出完整数据库与 CAS 媒体；设置口令后使用 Argon2id + ChaCha20-Poly1305 加密。
+                </p>
+                <label className="flex items-center gap-2 text-[var(--lm-text-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={includeIdentity}
+                    onChange={(e) => setIncludeIdentity(e.target.checked)}
+                    className="accent-[var(--lm-brand)]"
+                  />
+                  同时包含本机身份密钥 (identity.key，用于换机完整迁移，必须设置加密口令)
+                </label>
+                <input
+                  type="password"
+                  value={backupPass}
+                  onChange={(e) => setBackupPass(e.target.value)}
+                  placeholder={
+                    includeIdentity
+                      ? "请输入备份加密口令（必填）"
+                      : "可选：输入加密口令（建议设置以保护隐私）"
+                  }
+                  className={inputClass}
+                />
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={busy || (includeIdentity && !backupPass.trim())}
+                    onClick={() => void handleExportBackup()}
+                    className={primaryBtnClass}
+                  >
+                    <Download size={13} strokeWidth={1.75} />
+                    {busy ? "导出中..." : "导出 .limes-backup"}
+                  </button>
+                </div>
+              </div>
+
+              {/* Import / Merge / Full Restore */}
+              <div className="space-y-3 rounded-lg border border-[var(--lm-border)] p-4">
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--lm-text-primary)]">
+                  <Upload size={14} strokeWidth={1.75} className="text-[var(--lm-brand)]" />
+                  恢复或幂等合并备份包
+                </div>
+                <input
+                  type="password"
+                  value={importPass}
+                  onChange={(e) => setImportPass(e.target.value)}
+                  placeholder="如备份已加密，请先输入解密口令"
+                  className={inputClass}
+                />
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleFullRestore()}
+                    className={secondaryBtnClass}
+                  >
+                    <RotateCcw size={13} strokeWidth={1.75} />
+                    换机完整恢复到新目录
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleImportMerge()}
+                    className={primaryBtnClass}
+                  >
+                    合并历史记录到当前库
+                  </button>
+                </div>
+
+                {restoreResult ? (
+                  <div className="flex items-center justify-between gap-3 rounded-md bg-[var(--lm-brand-soft)] p-3 text-[11px] text-[var(--lm-text-primary)]">
+                    <span>
+                      已恢复至 <code className="font-mono">{restoreResult.target_dir}</code>，重启应用后生效。
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void limesApi.restartApp()}
+                      className={primaryBtnClass}
+                    >
+                      立即重启
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-4 text-xs">
+              <p className="text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
+                将指定单聊或群聊记录导出为人类可读的归档文件，方便归入项目资料或离线留存。
+              </p>
+              <label className="block">
+                <span className="mb-1 block font-medium text-[var(--lm-text-secondary)]">
+                  选择会话
+                </span>
+                <select
+                  value={exportConvId}
+                  onChange={(e) => setExportConvId(e.target.value)}
+                  className={inputClass}
+                >
+                  {conversations.map((c) => (
+                    <option key={c.conv_id} value={c.conv_id}>
+                      {c.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div>
+                <span className="mb-1.5 block font-medium text-[var(--lm-text-secondary)]">
+                  导出格式
+                </span>
+                <div className="inline-flex items-center gap-1 rounded-lg bg-[var(--lm-surface)] p-1">
+                  {(
+                    [
+                      { id: "markdown", label: "Markdown (.md)" },
+                      { id: "txt", label: "纯文本 (.txt)" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setExportFormat(opt.id)}
+                      className={`h-7 rounded-md px-3 text-xs font-medium transition ${
+                        exportFormat === opt.id
+                          ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand)] shadow-2xs"
+                          : "text-[var(--lm-text-secondary)]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex justify-end pt-2">
+                <button
+                  type="button"
+                  disabled={busy || !exportConvId}
+                  onClick={() => void handleExportReadable()}
+                  className={primaryBtnClass}
+                >
+                  <Download size={13} strokeWidth={1.75} />
+                  {busy ? "导出中..." : "选择保存路径并导出"}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Storage Location Modal (`recv_dir` change + One-Click `<DataDir>` Move)
+// ---------------------------------------------------------------------------
+
+export function StorageLocationModal({
+  settings,
+  onReloadSettings,
+  onClose,
+  onNotify,
+}: {
+  settings: AppSettingsDto;
+  onReloadSettings: () => Promise<void>;
+  onClose: () => void;
+  onNotify: (msg: string, tone?: "info" | "error") => void;
+}) {
+  const [newRecvDir, setNewRecvDir] = useState(settings.effective_recv_dir);
+  const [moveExistingRecv, setMoveExistingRecv] = useState(false);
+  const [newDataDir, setNewDataDir] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [migResult, setMigResult] = useState<DataDirMigrationDto | null>(null);
+  useEscapeClose(onClose);
+
+  const handleBrowseRecv = async () => {
+    if (!isTauriRuntime()) return;
+    const picked = await limesApi.pickDirectory("选择文件默认接收目录");
+    if (picked) setNewRecvDir(picked);
+  };
+
+  const handleSaveRecvDir = async () => {
+    if (!isTauriRuntime() || !newRecvDir.trim()) return;
+    setBusy(true);
+    try {
+      const rep = await limesApi.changeRecvDir(newRecvDir.trim(), moveExistingRecv);
+      await onReloadSettings();
+      onNotify(
+        `文件接收目录已更新${rep.files_migrated > 0 ? `，已校验迁移 ${rep.files_migrated} 个历史文件` : "，立即对新接收文件生效"}`,
+      );
+    } catch (err) {
+      onNotify(`更改接收目录失败：${String(err)}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBrowseDataDir = async () => {
+    if (!isTauriRuntime()) return;
+    const picked = await limesApi.pickDirectory("选择新的数据根目录（如 D:\\LimesData）");
+    if (picked) setNewDataDir(picked);
+  };
+
+  const handleMigrateDataDir = async () => {
+    if (!isTauriRuntime() || !newDataDir.trim()) return;
+    setBusy(true);
+    try {
+      const rep = await limesApi.migrateDataDir(newDataDir.trim());
+      setMigResult(rep);
+      onNotify(`数据目录搬家成功（已校验 ${rep.files_copied} 个文件），请重启应用生效`);
+    } catch (err) {
+      onNotify(`数据目录迁移失败（原目录完好无损）：${String(err)}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className={modalOverlayClass} onClick={onClose}>
+      <div
+        className={`${modalCardClass} max-w-xl`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex h-13 shrink-0 items-center justify-between border-b border-[var(--lm-border)] px-5">
+          <div className="flex items-center gap-2">
+            <FolderCog size={16} strokeWidth={1.75} className="text-[var(--lm-brand)]" />
+            <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+              文件接收路径与数据目录搬家
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+            aria-label="关闭"
+          >
+            <X size={16} strokeWidth={1.75} />
+          </button>
+        </div>
+
+        <div className="space-y-5 overflow-y-auto p-5 text-xs">
+          {/* 1. Change recv_dir */}
+          <section className="space-y-3 rounded-lg border border-[var(--lm-border)] p-4">
+            <div className="font-semibold text-[var(--lm-text-primary)]">
+              默认文件接收目录 (recv_dir)
+            </div>
+            <div className="flex gap-2">
+              <input
+                value={newRecvDir}
+                onChange={(e) => setNewRecvDir(e.target.value)}
+                className={`${inputClass} font-mono`}
+              />
+              <button
+                type="button"
+                onClick={() => void handleBrowseRecv()}
+                className={secondaryBtnClass}
+              >
+                浏览...
+              </button>
+            </div>
+            <label className="flex items-center gap-2 text-[var(--lm-text-secondary)]">
+              <input
+                type="checkbox"
+                checked={moveExistingRecv}
+                onChange={(e) => setMoveExistingRecv(e.target.checked)}
+                className="accent-[var(--lm-brand)]"
+              />
+              将历史已接收文件一并拷贝校验并迁移至新目录
+            </label>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={busy || !newRecvDir.trim()}
+                onClick={() => void handleSaveRecvDir()}
+                className={primaryBtnClass}
+              >
+                {busy ? "应用中..." : "保存接收目录"}
+              </button>
+            </div>
+          </section>
+
+          {/* 2. One-click <DataDir> migration */}
+          <section className="space-y-3 rounded-lg border border-[var(--lm-border)] p-4">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-[var(--lm-text-primary)]">
+                数据根目录一键搬家 (&lt;DataDir&gt;)
+              </span>
+              <span className="rounded bg-[var(--lm-surface)] px-1.5 py-0.5 text-[10px] text-[var(--lm-text-muted)]">
+                自动 WAL 落盘 + 字节校验
+              </span>
+            </div>
+            <p className="text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
+              当前根目录：<code className="font-mono text-[var(--lm-text-primary)]">{settings.data_dir}</code>。
+              迁移会先执行数据库 WAL checkpoint，完整校验拷贝至新盘后原子更新{" "}
+              <code className="font-mono">%APPDATA%\Limes\bootstrap.toml</code>，中途失败自动回退原目录。
+            </p>
+            <div className="flex gap-2">
+              <input
+                value={newDataDir}
+                onChange={(e) => setNewDataDir(e.target.value)}
+                placeholder="选择新目录，例如 D:\LimesData_New"
+                className={`${inputClass} font-mono`}
+              />
+              <button
+                type="button"
+                onClick={() => void handleBrowseDataDir()}
+                className={secondaryBtnClass}
+              >
+                浏览...
+              </button>
+            </div>
+
+            {migResult ? (
+              <div className="space-y-2 rounded-md border border-[#C6E8C3] bg-[#F2FBF1] p-3 text-[11px] text-[#1D7F14] dark:border-[#2B4E30] dark:bg-[#1A2F1D] dark:text-[#6CD368]">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <ShieldCheck size={14} strokeWidth={1.75} />
+                  搬家校验通过（共 {migResult.files_copied} 个文件，{formatBytes(migResult.bytes_copied)}）
+                </div>
+                <div>
+                  引导指针已更新至 <code className="font-mono">{migResult.target_dir}</code>
+                  ，旧目录保留供您核对后自行清理。
+                </div>
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void limesApi.restartApp()}
+                    className={primaryBtnClass}
+                  >
+                    立即重启应用切换到新目录
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span className="inline-flex items-center gap-1 text-[11px] text-[var(--lm-text-muted)]">
+                  <AlertTriangle size={12} strokeWidth={1.75} />
+                  迁移完成后需要重启应用切换新目录
+                </span>
+                <button
+                  type="button"
+                  disabled={busy || !newDataDir.trim()}
+                  onClick={() => void handleMigrateDataDir()}
+                  className={primaryBtnClass}
+                >
+                  {busy ? "迁移校验中..." : "开始一键搬家"}
+                </button>
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Auto-Reply Modal
+// ---------------------------------------------------------------------------
+
+export function AutoReplyModal({
+  settings,
+  onUpdateSettings,
+  onClose,
+}: {
+  settings: AppSettingsDto;
+  onUpdateSettings: (patch: UpdateAppSettingsPatch) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [enabled, setEnabled] = useState(settings.auto_reply_enabled);
+  const [message, setMessage] = useState(
+    settings.auto_reply_message || "您好，我现在暂时离开工位，稍后看到消息第一时间回复。",
+  );
+  const [triggerAway, setTriggerAway] = useState(settings.auto_reply_trigger_away);
+  const [triggerBusy, setTriggerBusy] = useState(settings.auto_reply_trigger_busy);
+  const [triggerDnd, setTriggerDnd] = useState(settings.auto_reply_trigger_dnd);
+  const [cooldownSecs, setCooldownSecs] = useState(settings.auto_reply_cooldown_secs);
+  const [saving, setSaving] = useState(false);
+  useEscapeClose(onClose);
+
+  const presets = [
+    "您好，我现在暂时离开工位，稍后看到消息第一时间回复。",
+    "正在项目评审会议中，急事请直接发送文件或留言。",
+    "外出工地踏勘中，预计今天下午返回办公室处理。",
+  ];
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      await onUpdateSettings({
+        auto_reply_enabled: enabled,
+        auto_reply_message: message.trim(),
+        auto_reply_trigger_away: triggerAway,
+        auto_reply_trigger_busy: triggerBusy,
+        auto_reply_trigger_dnd: triggerDnd,
+        auto_reply_cooldown_secs: cooldownSecs,
+      });
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className={modalOverlayClass} onClick={onClose}>
+      <div
+        className={`${modalCardClass} max-w-md`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex h-13 shrink-0 items-center justify-between border-b border-[var(--lm-border)] px-5">
+          <div className="flex items-center gap-2">
+            <MessageSquareReply
+              size={16}
+              strokeWidth={1.75}
+              className="text-[var(--lm-brand)]"
+            />
+            <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+              离开 / 忙碌自动回复
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+            aria-label="关闭"
+          >
+            <X size={16} strokeWidth={1.75} />
+          </button>
+        </div>
+
+        <div className="space-y-4 overflow-y-auto p-5 text-xs">
+          <label className="flex items-center justify-between rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-3">
+            <span className="font-medium text-[var(--lm-text-primary)]">
+              启用自动回复（内置防循环冷却保护）
+            </span>
+            <input
+              type="checkbox"
+              checked={enabled}
+              onChange={(e) => setEnabled(e.target.checked)}
+              className="h-4 w-4 accent-[var(--lm-brand)]"
+            />
+          </label>
+
+          <div>
+            <span className="mb-1.5 block font-medium text-[var(--lm-text-secondary)]">
+              触发状态
+            </span>
+            <div className="flex flex-wrap gap-2">
+              {[
+                { label: "离开", checked: triggerAway, set: setTriggerAway },
+                { label: "忙碌", checked: triggerBusy, set: setTriggerBusy },
+                { label: "勿扰", checked: triggerDnd, set: setTriggerDnd },
+              ].map((item) => (
+                <label
+                  key={item.label}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[var(--lm-border)] px-2.5 py-1.5 text-xs text-[var(--lm-text-primary)]"
+                >
+                  <input
+                    type="checkbox"
+                    checked={item.checked}
+                    onChange={(e) => item.set(e.target.checked)}
+                    className="accent-[var(--lm-brand)]"
+                  />
+                  {item.label}
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <span className="mb-1.5 block font-medium text-[var(--lm-text-secondary)]">
+              自动回复正文（最多 200 字）
+            </span>
+            <textarea
+              value={message}
+              onChange={(e) => setMessage(e.target.value)}
+              rows={3}
+              maxLength={200}
+              className="w-full resize-none rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] p-2.5 text-xs leading-relaxed text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
+            />
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {presets.map((p, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => setMessage(p)}
+                  className="rounded bg-[var(--lm-surface)] px-2 py-0.5 text-[11px] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                >
+                  预设 {idx + 1}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <label className="flex items-center justify-between">
+            <span className="text-[var(--lm-text-secondary)]">
+              同一同事最小回复间隔
+            </span>
+            <select
+              value={cooldownSecs}
+              onChange={(e) => setCooldownSecs(Number(e.target.value))}
+              className="h-8 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2 text-xs text-[var(--lm-text-primary)]"
+            >
+              <option value={300}>5 分钟</option>
+              <option value={600}>10 分钟（推荐）</option>
+              <option value={1800}>30 分钟</option>
+              <option value={3600}>60 分钟</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="flex h-13 shrink-0 items-center justify-end gap-2 border-t border-[var(--lm-border)] px-5">
+          <button type="button" onClick={onClose} className={secondaryBtnClass}>
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void handleSave()}
+            className={primaryBtnClass}
+          >
+            {saving ? "保存中..." : "保存设置"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

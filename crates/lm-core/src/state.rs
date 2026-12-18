@@ -20,7 +20,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::debug;
 use zeroize::Zeroizing;
 
-use crate::config::{AutoReplyConfig, CoreConfig};
+use crate::config::{AutoReplyConfig, CoreConfig, FileTransferPolicyConfig};
 use crate::error::CoreError;
 use crate::events::CoreEvent;
 use crate::identity::{
@@ -87,6 +87,9 @@ pub struct SharedCoreState {
     pub nudge_sent_cooldown: Mutex<HashMap<UserId, Instant>>,
     pub nudge_recv_cooldown: Mutex<HashMap<UserId, Instant>>,
     pub auto_reply_cfg: RwLock<AutoReplyConfig>,
+    pub file_policy: RwLock<FileTransferPolicyConfig>,
+    pub allow_nudge: AtomicBool,
+    pub send_read_receipts: AtomicBool,
     pub auto_reply_cooldown: Mutex<HashMap<UserId, Instant>>,
     pub pending_transfers: Mutex<HashMap<String, PendingTransferEntry>>,
     pub canceled_transfers: Mutex<HashSet<String>>,
@@ -251,7 +254,11 @@ impl SharedCoreState {
 
     /// Computes the active receive auto-accept threshold in bytes based on device platform & config.
     pub fn auto_accept_threshold_bytes(&self) -> u64 {
-        let fp = &self.config.file_policy;
+        let fp = self
+            .file_policy
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.config.file_policy.clone());
         if let Some(exact) = fp.auto_accept_max_bytes_override {
             return exact;
         }

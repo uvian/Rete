@@ -113,6 +113,10 @@ pub struct CoreConfig {
     pub relay: RelayConfig,
     /// Whether this node accepts incoming office Nudges (default `true`).
     pub allow_nudge: bool,
+    /// Whether read receipts are broadcast to peers when marking conversations read (default `true`).
+    pub send_read_receipts: bool,
+    /// Whether App Lock starts locked immediately on process startup when configured (default `true`).
+    pub lock_on_startup: bool,
     /// Cooldown window enforced on BOTH sender and receiver for Nudges (default 15s).
     pub nudge_cooldown_secs: u64,
     pub auto_reply: AutoReplyConfig,
@@ -154,6 +158,8 @@ impl CoreConfig {
             gossip_peer_timeout: DEFAULT_GOSSIP_PEER_TIMEOUT,
             relay: RelayConfig::default(),
             allow_nudge: true,
+            send_read_receipts: true,
+            lock_on_startup: true,
             nudge_cooldown_secs: NUDGE_COOLDOWN_SECS,
             auto_reply: AutoReplyConfig::default(),
             file_policy: FileTransferPolicyConfig::default(),

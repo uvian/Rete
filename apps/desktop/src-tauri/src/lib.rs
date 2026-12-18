@@ -1,7 +1,12 @@
 mod commands;
+mod commands_6b;
+mod diag_zip;
 mod dto;
 mod events;
+mod nudge;
+mod qr;
 mod state;
+mod system_win;
 mod tray;
 
 use std::path::PathBuf;
@@ -9,11 +14,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use lm_core::{CoreConfig, LimesCore};
-use lm_storage::BootstrapConfig;
+use lm_storage::{BootstrapConfig, DataDirLayout, LimesConfig};
 use tauri::{Manager, RunEvent};
 use tracing::{error, info, warn};
 
+use crate::commands_6b::build_auto_reply_config;
 use crate::state::DesktopAppState;
+use crate::system_win::{GlobalHotkeyManager, spawn_idle_monitor};
 use crate::tray::{
     MAIN_WINDOW_LABEL, attach_close_to_tray_handler, ensure_main_window, setup_tray,
 };
@@ -66,9 +73,34 @@ fn init_tracing() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
+fn append_startup_log_entry(data_dir: &std::path::Path, silent_start: bool) {
+    let layout = DataDirLayout::new(data_dir);
+    let _ = layout.ensure_dirs();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let ts = lm_storage::format_timestamp_local(now_ms, 480);
+    let day = ts.get(0..10).unwrap_or("current");
+    let log_file = layout.logs_dir().join(format!("limes-{day}.log"));
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_file)
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            f,
+            "[{ts}] INFO limes-desktop v{} started (silent_start={silent_start})",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+}
+
 pub fn run() {
     init_tracing();
 
+    let silent_start = std::env::args().any(|a| a == "--silent" || a == "--minimized");
     let data_dir = resolve_data_dir();
     let display_name = default_display_name();
     let device_name = default_device_name();
@@ -76,13 +108,29 @@ pub fn run() {
         data_dir = %data_dir.display(),
         %display_name,
         %device_name,
+        silent_start,
         "Bootstrapping Limes Desktop shell"
     );
+    append_startup_log_entry(&data_dir, silent_start);
+
+    // Load persisted `<DataDir>/limes.toml` before engine startup so all settings apply immediately.
+    let layout = DataDirLayout::new(&data_dir);
+    let persisted_cfg = LimesConfig::load_or_default(&layout.config_path()).unwrap_or_else(|err| {
+        warn!(%err, "failed loading limes.toml, falling back to defaults");
+        LimesConfig::default()
+    });
 
     let mut cfg = CoreConfig::desktop(data_dir.clone(), display_name, device_name);
-    // Use local machine timezone offset if available (defaults to UTC+8 on standard CN workstations,
-    // or 0 if unavailable; can be customized in Session 6B settings).
-    cfg.tz_offset_minutes = 480;
+    cfg.network_id = persisted_cfg.network.network_id.clone();
+    cfg.relay.enabled = persisted_cfg.network.relay_enabled;
+    cfg.allow_nudge = persisted_cfg.notifications.allow_nudge;
+    cfg.send_read_receipts = persisted_cfg.privacy.send_read_receipts;
+    cfg.lock_on_startup = persisted_cfg.privacy.lock_on_startup;
+    cfg.auto_reply = build_auto_reply_config(&persisted_cfg);
+    cfg.file_policy.disk_free_reserve_mb = persisted_cfg.storage.disk_free_reserve_mb;
+    cfg.file_policy.desktop_auto_accept_max_mb = persisted_cfg.storage.desktop_auto_accept_max_mb;
+    cfg.file_policy.desktop_auto_accept_all = persisted_cfg.storage.desktop_auto_accept_all;
+    cfg.tz_offset_minutes = persisted_cfg.general.tz_offset_minutes;
 
     let core = match tauri::async_runtime::block_on(LimesCore::start(cfg)) {
         Ok(core) => Arc::new(core),
@@ -92,7 +140,8 @@ pub fn run() {
         }
     };
 
-    let app_state = DesktopAppState::new(Arc::clone(&core), data_dir);
+    let initial_shortcuts = persisted_cfg.shortcuts.clone();
+    let app_state = DesktopAppState::new(Arc::clone(&core), data_dir, persisted_cfg);
     let allow_exit = Arc::clone(&app_state.allow_exit);
 
     let builder = tauri::Builder::default()
@@ -105,6 +154,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
+            // Session 6A commands
             commands::get_workbench_snapshot,
             commands::get_network_status,
             commands::list_messages,
@@ -150,20 +200,70 @@ pub fn run() {
             commands::trigger_discovery_burst,
             commands::notify_network_change,
             commands::send_nudge,
+            // Session 6B commands
+            commands_6b::global_search,
+            commands_6b::list_conversation_media,
+            commands_6b::list_active_dates_in_month,
+            commands_6b::jump_to_date,
+            commands_6b::list_messages_around,
+            commands_6b::get_active_nudge,
+            commands_6b::nudge_open_conversation,
+            commands_6b::dismiss_nudge_popup,
+            commands_6b::take_pending_navigation,
+            commands_6b::preview_nudge_popup,
+            commands_6b::get_app_lock_status,
+            commands_6b::setup_app_lock,
+            commands_6b::change_app_lock_password,
+            commands_6b::disable_app_lock,
+            commands_6b::lock_app,
+            commands_6b::unlock_app,
+            commands_6b::reset_app_lock_with_recovery_code,
+            commands_6b::create_pairing_qr,
+            commands_6b::cancel_pairing_qr,
+            commands_6b::list_my_devices,
+            commands_6b::revoke_device,
+            commands_6b::get_app_settings,
+            commands_6b::update_app_settings,
+            commands_6b::get_shortcut_status,
+            commands_6b::get_storage_stats,
+            commands_6b::cleanup_storage,
+            commands_6b::change_recv_dir,
+            commands_6b::migrate_data_dir,
+            commands_6b::export_encrypted_backup,
+            commands_6b::import_backup_merge,
+            commands_6b::restore_backup_full,
+            commands_6b::export_conversation_readable,
+            commands_6b::restart_app,
+            commands_6b::diagnose_windows_network_cmd,
+            commands_6b::export_diagnostic_logs,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
 
-            // Bridge CoreEvent broadcast bus to any open WebView windows.
+            // Bridge CoreEvent broadcast bus to WebView windows & handle background Nudge popups.
             let rx = app.state::<DesktopAppState>().core.subscribe();
             events::spawn_core_event_bridge(app_handle.clone(), rx);
+
+            // Register Win32 global hotkeys (Quick Lock, Show Main Window, etc.) with conflict detection.
+            let hotkey_mgr = GlobalHotkeyManager::start(app_handle.clone(), initial_shortcuts);
+            app.state::<DesktopAppState>()
+                .set_hotkey_manager(hotkey_mgr);
+
+            // Start Windows `GetLastInputInfo` idle watcher for auto-lock & auto-away.
+            spawn_idle_monitor(app_handle.clone());
 
             // Set up persistent system tray menu & click-to-rebuild behavior.
             setup_tray(&app_handle)?;
 
-            // Attach WebView2 destroy-on-close handler to the initial main window.
+            // Attach WebView2 destroy-on-close handler to the initial main window, or destroy
+            // immediately if launched silently via HKCU autostart (`--silent`).
             if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-                attach_close_to_tray_handler(&main_win);
+                if silent_start {
+                    info!("Silent startup to tray: tearing down initial main WebView2 immediately");
+                    let _ = main_win.destroy();
+                } else {
+                    attach_close_to_tray_handler(&main_win);
+                }
             }
 
             Ok(())

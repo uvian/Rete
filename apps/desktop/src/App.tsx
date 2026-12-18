@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, X } from "lucide-react";
+import { AppLockScreen } from "./components/AppLockScreen";
 import { ChatPane } from "./components/ChatPane";
 import { ContactDetailPane } from "./components/ContactDetailPane";
 import { ContactsSidebar } from "./components/ContactsSidebar";
 import { ConversationSidebar } from "./components/ConversationSidebar";
+import { GlobalSearchModal } from "./components/GlobalSearchModal";
 import {
   BroadcastModal,
   CreateGroupModal,
   ForwardModal,
-  GlobalSearchPlaceholderModal,
   GroupManageModal,
   GroupReadStatusModal,
 } from "./components/Modals";
@@ -18,6 +19,7 @@ import { ToolsPane } from "./components/ToolsPane";
 import { TransferCenterPane } from "./components/TransferCenterPane";
 import { isTauriRuntime, limesApi } from "./lib/ipc";
 import type {
+  AppSettingsDto,
   DraftDto,
   GroupReadStatusDto,
   LiveTransferProgress,
@@ -27,6 +29,7 @@ import type {
   ThemeMode,
   UiCoreEvent,
   UiPresence,
+  UpdateAppSettingsPatch,
   WorkbenchSnapshotDto,
 } from "./types/limes";
 
@@ -369,12 +372,59 @@ function buildBrowserPreviewData(): {
   return { snapshot, messages };
 }
 
+function buildDefaultSettings(dataDir = "D:\\LimesData"): AppSettingsDto {
+  return {
+    data_dir: dataDir,
+    effective_recv_dir: `${dataDir}\\RecvFiles`,
+    custom_recv_dir: null,
+    desktop_auto_accept_max_mb: 200,
+    desktop_auto_accept_all: false,
+    disk_free_reserve_mb: 512,
+    theme_mode: "light",
+    send_mode: "enter",
+    auto_start: false,
+    silent_start_to_tray: true,
+    auto_away_minutes: 10,
+    tz_offset_minutes: 480,
+    desktop_notify: true,
+    notify_sound: true,
+    hide_preview: false,
+    allow_nudge: true,
+    nudge_sound: true,
+    nudge_shake: true,
+    nudge_silence_when_busy: true,
+    auto_reply_enabled: false,
+    auto_reply_message: "",
+    auto_reply_trigger_away: true,
+    auto_reply_trigger_busy: true,
+    auto_reply_trigger_dnd: true,
+    auto_reply_cooldown_secs: 600,
+    auto_lock_minutes: 15,
+    lock_on_startup: true,
+    send_read_receipts: true,
+    network_id: "",
+    relay_enabled: true,
+    shortcut_quick_lock: "Ctrl+Alt+Shift+L",
+    shortcut_show_main: "Ctrl+Alt+W",
+    shortcut_screenshot: "Ctrl+Alt+A",
+    shortcut_hide_screenshot: "Ctrl+Alt+Shift+A",
+  };
+}
+
 export function App() {
   const isCompact = useCompactLayout();
   const [compactView, setCompactView] = useState<"list" | "detail">("list");
   const [themeMode, setThemeMode] = useState<ThemeMode>(getInitialTheme);
   const [sendMode, setSendMode] = useState<"enter" | "ctrl_enter">(
     getInitialSendMode,
+  );
+  const [appSettings, setAppSettings] = useState<AppSettingsDto>(() =>
+    buildDefaultSettings(),
+  );
+  const [openAppLockOnSettings, setOpenAppLockOnSettings] = useState(false);
+  const [jumpTargetMsgId, setJumpTargetMsgId] = useState<string | null>(null);
+  const [historyWindowConvId, setHistoryWindowConvId] = useState<string | null>(
+    null,
   );
   const [activeTab, setActiveTab] = useState<NavTab>("messages");
   const [snapshot, setSnapshot] = useState<WorkbenchSnapshotDto | null>(null);
@@ -442,20 +492,70 @@ export function App() {
     return () => mq.removeEventListener("change", onChange);
   }, [themeMode]);
 
-  const cycleTheme = useCallback(() => {
-    setThemeMode((cur) =>
-      cur === "light" ? "dark" : cur === "dark" ? "system" : "light",
-    );
-  }, []);
-
-  const handleChangeSendMode = useCallback((mode: "enter" | "ctrl_enter") => {
-    setSendMode(mode);
+  const loadAppSettings = useCallback(async () => {
+    if (!isTauriRuntime()) return;
     try {
-      localStorage.setItem(SEND_MODE_STORAGE_KEY, mode);
+      const cfg = await limesApi.getAppSettings();
+      setAppSettings(cfg);
+      if (
+        cfg.theme_mode === "light" ||
+        cfg.theme_mode === "dark" ||
+        cfg.theme_mode === "system"
+      ) {
+        setThemeMode(cfg.theme_mode);
+      }
+      if (cfg.send_mode === "enter" || cfg.send_mode === "ctrl_enter") {
+        setSendMode(cfg.send_mode);
+      }
     } catch {
-      // Ignore storage error
+      // Fall back to defaults
     }
   }, []);
+
+  const handleUpdateSettings = useCallback(
+    async (patch: UpdateAppSettingsPatch) => {
+      if (!isTauriRuntime()) {
+        setAppSettings((prev) => ({ ...prev, ...patch }));
+        return;
+      }
+      try {
+        const updated = await limesApi.updateAppSettings(patch);
+        setAppSettings(updated);
+      } catch (err) {
+        notify(`保存设置失败：${String(err)}`, "error");
+      }
+    },
+    [notify],
+  );
+
+  const handleSelectTheme = useCallback(
+    (mode: ThemeMode) => {
+      setThemeMode(mode);
+      void handleUpdateSettings({ theme_mode: mode });
+    },
+    [handleUpdateSettings],
+  );
+
+  const cycleTheme = useCallback(() => {
+    setThemeMode((cur) => {
+      const next = cur === "light" ? "dark" : cur === "dark" ? "system" : "light";
+      void handleUpdateSettings({ theme_mode: next });
+      return next;
+    });
+  }, [handleUpdateSettings]);
+
+  const handleChangeSendMode = useCallback(
+    (mode: "enter" | "ctrl_enter") => {
+      setSendMode(mode);
+      try {
+        localStorage.setItem(SEND_MODE_STORAGE_KEY, mode);
+      } catch {
+        // Ignore storage error
+      }
+      void handleUpdateSettings({ send_mode: mode });
+    },
+    [handleUpdateSettings],
+  );
 
   const handleSelectNavTab = useCallback(
     (tab: NavTab) => {
@@ -533,13 +633,48 @@ export function App() {
 
   useEffect(() => {
     void refreshSnapshot();
-  }, [refreshSnapshot]);
+    void loadAppSettings();
+  }, [refreshSnapshot, loadAppSettings]);
+
+  // Handle pending navigation from Nudge popup (including after tray WebView2 rebuild)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    const navigateToConv = (convId: string) => {
+      if (!active || !convId) return;
+      setActiveTab("messages");
+      setActiveConvId(convId);
+      setHistoryWindowConvId(null);
+      if (isCompact) setCompactView("detail");
+    };
+
+    void limesApi
+      .takePendingNavigation()
+      .then((cid) => {
+        if (cid) navigateToConv(cid);
+      })
+      .catch(() => {});
+
+    void limesApi
+      .subscribeNavigateConv((cid) => navigateToConv(cid))
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [isCompact]);
 
   useEffect(() => {
-    if (activeConvId) {
+    if (activeConvId && historyWindowConvId !== activeConvId) {
       void loadConversationMessages(activeConvId, true);
     }
-  }, [activeConvId, loadConversationMessages]);
+  }, [activeConvId, historyWindowConvId, loadConversationMessages]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -647,7 +782,23 @@ export function App() {
           break;
         }
         case "nudge_received": {
-          notify(`收到提醒：${ev.message || "对方提醒您查看消息"}`);
+          if (ev.silenced) {
+            notify(`收到静默提醒（当前忙碌/勿扰）：${ev.message || "对方提醒您查看消息"}`);
+          }
+          break;
+        }
+        case "device_paired": {
+          notify(`新设备「${ev.device_name}」已成功配对，正在自动同步记录`);
+          void refreshSnapshot();
+          break;
+        }
+        case "device_revoked": {
+          notify("已吊销指定设备授权");
+          void refreshSnapshot();
+          break;
+        }
+        case "system_notice": {
+          notify(ev.message, ev.tone);
           break;
         }
         case "peer_discovered":
@@ -687,7 +838,10 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key.toLowerCase() === "k" || e.key.toLowerCase() === "f")
+      ) {
         e.preventDefault();
         setGlobalSearchOpen(true);
       } else if (e.altKey && e.key === "1") {
@@ -956,6 +1110,105 @@ export function App() {
     }
   };
 
+  const handleJumpToConversation = useCallback(
+    async (convId: string, targetMsgId?: string | null) => {
+      setActiveTab("messages");
+      setActiveConvId(convId);
+      if (isCompact) setCompactView("detail");
+
+      if (!targetMsgId) {
+        setHistoryWindowConvId(null);
+        setJumpTargetMsgId(null);
+        return;
+      }
+
+      if (!isTauriRuntime()) {
+        setJumpTargetMsgId(targetMsgId);
+        return;
+      }
+
+      try {
+        const res = await limesApi.listMessagesAround(convId, targetMsgId);
+        if (res.messages.length > 0) {
+          setMessagesByConv((prev) => ({ ...prev, [convId]: res.messages }));
+          setHistoryWindowConvId(convId);
+          setJumpTargetMsgId(res.target_msg_id ?? targetMsgId);
+        }
+      } catch (err) {
+        notify(`定位消息失败：${String(err)}`, "error");
+      }
+    },
+    [isCompact, notify],
+  );
+
+  const handleJumpToDate = useCallback(
+    async (convId: string, year: number, month: number, day: number) => {
+      if (!isTauriRuntime()) {
+        const list = messagesByConv[convId] ?? [];
+        const match = list.find((m) => {
+          const dt = new Date(m.created_at);
+          return (
+            dt.getFullYear() === year &&
+            dt.getMonth() + 1 === month &&
+            dt.getDate() === day
+          );
+        });
+        if (match) {
+          setJumpTargetMsgId(match.msg_id);
+        } else {
+          notify("当天没有聊天记录");
+        }
+        return;
+      }
+      try {
+        const res = await limesApi.jumpToDate(convId, year, month, day);
+        if (!res.target_msg_id || res.messages.length === 0) {
+          notify("当天没有聊天记录");
+          return;
+        }
+        setMessagesByConv((prev) => ({ ...prev, [convId]: res.messages }));
+        setHistoryWindowConvId(convId);
+        setJumpTargetMsgId(res.target_msg_id);
+        notify(
+          `已跳转至 ${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")} 首条消息`,
+        );
+      } catch (err) {
+        notify(`按日期跳转失败：${String(err)}`, "error");
+      }
+    },
+    [messagesByConv, notify],
+  );
+
+  const handleReturnToLatest = useCallback(
+    async (convId: string) => {
+      setHistoryWindowConvId(null);
+      setJumpTargetMsgId(null);
+      await loadConversationMessages(convId, true);
+    },
+    [loadConversationMessages],
+  );
+
+  const handleClickLockRail = useCallback(() => {
+    if (!snapshot) return;
+    if (snapshot.app_lock.enabled) {
+      if (isTauriRuntime()) {
+        void limesApi
+          .lockApp()
+          .then(() => refreshSnapshot())
+          .catch((err) => notify(`锁屏失败：${String(err)}`, "error"));
+      } else {
+        setSnapshot((prev) =>
+          prev
+            ? { ...prev, app_lock: { ...prev.app_lock, locked: true } }
+            : prev,
+        );
+      }
+    } else {
+      setActiveTab("settings");
+      setOpenAppLockOnSettings(true);
+    }
+  }, [notify, refreshSnapshot, snapshot]);
+
   if (loadError) {
     return (
       <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--lm-canvas-bg)] p-6 text-center">
@@ -1001,9 +1254,7 @@ export function App() {
         onCycleTheme={cycleTheme}
         onChangePresence={handleChangePresence}
         onUpdateProfile={handleUpdateProfile}
-        onClickLockPlaceholder={() =>
-          notify("安全锁屏未启用，可在「设置 → 账号与存储」中查看")
-        }
+        onClickLockPlaceholder={handleClickLockRail}
       />
 
       {activeTab === "messages" ? (
@@ -1015,6 +1266,8 @@ export function App() {
               peersById={peersById}
               activeConvId={activeConvId}
               onSelectConversation={(cid) => {
+                setHistoryWindowConvId(null);
+                setJumpTargetMsgId(null);
                 setActiveConvId(cid);
                 if (isCompact) setCompactView("detail");
               }}
@@ -1164,6 +1417,12 @@ export function App() {
               }
             }}
             onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
+            jumpTargetMsgId={jumpTargetMsgId}
+            isHistoryWindow={historyWindowConvId === activeConvId && activeConvId !== null}
+            onConsumeJumpTarget={() => setJumpTargetMsgId(null)}
+            onJumpToMessageAround={(cid, mid) => handleJumpToConversation(cid, mid)}
+            onJumpToDate={handleJumpToDate}
+            onReturnToLatest={handleReturnToLatest}
             onAcceptTransfer={async (tid, customPath) => {
               try {
                 await limesApi.acceptPendingTransfer(tid, customPath);
@@ -1386,11 +1645,18 @@ export function App() {
           isCompact={isCompact}
           selfProfile={snapshot.self_profile}
           appLock={snapshot.app_lock}
+          appSettings={appSettings}
+          conversations={snapshot.conversations}
           themeMode={themeMode}
           sendMode={sendMode}
           networkStatus={snapshot.network_status}
-          onSelectTheme={setThemeMode}
+          initialOpenAppLock={openAppLockOnSettings}
+          onConsumeInitialOpenAppLock={() => setOpenAppLockOnSettings(false)}
+          onSelectTheme={handleSelectTheme}
           onChangeSendMode={handleChangeSendMode}
+          onUpdateSettings={handleUpdateSettings}
+          onReloadSettings={loadAppSettings}
+          onRefreshSnapshot={refreshSnapshot}
           onUpdateProfile={handleUpdateProfile}
           onToggleRelay={handleToggleRelay}
           onRefreshDiscovery={handleRefreshDiscovery}
@@ -1461,14 +1727,27 @@ export function App() {
       ) : null}
 
       {globalSearchOpen ? (
-        <GlobalSearchPlaceholderModal
+        <GlobalSearchModal
           conversations={snapshot.conversations}
-          onSelectConversation={(cid) => {
-            setActiveConvId(cid);
-            setActiveTab("messages");
-            if (isCompact) setCompactView("detail");
+          peers={snapshot.peers}
+          groups={snapshot.groups}
+          messagesByConv={messagesByConv}
+          activeConvId={activeConvId}
+          onJumpToConversation={(cid, mid) => {
+            void handleJumpToConversation(cid, mid);
           }}
           onClose={() => setGlobalSearchOpen(false)}
+        />
+      ) : null}
+
+      {snapshot.app_lock.enabled && snapshot.app_lock.locked ? (
+        <AppLockScreen
+          displayName={snapshot.self_profile.display_name}
+          deviceName={snapshot.self_profile.device_name}
+          onUnlocked={async () => {
+            await refreshSnapshot();
+          }}
+          onNotify={notify}
         />
       ) : null}
 

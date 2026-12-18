@@ -2,11 +2,13 @@ use lm_core::{CoreEvent, id_to_hex};
 use lm_net::Route;
 use lm_storage::{MessageRecord, MessageStatus, TransferDirection};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::broadcast;
 use tracing::debug;
 
 use crate::dto::{UiConnectionKind, UiDeviceType, UiPresence};
+use crate::nudge::{ActiveNudgeDto, show_nudge_popup};
+use crate::state::DesktopAppState;
 
 pub const CORE_EVENT_CHANNEL: &str = "limes://core-event";
 
@@ -153,6 +155,20 @@ pub enum UiCoreEvent {
     },
     RelayToggled {
         enabled: bool,
+    },
+    DevicePaired {
+        user_id: String,
+        device_id: String,
+        device_name: String,
+        device_type: UiDeviceType,
+    },
+    DeviceRevoked {
+        user_id: String,
+        device_id: String,
+    },
+    SystemNotice {
+        message: String,
+        tone: String,
     },
 }
 
@@ -405,22 +421,34 @@ fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
             is_bridge,
             nic_count,
         }),
-        CoreEvent::NudgeAcked { .. }
-        | CoreEvent::DevicePaired { .. }
-        | CoreEvent::DeviceRevoked { .. }
-        | CoreEvent::ClipboardReceived { .. } => None,
+        CoreEvent::DevicePaired {
+            user_id,
+            device_id,
+            device_name,
+            device_type,
+        } => Some(UiCoreEvent::DevicePaired {
+            user_id: id_to_hex(&user_id),
+            device_id: id_to_hex(&device_id),
+            device_name,
+            device_type: device_type.into(),
+        }),
+        CoreEvent::DeviceRevoked { user_id, device_id } => Some(UiCoreEvent::DeviceRevoked {
+            user_id: id_to_hex(&user_id),
+            device_id: id_to_hex(&device_id),
+        }),
+        CoreEvent::NudgeAcked { .. } | CoreEvent::ClipboardReceived { .. } => None,
     }
 }
 
-/// Bridges `LimesCore`'s broadcast event bus to active WebView windows (`limes://core-event`).
-///
-/// When the main window is destroyed to the system tray, `app.emit` safely becomes a lightweight
-/// no-op while `LimesCore` keeps running uninterrupted in the background.
+/// Bridges `LimesCore`'s broadcast event bus to active WebView windows (`limes://core-event`),
+/// and handles background OS-level reactions such as the always-on-top Nudge popup (which works
+/// even when the main WebView2 window has been destroyed to the tray) and alert sound playback.
 pub fn spawn_core_event_bridge(app: AppHandle, mut rx: broadcast::Receiver<CoreEvent>) {
     tauri::async_runtime::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
+                    handle_background_side_effects(&app, &ev).await;
                     if let Some(dto) = map_core_event(ev) {
                         let _ = app.emit(CORE_EVENT_CHANNEL, dto);
                     }
@@ -432,4 +460,94 @@ pub fn spawn_core_event_bridge(app: AppHandle, mut rx: broadcast::Receiver<CoreE
             }
         }
     });
+}
+
+async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
+    let state = app.state::<DesktopAppState>();
+    let cfg = state.config_snapshot();
+
+    match ev {
+        CoreEvent::NudgeReceived {
+            nudge_id,
+            conv_id,
+            sender_uid,
+            message,
+            silenced,
+            sent_at_ms,
+            ..
+        } => {
+            if !cfg.notifications.allow_nudge {
+                return;
+            }
+            if *silenced && cfg.notifications.nudge_silence_when_busy {
+                // Respect busy/DND silent downgrade: no popup, no sound, no shake.
+                return;
+            }
+
+            let sender_uid_hex = id_to_hex(sender_uid);
+            let sender_name = state
+                .core
+                .storage()
+                .get_peer(sender_uid_hex.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|p| {
+                    if !p.remark.trim().is_empty() {
+                        p.remark
+                    } else if !p.display_name.trim().is_empty() {
+                        p.display_name
+                    } else {
+                        sender_uid_hex.chars().take(10).collect()
+                    }
+                })
+                .unwrap_or_else(|| sender_uid_hex.chars().take(10).collect());
+
+            let lock_status = state.core.app_lock_status();
+            let masked = lock_status.locked || cfg.notifications.hide_preview;
+            let display_message = if masked {
+                if lock_status.locked {
+                    "应用已锁定，点击立即查看并输入密码解锁".to_string()
+                } else {
+                    "收到一条紧急提醒（已开启防窥屏隐藏正文）".to_string()
+                }
+            } else if message.trim().is_empty() {
+                "提醒您查看当前消息".to_string()
+            } else {
+                message.clone()
+            };
+
+            show_nudge_popup(
+                app,
+                ActiveNudgeDto {
+                    nudge_id: nudge_id.clone(),
+                    conv_id: conv_id.clone(),
+                    sender_uid: sender_uid_hex,
+                    sender_name,
+                    message: display_message,
+                    masked,
+                    sent_at_ms: *sent_at_ms,
+                    shake: cfg.notifications.nudge_shake,
+                    sound: cfg.notifications.nudge_sound && cfg.notifications.notify_sound,
+                },
+            );
+        }
+        CoreEvent::MessageReceived { message, .. } => {
+            let local_uid_hex = id_to_hex(&state.core.user_id());
+            if message.sender_uid != local_uid_hex && cfg.notifications.notify_sound {
+                let muted = state
+                    .core
+                    .storage()
+                    .get_conversation(message.conv_id.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.is_muted);
+                if !muted {
+                    crate::system_win::play_message_sound();
+                }
+            }
+        }
+        _ => {}
+    }
 }

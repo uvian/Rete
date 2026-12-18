@@ -36,10 +36,11 @@ pub use calendar::{
 };
 pub use cas::{CasEvictionReport, cas_object_path, validate_blake3_hex};
 pub use config::{
-    AppLockRecord, BootstrapConfig, DEFAULT_ANDROID_AUTO_ACCEPT_MAX_MB, DEFAULT_CAS_MAX_BYTES,
-    DEFAULT_CAS_RETENTION_DAYS, DEFAULT_DESKTOP_AUTO_ACCEPT_MAX_MB, DataDirLayout, LimesConfig,
-    StorageConfig, disable_app_lock, is_app_lock_enabled, reset_app_lock_with_recovery_code,
-    setup_app_lock, verify_app_lock_password,
+    AppLockRecord, AutoReplySettings, BootstrapConfig, DEFAULT_ANDROID_AUTO_ACCEPT_MAX_MB,
+    DEFAULT_CAS_MAX_BYTES, DEFAULT_CAS_RETENTION_DAYS, DEFAULT_DESKTOP_AUTO_ACCEPT_MAX_MB,
+    DataDirLayout, GeneralConfig, LimesConfig, NetworkSettingsConfig, NotificationsConfig,
+    PrivacyConfig, ShortcutsConfig, StorageConfig, disable_app_lock, is_app_lock_enabled,
+    reset_app_lock_with_recovery_code, setup_app_lock, verify_app_lock_password,
 };
 pub use db::DbHandle;
 pub use disk::{
@@ -342,6 +343,16 @@ impl Storage {
         self.db.with_reader_async(repo::list_groups).await
     }
 
+    pub async fn search_groups(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> Result<Vec<(GroupRecord, String)>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::search_groups(conn, &query, limit))
+            .await
+    }
+
     pub async fn list_group_members(
         &self,
         group_id: String,
@@ -433,6 +444,33 @@ impl Storage {
     ) -> Result<Vec<MessageRecord>, StorageError> {
         self.db
             .with_reader_async(move |conn| repo::list_all_messages_since(conn, since_ts, limit))
+            .await
+    }
+
+    pub async fn list_messages_in_range(
+        &self,
+        conv_id: String,
+        start_ts_ms: i64,
+        end_ts_ms_exclusive: i64,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::list_messages_in_range(conn, &conv_id, start_ts_ms, end_ts_ms_exclusive)
+            })
+            .await
+    }
+
+    pub async fn list_messages_around(
+        &self,
+        conv_id: String,
+        anchor_ts_ms: i64,
+        before_limit: usize,
+        after_limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::list_messages_around(conn, &conv_id, anchor_ts_ms, before_limit, after_limit)
+            })
             .await
     }
 
@@ -591,6 +629,29 @@ impl Storage {
     ) -> Result<Vec<FileTransferRecord>, StorageError> {
         self.db
             .with_reader_async(move |conn| repo::list_file_transfers_by_state(conn, &states))
+            .await
+    }
+
+    pub async fn list_conversation_transfers(
+        &self,
+        conv_id: String,
+        limit: usize,
+    ) -> Result<Vec<(FileTransferRecord, i64, String)>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::list_conversation_transfers(conn, &conv_id, limit))
+            .await
+    }
+
+    pub async fn search_file_transfers(
+        &self,
+        query: String,
+        conv_id: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<(FileTransferRecord, String, i64)>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::search_file_transfers(conn, &query, conv_id.as_deref(), limit)
+            })
             .await
     }
 

@@ -31,6 +31,8 @@ import {
   Pin,
   RotateCw,
   Scissors,
+  Search,
+  Send,
   Smartphone,
   Trash2,
   Undo2,
@@ -58,6 +60,7 @@ import type {
   PeerDto,
   TransferDto,
 } from "../types/limes";
+import { ChatDrawer, type ChatDrawerTab } from "./ChatDrawer";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox";
 import { DropConfirmModal, PasteImageModal } from "./Modals";
 import { Avatar } from "./ui/Avatar";
@@ -94,6 +97,17 @@ interface ChatPaneProps {
   onOpenGroupReadStatus: (groupId: string, msgId: string) => void;
   onOpenGroupManage: (tab: "announcement" | "members") => void;
   onOpenGlobalSearch: () => void;
+  jumpTargetMsgId?: string | null;
+  isHistoryWindow?: boolean;
+  onConsumeJumpTarget?: () => void;
+  onJumpToMessageAround?: (convId: string, msgId: string) => Promise<void>;
+  onJumpToDate?: (
+    convId: string,
+    year: number,
+    month: number,
+    day: number,
+  ) => Promise<void>;
+  onReturnToLatest?: (convId: string) => Promise<void>;
   onAcceptTransfer: (
     transferId: string,
     customSavePath?: string | null,
@@ -164,6 +178,12 @@ export function ChatPane({
   onOpenGroupReadStatus,
   onOpenGroupManage,
   onOpenGlobalSearch,
+  jumpTargetMsgId = null,
+  isHistoryWindow = false,
+  onConsumeJumpTarget,
+  onJumpToMessageAround,
+  onJumpToDate,
+  onReturnToLatest,
   onAcceptTransfer,
   onRejectTransfer,
   onCancelTransfer,
@@ -177,6 +197,11 @@ export function ChatPane({
   const [sending, setSending] = useState(false);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const [announcementExpanded, setAnnouncementExpanded] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<ChatDrawerTab>("calendar");
+  const [nudgePopoverOpen, setNudgePopoverOpen] = useState(false);
+  const [nudgeText, setNudgeText] = useState("");
+  const [nudgeBusy, setNudgeBusy] = useState(false);
 
   const [isDragging, setIsDragging] = useState(false);
   const [pendingDropItems, setPendingDropItems] = useState<
@@ -225,6 +250,7 @@ export function ChatPane({
       }
       setAnnouncementExpanded(false);
       setHighlightedMsgId(null);
+      setNudgePopoverOpen(false);
     }
   }, [conversation?.conv_id, draft?.content, draft?.reply_to_id, messagesById]);
 
@@ -359,7 +385,25 @@ export function ChatPane({
   const prevConvForScrollRef = useRef<string | null>(null);
   useEffect(() => {
     const convId = conversation?.conv_id ?? null;
+    if (jumpTargetMsgId) {
+      const idx = messages.findIndex((m) => m.msg_id === jumpTargetMsgId);
+      if (idx >= 0) {
+        prevConvForScrollRef.current = convId;
+        prevCountRef.current = messages.length;
+        requestAnimationFrame(() => {
+          virtualizer.scrollToIndex(idx, { align: "center" });
+        });
+        setHighlightedMsgId(jumpTargetMsgId);
+        onConsumeJumpTarget?.();
+        const target = jumpTargetMsgId;
+        window.setTimeout(() => {
+          setHighlightedMsgId((cur) => (cur === target ? null : cur));
+        }, 2200);
+        return;
+      }
+    }
     if (
+      !isHistoryWindow &&
       messages.length > 0 &&
       (prevConvForScrollRef.current !== convId ||
         messages.length > prevCountRef.current)
@@ -373,11 +417,23 @@ export function ChatPane({
       prevConvForScrollRef.current = convId;
       prevCountRef.current = messages.length;
     }
-  }, [conversation?.conv_id, messages.length, virtualizer]);
+  }, [
+    conversation?.conv_id,
+    messages,
+    messages.length,
+    virtualizer,
+    jumpTargetMsgId,
+    isHistoryWindow,
+    onConsumeJumpTarget,
+  ]);
 
   const jumpToMessage = (msgId: string) => {
     const idx = messages.findIndex((m) => m.msg_id === msgId);
     if (idx < 0) {
+      if (conversation && onJumpToMessageAround) {
+        void onJumpToMessageAround(conversation.conv_id, msgId);
+        return;
+      }
       onNotify("原消息不在当前已加载列表中");
       return;
     }
@@ -385,7 +441,36 @@ export function ChatPane({
     setHighlightedMsgId(msgId);
     window.setTimeout(() => {
       setHighlightedMsgId((cur) => (cur === msgId ? null : cur));
-    }, 1800);
+    }, 2200);
+  };
+
+  const handleSendNudge = async () => {
+    if (!conversation || !peer || nudgeBusy) return;
+    if (!isTauriRuntime()) {
+      setNudgePopoverOpen(false);
+      setNudgeText("");
+      onNotify(`已向「${conversation.title}」发送震动提醒`);
+      return;
+    }
+    setNudgeBusy(true);
+    try {
+      const status = await limesApi.sendNudge(
+        peer.user_id,
+        conversation.conv_id,
+        nudgeText.trim(),
+      );
+      setNudgePopoverOpen(false);
+      setNudgeText("");
+      if (status.includes("Silenced")) {
+        onNotify(`已发送给「${conversation.title}」（对方处于忙碌/勿扰，已静默降级提醒）`);
+      } else {
+        onNotify(`已向「${conversation.title}」弹出震动提醒`);
+      }
+    } catch (err) {
+      onNotify(`发送震动提醒失败：${String(err)}`, "error");
+    } finally {
+      setNudgeBusy(false);
+    }
   };
 
   const handleSubmit = async () => {
@@ -532,6 +617,7 @@ export function ChatPane({
   const groupTargetCount = group ? Math.max(0, group.members.length - 1) : 0;
 
   return (
+    <div className="relative flex min-w-0 flex-1 overflow-hidden bg-[var(--lm-canvas-bg)]">
     <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--lm-canvas-bg)]">
       {/* Crisp Chat Header with WeChat-style Back button in compact mode */}
       <header className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-[var(--lm-border)] px-3 sm:px-5">
@@ -659,12 +745,34 @@ export function ChatPane({
             </>
           ) : null}
 
-          <Tooltip label="搜索聊天记录" shortcut="Ctrl+K" side="bottom">
+          <Tooltip label="全局搜索" shortcut="Ctrl+K" side="bottom">
             <button
               type="button"
               onClick={onOpenGlobalSearch}
               className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-              aria-label="搜索聊天记录"
+              aria-label="全局搜索"
+            >
+              <Search size={16} strokeWidth={1.75} />
+            </button>
+          </Tooltip>
+
+          <Tooltip label="文件 / 图片 / 日历跳转" side="bottom">
+            <button
+              type="button"
+              onClick={() => {
+                if (drawerOpen) {
+                  setDrawerOpen(false);
+                } else {
+                  setDrawerTab("calendar");
+                  setDrawerOpen(true);
+                }
+              }}
+              className={`inline-flex h-8 w-8 items-center justify-center rounded-md transition ${
+                drawerOpen
+                  ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                  : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+              }`}
+              aria-label="文件、图片与日历日期跳转"
             >
               <CalendarSearch size={16} strokeWidth={1.75} />
             </button>
@@ -752,6 +860,20 @@ export function ChatPane({
         <div className="shrink-0 border-b border-[var(--lm-border-subtle)] bg-[#FFF7EB] px-5 py-2 text-xs text-[#A85500] dark:bg-[#3A2B18] dark:text-[#FFBE73]">
           <span className="font-medium">对方离线留言：</span>
           {offlineBannerText}
+        </div>
+      ) : null}
+
+      {/* History Date/Search Jump Strip */}
+      {isHistoryWindow && onReturnToLatest ? (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--lm-border-subtle)] bg-[var(--lm-brand-soft)] px-5 py-1.5 text-xs text-[var(--lm-text-primary)]">
+          <span>正在查看定位的历史聊天记录片段</span>
+          <button
+            type="button"
+            onClick={() => void onReturnToLatest(conversation.conv_id)}
+            className="font-medium text-[var(--lm-brand)] hover:underline"
+          >
+            回到最新消息
+          </button>
         </div>
       ) : null}
 
@@ -1344,16 +1466,71 @@ export function ChatPane({
 
             <div className="mx-1 h-3.5 w-px bg-[var(--lm-border)]" />
 
-            <Tooltip label="震动提醒" side="top">
-              <button
-                type="button"
-                onClick={() => onNotify("震动提醒功能即将开放")}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                aria-label="震动提醒"
-              >
-                <Bell size={16} strokeWidth={1.75} />
-              </button>
-            </Tooltip>
+            <div className="relative">
+              <Tooltip label="发送震动提醒" side="top">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (conversation.conv_type !== "dm" || !peer) {
+                      onNotify("请在同事单聊窗口中使用震动提醒");
+                      return;
+                    }
+                    setNudgePopoverOpen((v) => !v);
+                  }}
+                  className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition ${
+                    nudgePopoverOpen
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                  }`}
+                  aria-label="发送震动提醒"
+                >
+                  <Bell size={16} strokeWidth={1.75} />
+                </button>
+              </Tooltip>
+
+              {nudgePopoverOpen && peer ? (
+                <div className="absolute bottom-9 left-0 z-40 w-72 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 shadow-xl">
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[var(--lm-text-primary)]">
+                      震动呼唤 · {conversation.title}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setNudgePopoverOpen(false)}
+                      className="text-[var(--lm-text-muted)] hover:text-[var(--lm-text-primary)]"
+                      aria-label="关闭"
+                    >
+                      <X size={13} strokeWidth={1.75} />
+                    </button>
+                  </div>
+                  <p className="mb-2 text-[11px] text-[var(--lm-text-muted)]">
+                    对方最小化到托盘也能弹出置顶提醒（15 秒冷却；忙碌/勿扰自动静默）。
+                  </p>
+                  <textarea
+                    value={nudgeText}
+                    onChange={(e) => setNudgeText(e.target.value)}
+                    rows={2}
+                    maxLength={200}
+                    placeholder="可选：输入紧急呼唤文案（留空则发送默认提醒）..."
+                    className="w-full resize-none rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] p-2 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
+                  />
+                  <div className="mt-2 flex items-center justify-between">
+                    <span className="text-[10px] text-[var(--lm-text-muted)] tabular-nums">
+                      {nudgeText.length}/200
+                    </span>
+                    <button
+                      type="button"
+                      disabled={nudgeBusy}
+                      onClick={() => void handleSendNudge()}
+                      className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-3 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                    >
+                      <Send size={12} strokeWidth={1.75} />
+                      {nudgeBusy ? "发送中..." : "立即震动提醒"}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
 
             <Tooltip label="屏幕截图" shortcut="Ctrl+Alt+A" side="top">
               <button
@@ -1459,6 +1636,34 @@ export function ChatPane({
         />
       ) : null}
     </main>
+
+    {drawerOpen ? (
+      <ChatDrawer
+        convId={conversation.conv_id}
+        messages={messages}
+        initialTab={drawerTab}
+        onClose={() => setDrawerOpen(false)}
+        onJumpToMessageId={(mid) => jumpToMessage(mid)}
+        onJumpToDate={async (year, month, day) => {
+          if (onJumpToDate) {
+            await onJumpToDate(conversation.conv_id, year, month, day);
+          }
+        }}
+        onOpenImagePath={(localPath) => {
+          const idx = conversationImages.findIndex(
+            (img) => img.localPath === localPath,
+          );
+          if (idx >= 0) {
+            setLightboxIndex(idx);
+          } else {
+            void onOpenFile(localPath);
+          }
+        }}
+        onOpenFile={onOpenFile}
+        onRevealFile={onRevealFile}
+      />
+    ) : null}
+    </div>
   );
 }
 

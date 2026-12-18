@@ -110,3 +110,13 @@
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+@keyframes lm-nudge-shake {
+  0%, 100% { transform: translateX(0); }
+  15%, 45%, 75% { transform: translateX(-3px); }
+  30%, 60%, 90% { transform: translateX(3px); }
+}
+
+.animate-lm-nudge-shake {
+  animation: lm-nudge-shake 0.42s ease-in-out;
+}

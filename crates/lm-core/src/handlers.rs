@@ -316,7 +316,7 @@ async fn handle_incoming_nudge(
         };
     }
 
-    if !state.config.allow_nudge {
+    if !state.allow_nudge.load(std::sync::atomic::Ordering::Acquire) {
         return NudgeAck {
             nudge_id: nudge.nudge_id,
             status: NudgeAckStatus::Disabled,

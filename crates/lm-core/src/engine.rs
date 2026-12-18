@@ -176,6 +176,9 @@ impl LimesCore {
 
         let state = Arc::new(SharedCoreState {
             auto_reply_cfg: RwLock::new(config.auto_reply.clone()),
+            file_policy: RwLock::new(config.file_policy.clone()),
+            allow_nudge: AtomicBool::new(config.allow_nudge),
+            send_read_receipts: AtomicBool::new(config.send_read_receipts),
             network_id: RwLock::new(config.network_id.clone()),
             network_hash: RwLock::new(network_hash),
             config: config.clone(),
@@ -193,7 +196,7 @@ impl LimesCore {
             auto_reply_cooldown: Mutex::new(HashMap::new()),
             pending_transfers: Mutex::new(HashMap::new()),
             canceled_transfers: Mutex::new(HashSet::new()),
-            app_locked: AtomicBool::new(app_lock_enabled),
+            app_locked: AtomicBool::new(app_lock_enabled && config.lock_on_startup),
             events_tx,
             outbox_wake_tx,
             send_queue_tx,
@@ -2108,18 +2111,20 @@ impl LimesCore {
         }
 
         if let Ok(net) = self.state.net() {
-            for uid in target_users {
-                if self.state.is_user_blocked(&uid) {
-                    continue;
-                }
-                for did in self.state.online_devices_for_user(&uid) {
-                    let _ = net
-                        .send_control_frame_to_peer(
-                            did,
-                            ControlFrame::ReadReceipt(receipt.clone()),
-                            false,
-                        )
-                        .await;
+            if self.state.send_read_receipts.load(Ordering::Acquire) {
+                for uid in target_users {
+                    if self.state.is_user_blocked(&uid) {
+                        continue;
+                    }
+                    for did in self.state.online_devices_for_user(&uid) {
+                        let _ = net
+                            .send_control_frame_to_peer(
+                                did,
+                                ControlFrame::ReadReceipt(receipt.clone()),
+                                false,
+                            )
+                            .await;
+                    }
                 }
             }
             for own_did in self.state.own_other_online_devices() {
@@ -2442,6 +2447,61 @@ impl LimesCore {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    /// Dynamically toggles whether incoming Nudges are accepted and updates capability flags.
+    pub fn set_allow_nudge(&self, allow: bool) {
+        self.state.allow_nudge.store(allow, Ordering::Release);
+        if let Ok(net) = self.state.net() {
+            net.update_local_profile(|p| {
+                if allow {
+                    p.capability_flags |= CAP_NUDGE;
+                } else {
+                    p.capability_flags &= !CAP_NUDGE;
+                }
+            });
+            net.update_discovery_profile(|p| {
+                if allow {
+                    p.capability_flags |= CAP_NUDGE;
+                } else {
+                    p.capability_flags &= !CAP_NUDGE;
+                }
+            });
+        }
+    }
+
+    pub fn allow_nudge(&self) -> bool {
+        self.state.allow_nudge.load(Ordering::Acquire)
+    }
+
+    /// Dynamically toggles whether read receipts are broadcast to peers.
+    pub fn set_send_read_receipts(&self, enabled: bool) {
+        self.state
+            .send_read_receipts
+            .store(enabled, Ordering::Release);
+    }
+
+    pub fn send_read_receipts(&self) -> bool {
+        self.state.send_read_receipts.load(Ordering::Acquire)
+    }
+
+    /// Dynamically updates desktop file auto-accept threshold policy.
+    pub fn set_desktop_file_policy(
+        &self,
+        desktop_auto_accept_max_mb: u64,
+        desktop_auto_accept_all: bool,
+    ) {
+        if let Ok(mut guard) = self.state.file_policy.write() {
+            guard.desktop_auto_accept_max_mb = desktop_auto_accept_max_mb;
+            guard.desktop_auto_accept_all = desktop_auto_accept_all;
+        }
+    }
+
+    /// Dynamically updates the active file receive root directory for subsequent incoming transfers.
+    pub fn set_recv_root(&self, new_root: PathBuf) {
+        if let Ok(net) = self.state.net() {
+            net.set_recv_root(new_root);
+        }
     }
 
     // -----------------------------------------------------------------------

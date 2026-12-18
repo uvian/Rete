@@ -418,4 +418,266 @@ export type UiCoreEvent =
   | {
       type: "relay_toggled";
       enabled: boolean;
+    }
+  | {
+      type: "device_paired";
+      user_id: string;
+      device_id: string;
+      device_name: string;
+      device_type: UiDeviceType;
+    }
+  | {
+      type: "device_revoked";
+      user_id: string;
+      device_id: string;
+    }
+  | {
+      type: "system_notice";
+      message: string;
+      tone: "info" | "error";
     };
+
+// ---------------------------------------------------------------------------
+// Session 6B DTOs
+// ---------------------------------------------------------------------------
+
+export interface SearchPeerHitDto {
+  user_id: string;
+  conv_id: string;
+  display_name: string;
+  remark: string;
+  department: string;
+  is_online: boolean;
+  presence: UiPresence;
+}
+
+export interface SearchGroupHitDto {
+  group_id: string;
+  conv_id: string;
+  title: string;
+  announcement: string;
+}
+
+export interface SearchMessageHitDto {
+  msg_id: string;
+  conv_id: string;
+  conv_title: string;
+  sender_uid: string;
+  sender_name: string;
+  msg_type: MessageType;
+  content: string;
+  created_at: number;
+}
+
+export interface SearchFileHitDto {
+  transfer_id: string;
+  msg_id: string;
+  conv_id: string;
+  conv_title: string;
+  file_name: string;
+  rel_path: string;
+  total_size: number;
+  local_path: string;
+  is_image: boolean;
+  created_at: number;
+}
+
+export interface GlobalSearchResultDto {
+  query: string;
+  peers: SearchPeerHitDto[];
+  groups: SearchGroupHitDto[];
+  messages: SearchMessageHitDto[];
+  files: SearchFileHitDto[];
+}
+
+export interface ConversationMediaItemDto {
+  transfer_id: string;
+  msg_id: string;
+  direction: TransferDirection;
+  sender_name: string;
+  file_name: string;
+  rel_path: string;
+  total_size: number;
+  local_path: string;
+  state: TransferState;
+  is_image: boolean;
+  created_at: number;
+}
+
+export interface DateJumpResultDto {
+  target_msg_id: string | null;
+  messages: MessageDto[];
+}
+
+export interface ActiveNudgeDto {
+  nudge_id: string;
+  conv_id: string;
+  sender_uid: string;
+  sender_name: string;
+  message: string;
+  masked: boolean;
+  sent_at_ms: number;
+  shake: boolean;
+  sound: boolean;
+}
+
+export interface AppLockResetDto {
+  valid: boolean;
+  new_recovery_code: string | null;
+}
+
+export interface PairingQrDto {
+  payload_json: string;
+  qr_svg: string;
+  expires_at_ms: number;
+  ttl_secs: number;
+  direct_addrs: string[];
+  bridge_addrs: string[];
+}
+
+export interface MyDeviceDto {
+  device_id: string;
+  device_name: string;
+  device_type: UiDeviceType;
+  is_current: boolean;
+  is_online: boolean;
+  is_revoked: boolean;
+  connection_kind: UiConnectionKind;
+  address: string | null;
+  issued_at: number;
+  last_seen_at: number;
+}
+
+export interface AppSettingsDto {
+  data_dir: string;
+  effective_recv_dir: string;
+  custom_recv_dir: string | null;
+  desktop_auto_accept_max_mb: number;
+  desktop_auto_accept_all: boolean;
+  disk_free_reserve_mb: number;
+  theme_mode: ThemeMode;
+  send_mode: "enter" | "ctrl_enter";
+  auto_start: boolean;
+  silent_start_to_tray: boolean;
+  auto_away_minutes: number;
+  tz_offset_minutes: number;
+  desktop_notify: boolean;
+  notify_sound: boolean;
+  hide_preview: boolean;
+  allow_nudge: boolean;
+  nudge_sound: boolean;
+  nudge_shake: boolean;
+  nudge_silence_when_busy: boolean;
+  auto_reply_enabled: boolean;
+  auto_reply_message: string;
+  auto_reply_trigger_away: boolean;
+  auto_reply_trigger_busy: boolean;
+  auto_reply_trigger_dnd: boolean;
+  auto_reply_cooldown_secs: number;
+  auto_lock_minutes: number;
+  lock_on_startup: boolean;
+  send_read_receipts: boolean;
+  network_id: string;
+  relay_enabled: boolean;
+  shortcut_quick_lock: string;
+  shortcut_show_main: string;
+  shortcut_screenshot: string;
+  shortcut_hide_screenshot: string;
+}
+
+export type UpdateAppSettingsPatch = Partial<
+  Omit<AppSettingsDto, "data_dir" | "effective_recv_dir" | "custom_recv_dir" | "disk_free_reserve_mb">
+>;
+
+export interface ShortcutStatusDto {
+  id: string;
+  label: string;
+  shortcut: string;
+  registered: boolean;
+  conflict_reason: string | null;
+  upcoming: boolean;
+}
+
+export interface StorageStatsDto {
+  data_dir: string;
+  recv_dir: string;
+  db_bytes: number;
+  cas_bytes: number;
+  cas_pinned_bytes: number;
+  cas_unpinned_bytes: number;
+  logs_bytes: number;
+  recv_files_bytes: number;
+  total_bytes: number;
+  data_disk_free_bytes: number;
+  recv_disk_free_bytes: number;
+}
+
+export interface CleanupResultDto {
+  cas_removed_objects: number;
+  cas_freed_bytes: number;
+  logs_removed_files: number;
+  logs_freed_bytes: number;
+  vacuumed: boolean;
+}
+
+export interface RecvDirMigrationDto {
+  new_recv_dir: string;
+  files_migrated: number;
+  bytes_migrated: number;
+  db_rows_updated: number;
+}
+
+export interface DataDirMigrationDto {
+  source_dir: string;
+  target_dir: string;
+  files_copied: number;
+  bytes_copied: number;
+  verified_schema_version: number;
+  bootstrap_path: string;
+  requires_restart: boolean;
+}
+
+export interface BackupExportDto {
+  output_path: string;
+  db_bytes: number;
+  cas_file_count: number;
+  included_identity_key: boolean;
+  encrypted: boolean;
+  total_backup_bytes: number;
+}
+
+export interface BackupMergeDto {
+  merged_peers: number;
+  merged_devices: number;
+  merged_conversations: number;
+  merged_groups: number;
+  merged_messages: number;
+  merged_file_transfers: number;
+  merged_cas_objects: number;
+  merged_read_receipts: number;
+  rebuilt_fts_entries: number;
+  restored_identity_key: boolean;
+}
+
+export interface NetworkCheckItemDto {
+  title: string;
+  status: "ok" | "warn" | "error";
+  detail: string;
+  suggestion: string | null;
+}
+
+export interface NetworkDiagnosticReportDto {
+  checked_at_ms: number;
+  overall_status: "ok" | "warn" | "error";
+  quic_port: number;
+  discovery_port: number;
+  nic_count: number;
+  is_bridge: boolean;
+  items: NetworkCheckItemDto[];
+}
+
+export interface DiagnosticExportDto {
+  output_path: string;
+  files_included: number;
+  total_bytes: number;
+}

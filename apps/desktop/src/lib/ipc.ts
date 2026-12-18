@@ -2,16 +2,35 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  ActiveNudgeDto,
+  AppLockResetDto,
+  AppLockStatusDto,
+  AppSettingsDto,
+  BackupExportDto,
+  BackupMergeDto,
   BroadcastResultDto,
+  CleanupResultDto,
+  ConversationMediaItemDto,
+  DataDirMigrationDto,
+  DateJumpResultDto,
+  DiagnosticExportDto,
   DroppedItemInfoDto,
+  GlobalSearchResultDto,
   GroupDto,
   GroupReadStatusDto,
   MessageDto,
+  MyDeviceDto,
+  NetworkDiagnosticReportDto,
   NetworkStatusDto,
+  PairingQrDto,
+  RecvDirMigrationDto,
   SendMessageReport,
+  ShortcutStatusDto,
+  StorageStatsDto,
   TransferDto,
   UiCoreEvent,
   UiPresence,
+  UpdateAppSettingsPatch,
   WorkbenchSnapshotDto,
 } from "../types/limes";
 
@@ -281,12 +300,310 @@ export const limesApi = {
     return invoke<string>("send_nudge", { targetUserId, convId, message });
   },
 
+  // --- Session 6B: Global Search, Media & Calendar Jump ---
+
+  globalSearch(
+    query: string,
+    convId?: string | null,
+    limit = 30,
+  ): Promise<GlobalSearchResultDto> {
+    return invoke<GlobalSearchResultDto>("global_search", {
+      query,
+      convId: convId ?? null,
+      limit,
+    });
+  },
+
+  listConversationMedia(
+    convId: string,
+    limit = 200,
+  ): Promise<ConversationMediaItemDto[]> {
+    return invoke<ConversationMediaItemDto[]>("list_conversation_media", {
+      convId,
+      limit,
+    });
+  },
+
+  listActiveDatesInMonth(
+    convId: string,
+    year: number,
+    month: number,
+  ): Promise<number[]> {
+    return invoke<number[]>("list_active_dates_in_month", {
+      convId,
+      year,
+      month,
+    });
+  },
+
+  jumpToDate(
+    convId: string,
+    year: number,
+    month: number,
+    day: number,
+  ): Promise<DateJumpResultDto> {
+    return invoke<DateJumpResultDto>("jump_to_date", {
+      convId,
+      year,
+      month,
+      day,
+    });
+  },
+
+  listMessagesAround(
+    convId: string,
+    msgId: string,
+  ): Promise<DateJumpResultDto> {
+    return invoke<DateJumpResultDto>("list_messages_around", { convId, msgId });
+  },
+
+  // --- Session 6B: Nudge Popup & Navigation ---
+
+  getActiveNudge(): Promise<ActiveNudgeDto | null> {
+    return invoke<ActiveNudgeDto | null>("get_active_nudge");
+  },
+
+  nudgeOpenConversation(convId: string): Promise<void> {
+    return invoke<void>("nudge_open_conversation", { convId });
+  },
+
+  dismissNudgePopup(): Promise<void> {
+    return invoke<void>("dismiss_nudge_popup");
+  },
+
+  takePendingNavigation(): Promise<string | null> {
+    return invoke<string | null>("take_pending_navigation");
+  },
+
+  previewNudgePopup(message?: string | null): Promise<void> {
+    return invoke<void>("preview_nudge_popup", { message: message ?? null });
+  },
+
+  // --- Session 6B: App Lock & Recovery Code ---
+
+  getAppLockStatus(): Promise<AppLockStatusDto> {
+    return invoke<AppLockStatusDto>("get_app_lock_status");
+  },
+
+  setupAppLock(password: string): Promise<string> {
+    return invoke<string>("setup_app_lock", { password });
+  },
+
+  changeAppLockPassword(
+    currentPassword: string,
+    newPassword: string,
+  ): Promise<string> {
+    return invoke<string>("change_app_lock_password", {
+      currentPassword,
+      newPassword,
+    });
+  },
+
+  disableAppLock(currentPassword: string): Promise<boolean> {
+    return invoke<boolean>("disable_app_lock", { currentPassword });
+  },
+
+  lockApp(): Promise<void> {
+    return invoke<void>("lock_app");
+  },
+
+  unlockApp(password: string): Promise<boolean> {
+    return invoke<boolean>("unlock_app", { password });
+  },
+
+  resetAppLockWithRecoveryCode(
+    recoveryCode: string,
+    newPassword?: string | null,
+  ): Promise<AppLockResetDto> {
+    return invoke<AppLockResetDto>("reset_app_lock_with_recovery_code", {
+      recoveryCode,
+      newPassword: newPassword ?? null,
+    });
+  },
+
+  // --- Session 6B: QR Pairing & Devices ---
+
+  createPairingQr(): Promise<PairingQrDto> {
+    return invoke<PairingQrDto>("create_pairing_qr");
+  },
+
+  cancelPairingQr(): Promise<void> {
+    return invoke<void>("cancel_pairing_qr");
+  },
+
+  listMyDevices(): Promise<MyDeviceDto[]> {
+    return invoke<MyDeviceDto[]>("list_my_devices");
+  },
+
+  revokeDevice(deviceId: string): Promise<void> {
+    return invoke<void>("revoke_device", { deviceId });
+  },
+
+  // --- Session 6B: Real Settings Persistence & Storage/Backup/Diagnostics ---
+
+  getAppSettings(): Promise<AppSettingsDto> {
+    return invoke<AppSettingsDto>("get_app_settings");
+  },
+
+  updateAppSettings(patch: UpdateAppSettingsPatch): Promise<AppSettingsDto> {
+    return invoke<AppSettingsDto>("update_app_settings", { patch });
+  },
+
+  getShortcutStatus(): Promise<ShortcutStatusDto[]> {
+    return invoke<ShortcutStatusDto[]>("get_shortcut_status");
+  },
+
+  getStorageStats(): Promise<StorageStatsDto> {
+    return invoke<StorageStatsDto>("get_storage_stats");
+  },
+
+  cleanupStorage(
+    clearCas: boolean,
+    clearLogs: boolean,
+    vacuumDb: boolean,
+  ): Promise<CleanupResultDto> {
+    return invoke<CleanupResultDto>("cleanup_storage", {
+      clearCas,
+      clearLogs,
+      vacuumDb,
+    });
+  },
+
+  changeRecvDir(
+    newRecvDir: string,
+    moveExistingFiles: boolean,
+  ): Promise<RecvDirMigrationDto> {
+    return invoke<RecvDirMigrationDto>("change_recv_dir", {
+      newRecvDir,
+      moveExistingFiles,
+    });
+  },
+
+  migrateDataDir(targetDir: string): Promise<DataDirMigrationDto> {
+    return invoke<DataDirMigrationDto>("migrate_data_dir", { targetDir });
+  },
+
+  exportEncryptedBackup(
+    outputPath: string,
+    includeIdentityKey: boolean,
+    passphrase?: string | null,
+  ): Promise<BackupExportDto> {
+    return invoke<BackupExportDto>("export_encrypted_backup", {
+      outputPath,
+      includeIdentityKey,
+      passphrase: passphrase ?? null,
+    });
+  },
+
+  importBackupMerge(
+    backupPath: string,
+    passphrase?: string | null,
+  ): Promise<BackupMergeDto> {
+    return invoke<BackupMergeDto>("import_backup_merge", {
+      backupPath,
+      passphrase: passphrase ?? null,
+    });
+  },
+
+  restoreBackupFull(
+    backupPath: string,
+    targetDir: string,
+    passphrase?: string | null,
+  ): Promise<DataDirMigrationDto> {
+    return invoke<DataDirMigrationDto>("restore_backup_full", {
+      backupPath,
+      targetDir,
+      passphrase: passphrase ?? null,
+    });
+  },
+
+  exportConversationReadable(
+    convId: string,
+    format: "markdown" | "txt",
+    outputPath: string,
+    startMs?: number | null,
+    endMs?: number | null,
+  ): Promise<number> {
+    return invoke<number>("export_conversation_readable", {
+      convId,
+      format,
+      startMs: startMs ?? null,
+      endMs: endMs ?? null,
+      outputPath,
+    });
+  },
+
+  restartApp(): Promise<void> {
+    return invoke<void>("restart_app");
+  },
+
+  diagnoseWindowsNetwork(): Promise<NetworkDiagnosticReportDto> {
+    return invoke<NetworkDiagnosticReportDto>("diagnose_windows_network_cmd");
+  },
+
+  exportDiagnosticLogs(outputPath: string): Promise<DiagnosticExportDto> {
+    return invoke<DiagnosticExportDto>("export_diagnostic_logs", {
+      outputPath,
+    });
+  },
+
   subscribeCoreEvents(
     handler: (ev: UiCoreEvent) => void,
   ): Promise<UnlistenFn> {
     return listen<UiCoreEvent>("limes://core-event", (event) => {
       handler(event.payload);
     });
+  },
+
+  subscribeNavigateConv(
+    handler: (convId: string) => void,
+  ): Promise<UnlistenFn> {
+    return listen<string>("limes://navigate-conv", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  subscribeNudgeUpdated(
+    handler: (nudge: ActiveNudgeDto) => void,
+  ): Promise<UnlistenFn> {
+    return listen<ActiveNudgeDto>("limes://nudge-updated", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  async pickDirectory(title = "选择目录"): Promise<string | null> {
+    const selected = await open({
+      multiple: false,
+      directory: true,
+      title,
+    });
+    if (!selected || Array.isArray(selected)) return null;
+    return selected;
+  },
+
+  async pickBackupFile(): Promise<string | null> {
+    const selected = await open({
+      multiple: false,
+      directory: false,
+      title: "选择 Limes 备份文件 (.limes-backup)",
+      filters: [{ name: "Limes 加密备份", extensions: ["limes-backup"] }],
+    });
+    if (!selected || Array.isArray(selected)) return null;
+    return selected;
+  },
+
+  async pickSaveWithFilter(
+    defaultName: string,
+    title: string,
+    filterName: string,
+    extensions: string[],
+  ): Promise<string | null> {
+    const selected = await save({
+      defaultPath: defaultName,
+      title,
+      filters: [{ name: filterName, extensions }],
+    });
+    return selected ?? null;
   },
 
   async pickFiles(multiple = true): Promise<string[]> {

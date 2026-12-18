@@ -1325,3 +1325,137 @@ async fn data_dir_migration_recv_dir_migration_stats_cleanup_and_app_lock() {
         .expect("fts after migration");
     assert_eq!(hits.len(), 1);
 }
+
+#[tokio::test]
+async fn extended_limes_config_and_search_media_jump_queries() {
+    let tmp = TestDir::new("session6b-queries");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    // 1. Extended LimesConfig persistence roundtrip & backward compatibility
+    let mut cfg = storage.load_config().expect("load default config");
+    cfg.general.theme_mode = "dark".to_string();
+    cfg.general.auto_away_minutes = 7;
+    cfg.notifications.hide_preview = true;
+    cfg.auto_reply.enabled = true;
+    cfg.auto_reply.message = "正在开会，稍后回复".to_string();
+    cfg.privacy.auto_lock_minutes = 12;
+    cfg.privacy.send_read_receipts = false;
+    cfg.network.network_id = "design-team-01".to_string();
+    cfg.shortcuts.quick_lock = "Ctrl+Alt+Shift+L".to_string();
+    storage.save_config(&cfg).expect("save config");
+
+    let reloaded = storage.load_config().expect("reload config");
+    assert_eq!(reloaded, cfg);
+
+    // 2. Group search, conversation media listing, file transfer search & list_messages_around
+    let conv_id = "grp:design-group-1".to_string();
+    storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: conv_id.clone(),
+            conv_type: ConversationType::Group,
+            title: "规划图会审群".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 1_766_000_000_000,
+        })
+        .await
+        .expect("upsert conv");
+    storage
+        .upsert_group_with_members(
+            GroupRecord {
+                group_id: "design-group-1".to_string(),
+                conv_id: conv_id.clone(),
+                owner_uid: "u1".to_string(),
+                member_version: 1,
+                announcement: "本周五下午评审控规总图".to_string(),
+                announcement_at: 1_766_000_000_000,
+                updated_at: 1_766_000_000_000,
+            },
+            vec![],
+        )
+        .await
+        .expect("upsert group");
+
+    let group_hits = storage
+        .search_groups("控规".to_string(), 10)
+        .await
+        .expect("search groups");
+    assert_eq!(group_hits.len(), 1);
+    assert_eq!(group_hits[0].1, "规划图会审群");
+
+    for i in 0..20i64 {
+        let mid = format!("msg-{i:03}");
+        let ts = 1_766_000_000_000 + i * 1000;
+        storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: mid.clone(),
+                    conv_id: conv_id.clone(),
+                    sender_uid: "u1".to_string(),
+                    sender_did: "d1".to_string(),
+                    msg_type: if i == 5 {
+                        MessageType::File
+                    } else {
+                        MessageType::Text
+                    },
+                    content: if i == 5 {
+                        "控规总图_v3.dwg".to_string()
+                    } else {
+                        format!("第 {i} 条会议纪要")
+                    },
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: ts,
+                },
+                None,
+            )
+            .await
+            .expect("insert msg");
+        if i == 5 {
+            storage
+                .upsert_file_transfer(FileTransferRecord {
+                    transfer_id: "ft-dwg-1".to_string(),
+                    msg_id: mid,
+                    direction: TransferDirection::Recv,
+                    peer_did: "d2".to_string(),
+                    file_name: "控规总图_v3.dwg".to_string(),
+                    rel_path: String::new(),
+                    total_size: 4096,
+                    chunk_size: 1024,
+                    blake3_hash: None,
+                    local_path: "D:\\LimesData\\RecvFiles\\控规总图_v3.dwg".to_string(),
+                    chunk_bitmap: vec![],
+                    transferred: 4096,
+                    state: TransferState::Done,
+                    updated_at: ts,
+                })
+                .await
+                .expect("upsert transfer");
+        }
+    }
+
+    let around = storage
+        .list_messages_around(conv_id.clone(), 1_766_000_005_000, 3, 3)
+        .await
+        .expect("list around");
+    assert_eq!(around.len(), 6);
+    assert_eq!(around[0].msg_id, "msg-003");
+    assert_eq!(around[2].msg_id, "msg-005");
+    assert_eq!(around[5].msg_id, "msg-008");
+
+    let conv_files = storage
+        .list_conversation_transfers(conv_id.clone(), 50)
+        .await
+        .expect("list conv transfers");
+    assert_eq!(conv_files.len(), 1);
+    assert_eq!(conv_files[0].0.file_name, "控规总图_v3.dwg");
+
+    let file_hits = storage
+        .search_file_transfers("v3.dwg".to_string(), None, 20)
+        .await
+        .expect("search file transfers");
+    assert_eq!(file_hits.len(), 1);
+    assert_eq!(file_hits[0].1, conv_id);
+}

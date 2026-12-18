@@ -118,6 +118,7 @@ pub struct DirectNetNode {
     conn_pool: ConnPool,
     rtt_cache: RttCache,
     local_profile: Arc<RwLock<LocalControlProfile>>,
+    file_receive: Arc<RwLock<FileReceiveConfig>>,
     local_user_id: Arc<RwLock<UserId>>,
     local_device_id: DeviceId,
     events_tx: broadcast::Sender<NetEvent>,
@@ -177,7 +178,7 @@ impl DirectNetNode {
         let discovery =
             Arc::new(DiscoveryService::start(Arc::clone(&device_keypair), config.discovery).await?);
         let local_profile = Arc::new(RwLock::new(config.local_profile));
-        let file_receive = Arc::new(config.file_receive);
+        let file_receive = Arc::new(RwLock::new(config.file_receive));
         let handshake_policy = config.handshake_policy;
         let control_handler = config.control_handler;
         let ephemeral_handler = config.ephemeral_handler;
@@ -311,6 +312,7 @@ impl DirectNetNode {
             conn_pool,
             rtt_cache,
             local_profile,
+            file_receive,
             local_user_id,
             local_device_id,
             events_tx,
@@ -361,6 +363,13 @@ impl DirectNetNode {
         self.update_local_profile(|p| p.network_hash = network_hash);
         self.discovery
             .update_profile(|p| p.network_hash = network_hash);
+    }
+
+    /// Dynamically updates the receive root directory for subsequent incoming Stream `0x02` transfers.
+    pub fn set_recv_root(&self, new_root: std::path::PathBuf) {
+        if let Ok(mut guard) = self.file_receive.write() {
+            guard.recv_root = new_root;
+        }
     }
 
     /// Adopts a newly paired account `user_id` + `DeviceCert` + profile metadata (after Stream `0x05`
@@ -1355,7 +1364,7 @@ async fn handle_incoming_connection(
     conn_pool: ConnPool,
     rtt_cache: RttCache,
     local_profile: Arc<RwLock<LocalControlProfile>>,
-    file_cfg: Arc<FileReceiveConfig>,
+    file_cfg: Arc<RwLock<FileReceiveConfig>>,
     policy: Arc<dyn HandshakePolicy>,
     control_handler: Option<Arc<dyn ControlStreamHandler>>,
     ephemeral_handler: Option<Arc<dyn EphemeralStreamHandler>>,
@@ -1436,12 +1445,16 @@ async fn handle_incoming_connection(
                     .await;
                 }
                 StreamTag::FileTransfer => {
+                    let file_cfg_snap = file_cfg_stream
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|e| e.into_inner().clone());
                     dispatch_file_stream(
                         send,
                         recv,
                         peer_mtls.device_id,
                         &discovery_stream,
-                        &file_cfg_stream,
+                        &file_cfg_snap,
                         &events_stream,
                     )
                     .await;
@@ -1627,7 +1640,7 @@ async fn handle_relay_tunnel_stream(
     conn_pool: ConnPool,
     rtt_cache: RttCache,
     local_profile: Arc<RwLock<LocalControlProfile>>,
-    file_cfg: Arc<FileReceiveConfig>,
+    file_cfg: Arc<RwLock<FileReceiveConfig>>,
     policy: Arc<dyn HandshakePolicy>,
     control_handler: Option<Arc<dyn ControlStreamHandler>>,
     ephemeral_handler: Option<Arc<dyn EphemeralStreamHandler>>,
@@ -1708,12 +1721,16 @@ async fn handle_relay_tunnel_stream(
                 .await;
             }
             StreamTag::FileTransfer => {
+                let file_cfg_snap = file_cfg
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|e| e.into_inner().clone());
                 dispatch_file_stream(
                     e2ee_send,
                     e2ee_recv,
                     peer_a.device_id,
                     &discovery,
-                    &file_cfg,
+                    &file_cfg_snap,
                     &events_tx,
                 )
                 .await;

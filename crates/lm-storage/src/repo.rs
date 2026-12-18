@@ -630,6 +630,33 @@ pub fn list_groups(conn: &Connection) -> Result<Vec<GroupRecord>, StorageError> 
     collect_rows(stmt, [], map_group)
 }
 
+pub fn search_groups(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<(GroupRecord, String)>, StorageError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pattern = format!("%{trimmed}%");
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let stmt = conn.prepare(
+        "SELECT g.group_id, g.conv_id, g.owner_uid, g.member_version, g.announcement,
+                g.announcement_at, g.updated_at, c.title
+         FROM groups g
+         INNER JOIN conversations c ON c.conv_id = g.conv_id
+         WHERE c.title LIKE ?1 OR g.announcement LIKE ?1
+         ORDER BY c.last_msg_at DESC, g.updated_at DESC
+         LIMIT ?2",
+    )?;
+    collect_rows(stmt, params![pattern, limit_i64], |row| {
+        let group = map_group(row)?;
+        let title: String = row.get(7)?;
+        Ok((group, title))
+    })
+}
+
 pub fn list_group_members(
     conn: &Connection,
     group_id: &str,
@@ -898,6 +925,60 @@ pub fn list_messages_in_range(
         params![conv_id, start_ts_ms, end_ts_ms_exclusive],
         map_message,
     )
+}
+
+/// Loads messages surrounding `anchor_ts_ms` (`before_limit` messages `<= anchor_ts_ms` and
+/// `after_limit` messages `> anchor_ts_ms`), returned in ascending chronological order.
+pub fn list_messages_around(
+    conn: &Connection,
+    conv_id: &str,
+    anchor_ts_ms: i64,
+    before_limit: usize,
+    after_limit: usize,
+) -> Result<Vec<MessageRecord>, StorageError> {
+    let before_i64 = i64::try_from(before_limit).unwrap_or(i64::MAX);
+    let after_i64 = i64::try_from(after_limit).unwrap_or(i64::MAX);
+
+    let before_stmt = conn.prepare(
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+         FROM messages
+         WHERE conv_id = ?1 AND created_at <= ?2
+         ORDER BY created_at DESC, msg_id DESC
+         LIMIT ?3",
+    )?;
+    let mut before = collect_rows(
+        before_stmt,
+        params![conv_id, anchor_ts_ms, before_i64],
+        map_message,
+    )?;
+
+    let after_stmt = conn.prepare(
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+         FROM messages
+         WHERE conv_id = ?1 AND created_at > ?2
+         ORDER BY created_at ASC, msg_id ASC
+         LIMIT ?3",
+    )?;
+    let after = collect_rows(
+        after_stmt,
+        params![conv_id, anchor_ts_ms, after_i64],
+        map_message,
+    )?;
+
+    before.reverse();
+    let mut seen = std::collections::HashSet::with_capacity(before.len() + after.len());
+    let mut combined = Vec::with_capacity(before.len() + after.len());
+    for m in before.into_iter().chain(after) {
+        if seen.insert(m.msg_id.clone()) {
+            combined.push(m);
+        }
+    }
+    combined.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.msg_id.cmp(&b.msg_id))
+    });
+    Ok(combined)
 }
 
 pub fn update_message_status(
@@ -1190,6 +1271,88 @@ pub fn list_file_transfers_by_state(
         .into_iter()
         .filter(|ft| states.contains(&ft.state))
         .collect())
+}
+
+/// Lists all non-recalled file/image transfers belonging to `conv_id`, newest first,
+/// returning `(transfer, message_created_at, sender_uid)`.
+pub fn list_conversation_transfers(
+    conn: &Connection,
+    conv_id: &str,
+    limit: usize,
+) -> Result<Vec<(FileTransferRecord, i64, String)>, StorageError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let stmt = conn.prepare(
+        "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
+                ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
+                ft.transferred, ft.state, ft.updated_at, m.created_at, m.sender_uid
+         FROM file_transfers ft
+         INNER JOIN messages m ON m.msg_id = ft.msg_id
+         WHERE m.conv_id = ?1 AND m.status != 'recalled'
+         ORDER BY m.created_at DESC, ft.updated_at DESC
+         LIMIT ?2",
+    )?;
+    collect_rows(stmt, params![conv_id, limit_i64], |row| {
+        let ft = map_file_transfer(row)?;
+        let created_at: i64 = row.get(14)?;
+        let sender_uid: String = row.get(15)?;
+        Ok((ft, created_at, sender_uid))
+    })
+}
+
+/// Searches file transfers by filename or relative path across all conversations or within `conv_id`,
+/// returning `(transfer, conv_id, message_created_at)`.
+pub fn search_file_transfers(
+    conn: &Connection,
+    query: &str,
+    conv_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<(FileTransferRecord, String, i64)>, StorageError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pattern = format!("%{trimmed}%");
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    match conv_id {
+        Some(cid) => {
+            let stmt = conn.prepare(
+                "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
+                        ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
+                        ft.transferred, ft.state, ft.updated_at, m.conv_id, m.created_at
+                 FROM file_transfers ft
+                 INNER JOIN messages m ON m.msg_id = ft.msg_id
+                 WHERE m.conv_id = ?1 AND m.status != 'recalled'
+                   AND (ft.file_name LIKE ?2 OR ft.rel_path LIKE ?2)
+                 ORDER BY m.created_at DESC, ft.updated_at DESC
+                 LIMIT ?3",
+            )?;
+            collect_rows(stmt, params![cid, pattern, limit_i64], |row| {
+                let ft = map_file_transfer(row)?;
+                let cid: String = row.get(14)?;
+                let created_at: i64 = row.get(15)?;
+                Ok((ft, cid, created_at))
+            })
+        }
+        None => {
+            let stmt = conn.prepare(
+                "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
+                        ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
+                        ft.transferred, ft.state, ft.updated_at, m.conv_id, m.created_at
+                 FROM file_transfers ft
+                 INNER JOIN messages m ON m.msg_id = ft.msg_id
+                 WHERE m.status != 'recalled'
+                   AND (ft.file_name LIKE ?1 OR ft.rel_path LIKE ?1)
+                 ORDER BY m.created_at DESC, ft.updated_at DESC
+                 LIMIT ?2",
+            )?;
+            collect_rows(stmt, params![pattern, limit_i64], |row| {
+                let ft = map_file_transfer(row)?;
+                let cid: String = row.get(14)?;
+                let created_at: i64 = row.get(15)?;
+                Ok((ft, cid, created_at))
+            })
+        }
+    }
 }
 
 pub fn update_transfer_progress(

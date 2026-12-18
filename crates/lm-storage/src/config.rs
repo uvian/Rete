@@ -172,11 +172,151 @@ impl Default for StorageConfig {
     }
 }
 
+/// `[general]` section persisted in `<DataDir>/limes.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub theme_mode: String,
+    pub send_mode: String,
+    pub auto_start: bool,
+    pub silent_start_to_tray: bool,
+    pub auto_away_minutes: u32,
+    pub tz_offset_minutes: i32,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: "light".to_string(),
+            send_mode: "enter".to_string(),
+            auto_start: false,
+            silent_start_to_tray: true,
+            auto_away_minutes: 10,
+            tz_offset_minutes: 480,
+        }
+    }
+}
+
+/// `[notifications]` section persisted in `<DataDir>/limes.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    pub desktop_notify: bool,
+    pub notify_sound: bool,
+    pub hide_preview: bool,
+    pub allow_nudge: bool,
+    pub nudge_sound: bool,
+    pub nudge_shake: bool,
+    pub nudge_silence_when_busy: bool,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            desktop_notify: true,
+            notify_sound: true,
+            hide_preview: false,
+            allow_nudge: true,
+            nudge_sound: true,
+            nudge_shake: true,
+            nudge_silence_when_busy: true,
+        }
+    }
+}
+
+/// `[auto_reply]` section persisted in `<DataDir>/limes.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoReplySettings {
+    pub enabled: bool,
+    pub message: String,
+    pub trigger_away: bool,
+    pub trigger_busy: bool,
+    pub trigger_dnd: bool,
+    pub cooldown_secs: u64,
+}
+
+impl Default for AutoReplySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            message: String::new(),
+            trigger_away: true,
+            trigger_busy: true,
+            trigger_dnd: true,
+            cooldown_secs: 600,
+        }
+    }
+}
+
+/// `[privacy]` section persisted in `<DataDir>/limes.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    pub auto_lock_minutes: u32,
+    pub lock_on_startup: bool,
+    pub send_read_receipts: bool,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            auto_lock_minutes: 15,
+            lock_on_startup: true,
+            send_read_receipts: true,
+        }
+    }
+}
+
+/// `[network]` section persisted in `<DataDir>/limes.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkSettingsConfig {
+    pub network_id: String,
+    pub relay_enabled: bool,
+}
+
+impl Default for NetworkSettingsConfig {
+    fn default() -> Self {
+        Self {
+            network_id: String::new(),
+            relay_enabled: true,
+        }
+    }
+}
+
+/// `[shortcuts]` section persisted in `<DataDir>/limes.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutsConfig {
+    pub quick_lock: String,
+    pub show_main_window: String,
+    pub screenshot: String,
+    pub hide_screenshot: String,
+}
+
+impl Default for ShortcutsConfig {
+    fn default() -> Self {
+        Self {
+            quick_lock: "Ctrl+Alt+Shift+L".to_string(),
+            show_main_window: "Ctrl+Alt+W".to_string(),
+            screenshot: "Ctrl+Alt+A".to_string(),
+            hide_screenshot: "Ctrl+Alt+Shift+A".to_string(),
+        }
+    }
+}
+
 /// Root configuration stored in `<DataDir>/limes.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LimesConfig {
     pub storage: StorageConfig,
+    pub general: GeneralConfig,
+    pub notifications: NotificationsConfig,
+    pub auto_reply: AutoReplySettings,
+    pub privacy: PrivacyConfig,
+    pub network: NetworkSettingsConfig,
+    pub shortcuts: ShortcutsConfig,
 }
 
 impl LimesConfig {

@@ -53,7 +53,7 @@ fn best_peer_display_name(peer: &PeerRecord) -> String {
     }
 }
 
-async fn build_peer_name_map(core: &LimesCore) -> HashMap<String, String> {
+pub(crate) async fn build_peer_name_map(core: &LimesCore) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if let Ok(peers) = core.storage().list_peers(true).await {
         for p in peers {
@@ -66,7 +66,7 @@ async fn build_peer_name_map(core: &LimesCore) -> HashMap<String, String> {
     map
 }
 
-fn build_device_route_maps(
+pub(crate) fn build_device_route_maps(
     routes: &[PeerRoute],
 ) -> (HashMap<String, UiConnectionKind>, HashMap<String, String>) {
     let mut conn_map = HashMap::new();
@@ -367,22 +367,15 @@ pub async fn get_network_status(
 // 2. Conversations & Messages
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
-pub async fn list_messages(
-    state: State<'_, DesktopAppState>,
-    conv_id: String,
-    before_ts: Option<i64>,
-    limit: Option<usize>,
-) -> Result<Vec<MessageDto>, String> {
-    let core = &state.core;
-    let limit = limit.unwrap_or(200).clamp(1, 500);
-    let mut records = core
-        .storage()
-        .list_messages(conv_id, before_ts, limit)
-        .await
-        .map_err(err_str)?;
-    // Ensure ascending chronological order for chat timeline rendering.
-    records.sort_by_key(|m| m.created_at);
+pub(crate) async fn hydrate_messages(
+    core: &LimesCore,
+    mut records: Vec<MessageRecord>,
+) -> Vec<MessageDto> {
+    records.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.msg_id.cmp(&b.msg_id))
+    });
 
     let peer_names = build_peer_name_map(core).await;
     let routes = core.routes();
@@ -432,7 +425,24 @@ pub async fn list_messages(
         ));
     }
 
-    Ok(out)
+    out
+}
+
+#[tauri::command]
+pub async fn list_messages(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+    before_ts: Option<i64>,
+    limit: Option<usize>,
+) -> Result<Vec<MessageDto>, String> {
+    let core = &state.core;
+    let limit = limit.unwrap_or(200).clamp(1, 500);
+    let records = core
+        .storage()
+        .list_messages(conv_id, before_ts, limit)
+        .await
+        .map_err(err_str)?;
+    Ok(hydrate_messages(core, records).await)
 }
 
 #[tauri::command]

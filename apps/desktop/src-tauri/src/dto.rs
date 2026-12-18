@@ -565,3 +565,224 @@ pub fn mime_for_image_name(name: &str) -> &'static str {
         "application/octet-stream"
     }
 }
+
+// ---------------------------------------------------------------------------
+// Session 6B DTOs: Global Search, Calendar Jump, App Lock, Pairing, Settings
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchPeerHitDto {
+    pub user_id: String,
+    pub conv_id: String,
+    pub display_name: String,
+    pub remark: String,
+    pub department: String,
+    pub is_online: bool,
+    pub presence: UiPresence,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchGroupHitDto {
+    pub group_id: String,
+    pub conv_id: String,
+    pub title: String,
+    pub announcement: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchMessageHitDto {
+    pub msg_id: String,
+    pub conv_id: String,
+    pub conv_title: String,
+    pub sender_uid: String,
+    pub sender_name: String,
+    pub msg_type: MessageType,
+    pub content: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchFileHitDto {
+    pub transfer_id: String,
+    pub msg_id: String,
+    pub conv_id: String,
+    pub conv_title: String,
+    pub file_name: String,
+    pub rel_path: String,
+    pub total_size: u64,
+    pub local_path: String,
+    pub is_image: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalSearchResultDto {
+    pub query: String,
+    pub peers: Vec<SearchPeerHitDto>,
+    pub groups: Vec<SearchGroupHitDto>,
+    pub messages: Vec<SearchMessageHitDto>,
+    pub files: Vec<SearchFileHitDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationMediaItemDto {
+    pub transfer_id: String,
+    pub msg_id: String,
+    pub direction: TransferDirection,
+    pub sender_name: String,
+    pub file_name: String,
+    pub rel_path: String,
+    pub total_size: u64,
+    pub local_path: String,
+    pub state: TransferState,
+    pub is_image: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DateJumpResultDto {
+    pub target_msg_id: Option<String>,
+    pub messages: Vec<MessageDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppLockResetDto {
+    pub valid: bool,
+    pub new_recovery_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingQrDto {
+    pub payload_json: String,
+    pub qr_svg: String,
+    pub expires_at_ms: u64,
+    pub ttl_secs: u64,
+    pub direct_addrs: Vec<String>,
+    pub bridge_addrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MyDeviceDto {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_type: UiDeviceType,
+    pub is_current: bool,
+    pub is_online: bool,
+    pub is_revoked: bool,
+    pub connection_kind: UiConnectionKind,
+    pub address: Option<String>,
+    pub issued_at: i64,
+    pub last_seen_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettingsDto {
+    pub data_dir: String,
+    pub effective_recv_dir: String,
+    pub custom_recv_dir: Option<String>,
+    pub desktop_auto_accept_max_mb: u64,
+    pub desktop_auto_accept_all: bool,
+    pub disk_free_reserve_mb: u64,
+    pub theme_mode: String,
+    pub send_mode: String,
+    pub auto_start: bool,
+    pub silent_start_to_tray: bool,
+    pub auto_away_minutes: u32,
+    pub tz_offset_minutes: i32,
+    pub desktop_notify: bool,
+    pub notify_sound: bool,
+    pub hide_preview: bool,
+    pub allow_nudge: bool,
+    pub nudge_sound: bool,
+    pub nudge_shake: bool,
+    pub nudge_silence_when_busy: bool,
+    pub auto_reply_enabled: bool,
+    pub auto_reply_message: String,
+    pub auto_reply_trigger_away: bool,
+    pub auto_reply_trigger_busy: bool,
+    pub auto_reply_trigger_dnd: bool,
+    pub auto_reply_cooldown_secs: u64,
+    pub auto_lock_minutes: u32,
+    pub lock_on_startup: bool,
+    pub send_read_receipts: bool,
+    pub network_id: String,
+    pub relay_enabled: bool,
+    pub shortcut_quick_lock: String,
+    pub shortcut_show_main: String,
+    pub shortcut_screenshot: String,
+    pub shortcut_hide_screenshot: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageStatsDto {
+    pub data_dir: String,
+    pub recv_dir: String,
+    pub db_bytes: u64,
+    pub cas_bytes: u64,
+    pub cas_pinned_bytes: u64,
+    pub cas_unpinned_bytes: u64,
+    pub logs_bytes: u64,
+    pub recv_files_bytes: u64,
+    pub total_bytes: u64,
+    pub data_disk_free_bytes: u64,
+    pub recv_disk_free_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanupResultDto {
+    pub cas_removed_objects: usize,
+    pub cas_freed_bytes: u64,
+    pub logs_removed_files: usize,
+    pub logs_freed_bytes: u64,
+    pub vacuumed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecvDirMigrationDto {
+    pub new_recv_dir: String,
+    pub files_migrated: usize,
+    pub bytes_migrated: u64,
+    pub db_rows_updated: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataDirMigrationDto {
+    pub source_dir: String,
+    pub target_dir: String,
+    pub files_copied: usize,
+    pub bytes_copied: u64,
+    pub verified_schema_version: i64,
+    pub bootstrap_path: String,
+    pub requires_restart: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupExportDto {
+    pub output_path: String,
+    pub db_bytes: usize,
+    pub cas_file_count: usize,
+    pub included_identity_key: bool,
+    pub encrypted: bool,
+    pub total_backup_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupMergeDto {
+    pub merged_peers: usize,
+    pub merged_devices: usize,
+    pub merged_conversations: usize,
+    pub merged_groups: usize,
+    pub merged_messages: usize,
+    pub merged_file_transfers: usize,
+    pub merged_cas_objects: usize,
+    pub merged_read_receipts: usize,
+    pub rebuilt_fts_entries: usize,
+    pub restored_identity_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticExportDto {
+    pub output_path: String,
+    pub files_included: usize,
+    pub total_bytes: u64,
+}

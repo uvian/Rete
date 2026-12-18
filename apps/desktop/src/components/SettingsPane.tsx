@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
 import {
+  AlertCircle,
+  AlertTriangle,
   Bell,
+  BellRing,
+  CheckCircle2,
+  FileDown,
   Info,
   Keyboard,
   Monitor,
@@ -13,13 +18,26 @@ import {
   User,
 } from "lucide-react";
 import { formatSpeed } from "../lib/format";
+import { isTauriRuntime, limesApi } from "../lib/ipc";
 import type {
   AppLockStatusDto,
+  AppSettingsDto,
+  ConversationDto,
+  NetworkDiagnosticReportDto,
   NetworkStatusDto,
   SelfProfileDto,
+  ShortcutStatusDto,
   ThemeMode,
+  UpdateAppSettingsPatch,
 } from "../types/limes";
 import { NetworkCapsule } from "./NetworkCapsule";
+import {
+  AppLockManageModal,
+  AutoReplyModal,
+  DevicesAndPairingModal,
+  StorageAndBackupModal,
+  StorageLocationModal,
+} from "./SettingsModals";
 import { Avatar } from "./ui/Avatar";
 
 export type SettingsCategory =
@@ -30,57 +48,22 @@ export type SettingsCategory =
   | "shortcuts"
   | "about";
 
-interface LocalPrefs {
-  autoAcceptFiles: boolean;
-  autoAcceptLimitMb: number;
-  desktopNotify: boolean;
-  notifySound: boolean;
-  hidePreview: boolean;
-  allowNudge: boolean;
-}
-
-const PREFS_STORAGE_KEY = "limes.desktop.ui_prefs";
-
-function loadLocalPrefs(): LocalPrefs {
-  const defaults: LocalPrefs = {
-    autoAcceptFiles: true,
-    autoAcceptLimitMb: 100,
-    desktopNotify: true,
-    notifySound: true,
-    hidePreview: false,
-    allowNudge: true,
-  };
-  try {
-    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<LocalPrefs>;
-    return {
-      autoAcceptFiles: parsed.autoAcceptFiles ?? defaults.autoAcceptFiles,
-      autoAcceptLimitMb:
-        typeof parsed.autoAcceptLimitMb === "number" &&
-        parsed.autoAcceptLimitMb >= 1 &&
-        parsed.autoAcceptLimitMb <= 4096
-          ? Math.round(parsed.autoAcceptLimitMb)
-          : defaults.autoAcceptLimitMb,
-      desktopNotify: parsed.desktopNotify ?? defaults.desktopNotify,
-      notifySound: parsed.notifySound ?? defaults.notifySound,
-      hidePreview: parsed.hidePreview ?? defaults.hidePreview,
-      allowNudge: parsed.allowNudge ?? defaults.allowNudge,
-    };
-  } catch {
-    return defaults;
-  }
-}
-
 interface SettingsPaneProps {
   isCompact: boolean;
   selfProfile: SelfProfileDto;
   appLock: AppLockStatusDto;
+  appSettings: AppSettingsDto;
+  conversations: ConversationDto[];
   themeMode: ThemeMode;
   sendMode: "enter" | "ctrl_enter";
   networkStatus: NetworkStatusDto;
+  initialOpenAppLock?: boolean;
+  onConsumeInitialOpenAppLock?: () => void;
   onSelectTheme: (mode: ThemeMode) => void;
   onChangeSendMode: (mode: "enter" | "ctrl_enter") => void;
+  onUpdateSettings: (patch: UpdateAppSettingsPatch) => Promise<void>;
+  onReloadSettings: () => Promise<void>;
+  onRefreshSnapshot: () => Promise<void>;
   onUpdateProfile: (payload: {
     displayName: string;
     department: string;
@@ -144,18 +127,24 @@ export function SettingsPane({
   isCompact,
   selfProfile,
   appLock,
+  appSettings,
+  conversations,
   themeMode,
   sendMode,
   networkStatus,
+  initialOpenAppLock = false,
+  onConsumeInitialOpenAppLock,
   onSelectTheme,
   onChangeSendMode,
+  onUpdateSettings,
+  onReloadSettings,
+  onRefreshSnapshot,
   onUpdateProfile,
   onToggleRelay,
   onRefreshDiscovery,
   onNotify,
 }: SettingsPaneProps) {
   const [category, setCategory] = useState<SettingsCategory>("account");
-  const [prefs, setPrefs] = useState<LocalPrefs>(loadLocalPrefs);
   const [editingProfile, setEditingProfile] = useState(false);
   const [displayName, setDisplayName] = useState(selfProfile.display_name);
   const [department, setDepartment] = useState(selfProfile.department);
@@ -164,6 +153,34 @@ export function SettingsPane({
   const [savingProfile, setSavingProfile] = useState(false);
   const [networkBusy, setNetworkBusy] = useState(false);
 
+  // Modals
+  const [devicesModalOpen, setDevicesModalOpen] = useState(false);
+  const [appLockModalOpen, setAppLockModalOpen] = useState(false);
+  const [storageBackupModalOpen, setStorageBackupModalOpen] = useState(false);
+  const [storageLocationModalOpen, setStorageLocationModalOpen] = useState(false);
+  const [autoReplyModalOpen, setAutoReplyModalOpen] = useState(false);
+
+  // Network ID inline editor & diagnostics
+  const [editingNetworkId, setEditingNetworkId] = useState(false);
+  const [networkIdDraft, setNetworkIdDraft] = useState(appSettings.network_id);
+  const [diagReport, setDiagReport] = useState<NetworkDiagnosticReportDto | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+
+  // Auto-accept MB local draft synced from settings
+  const [autoAcceptLimitInput, setAutoAcceptLimitInput] = useState(
+    String(appSettings.desktop_auto_accept_max_mb),
+  );
+
+  // Global shortcuts live status & draft
+  const [shortcutStatuses, setShortcutStatuses] = useState<ShortcutStatusDto[]>([]);
+  const [lockShortcutDraft, setLockShortcutDraft] = useState(
+    appSettings.shortcut_quick_lock,
+  );
+  const [showMainShortcutDraft, setShowMainShortcutDraft] = useState(
+    appSettings.shortcut_show_main,
+  );
+  const [exportingDiag, setExportingDiag] = useState(false);
+
   useEffect(() => {
     setDisplayName(selfProfile.display_name);
     setDepartment(selfProfile.department);
@@ -171,20 +188,36 @@ export function SettingsPane({
     setOfflineNotice(selfProfile.offline_notice);
   }, [selfProfile]);
 
-  const updatePref = <K extends keyof LocalPrefs>(
-    key: K,
-    value: LocalPrefs[K],
-  ) => {
-    setPrefs((prev) => {
-      const next = { ...prev, [key]: value };
-      try {
-        localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // Ignore storage error
-      }
-      return next;
-    });
+  useEffect(() => {
+    setNetworkIdDraft(appSettings.network_id);
+    setAutoAcceptLimitInput(String(appSettings.desktop_auto_accept_max_mb));
+    setLockShortcutDraft(appSettings.shortcut_quick_lock);
+    setShowMainShortcutDraft(appSettings.shortcut_show_main);
+  }, [appSettings]);
+
+  useEffect(() => {
+    if (initialOpenAppLock) {
+      setCategory("account");
+      setAppLockModalOpen(true);
+      onConsumeInitialOpenAppLock?.();
+    }
+  }, [initialOpenAppLock, onConsumeInitialOpenAppLock]);
+
+  const refreshShortcutStatus = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const list = await limesApi.getShortcutStatus();
+      setShortcutStatuses(list);
+    } catch {
+      // Ignore
+    }
   };
+
+  useEffect(() => {
+    if (category === "shortcuts") {
+      void refreshShortcutStatus();
+    }
+  }, [category, appSettings.shortcut_quick_lock, appSettings.shortcut_show_main]);
 
   const handleSaveProfile = async () => {
     setSavingProfile(true);
@@ -204,6 +237,7 @@ export function SettingsPane({
   const handleToggleRelay = async (next: boolean) => {
     setNetworkBusy(true);
     try {
+      await onUpdateSettings({ relay_enabled: next });
       await onToggleRelay(next);
     } finally {
       setNetworkBusy(false);
@@ -219,6 +253,87 @@ export function SettingsPane({
     }
   };
 
+  const handleSaveNetworkId = async () => {
+    setNetworkBusy(true);
+    try {
+      await onUpdateSettings({ network_id: networkIdDraft.trim() });
+      setEditingNetworkId(false);
+      onNotify(
+        networkIdDraft.trim()
+          ? "已启用团队隔离暗号，仅与同暗号设备互通"
+          : "已恢复默认局域网零配置互通",
+      );
+    } finally {
+      setNetworkBusy(false);
+    }
+  };
+
+  const handleRunDiagnostics = async () => {
+    if (!isTauriRuntime()) {
+      setDiagReport({
+        checked_at_ms: Date.now(),
+        overall_status: "ok",
+        quic_port: 47682,
+        discovery_port: 47681,
+        nic_count: networkStatus.nics.length,
+        is_bridge: networkStatus.is_bridge,
+        items: [
+          {
+            title: "局域网物理网卡",
+            status: "ok",
+            detail: "检测到 2 块可用网卡（预览模式）",
+            suggestion: null,
+          },
+        ],
+      });
+      return;
+    }
+    setDiagLoading(true);
+    try {
+      const report = await limesApi.diagnoseWindowsNetwork();
+      setDiagReport(report);
+    } catch (err) {
+      onNotify(`网络自检失败：${String(err)}`, "error");
+    } finally {
+      setDiagLoading(false);
+    }
+  };
+
+  const handleSaveShortcuts = async () => {
+    await onUpdateSettings({
+      shortcut_quick_lock: lockShortcutDraft.trim(),
+      shortcut_show_main: showMainShortcutDraft.trim(),
+    });
+    await refreshShortcutStatus();
+    onNotify("全局快捷键已更新并重新向系统注册");
+  };
+
+  const handleExportDiagnostics = async () => {
+    if (!isTauriRuntime()) {
+      onNotify("诊断日志包导出需在桌面客户端中运行");
+      return;
+    }
+    const day = new Date().toISOString().slice(0, 10);
+    const outPath = await limesApi.pickSaveWithFilter(
+      `limes-diagnostics-${day}.zip`,
+      "导出脱敏诊断日志包",
+      "ZIP 压缩包",
+      ["zip"],
+    );
+    if (!outPath) return;
+    setExportingDiag(true);
+    try {
+      const res = await limesApi.exportDiagnosticLogs(outPath);
+      onNotify(
+        `已导出脱敏诊断包（含 ${res.files_included} 项，不含任何聊天记录与私钥）`,
+      );
+    } catch (err) {
+      onNotify(`导出诊断日志包失败：${String(err)}`, "error");
+    } finally {
+      setExportingDiag(false);
+    }
+  };
+
   const actionButtonClass =
     "inline-flex h-8 shrink-0 items-center justify-center rounded-md bg-[var(--lm-surface)] px-3.5 text-xs font-medium text-[var(--lm-text-primary)] transition hover:bg-[var(--lm-hover)] disabled:opacity-45";
 
@@ -227,10 +342,10 @@ export function SettingsPane({
       case "account":
         return (
           <div className="space-y-8">
-            {/* Section 1: 账号 */}
+            {/* Section 1: 账号与安全 */}
             <section>
               <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
-                账号
+                账号与安全
               </h2>
               <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)]">
                 <div className="py-4">
@@ -350,12 +465,12 @@ export function SettingsPane({
                       我的设备与扫码配对
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      绑定本人电脑或手机设备，局域网内自动同步聊天与文件
+                      生成 120 秒一次性配对二维码，管理并可一键吊销遗失设备
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => onNotify("多设备扫码绑定与管理功能即将开放")}
+                    onClick={() => setDevicesModalOpen(true)}
                     className={actionButtonClass}
                   >
                     管理
@@ -364,18 +479,23 @@ export function SettingsPane({
 
                 <div className="flex items-center justify-between gap-4 py-4">
                   <div className="min-w-0">
-                    <div className="text-[13.5px] text-[var(--lm-text-primary)]">
-                      应用安全锁屏
+                    <div className="flex items-center gap-2 text-[13.5px] text-[var(--lm-text-primary)]">
+                      <span>应用安全锁屏</span>
+                      {appLock.enabled ? (
+                        <span className="rounded bg-[#E8F8E7] px-1.5 py-0.5 text-[10px] font-medium text-[#1D7F14] dark:bg-[#1D3521] dark:text-[#6CD368]">
+                          已开启
+                        </span>
+                      ) : null}
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
                       {appLock.enabled
-                        ? "已开启访问密码保护，离开工位可快速锁屏"
-                        : "设置本地访问密码与闲置自动锁屏，保护工作隐私"}
+                        ? `已开启密码保护（闲置 ${appSettings.auto_lock_minutes > 0 ? `${appSettings.auto_lock_minutes} 分钟` : "不"}自动锁屏），锁屏时后台传输与中继照常运行`
+                        : "设置本地 Argon2id 访问密码与 24 位防忘密恢复码，保护办公隐私"}
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => onNotify("本地安全锁屏与恢复码设置即将开放")}
+                    onClick={() => setAppLockModalOpen(true)}
                     className={actionButtonClass}
                   >
                     {appLock.enabled ? "管理密码" : "设置"}
@@ -384,10 +504,10 @@ export function SettingsPane({
               </div>
             </section>
 
-            {/* Section 2: 存储 */}
+            {/* Section 2: 存储与数据迁移 */}
             <section>
               <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
-                存储
+                存储与数据迁移
               </h2>
               <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)]">
                 <div className="flex items-center justify-between gap-4 py-4">
@@ -396,12 +516,12 @@ export function SettingsPane({
                       存储空间与记录备份
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      查看本地占用、清理临时缓存或导出加密聊天记录快照
+                      查看数据库/CAS/日志占用、一键清理、加密备份恢复与导出 Markdown/TXT
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => onNotify("存储空间清理与加密备份功能即将开放")}
+                    onClick={() => setStorageBackupModalOpen(true)}
                     className={actionButtonClass}
                   >
                     管理
@@ -411,18 +531,21 @@ export function SettingsPane({
                 <div className="flex items-center justify-between gap-4 py-4">
                   <div className="min-w-0">
                     <div className="text-[13.5px] text-[var(--lm-text-primary)]">
-                      存储位置
+                      文件接收目录与数据搬家
                     </div>
                     <p className="mt-0.5 truncate font-mono text-xs text-[var(--lm-text-muted)] select-all">
-                      {selfProfile.data_dir}
+                      接收：{appSettings.effective_recv_dir}
+                    </p>
+                    <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--lm-text-muted)] select-all">
+                      数据：{appSettings.data_dir}
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => onNotify("数据目录迁移与接收路径修改即将开放")}
+                    onClick={() => setStorageLocationModalOpen(true)}
                     className={actionButtonClass}
                   >
-                    更改
+                    更改 / 搬家
                   </button>
                 </div>
 
@@ -433,29 +556,48 @@ export function SettingsPane({
                       <input
                         type="number"
                         min={1}
-                        max={4096}
-                        value={prefs.autoAcceptLimitMb}
-                        disabled={!prefs.autoAcceptFiles}
-                        onChange={(e) => {
-                          const v = Number(e.target.value);
-                          if (Number.isFinite(v) && v >= 1 && v <= 4096) {
-                            updatePref("autoAcceptLimitMb", Math.round(v));
+                        max={10240}
+                        value={autoAcceptLimitInput}
+                        disabled={appSettings.desktop_auto_accept_all}
+                        onChange={(e) => setAutoAcceptLimitInput(e.target.value)}
+                        onBlur={() => {
+                          const v = Number(autoAcceptLimitInput);
+                          if (Number.isFinite(v) && v >= 1 && v <= 10240) {
+                            const rounded = Math.round(v);
+                            if (rounded !== appSettings.desktop_auto_accept_max_mb) {
+                              void onUpdateSettings({
+                                desktop_auto_accept_max_mb: rounded,
+                              });
+                            }
+                          } else {
+                            setAutoAcceptLimitInput(
+                              String(appSettings.desktop_auto_accept_max_mb),
+                            );
                           }
                         }}
                         aria-label="自动接收文件大小阈值（MB）"
-                        className="h-7 w-14 [appearance:textfield] rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-1.5 text-center text-xs font-medium text-[var(--lm-text-primary)] tabular-nums focus:border-[var(--lm-brand)] focus:outline-none disabled:opacity-50 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                        className="h-7 w-16 [appearance:textfield] rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-1.5 text-center text-xs font-medium text-[var(--lm-text-primary)] tabular-nums focus:border-[var(--lm-brand)] focus:outline-none disabled:opacity-50 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                       />
                       <span>MB 的文件</span>
                     </div>
                     <p className="mt-1 text-xs text-[var(--lm-text-muted)]">
-                      超过阈值的大文件将先询问确认接收或另存为
+                      {appSettings.desktop_auto_accept_all
+                        ? "已开启「全部自动接收」（仍强制检查目标盘剩余空间保护）"
+                        : "超过阈值的大文件或文件夹将先询问确认接收或另存为"}
                     </p>
                   </div>
-                  <Switch
-                    checked={prefs.autoAcceptFiles}
-                    onChange={(next) => updatePref("autoAcceptFiles", next)}
-                    ariaLabel="自动接收小文件开关"
-                  />
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span className="text-[11px] text-[var(--lm-text-muted)]">
+                      全部自动
+                    </span>
+                    <Switch
+                      checked={appSettings.desktop_auto_accept_all}
+                      onChange={(next) =>
+                        void onUpdateSettings({ desktop_auto_accept_all: next })
+                      }
+                      ariaLabel="全部自动接收文件开关"
+                    />
+                  </div>
                 </div>
               </div>
             </section>
@@ -544,44 +686,107 @@ export function SettingsPane({
                     })}
                   </div>
                 </div>
+
+                <div className="flex items-center justify-between gap-4 py-4">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] text-[var(--lm-text-primary)]">
+                      发送已读回执
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                      关闭后，阅读同事发来的消息将不再向对方反馈「已读」标记
+                    </p>
+                  </div>
+                  <Switch
+                    checked={appSettings.send_read_receipts}
+                    onChange={(next) =>
+                      void onUpdateSettings({ send_read_receipts: next })
+                    }
+                    ariaLabel="发送已读回执"
+                  />
+                </div>
               </div>
             </section>
 
             <section>
               <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
-                系统
+                系统与自动化
               </h2>
               <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)]">
+                <div className="flex items-center justify-between gap-4 py-4">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] text-[var(--lm-text-primary)]">
+                      无操作自动切为「离开」
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                      监测键鼠空闲时长，离开工位自动切换状态并在恢复操作时切回在线
+                    </p>
+                  </div>
+                  <select
+                    value={appSettings.auto_away_minutes}
+                    onChange={(e) =>
+                      void onUpdateSettings({
+                        auto_away_minutes: Number(e.target.value),
+                      })
+                    }
+                    className="h-8 min-w-24 shrink-0 whitespace-nowrap rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2.5 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                  >
+                    <option value={0}>关闭</option>
+                    <option value={5}>5 分钟</option>
+                    <option value={10}>10 分钟</option>
+                    <option value={15}>15 分钟</option>
+                    <option value={30}>30 分钟</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 py-4">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] text-[var(--lm-text-primary)]">
+                      开机自动启动（Windows HKCU）
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                      无需管理员权限，登录 Windows 后自动启动 Limes
+                    </p>
+                  </div>
+                  <Switch
+                    checked={appSettings.auto_start}
+                    onChange={(next) =>
+                      void onUpdateSettings({ auto_start: next })
+                    }
+                    ariaLabel="开机自动启动"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4 py-4">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] text-[var(--lm-text-primary)]">
+                      开机自启时静默隐藏至系统托盘
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                      启动后不弹出主窗口、不占 WebView2 渲染内存，核心引擎后台待命
+                    </p>
+                  </div>
+                  <Switch
+                    checked={appSettings.silent_start_to_tray}
+                    disabled={!appSettings.auto_start}
+                    onChange={(next) =>
+                      void onUpdateSettings({ silent_start_to_tray: next })
+                    }
+                    ariaLabel="静默启动到托盘"
+                  />
+                </div>
+
                 <div className="flex items-center justify-between gap-4 py-4">
                   <div className="min-w-0">
                     <div className="text-[13.5px] text-[var(--lm-text-primary)]">
                       关闭主窗口时
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      释放界面内存并保持核心引擎在托盘后台收发与中继
+                      彻底销毁 WebView2 释放渲染内存，保持核心引擎在托盘后台收发与中继
                     </p>
                   </div>
                   <span className="shrink-0 rounded-md bg-[var(--lm-surface)] px-2.5 py-1 text-xs text-[var(--lm-text-secondary)]">
-                    最小化到托盘
+                    销毁窗口退至托盘
                   </span>
-                </div>
-
-                <div className="flex items-center justify-between gap-4 py-4">
-                  <div className="min-w-0">
-                    <div className="text-[13.5px] text-[var(--lm-text-primary)]">
-                      开机自动启动
-                    </div>
-                    <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      登录系统时自动在托盘静默运行
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onNotify("开机自启动设置即将开放")}
-                    className={actionButtonClass}
-                  >
-                    即将开放
-                  </button>
                 </div>
               </div>
             </section>
@@ -645,23 +850,117 @@ export function SettingsPane({
                   </button>
                 </div>
 
-                <div className="flex items-center justify-between gap-4 py-4">
-                  <div className="min-w-0">
-                    <div className="text-[13.5px] text-[var(--lm-text-primary)]">
-                      团队暗号隔离
+                <div className="py-4">
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="min-w-0">
+                      <div className="text-[13.5px] text-[var(--lm-text-primary)]">
+                        团队暗号隔离 (network_id)
+                      </div>
+                      <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                        {appSettings.network_id
+                          ? "已设置隔离暗号，仅与输入相同暗号的局域网设备互相发现"
+                          : "默认留空（零配置互通）；设置后可在同栋办公楼按部门隔离"}
+                      </p>
                     </div>
-                    <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      配置后仅与输入相同暗号的局域网设备互相发现
-                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setEditingNetworkId((v) => !v)}
+                      className={actionButtonClass}
+                    >
+                      {editingNetworkId
+                        ? "收起"
+                        : appSettings.network_id
+                          ? "已设暗号"
+                          : "默认局域网"}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onNotify("团队暗号隔离配置即将开放")}
-                    className={actionButtonClass}
-                  >
-                    默认局域网
-                  </button>
+
+                  {editingNetworkId ? (
+                    <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg bg-[var(--lm-canvas-subtle)] p-3">
+                      <input
+                        value={networkIdDraft}
+                        onChange={(e) => setNetworkIdDraft(e.target.value)}
+                        placeholder="留空表示默认开放局域网；输入暗号如 design-dept-01"
+                        maxLength={64}
+                        className="h-8 min-w-48 flex-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={networkBusy}
+                        onClick={() => void handleSaveNetworkId()}
+                        className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                      >
+                        应用并重扫
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
+              </div>
+            </section>
+
+            {/* Windows Network Profile & Firewall One-Click Self-Check */}
+            <section>
+              <div className="mb-3 flex items-center justify-between">
+                <h2 className="text-xs font-medium text-[var(--lm-text-secondary)]">
+                  Windows 网络类型与防火墙端口自检
+                </h2>
+                <button
+                  type="button"
+                  disabled={diagLoading}
+                  onClick={() => void handleRunDiagnostics()}
+                  className={actionButtonClass}
+                >
+                  {diagLoading ? "检测中..." : "一键自检"}
+                </button>
+              </div>
+              <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-3.5 text-xs">
+                {!diagReport ? (
+                  <p className="text-[var(--lm-text-muted)]">
+                    点击「一键自检」检查当前网卡是否处于「公用/专用」网络及 Windows Defender 防火墙对 UDP 47681 / 47682 的放行状态。
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {diagReport.items.map((item) => (
+                      <div
+                        key={item.title}
+                        className="flex items-start gap-2.5 rounded-md bg-[var(--lm-surface-elevated)] p-2.5"
+                      >
+                        {item.status === "ok" ? (
+                          <CheckCircle2
+                            size={15}
+                            strokeWidth={1.75}
+                            className="mt-0.5 shrink-0 text-[#2EA121]"
+                          />
+                        ) : item.status === "warn" ? (
+                          <AlertTriangle
+                            size={15}
+                            strokeWidth={1.75}
+                            className="mt-0.5 shrink-0 text-[#D97706]"
+                          />
+                        ) : (
+                          <AlertCircle
+                            size={15}
+                            strokeWidth={1.75}
+                            className="mt-0.5 shrink-0 text-[#D83931]"
+                          />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="font-medium text-[var(--lm-text-primary)]">
+                            {item.title}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-[var(--lm-text-secondary)]">
+                            {item.detail}
+                          </div>
+                          {item.suggestion ? (
+                            <div className="mt-1 text-[11px] text-[var(--lm-brand)]">
+                              建议：{item.suggestion}
+                            </div>
+                          ) : null}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </section>
 
@@ -704,7 +1003,7 @@ export function SettingsPane({
           <div className="space-y-8">
             <section>
               <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
-                消息提醒
+                消息提醒与防窥屏
               </h2>
               <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)]">
                 <div className="flex items-center justify-between gap-4 py-4">
@@ -713,12 +1012,14 @@ export function SettingsPane({
                       桌面消息通知
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      收到新消息或大文件传输请求时弹出桌面通知
+                      收到新消息或大文件传输请求时在工作台提示
                     </p>
                   </div>
                   <Switch
-                    checked={prefs.desktopNotify}
-                    onChange={(next) => updatePref("desktopNotify", next)}
+                    checked={appSettings.desktop_notify}
+                    onChange={(next) =>
+                      void onUpdateSettings({ desktop_notify: next })
+                    }
                     ariaLabel="桌面消息通知"
                   />
                 </div>
@@ -726,15 +1027,17 @@ export function SettingsPane({
                 <div className="flex items-center justify-between gap-4 py-4">
                   <div className="min-w-0">
                     <div className="text-[13.5px] text-[var(--lm-text-primary)]">
-                      新消息提示音
+                      新消息与提醒提示音
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      未开启免打扰的会话收到消息时播放提示音
+                      未开启免打扰的会话收到消息或紧急震动时播放系统提示音
                     </p>
                   </div>
                   <Switch
-                    checked={prefs.notifySound}
-                    onChange={(next) => updatePref("notifySound", next)}
+                    checked={appSettings.notify_sound}
+                    onChange={(next) =>
+                      void onUpdateSettings({ notify_sound: next })
+                    }
                     ariaLabel="新消息提示音"
                   />
                 </div>
@@ -742,15 +1045,17 @@ export function SettingsPane({
                 <div className="flex items-center justify-between gap-4 py-4">
                   <div className="min-w-0">
                     <div className="text-[13.5px] text-[var(--lm-text-primary)]">
-                      隐藏通知消息正文
+                      防窥屏：隐藏弹窗消息正文
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      弹窗仅提示有新消息，避免旁人窥视聊天内容
+                      锁屏或开启防窥屏时，提醒弹窗仅提示来源而不展示敏感正文
                     </p>
                   </div>
                   <Switch
-                    checked={prefs.hidePreview}
-                    onChange={(next) => updatePref("hidePreview", next)}
+                    checked={appSettings.hide_preview}
+                    onChange={(next) =>
+                      void onUpdateSettings({ hide_preview: next })
+                    }
                     ariaLabel="隐藏通知消息正文"
                   />
                 </div>
@@ -759,37 +1064,100 @@ export function SettingsPane({
 
             <section>
               <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
-                提醒与自动回复
+                紧急震动提醒 (Nudge) 与自动回复
               </h2>
               <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)]">
                 <div className="flex items-center justify-between gap-4 py-4">
                   <div className="min-w-0">
                     <div className="text-[13.5px] text-[var(--lm-text-primary)]">
-                      接收紧急震动提醒
+                      允许接收震动强提醒弹窗
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      允许同事在紧急事项时发送置顶提醒
+                      主窗口退至系统托盘时也能即时弹出轻量置顶提醒卡片
                     </p>
                   </div>
                   <Switch
-                    checked={prefs.allowNudge}
-                    onChange={(next) => updatePref("allowNudge", next)}
-                    ariaLabel="接收紧急震动提醒"
+                    checked={appSettings.allow_nudge}
+                    onChange={(next) =>
+                      void onUpdateSettings({ allow_nudge: next })
+                    }
+                    ariaLabel="允许接收震动强提醒弹窗"
                   />
                 </div>
 
                 <div className="flex items-center justify-between gap-4 py-4">
                   <div className="min-w-0">
                     <div className="text-[13.5px] text-[var(--lm-text-primary)]">
-                      离开自动回复
+                      忙碌 / 勿扰时自动静默降级
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      处于「离开」或「忙碌」状态时，自动向来信同事回复说明
+                      投屏汇报或开启勿扰时，拦截置顶弹窗与响铃避免打扰
+                    </p>
+                  </div>
+                  <Switch
+                    checked={appSettings.nudge_silence_when_busy}
+                    disabled={!appSettings.allow_nudge}
+                    onChange={(next) =>
+                      void onUpdateSettings({ nudge_silence_when_busy: next })
+                    }
+                    ariaLabel="忙碌或勿扰静默降级"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4 py-4">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] text-[var(--lm-text-primary)]">
+                      提醒卡片微抖动与效果预览
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                      控制置顶提醒卡片弹出时的轻微抖动动效
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isTauriRuntime()) {
+                          void limesApi.previewNudgePopup().catch((e) => onNotify(String(e), "error"));
+                        } else {
+                          onNotify("震动置顶卡片预览需在桌面端运行");
+                        }
+                      }}
+                      className={`${actionButtonClass} gap-1`}
+                    >
+                      <BellRing size={13} strokeWidth={1.75} />
+                      预览卡片
+                    </button>
+                    <Switch
+                      checked={appSettings.nudge_shake}
+                      disabled={!appSettings.allow_nudge}
+                      onChange={(next) =>
+                        void onUpdateSettings({ nudge_shake: next })
+                      }
+                      ariaLabel="提醒卡片微抖动"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 py-4">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-[13.5px] text-[var(--lm-text-primary)]">
+                      <span>离开 / 忙碌自动回复</span>
+                      {appSettings.auto_reply_enabled ? (
+                        <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-brand)]">
+                          已开启
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="mt-0.5 truncate text-xs text-[var(--lm-text-muted)]">
+                      {appSettings.auto_reply_enabled && appSettings.auto_reply_message
+                        ? appSettings.auto_reply_message
+                        : "处于「离开」「忙碌」或「勿扰」时自动向来信同事回复说明"}
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => onNotify("离开自动回复文案配置即将开放")}
+                    onClick={() => setAutoReplyModalOpen(true)}
                     className={actionButtonClass}
                   >
                     设置
@@ -801,48 +1169,109 @@ export function SettingsPane({
         );
 
       case "shortcuts": {
-        const rows = [
-          { label: "快速搜索与跳转会话", keys: "Ctrl + K" },
+        const statusById = new Map(shortcutStatuses.map((s) => [s.id, s]));
+        const lockStatus = statusById.get("quick_lock");
+        const showStatus = statusById.get("show_main_window");
+
+        const localRows = [
+          { label: "全局搜索（联系人 / 群聊 / FTS5 消息 / 文件）", keys: "Ctrl + K / Ctrl + F" },
           { label: "选择并发送文件", keys: "Ctrl + O" },
-          { label: "切换到消息", keys: "Alt + 1" },
-          { label: "切换到通讯录", keys: "Alt + 2" },
-          { label: "切换到传输中心", keys: "Alt + 3" },
-          { label: "切换到工作台", keys: "Alt + 4" },
-          { label: "打开设置", keys: "Alt + 5" },
-          { label: "屏幕截图", keys: "Ctrl + Alt + A", upcoming: true },
-          {
-            label: "快速锁屏",
-            keys: "Ctrl + Alt + Shift + L",
-            upcoming: true,
-          },
+          { label: "切换到消息 / 通讯录 / 传输 / 工作台 / 设置", keys: "Alt + 1 ~ 5" },
         ];
 
         return (
-          <section>
-            <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
-              键盘快捷键
-            </h2>
-            <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)]">
-              {rows.map((row) => (
-                <div
-                  key={row.label}
-                  className="flex items-center justify-between gap-4 py-3.5"
-                >
-                  <div className="flex items-center gap-2 text-[13.5px] text-[var(--lm-text-primary)]">
-                    <span>{row.label}</span>
-                    {row.upcoming ? (
-                      <span className="rounded bg-[var(--lm-surface)] px-1.5 py-0.5 text-[10px] text-[var(--lm-text-muted)]">
-                        即将支持
-                      </span>
-                    ) : null}
+          <div className="space-y-8">
+            <section>
+              <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
+                系统级全局快捷键（后台托盘常驻可用 · 自动检测冲突）
+              </h2>
+              <div className="space-y-3 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
+                      <span>一键安全锁屏</span>
+                      {lockStatus ? (
+                        lockStatus.registered ? (
+                          <span className="rounded bg-[#E8F8E7] px-1.5 py-0.5 text-[10px] font-medium text-[#1D7F14] dark:bg-[#1D3521] dark:text-[#6CD368]">
+                            已注册生效
+                          </span>
+                        ) : (
+                          <span className="rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+                            冲突：{lockStatus.conflict_reason}
+                          </span>
+                        )
+                      ) : null}
+                    </div>
                   </div>
-                  <kbd className="shrink-0 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--lm-text-secondary)]">
-                    {row.keys}
-                  </kbd>
+                  <input
+                    value={lockShortcutDraft}
+                    onChange={(e) => setLockShortcutDraft(e.target.value)}
+                    placeholder="Ctrl+Alt+Shift+L"
+                    className="h-8 w-44 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 font-mono text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                  />
                 </div>
-              ))}
-            </div>
-          </section>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--lm-border-subtle)] pt-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
+                      <span>唤起 / 显示主窗口</span>
+                      {showStatus ? (
+                        showStatus.registered ? (
+                          <span className="rounded bg-[#E8F8E7] px-1.5 py-0.5 text-[10px] font-medium text-[#1D7F14] dark:bg-[#1D3521] dark:text-[#6CD368]">
+                            已注册生效
+                          </span>
+                        ) : (
+                          <span className="rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+                            冲突：{showStatus.conflict_reason}
+                          </span>
+                        )
+                      ) : null}
+                    </div>
+                  </div>
+                  <input
+                    value={showMainShortcutDraft}
+                    onChange={(e) => setShowMainShortcutDraft(e.target.value)}
+                    placeholder="Ctrl+Alt+W"
+                    className="h-8 w-44 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 font-mono text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between border-t border-[var(--lm-border-subtle)] pt-3">
+                  <span className="text-[11px] text-[var(--lm-text-muted)]">
+                    格式示例：Ctrl+Alt+Shift+L、Ctrl+Alt+W（需含修饰键）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveShortcuts()}
+                    className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)]"
+                  >
+                    保存并重新注册
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section>
+              <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
+                应用内快捷键
+              </h2>
+              <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)]">
+                {localRows.map((row) => (
+                  <div
+                    key={row.label}
+                    className="flex items-center justify-between gap-4 py-3.5"
+                  >
+                    <span className="text-[13.5px] text-[var(--lm-text-primary)]">
+                      {row.label}
+                    </span>
+                    <kbd className="shrink-0 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--lm-text-secondary)]">
+                      {row.keys}
+                    </kbd>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </div>
         );
       }
 
@@ -865,7 +1294,7 @@ export function SettingsPane({
 
             <section>
               <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
-                运行信息
+                运行信息与问题排查
               </h2>
               <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)] text-[13px]">
                 <div className="flex items-center justify-between gap-4 py-3.5">
@@ -905,12 +1334,80 @@ export function SettingsPane({
                     {networkStatus.quic_addr}
                   </span>
                 </div>
+                <div className="flex items-center justify-between gap-4 py-3.5">
+                  <div>
+                    <div className="text-[var(--lm-text-primary)]">
+                      导出脱敏诊断日志包
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                      汇总网卡、端口自检、脱敏配置与运行日志（绝不含聊天内容与密钥）
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={exportingDiag}
+                    onClick={() => void handleExportDiagnostics()}
+                    className={`${actionButtonClass} gap-1.5`}
+                  >
+                    <FileDown size={13} strokeWidth={1.75} />
+                    {exportingDiag ? "打包中..." : "一键导出 .zip"}
+                  </button>
+                </div>
               </div>
             </section>
           </div>
         );
     }
   };
+
+  const modals = (
+    <>
+      {devicesModalOpen ? (
+        <DevicesAndPairingModal
+          hasMasterUserKey={selfProfile.has_master_user_key}
+          onClose={() => setDevicesModalOpen(false)}
+          onNotify={onNotify}
+        />
+      ) : null}
+
+      {appLockModalOpen ? (
+        <AppLockManageModal
+          appLock={appLock}
+          settings={appSettings}
+          onUpdateSettings={onUpdateSettings}
+          onRefreshSnapshot={onRefreshSnapshot}
+          onClose={() => setAppLockModalOpen(false)}
+          onNotify={onNotify}
+        />
+      ) : null}
+
+      {storageBackupModalOpen ? (
+        <StorageAndBackupModal
+          conversations={conversations}
+          onRefreshSnapshot={onRefreshSnapshot}
+          onClose={() => setStorageBackupModalOpen(false)}
+          onNotify={onNotify}
+        />
+      ) : null}
+
+      {storageLocationModalOpen ? (
+        <StorageLocationModal
+          settings={appSettings}
+          onReloadSettings={onReloadSettings}
+          onClose={() => setStorageLocationModalOpen(false)}
+          onNotify={onNotify}
+        />
+      ) : null}
+
+      {autoReplyModalOpen ? (
+        <AutoReplyModal
+          settings={appSettings}
+          onUpdateSettings={onUpdateSettings}
+          onClose={() => setAutoReplyModalOpen(false)}
+        />
+      ) : null}
+    </>
+  );
 
   if (isCompact) {
     return (
@@ -951,6 +1448,7 @@ export function SettingsPane({
           onToggleRelay={onToggleRelay}
           onRefreshDiscovery={onRefreshDiscovery}
         />
+        {modals}
       </div>
     );
   }
@@ -965,10 +1463,7 @@ export function SettingsPane({
           </h1>
         </div>
 
-        <nav
-          className="flex-1 space-y-0.5 py-2"
-          aria-label="设置分类"
-        >
+        <nav className="flex-1 space-y-0.5 py-2" aria-label="设置分类">
           {CATEGORIES.map((item) => {
             const Icon = item.icon;
             const active = category === item.id;
@@ -1007,6 +1502,7 @@ export function SettingsPane({
       <main className="min-w-0 flex-1 overflow-y-auto bg-[var(--lm-canvas-bg)] px-8 py-7">
         <div className="mx-auto max-w-xl">{renderContent()}</div>
       </main>
+      {modals}
     </div>
   );
 }

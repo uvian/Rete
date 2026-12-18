@@ -76,7 +76,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
     };
 
     let show_item = MenuItemBuilder::with_id(MENU_SHOW, "显示 Limes 主窗口").build(app)?;
-    let lock_item = MenuItemBuilder::with_id(MENU_LOCK, "锁定应用").build(app)?;
+    let lock_item = MenuItemBuilder::with_id(MENU_LOCK, "立即锁屏").build(app)?;
     let relay_item = MenuItemBuilder::with_id(MENU_TOGGLE_RELAY, relay_label).build(app)?;
     let refresh_item =
         MenuItemBuilder::with_id(MENU_REFRESH_NET, "重新发现局域网节点").build(app)?;
@@ -110,14 +110,26 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
                 }
                 MENU_LOCK => {
                     if let Err(err) = state.core.lock_app() {
-                        info!(%err, "tray lock skipped (app lock not yet configured in Session 6A)");
+                        info!(%err, "tray lock skipped (app lock not configured)");
+                        let _ = app.emit(
+                            CORE_EVENT_CHANNEL,
+                            UiCoreEvent::SystemNotice {
+                                message:
+                                    "尚未设置访问密码，请先在「设置 → 账号与存储」中启用安全锁屏"
+                                        .to_string(),
+                                tone: "info".to_string(),
+                            },
+                        );
                     }
                 }
                 MENU_TOGGLE_RELAY => {
                     let next = !state.core.is_relay_enabled();
                     state.core.set_relay_enabled(next);
                     state.sync_relay_menu_label();
-                    let _ = app.emit(CORE_EVENT_CHANNEL, UiCoreEvent::RelayToggled { enabled: next });
+                    let _ = app.emit(
+                        CORE_EVENT_CHANNEL,
+                        UiCoreEvent::RelayToggled { enabled: next },
+                    );
                 }
                 MENU_REFRESH_NET => {
                     state.core.trigger_discovery_burst();
