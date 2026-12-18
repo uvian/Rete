@@ -1,0 +1,344 @@
+//! Stream `0x01` Control & Chat wire frames.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    DOMAIN_GROUP_MEMBERS_V1, DeviceCert, DeviceId, DeviceRevocation, HashBytes,
+    MAX_ANNOUNCEMENT_BYTES, MAX_APP_VERSION_BYTES, MAX_DEPARTMENT_BYTES, MAX_DISPLAY_NAME_BYTES,
+    MAX_NUDGE_MESSAGE_CHARS, MAX_OFFLINE_NOTICE_BYTES, MAX_STATUS_TEXT_BYTES, PresenceStatus,
+    ProtoError, SignatureBytes, UserId,
+};
+
+/// Top-level enum for all frames exchanged over Stream `0x01` (Control & Chat).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlFrame {
+    Hello(ControlHello),
+    HelloAck(ControlHelloAck),
+    ProfileRequest(ProfileRequest),
+    ProfileSync(ProfileSync),
+    ChatMessage(ChatMessage),
+    DeliveryAck(DeliveryAck),
+    ReadReceipt(ReadReceipt),
+    MessageRecall(MessageRecall),
+    Nudge(NudgeFrame),
+    NudgeAck(NudgeAck),
+    GroupAnnouncement(GroupAnnouncement),
+    GroupMetaSync(GroupMetaSync),
+    SyncRequest(SyncRequest),
+    SyncBatch(SyncBatch),
+    DeviceRevocation(DeviceRevocation),
+}
+
+/// Initial control handshake carrying `network_hash` isolation and `DeviceCert`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlHello {
+    pub proto_version: u16,
+    pub app_version: String,
+    pub network_hash: HashBytes,
+    pub device_cert: DeviceCert,
+    pub capability_flags: u32,
+    pub presence: PresenceStatus,
+    pub profile_version: u64,
+}
+
+impl ControlHello {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.proto_version == 0 {
+            return Err(ProtoError::InvalidProtoVersion(self.proto_version));
+        }
+        if self.app_version.len() > MAX_APP_VERSION_BYTES {
+            return Err(ProtoError::FieldTooLong {
+                field: "app_version",
+                actual: self.app_version.len(),
+                max: MAX_APP_VERSION_BYTES,
+            });
+        }
+        self.device_cert.validate()
+    }
+}
+
+/// Reason a peer rejected a `ControlHello` handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HandshakeRejectReason {
+    NetworkMismatch,
+    Blocked,
+    InvalidCert,
+    RevokedDevice,
+    UnsupportedVersion,
+}
+
+/// Response to `ControlHello`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlHelloAck {
+    pub accepted: bool,
+    pub reject_reason: Option<HandshakeRejectReason>,
+    pub proto_version: u16,
+    pub app_version: String,
+    pub device_cert: Option<DeviceCert>,
+    pub capability_flags: u32,
+    pub presence: PresenceStatus,
+    pub profile_version: u64,
+}
+
+/// Pull request for updated peer profile metadata and optional avatar bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileRequest {
+    pub need_avatar: bool,
+}
+
+/// Peer profile synchronization payload including status text and pre-cached offline notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSync {
+    pub user_id: UserId,
+    pub profile_version: u64,
+    pub display_name: String,
+    pub department: String,
+    pub avatar_hash: Option<HashBytes>,
+    pub avatar_bytes: Option<Vec<u8>>,
+    pub presence: PresenceStatus,
+    pub status_text: String,
+    pub offline_notice: String,
+    pub updated_at_ms: u64,
+}
+
+impl ProfileSync {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.display_name.len() > MAX_DISPLAY_NAME_BYTES {
+            return Err(ProtoError::FieldTooLong {
+                field: "display_name",
+                actual: self.display_name.len(),
+                max: MAX_DISPLAY_NAME_BYTES,
+            });
+        }
+        if self.department.len() > MAX_DEPARTMENT_BYTES {
+            return Err(ProtoError::FieldTooLong {
+                field: "department",
+                actual: self.department.len(),
+                max: MAX_DEPARTMENT_BYTES,
+            });
+        }
+        if self.status_text.len() > MAX_STATUS_TEXT_BYTES {
+            return Err(ProtoError::FieldTooLong {
+                field: "status_text",
+                actual: self.status_text.len(),
+                max: MAX_STATUS_TEXT_BYTES,
+            });
+        }
+        if self.offline_notice.len() > MAX_OFFLINE_NOTICE_BYTES {
+            return Err(ProtoError::FieldTooLong {
+                field: "offline_notice",
+                actual: self.offline_notice.len(),
+                max: MAX_OFFLINE_NOTICE_BYTES,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Message content kind matching `messages.msg_type` in SQLite schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum MessageKind {
+    Text = 0,
+    Image = 1,
+    File = 2,
+    Folder = 3,
+    System = 4,
+}
+
+/// Chat message wire payload for direct messages, group chats, and self-sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub msg_id: String,
+    pub conv_id: String,
+    pub group_id: Option<String>,
+    pub sender_uid: UserId,
+    pub sender_did: DeviceId,
+    pub msg_type: MessageKind,
+    pub content: String,
+    pub reply_to_id: Option<String>,
+    pub mentions: Vec<UserId>,
+    pub mention_all: bool,
+    /// Loop-prevention flag: receiving an auto-reply must never trigger another auto-reply.
+    pub is_auto_reply: bool,
+    pub created_at_ms: u64,
+}
+
+/// Delivery acknowledgement sent when a peer persists an incoming message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryAck {
+    pub msg_id: String,
+    pub receiver_uid: UserId,
+    pub receiver_did: DeviceId,
+    pub delivered_at_ms: u64,
+}
+
+/// Read receipt covering one or more messages in a DM or group conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadReceipt {
+    pub conv_id: String,
+    pub msg_ids: Vec<String>,
+    pub reader_uid: UserId,
+    pub read_at_ms: u64,
+}
+
+/// Recall notification instructing peers to mark a previously sent message as recalled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageRecall {
+    pub msg_id: String,
+    pub conv_id: String,
+    pub sender_uid: UserId,
+    pub recalled_at_ms: u64,
+}
+
+/// High-priority office nudge/attention frame with optional custom message (`<= 200` chars).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NudgeFrame {
+    pub nudge_id: String,
+    pub conv_id: String,
+    pub sender_uid: UserId,
+    pub sender_did: DeviceId,
+    pub message: String,
+    pub sent_at_ms: u64,
+}
+
+impl NudgeFrame {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.nudge_id.is_empty() {
+            return Err(ProtoError::InvalidField {
+                field: "nudge_id",
+                reason: "must not be empty",
+            });
+        }
+        let char_count = self.message.chars().count();
+        if char_count > MAX_NUDGE_MESSAGE_CHARS {
+            return Err(ProtoError::FieldTooLong {
+                field: "message",
+                actual: char_count,
+                max: MAX_NUDGE_MESSAGE_CHARS,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Outcome reported back to the sender of a `NudgeFrame`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NudgeAckStatus {
+    Delivered,
+    SilencedByPresence,
+    RateLimited,
+    Disabled,
+    Blocked,
+}
+
+/// Acknowledgement frame for a received `NudgeFrame`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NudgeAck {
+    pub nudge_id: String,
+    pub status: NudgeAckStatus,
+    pub retry_after_secs: u16,
+    pub acked_at_ms: u64,
+}
+
+/// Pinned group announcement update (linked with `msg_id` for read/unread member tracking).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupAnnouncement {
+    pub group_id: String,
+    pub msg_id: String,
+    pub publisher_uid: UserId,
+    pub announcement: String,
+    pub announcement_at_ms: u64,
+}
+
+impl GroupAnnouncement {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.group_id.is_empty() {
+            return Err(ProtoError::InvalidField {
+                field: "group_id",
+                reason: "must not be empty",
+            });
+        }
+        if self.announcement.len() > MAX_ANNOUNCEMENT_BYTES {
+            return Err(ProtoError::FieldTooLong {
+                field: "announcement",
+                actual: self.announcement.len(),
+                max: MAX_ANNOUNCEMENT_BYTES,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Decentralized group membership and metadata snapshot signed by the group owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMetaSync {
+    pub group_id: String,
+    pub group_name: String,
+    pub owner_uid: UserId,
+    pub member_version: u64,
+    pub members: Vec<UserId>,
+    pub announcement: String,
+    pub announcement_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(with = "crate::bytes64")]
+    pub owner_signature: SignatureBytes,
+}
+
+#[derive(Serialize)]
+struct GroupMetaSigningPayload<'a> {
+    group_id: &'a str,
+    group_name: &'a str,
+    owner_uid: &'a UserId,
+    member_version: u64,
+    members: &'a [UserId],
+    announcement: &'a str,
+    announcement_at_ms: u64,
+    updated_at_ms: u64,
+}
+
+impl GroupMetaSync {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, ProtoError> {
+        let payload = GroupMetaSigningPayload {
+            group_id: &self.group_id,
+            group_name: &self.group_name,
+            owner_uid: &self.owner_uid,
+            member_version: self.member_version,
+            members: &self.members,
+            announcement: &self.announcement,
+            announcement_at_ms: self.announcement_at_ms,
+            updated_at_ms: self.updated_at_ms,
+        };
+        let encoded = postcard::to_allocvec(&payload)?;
+        let mut out = Vec::with_capacity(DOMAIN_GROUP_MEMBERS_V1.len() + encoded.len());
+        out.extend_from_slice(DOMAIN_GROUP_MEMBERS_V1);
+        out.extend_from_slice(&encoded);
+        Ok(out)
+    }
+}
+
+/// Scope for clock-skew-tolerant incremental message catch-up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncScope {
+    SelfAccount,
+    Group { group_id: String },
+}
+
+/// Request incremental history starting at `since_ts_ms` (typically `last_msg_ts - 600_000ms`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRequest {
+    pub scope: SyncScope,
+    pub since_ts_ms: u64,
+    pub limit: u32,
+}
+
+/// Batch of messages, read receipts, and recalls returned in response to `SyncRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncBatch {
+    pub scope: SyncScope,
+    pub messages: Vec<ChatMessage>,
+    pub read_receipts: Vec<ReadReceipt>,
+    pub recalls: Vec<MessageRecall>,
+    pub has_more: bool,
+    pub next_since_ts_ms: u64,
+}

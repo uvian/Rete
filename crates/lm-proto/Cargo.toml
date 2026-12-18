@@ -7,3 +7,7 @@ authors.workspace = true
 description = "Limes wire protocol types, capability flags, and Postcard codecs"
 
 [dependencies]
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

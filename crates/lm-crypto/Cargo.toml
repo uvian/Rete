@@ -7,3 +7,15 @@ authors.workspace = true
 description = "Limes dual-tier Ed25519 identity, DeviceCert, X25519/ChaCha20-Poly1305 E2EE, and BLAKE3 hashing"
 
 [dependencies]
+lm-proto.workspace = true
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+argon2.workspace = true
+blake3.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

@@ -1,0 +1,578 @@
+//! Comprehensive wire-format codec and validation tests for `lm-proto`.
+
+use lm_proto::{
+    BridgeGossip, CAP_ALLOW_RELAY, CAP_CLIPBOARD, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP,
+    CAP_FOLDER_STREAM, CAP_NUDGE, ChatMessage, ClipboardPayload, ClipboardSync, ControlFrame,
+    ControlHello, ControlHelloAck, DEFAULT_CHUNK_SIZE, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT,
+    DeliveryAck, DeviceCert, DeviceRevocation, DeviceType, DiscoveryBeacon, E2eeHello,
+    E2eeHelloAck, EphemeralFrame, FileAccept, FileChunk, FileComplete, FileOffer, FileReject,
+    FileRejectReason, FileTransferFrame, GOSSIP_TTL, GroupAnnouncement, GroupMetaSync,
+    HandshakeRejectReason, MAX_CONTROL_FRAME_BYTES, MAX_UDP_DATAGRAM_BYTES, MessageKind,
+    MessageRecall, NudgeAck, NudgeAckStatus, NudgeFrame, PROTO_VERSION, PairingClientHello,
+    PairingFrame, PairingQrPayload, PairingReject, PairingRequest, PairingResponse,
+    PairingServerHello, PresenceStatus, ProfileRequest, ProfileSync, ProtoError, ReadReceipt,
+    RelayAck, RelayHeader, RelayRejectReason, RemotePeerSummary, StreamTag, SyncBatch, SyncRequest,
+    SyncScope, TypingIndicator, UDP_MAGIC, UdpDatagram, UdpPacketType, bitmap_all_received,
+    bitmap_byte_len, bitmap_has_chunk, bitmap_set_chunk, chunk_count, decode_length_prefixed,
+    decode_postcard, decode_udp_datagram, encode_length_prefixed, encode_postcard,
+    encode_udp_datagram, has_capability,
+};
+
+fn sample_cert() -> DeviceCert {
+    DeviceCert {
+        user_pk: [0x11; 32],
+        dev_pk: [0x22; 32],
+        dev_dh_pk: [0x33; 32],
+        device_name: "Office-PC-01".to_string(),
+        device_type: DeviceType::Desktop,
+        issued_at: 1_765_000_000_000,
+        signature: [0xAA; 64],
+    }
+}
+
+fn sample_beacon() -> DiscoveryBeacon {
+    DiscoveryBeacon {
+        proto_version: PROTO_VERSION,
+        app_version: "0.1.0".to_string(),
+        network_hash: [0x44; 32],
+        boot_id: 987_654_321,
+        seq: 42,
+        user_id: [0x55; 32],
+        device_id: [0x66; 32],
+        dev_pk: [0x77; 32],
+        display_name: "张三".to_string(),
+        department: "规划设计一所".to_string(),
+        device_name: "Win11-Workstation".to_string(),
+        device_type: DeviceType::Desktop,
+        presence: PresenceStatus::Busy,
+        status_text: "控规评审会中，急事请发震动呼唤".to_string(),
+        profile_version: 7,
+        quic_port: DEFAULT_QUIC_PORT,
+        is_bridge: true,
+        bridge_load: 15,
+        capability_flags: CAP_DEFAULT_DESKTOP,
+        timestamp_ms: 1_765_000_123_456,
+        signature: [0xBB; 64],
+    }
+}
+
+fn sample_gossip(peer_count: usize) -> BridgeGossip {
+    let peers = (0..peer_count)
+        .map(|i| RemotePeerSummary {
+            user_id: [i as u8; 32],
+            device_id: [(i + 1) as u8; 32],
+            dev_pk: [(i + 2) as u8; 32],
+            display_name: format!("同事{i}"),
+            device_name: format!("Phone-{i}"),
+            device_type: DeviceType::Android,
+            presence: PresenceStatus::Online,
+            rtt_ms: 3 + i as u16,
+        })
+        .collect();
+
+    BridgeGossip {
+        proto_version: PROTO_VERSION,
+        network_hash: [0x44; 32],
+        boot_id: 111_222_333,
+        epoch: 9,
+        chunk_index: 0,
+        chunk_total: 1,
+        bridge_device_id: [0x88; 32],
+        bridge_dev_pk: [0x99; 32],
+        bridge_quic_port: DEFAULT_QUIC_PORT,
+        bridge_load: 25,
+        ttl: GOSSIP_TTL,
+        timestamp_ms: 1_765_000_999_000,
+        peers,
+        signature: [0xCC; 64],
+    }
+}
+
+#[test]
+fn protocol_constants_and_tags_match_frozen_spec() {
+    assert_eq!(PROTO_VERSION, 1);
+    assert_eq!(&UDP_MAGIC, b"LM01");
+    assert_eq!(DEFAULT_DISCOVERY_PORT, 47681);
+    assert_eq!(DEFAULT_QUIC_PORT, 47682);
+    assert_eq!(MAX_UDP_DATAGRAM_BYTES, 1200);
+    assert_eq!(GOSSIP_TTL, 1);
+
+    assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_ALLOW_RELAY));
+    assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_FOLDER_STREAM));
+    assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_CLIPBOARD));
+    assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_NUDGE));
+    assert!(!has_capability(CAP_DEFAULT_ANDROID, CAP_ALLOW_RELAY));
+    assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_NUDGE));
+
+    for (byte, tag) in [
+        (0x01, StreamTag::ControlChat),
+        (0x02, StreamTag::FileTransfer),
+        (0x03, StreamTag::RelayTunnel),
+        (0x04, StreamTag::Ephemeral),
+        (0x05, StreamTag::Pairing),
+    ] {
+        assert_eq!(StreamTag::try_from(byte).unwrap(), tag);
+        assert_eq!(tag.to_byte(), byte);
+    }
+    assert!(matches!(
+        StreamTag::try_from(0xFF),
+        Err(ProtoError::UnknownStreamTag(0xFF))
+    ));
+
+    assert_eq!(
+        UdpPacketType::try_from(0x01).unwrap(),
+        UdpPacketType::DiscoveryBeacon
+    );
+    assert_eq!(
+        UdpPacketType::try_from(0x02).unwrap(),
+        UdpPacketType::BridgeGossip
+    );
+    assert!(matches!(
+        UdpPacketType::try_from(0x03),
+        Err(ProtoError::UnknownUdpPacketType(0x03))
+    ));
+}
+
+#[test]
+fn udp_beacon_and_gossip_roundtrip_and_mtu_enforcement() {
+    let beacon = sample_beacon();
+    let encoded_beacon =
+        encode_udp_datagram(&UdpDatagram::DiscoveryBeacon(beacon.clone())).unwrap();
+    assert_eq!(&encoded_beacon[..4], b"LM01");
+    assert_eq!(encoded_beacon[4], 0x01);
+    assert!(encoded_beacon.len() <= MAX_UDP_DATAGRAM_BYTES);
+
+    let decoded_beacon = decode_udp_datagram(&encoded_beacon).unwrap();
+    assert_eq!(decoded_beacon, UdpDatagram::DiscoveryBeacon(beacon));
+
+    let gossip = sample_gossip(5);
+    let encoded_gossip = encode_udp_datagram(&UdpDatagram::BridgeGossip(gossip.clone())).unwrap();
+    assert_eq!(&encoded_gossip[..4], b"LM01");
+    assert_eq!(encoded_gossip[4], 0x02);
+    assert!(encoded_gossip.len() <= MAX_UDP_DATAGRAM_BYTES);
+
+    let decoded_gossip = decode_udp_datagram(&encoded_gossip).unwrap();
+    assert_eq!(decoded_gossip, UdpDatagram::BridgeGossip(gossip));
+
+    // Too many peers in a single BridgeGossip must be rejected by the 1200-byte MTU cap.
+    let oversized_gossip = sample_gossip(15);
+    assert!(matches!(
+        encode_udp_datagram(&UdpDatagram::BridgeGossip(oversized_gossip)),
+        Err(ProtoError::DatagramTooLarge { .. })
+    ));
+}
+
+#[test]
+fn udp_datagram_rejects_malformed_inputs() {
+    assert!(matches!(
+        decode_udp_datagram(b"LM0"),
+        Err(ProtoError::TruncatedDatagram { .. })
+    ));
+    assert!(matches!(
+        decode_udp_datagram(&[0u8; MAX_UDP_DATAGRAM_BYTES + 1]),
+        Err(ProtoError::DatagramTooLarge { .. })
+    ));
+    assert!(matches!(
+        decode_udp_datagram(b"BAD!\x01\x00"),
+        Err(ProtoError::InvalidUdpMagic)
+    ));
+    assert!(matches!(
+        decode_udp_datagram(b"LM01\x99\x00"),
+        Err(ProtoError::UnknownUdpPacketType(0x99))
+    ));
+
+    // TTL != 1 must be rejected.
+    let mut bad_ttl = sample_gossip(1);
+    bad_ttl.ttl = 2;
+    assert!(matches!(
+        encode_udp_datagram(&UdpDatagram::BridgeGossip(bad_ttl)),
+        Err(ProtoError::InvalidGossipTtl(2))
+    ));
+
+    // Invalid chunk header must be rejected.
+    let mut bad_chunk = sample_gossip(1);
+    bad_chunk.chunk_index = 2;
+    bad_chunk.chunk_total = 2;
+    assert!(matches!(
+        bad_chunk.validate(),
+        Err(ProtoError::InvalidChunkHeader { index: 2, total: 2 })
+    ));
+
+    // Oversized app_version and bridge_load > 100 must be rejected.
+    let mut bad_beacon = sample_beacon();
+    bad_beacon.app_version = "0.1.0-very-long-version-string".to_string();
+    assert!(matches!(
+        bad_beacon.validate(),
+        Err(ProtoError::FieldTooLong {
+            field: "app_version",
+            ..
+        })
+    ));
+
+    let mut bad_load = sample_beacon();
+    bad_load.bridge_load = 101;
+    assert!(matches!(
+        bad_load.validate(),
+        Err(ProtoError::InvalidField {
+            field: "bridge_load",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn control_frames_length_prefixed_roundtrip() {
+    let frames = vec![
+        ControlFrame::Hello(ControlHello {
+            proto_version: PROTO_VERSION,
+            app_version: "0.1.0".to_string(),
+            network_hash: [0x10; 32],
+            device_cert: sample_cert(),
+            capability_flags: CAP_DEFAULT_DESKTOP,
+            presence: PresenceStatus::Online,
+            profile_version: 3,
+        }),
+        ControlFrame::HelloAck(ControlHelloAck {
+            accepted: false,
+            reject_reason: Some(HandshakeRejectReason::NetworkMismatch),
+            proto_version: PROTO_VERSION,
+            app_version: "0.1.0".to_string(),
+            device_cert: None,
+            capability_flags: 0,
+            presence: PresenceStatus::DoNotDisturb,
+            profile_version: 0,
+        }),
+        ControlFrame::ProfileRequest(ProfileRequest { need_avatar: true }),
+        ControlFrame::ProfileSync(ProfileSync {
+            user_id: [0x01; 32],
+            profile_version: 12,
+            display_name: "李工".to_string(),
+            department: "市政交通院".to_string(),
+            avatar_hash: Some([0x22; 32]),
+            avatar_bytes: Some(vec![1, 2, 3, 4]),
+            presence: PresenceStatus::Away,
+            status_text: "外出踏勘".to_string(),
+            offline_notice: "出差至周五，急事电联 13800000000".to_string(),
+            updated_at_ms: 1_765_001_000_000,
+        }),
+        ControlFrame::ChatMessage(ChatMessage {
+            msg_id: "01JF1234567890ABCDEFGHJKMN".to_string(),
+            conv_id: "dm:abcd".to_string(),
+            group_id: None,
+            sender_uid: [0x01; 32],
+            sender_did: [0x02; 32],
+            msg_type: MessageKind::Text,
+            content: "暂时离开工位，稍后回复您。".to_string(),
+            reply_to_id: Some("01JF0000000000ABCDEFGHJKMN".to_string()),
+            mentions: vec![[0x03; 32]],
+            mention_all: false,
+            is_auto_reply: true,
+            created_at_ms: 1_765_002_000_000,
+        }),
+        ControlFrame::DeliveryAck(DeliveryAck {
+            msg_id: "01JF1234567890ABCDEFGHJKMN".to_string(),
+            receiver_uid: [0x03; 32],
+            receiver_did: [0x04; 32],
+            delivered_at_ms: 1_765_002_000_120,
+        }),
+        ControlFrame::ReadReceipt(ReadReceipt {
+            conv_id: "grp:01JFGROUP".to_string(),
+            msg_ids: vec!["m1".to_string(), "m2".to_string()],
+            reader_uid: [0x05; 32],
+            read_at_ms: 1_765_002_005_000,
+        }),
+        ControlFrame::MessageRecall(MessageRecall {
+            msg_id: "m1".to_string(),
+            conv_id: "dm:abcd".to_string(),
+            sender_uid: [0x01; 32],
+            recalled_at_ms: 1_765_002_010_000,
+        }),
+        ControlFrame::Nudge(NudgeFrame {
+            nudge_id: "01JFNUDGE01".to_string(),
+            conv_id: "dm:abcd".to_string(),
+            sender_uid: [0x01; 32],
+            sender_did: [0x02; 32],
+            message: "王工，控规图纸审批急需签字请看下电脑".to_string(),
+            sent_at_ms: 1_765_002_020_000,
+        }),
+        ControlFrame::NudgeAck(NudgeAck {
+            nudge_id: "01JFNUDGE01".to_string(),
+            status: NudgeAckStatus::RateLimited,
+            retry_after_secs: 12,
+            acked_at_ms: 1_765_002_020_050,
+        }),
+        ControlFrame::GroupAnnouncement(GroupAnnouncement {
+            group_id: "01JFGROUP".to_string(),
+            msg_id: "01JFANN01".to_string(),
+            publisher_uid: [0x01; 32],
+            announcement: "周五下午 3 点三楼会议室召开总图评审会，请提前上传最新 DWG。".to_string(),
+            announcement_at_ms: 1_765_002_030_000,
+        }),
+        ControlFrame::GroupMetaSync(GroupMetaSync {
+            group_id: "01JFGROUP".to_string(),
+            group_name: "核心片区控规专班".to_string(),
+            owner_uid: [0x01; 32],
+            member_version: 4,
+            members: vec![[0x01; 32], [0x02; 32], [0x03; 32]],
+            announcement: "置顶公告".to_string(),
+            announcement_at_ms: 1_765_002_030_000,
+            updated_at_ms: 1_765_002_031_000,
+            owner_signature: [0xDD; 64],
+        }),
+        ControlFrame::SyncRequest(SyncRequest {
+            scope: SyncScope::Group {
+                group_id: "01JFGROUP".to_string(),
+            },
+            since_ts_ms: 1_764_999_000_000,
+            limit: 200,
+        }),
+        ControlFrame::SyncBatch(SyncBatch {
+            scope: SyncScope::SelfAccount,
+            messages: vec![],
+            read_receipts: vec![],
+            recalls: vec![],
+            has_more: false,
+            next_since_ts_ms: 1_765_002_031_000,
+        }),
+        ControlFrame::DeviceRevocation(DeviceRevocation {
+            user_pk: [0x11; 32],
+            revoked_device_id: [0xEE; 32],
+            revoked_at_ms: 1_765_003_000_000,
+            signature: [0xFE; 64],
+        }),
+    ];
+
+    for frame in frames {
+        let wire = encode_length_prefixed(&frame, MAX_CONTROL_FRAME_BYTES).unwrap();
+        let (decoded, consumed): (ControlFrame, usize) =
+            decode_length_prefixed(&wire, MAX_CONTROL_FRAME_BYTES).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert_eq!(decoded, frame);
+    }
+
+    // Nudge 200-char Unicode boundary check.
+    let valid_nudge = NudgeFrame {
+        nudge_id: "n1".to_string(),
+        conv_id: "dm:1".to_string(),
+        sender_uid: [1; 32],
+        sender_did: [2; 32],
+        message: "急".repeat(200),
+        sent_at_ms: 1,
+    };
+    assert!(valid_nudge.validate().is_ok());
+
+    let too_long_nudge = NudgeFrame {
+        message: "急".repeat(201),
+        ..valid_nudge
+    };
+    assert!(matches!(
+        too_long_nudge.validate(),
+        Err(ProtoError::FieldTooLong {
+            field: "message",
+            actual: 201,
+            max: 200
+        })
+    ));
+}
+
+#[test]
+fn file_transfer_ephemeral_pairing_and_relay_frames_roundtrip() {
+    let file_frames = vec![
+        FileTransferFrame::Offer(FileOffer {
+            transfer_id: "tr-1".to_string(),
+            msg_id: "msg-1".to_string(),
+            file_id: "file-1".to_string(),
+            file_name: "控规总图_v3.dwg".to_string(),
+            rel_path: "2026总图/控规总图_v3.dwg".to_string(),
+            size: 10 * 1024 * 1024,
+            blake3_file_hash: [0xAB; 32],
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            is_cas_media: false,
+            mime_type: "application/acad".to_string(),
+        }),
+        FileTransferFrame::Accept(FileAccept {
+            file_id: "file-1".to_string(),
+            chunk_bitmap: vec![0b0000_1111],
+            instant_matched: false,
+        }),
+        FileTransferFrame::Reject(FileReject {
+            file_id: "file-1".to_string(),
+            reason: FileRejectReason::DiskFull,
+            detail: "free 200 MiB < required 522 MiB".to_string(),
+        }),
+        FileTransferFrame::Chunk(FileChunk {
+            file_id: "file-1".to_string(),
+            chunk_index: 3,
+            blake3_chunk: [0xCD; 32],
+            data: vec![0x42; 1024],
+        }),
+        FileTransferFrame::Complete(FileComplete {
+            file_id: "file-1".to_string(),
+            blake3_file_hash: [0xAB; 32],
+            verified_size: 10 * 1024 * 1024,
+        }),
+        FileTransferFrame::Cancel {
+            file_id: "file-1".to_string(),
+        },
+    ];
+
+    for frame in file_frames {
+        let encoded = encode_postcard(&frame).unwrap();
+        let decoded: FileTransferFrame = decode_postcard(&encoded).unwrap();
+        assert_eq!(decoded, frame);
+    }
+
+    // Chunk bitmap utilities.
+    assert_eq!(chunk_count(10 * 1024 * 1024, DEFAULT_CHUNK_SIZE), 10);
+    assert_eq!(chunk_count(10 * 1024 * 1024 + 1, DEFAULT_CHUNK_SIZE), 11);
+    assert_eq!(chunk_count(0, DEFAULT_CHUNK_SIZE), 0);
+    assert_eq!(bitmap_byte_len(10), 2);
+
+    let mut bitmap = Vec::new();
+    for idx in 0..10 {
+        assert!(!bitmap_has_chunk(&bitmap, idx));
+        bitmap_set_chunk(&mut bitmap, idx);
+        assert!(bitmap_has_chunk(&bitmap, idx));
+    }
+    assert!(bitmap_all_received(&bitmap, 10));
+    assert!(!bitmap_all_received(&bitmap, 11));
+
+    // Ephemeral frames.
+    let eph = EphemeralFrame::ClipboardSync(ClipboardSync {
+        sender_uid: [0x11; 32],
+        sender_did: [0x22; 32],
+        payload: ClipboardPayload::Text("LAN clipboard text".to_string()),
+        sent_at_ms: 1234,
+    });
+    assert_eq!(
+        decode_postcard::<EphemeralFrame>(&encode_postcard(&eph).unwrap()).unwrap(),
+        eph
+    );
+    let typing = EphemeralFrame::Typing(TypingIndicator {
+        conv_id: "dm:1".to_string(),
+        sender_uid: [0x11; 32],
+        is_typing: true,
+    });
+    assert_eq!(
+        decode_postcard::<EphemeralFrame>(&encode_postcard(&typing).unwrap()).unwrap(),
+        typing
+    );
+
+    // Pairing frames & QR payload.
+    let qr = PairingQrPayload {
+        proto_version: PROTO_VERSION,
+        user_id: [0x01; 32],
+        device_id: [0x02; 32],
+        dev_pk: [0x03; 32],
+        direct_addrs: vec!["192.168.1.50:47682".to_string()],
+        bridge_addrs: vec!["10.10.0.12:47682".to_string()],
+        pairing_secret: [0x99; 32],
+        expires_at_ms: 1_765_009_999_000,
+    };
+    assert_eq!(
+        decode_postcard::<PairingQrPayload>(&encode_postcard(&qr).unwrap()).unwrap(),
+        qr
+    );
+    let pairing_frames = vec![
+        PairingFrame::ClientHello(PairingClientHello {
+            eph_pk: [0x12; 32],
+            auth_mac: [0x34; 32],
+        }),
+        PairingFrame::ServerHello(PairingServerHello {
+            eph_pk: [0x56; 32],
+            auth_mac: [0x78; 32],
+        }),
+        PairingFrame::EncryptedPayload(vec![9, 8, 7]),
+        PairingFrame::Reject(PairingReject {
+            reason: "expired".to_string(),
+        }),
+    ];
+    for frame in pairing_frames {
+        assert_eq!(
+            decode_postcard::<PairingFrame>(&encode_postcard(&frame).unwrap()).unwrap(),
+            frame
+        );
+    }
+    let req = PairingRequest {
+        dev_pk: [0x01; 32],
+        dev_dh_pk: [0x02; 32],
+        device_name: "Pixel-9".to_string(),
+        device_type: DeviceType::Android,
+    };
+    assert!(req.validate().is_ok());
+    let resp = PairingResponse {
+        device_cert: sample_cert(),
+        user_pk: [0x11; 32],
+        display_name: "张三".to_string(),
+        department: "设计院".to_string(),
+        avatar_hash: None,
+    };
+    assert_eq!(
+        decode_postcard::<PairingResponse>(&encode_postcard(&resp).unwrap()).unwrap(),
+        resp
+    );
+
+    // Relay & E2EE handshake frames.
+    let relay_hdr = RelayHeader {
+        target_device_id: [0xAA; 32],
+        src_device_id: [0xBB; 32],
+    };
+    assert_eq!(
+        decode_postcard::<RelayHeader>(&encode_postcard(&relay_hdr).unwrap()).unwrap(),
+        relay_hdr
+    );
+    let relay_ack = RelayAck::Rejected(RelayRejectReason::StreamLimitReached);
+    assert_eq!(
+        decode_postcard::<RelayAck>(&encode_postcard(&relay_ack).unwrap()).unwrap(),
+        relay_ack
+    );
+    let hello = E2eeHello {
+        eph_pk_a: [0x01; 32],
+        dev_pk_a: [0x02; 32],
+        device_cert_a: sample_cert(),
+        sig_a: [0x03; 64],
+    };
+    assert_eq!(
+        decode_postcard::<E2eeHello>(&encode_postcard(&hello).unwrap()).unwrap(),
+        hello
+    );
+    let ack = E2eeHelloAck {
+        eph_pk_c: [0x04; 32],
+        dev_pk_c: [0x05; 32],
+        device_cert_c: sample_cert(),
+        sig_c: [0x06; 64],
+    };
+    assert_eq!(
+        decode_postcard::<E2eeHelloAck>(&encode_postcard(&ack).unwrap()).unwrap(),
+        ack
+    );
+}
+
+#[test]
+fn length_prefixed_codec_enforces_bounds_and_truncation() {
+    let payload = ProfileRequest { need_avatar: false };
+    assert!(matches!(
+        encode_length_prefixed(&payload, 0),
+        Err(ProtoError::FrameTooLarge { .. })
+    ));
+
+    let valid = encode_length_prefixed(&payload, 64).unwrap();
+    assert!(matches!(
+        decode_length_prefixed::<ProfileRequest>(&valid[..2], 64),
+        Err(ProtoError::TruncatedFrame { .. })
+    ));
+    assert!(matches!(
+        decode_length_prefixed::<ProfileRequest>(&valid[..valid.len() - 1], 64),
+        Err(ProtoError::TruncatedFrame { .. })
+    ));
+
+    let mut fake_huge = vec![0u8; 8];
+    fake_huge[..4].copy_from_slice(&(10_000_000u32).to_le_bytes());
+    assert!(matches!(
+        decode_length_prefixed::<ProfileRequest>(&fake_huge, 1024),
+        Err(ProtoError::FrameTooLarge {
+            size: 10_000_000,
+            max: 1024
+        })
+    ));
+}

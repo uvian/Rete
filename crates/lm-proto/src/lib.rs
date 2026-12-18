@@ -1,4 +1,53 @@
-//! Limes wire protocol definitions, version constants, and binary codecs.
+//! Limes wire protocol definitions, version constants, capability flags, and Postcard binary codecs.
+
+pub mod bytes64;
+pub mod codec;
+pub mod control;
+pub mod discovery;
+pub mod ephemeral;
+pub mod error;
+pub mod file;
+pub mod identity;
+pub mod pairing;
+pub mod relay;
+
+pub use codec::{
+    decode_length_prefixed, decode_postcard, decode_udp_datagram, encode_length_prefixed,
+    encode_postcard, encode_udp_datagram,
+};
+pub use control::{
+    ChatMessage, ControlFrame, ControlHello, ControlHelloAck, DeliveryAck, GroupAnnouncement,
+    GroupMetaSync, HandshakeRejectReason, MessageKind, MessageRecall, NudgeAck, NudgeAckStatus,
+    NudgeFrame, ProfileRequest, ProfileSync, ReadReceipt, SyncBatch, SyncRequest, SyncScope,
+};
+pub use discovery::{BridgeGossip, DiscoveryBeacon, RemotePeerSummary, UdpDatagram, UdpPacketType};
+pub use ephemeral::{ClipboardPayload, ClipboardSync, EphemeralFrame, TypingIndicator};
+pub use error::ProtoError;
+pub use file::{
+    FileAccept, FileChunk, FileComplete, FileOffer, FileReject, FileRejectReason,
+    FileTransferFrame, bitmap_all_received, bitmap_byte_len, bitmap_has_chunk, bitmap_set_chunk,
+    chunk_count,
+};
+pub use identity::{DeviceCert, DeviceRevocation, DeviceType, PresenceStatus};
+pub use pairing::{
+    PairingClientHello, PairingFrame, PairingQrPayload, PairingReject, PairingRequest,
+    PairingResponse, PairingServerHello,
+};
+pub use relay::{
+    E2eeHello, E2eeHelloAck, RelayAck, RelayHeader, RelayRejectReason, StreamTag,
+    e2ee_hello_ack_signing_bytes, e2ee_hello_signing_bytes,
+};
+
+/// 32-byte account master identity (`BLAKE3(user_pk)`).
+pub type UserId = [u8; 32];
+/// 32-byte device sub-identity (`BLAKE3(dev_pk)`).
+pub type DeviceId = [u8; 32];
+/// 32-byte public key (Ed25519 or X25519).
+pub type PublicKeyBytes = [u8; 32];
+/// 32-byte BLAKE3 digest.
+pub type HashBytes = [u8; 32];
+/// 64-byte Ed25519 signature.
+pub type SignatureBytes = [u8; 64];
 
 /// Current Limes wire protocol version.
 pub const PROTO_VERSION: u16 = 1;
@@ -6,13 +55,82 @@ pub const PROTO_VERSION: u16 = 1;
 /// Magic header prefix for Limes UDP discovery datagrams.
 pub const UDP_MAGIC: [u8; 4] = *b"LM01";
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Size of the UDP discovery datagram header (`LM01` + 1-byte packet type).
+pub const UDP_HEADER_LEN: usize = 5;
 
-    #[test]
-    fn protocol_constants_match_spec() {
-        assert_eq!(PROTO_VERSION, 1);
-        assert_eq!(&UDP_MAGIC, b"LM01");
-    }
+/// Strict MTU safety limit for every UDP discovery / gossip datagram.
+pub const MAX_UDP_DATAGRAM_BYTES: usize = 1200;
+
+/// Default UDP discovery port.
+pub const DEFAULT_DISCOVERY_PORT: u16 = 47681;
+
+/// Default IPv4 multicast group for LAN discovery.
+pub const DEFAULT_MULTICAST_ADDR: &str = "239.255.76.77";
+
+/// Default QUIC transport port.
+pub const DEFAULT_QUIC_PORT: u16 = 47682;
+
+/// Strict TTL for dual-homed `BridgeGossip` (never re-forwarded).
+pub const GOSSIP_TTL: u8 = 1;
+
+/// Maximum E2EE ciphertext frame payload length (2 MiB, including 16-byte Poly1305 tag).
+pub const MAX_E2EE_CIPHERTEXT_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default maximum serialized size for Stream `0x01` / `0x04` / `0x05` Postcard frames (4 MiB).
+pub const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default file transfer chunk size (1 MiB).
+pub const DEFAULT_CHUNK_SIZE: u32 = 1_048_576;
+
+/// Upper bound on negotiated file transfer chunk size (4 MiB).
+pub const MAX_CHUNK_SIZE: u32 = 4 * 1024 * 1024;
+
+/// String field byte/char length limits from the frozen protocol spec.
+pub const MAX_APP_VERSION_BYTES: usize = 16;
+pub const MAX_DISPLAY_NAME_BYTES: usize = 64;
+pub const MAX_DEPARTMENT_BYTES: usize = 64;
+pub const MAX_DEVICE_NAME_BYTES: usize = 64;
+pub const MAX_STATUS_TEXT_BYTES: usize = 128;
+pub const MAX_OFFLINE_NOTICE_BYTES: usize = 512;
+pub const MAX_NUDGE_MESSAGE_CHARS: usize = 200;
+pub const MAX_ANNOUNCEMENT_BYTES: usize = 4096;
+
+/// Protocol timing defaults from the frozen specification.
+pub const NUDGE_COOLDOWN_SECS: u64 = 15;
+pub const AUTO_REPLY_COOLDOWN_SECS: u64 = 600;
+pub const SYNC_OVERLAP_WINDOW_MS: u64 = 600_000;
+pub const PAIRING_TTL_SECS: u64 = 120;
+
+/// Capability flag bits for `DiscoveryBeacon.capability_flags` & `ControlHello.capability_flags`.
+pub const CAP_ALLOW_RELAY: u32 = 1 << 0;
+pub const CAP_FOLDER_STREAM: u32 = 1 << 1;
+pub const CAP_CLIPBOARD: u32 = 1 << 2;
+pub const CAP_NUDGE: u32 = 1 << 3;
+
+/// Default capability set for desktop clients.
+pub const CAP_DEFAULT_DESKTOP: u32 =
+    CAP_ALLOW_RELAY | CAP_FOLDER_STREAM | CAP_CLIPBOARD | CAP_NUDGE;
+/// Default capability set for Android clients.
+pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM | CAP_CLIPBOARD | CAP_NUDGE;
+
+/// Checks whether all bits in `flag` are set in `capability_flags`.
+pub const fn has_capability(capability_flags: u32, flag: u32) -> bool {
+    (capability_flags & flag) == flag
 }
+
+/// Domain separation prefixes for signing, hashing, and HKDF derivation.
+pub const DOMAIN_NETWORK_HASH: &[u8] = b"limes-net:";
+pub const DOMAIN_DEVICE_CERT_V1: &[u8] = b"limes-device-cert-v1";
+pub const DOMAIN_DEVICE_REVOCATION_V1: &[u8] = b"limes-device-revocation-v1";
+pub const DOMAIN_BEACON_V1: &[u8] = b"limes-beacon-v1";
+pub const DOMAIN_GOSSIP_V1: &[u8] = b"limes-gossip-v1";
+pub const DOMAIN_E2EE_V1: &[u8] = b"limes-e2ee-v1";
+pub const DOMAIN_GROUP_MEMBERS_V1: &[u8] = b"limes-group-members-v1";
+pub const DOMAIN_PAIRING_CLIENT_MAC_V1: &[u8] = b"limes-pairing-client-v1";
+pub const DOMAIN_PAIRING_SERVER_MAC_V1: &[u8] = b"limes-pairing-server-v1";
+
+pub const HKDF_INFO_A2C: &[u8] = b"limes-a2c";
+pub const HKDF_INFO_C2A: &[u8] = b"limes-c2a";
+pub const HKDF_INFO_PAIRING_C2S: &[u8] = b"limes-pairing-c2s";
+pub const HKDF_INFO_PAIRING_S2C: &[u8] = b"limes-pairing-s2c";
+pub const HKDF_INFO_BACKUP_V1: &[u8] = b"limes-backup-v1";
