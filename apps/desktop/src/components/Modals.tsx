@@ -86,7 +86,7 @@ export function BroadcastModal({
           : await limesApi.broadcastFile(selected, filePath ?? "");
       setResult(report);
       await onSent();
-      onNotify(`已完成向 ${report.outcomes.length} 位同事的免建群群发`);
+      onNotify(`已完成向 ${report.outcomes.length} 位同事的批量发送`);
     } catch (err) {
       onNotify(`批量群发失败：${String(err)}`, "error");
     } finally {
@@ -111,8 +111,11 @@ export function BroadcastModal({
               className="text-[var(--lm-brand)]"
             />
             <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
-              免建群批量群发（逐一独立单聊投递）
+              批量群发
             </h2>
+            <span className="hidden text-xs text-[var(--lm-text-muted)] sm:inline">
+              无需建群，逐一私聊送达
+            </span>
           </div>
           <button
             type="button"
@@ -1298,7 +1301,7 @@ export function GlobalSearchPlaceholderModal({
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="跳转会话...（FTS5 全文与日历检索将于 Session 6B 接入）"
+            placeholder="搜索会话名称..."
             className="flex-1 bg-transparent text-xs text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:outline-none"
           />
           <kbd className="rounded bg-[var(--lm-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--lm-text-muted)]">
@@ -1309,9 +1312,9 @@ export function GlobalSearchPlaceholderModal({
         <div className="p-2.5">
           <div className="mb-1.5 flex items-center justify-between px-2 text-[11px] text-[var(--lm-text-muted)]">
             <span>最近会话</span>
-            <span className="inline-flex items-center gap-1 text-[var(--lm-brand)]">
+            <span className="inline-flex items-center gap-1 text-[var(--lm-text-muted)]">
               <CalendarSearch size={12} strokeWidth={1.75} />
-              全文 FTS5 & 日历检索：Session 6B
+              全文与日历检索即将支持
             </span>
           </div>
           <div className="max-h-60 space-y-0.5 overflow-y-auto">

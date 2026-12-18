@@ -98,7 +98,7 @@ export function NavRail({
     }
   };
 
-  const navItems: Array<{
+  const primaryNavItems: Array<{
     id: NavTab;
     label: string;
     fullLabel: string;
@@ -132,16 +132,9 @@ export function NavRail({
     {
       id: "tools",
       label: "工作台",
-      fullLabel: "效率工具 (Session 7)",
+      fullLabel: "办公工作台",
       shortcut: "Alt+4",
       icon: LayoutGrid,
-    },
-    {
-      id: "settings",
-      label: "设置",
-      fullLabel: "系统设置 (Session 6B)",
-      shortcut: "Alt+5",
-      icon: Settings,
     },
   ];
 
@@ -149,16 +142,19 @@ export function NavRail({
     themeMode === "light" ? Sun : themeMode === "dark" ? Moon : Monitor;
   const themeLabel =
     themeMode === "light"
-      ? "当前：浅色外观（点击切换）"
+      ? "外观：浅色（点击切换）"
       : themeMode === "dark"
-        ? "当前：深色外观（点击切换）"
-        : "当前：跟随系统（点击切换）";
+        ? "外观：深色（点击切换）"
+        : "外观：跟随系统（点击切换）";
 
   return (
     <aside className="relative z-30 flex h-full w-16 shrink-0 flex-col items-center justify-between border-r border-[var(--lm-border)] bg-[var(--lm-rail-bg)] py-3 select-none">
-      {/* Top: Self Avatar & Presence Switcher */}
-      <div className="flex w-full flex-col items-center gap-3">
-        <div className="relative" ref={popoverRef}>
+      {/* Top: Self Avatar & Primary Workspace Tabs */}
+      <div className="flex w-full flex-col items-center">
+        <div
+          className="relative flex w-full items-center justify-center"
+          ref={popoverRef}
+        >
           <Tooltip
             label={`${selfProfile.display_name} · ${PRESENCE_META[selfProfile.presence].label}`}
             side="right"
@@ -166,7 +162,7 @@ export function NavRail({
             <button
               type="button"
               onClick={() => setProfileOpen((v) => !v)}
-              className="inline-flex items-center justify-center rounded-full p-0.5 transition hover:ring-2 hover:ring-[#3370FF]/25 focus:outline-none"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-full transition hover:ring-2 hover:ring-[#3370FF]/25 focus:outline-none"
               aria-label="编辑在线状态与个人资料"
             >
               <Avatar
@@ -180,7 +176,7 @@ export function NavRail({
           </Tooltip>
 
           {profileOpen ? (
-            <div className="absolute top-0 left-14 z-50 w-80 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl">
+            <div className="absolute top-0 left-15 z-50 w-80 max-w-[calc(100vw-76px)] rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl">
               <div className="mb-3 flex items-center gap-3">
                 <Avatar
                   name={selfProfile.display_name}
@@ -269,7 +265,7 @@ export function NavRail({
 
                 <label className="block">
                   <span className="mb-1 block text-[11px] text-[var(--lm-text-secondary)]">
-                    离线留言（关机后同事可见）
+                    离线留言（离线后同事可见）
                   </span>
                   <input
                     value={offlineNotice}
@@ -302,70 +298,93 @@ export function NavRail({
           ) : null}
         </div>
 
-        {/* Feishu / DingTalk vertical rail: crisp icon + micro label */}
-        <nav className="flex w-full flex-col items-center gap-1 px-1.5" aria-label="主导航">
-          {navItems.map((item, idx) => {
+        {/* Strict center-axis primary navigation rail */}
+        <nav
+          className="mt-4 flex w-full flex-col items-center gap-1.5"
+          aria-label="主导航"
+        >
+          {primaryNavItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
-              <div key={item.id} className="flex w-full flex-col items-center">
-                {idx === 3 ? (
-                  <div className="mx-auto my-1.5 h-px w-7 bg-[var(--lm-border)]" />
-                ) : null}
-                <Tooltip
-                  label={item.fullLabel}
-                  shortcut={item.shortcut}
-                  side="right"
+              <Tooltip
+                key={item.id}
+                label={item.fullLabel}
+                shortcut={item.shortcut}
+                side="right"
+                className="w-full"
+              >
+                <button
+                  type="button"
+                  onClick={() => onSelectTab(item.id)}
+                  className={`relative mx-auto flex h-11 w-12 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg text-center transition ${
+                    active
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                  }`}
+                  aria-label={item.fullLabel}
+                  aria-current={active ? "page" : undefined}
                 >
-                  <button
-                    type="button"
-                    onClick={() => onSelectTab(item.id)}
-                    className={`relative flex w-12 flex-col items-center justify-center gap-0.5 rounded-lg py-1.5 transition ${
-                      active
-                        ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
-                        : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                    }`}
-                    aria-label={item.fullLabel}
-                    aria-current={active ? "page" : undefined}
-                  >
-                    <Icon size={18} strokeWidth={1.75} />
-                    <span className="text-[10px] leading-3.5 font-medium">
-                      {item.label}
+                  <Icon size={18} strokeWidth={1.75} className="shrink-0" />
+                  <span className="whitespace-nowrap text-[10px] leading-3 font-medium">
+                    {item.label}
+                  </span>
+                  {item.badge && item.badge > 0 ? (
+                    <span className="absolute top-0.5 right-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#F54A45] px-1 text-[10px] leading-none font-medium text-white tabular-nums">
+                      {item.badge > 99 ? "99+" : item.badge}
                     </span>
-                    {item.badge && item.badge > 0 ? (
-                      <span className="absolute top-0.5 right-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#F54A45] px-1 text-[10px] font-medium text-white tabular-nums">
-                        {item.badge > 99 ? "99+" : item.badge}
-                      </span>
-                    ) : null}
-                  </button>
-                </Tooltip>
-              </div>
+                  ) : null}
+                </button>
+              </Tooltip>
             );
           })}
         </nav>
       </div>
 
-      {/* Bottom utility actions */}
-      <div className="flex flex-col items-center gap-1">
-        <Tooltip label={themeLabel} side="right">
+      {/* Bottom utility actions (WeChat-inspired placement: Theme, Lock, Settings) */}
+      <div className="flex w-full flex-col items-center gap-1.5">
+        <div className="mb-1 h-px w-6 bg-[var(--lm-border)]" />
+
+        <Tooltip label={themeLabel} side="right" className="w-full">
           <button
             type="button"
             onClick={onCycleTheme}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+            className="mx-auto inline-flex h-9 w-9 items-center justify-center rounded-lg text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
             aria-label={themeLabel}
           >
-            <ThemeIcon size={17} strokeWidth={1.75} />
+            <ThemeIcon size={18} strokeWidth={1.75} />
           </button>
         </Tooltip>
 
-        <Tooltip label="隐私锁屏 (Session 6B)" shortcut="Ctrl+Alt+Shift+L" side="right">
+        <Tooltip
+          label="安全锁屏"
+          shortcut="Ctrl+Alt+Shift+L"
+          side="right"
+          className="w-full"
+        >
           <button
             type="button"
             onClick={onClickLockPlaceholder}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-            aria-label="隐私锁屏"
+            className="mx-auto inline-flex h-9 w-9 items-center justify-center rounded-lg text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+            aria-label="安全锁屏"
           >
-            <Lock size={17} strokeWidth={1.75} />
+            <Lock size={18} strokeWidth={1.75} />
+          </button>
+        </Tooltip>
+
+        <Tooltip label="设置" shortcut="Alt+5" side="right" className="w-full">
+          <button
+            type="button"
+            onClick={() => onSelectTab("settings")}
+            className={`mx-auto inline-flex h-9 w-9 items-center justify-center rounded-lg transition ${
+              activeTab === "settings"
+                ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+            }`}
+            aria-label="设置"
+            aria-current={activeTab === "settings" ? "page" : undefined}
+          >
+            <Settings size={18} strokeWidth={1.75} />
           </button>
         </Tooltip>
       </div>

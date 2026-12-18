@@ -92,37 +92,37 @@ export function NetworkCapsule({
       </button>
 
       {open ? (
-        <div className="absolute bottom-12 left-2.5 z-50 w-80 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl">
-          <div className="mb-3 flex items-center justify-between">
-            <div className="flex items-center gap-2">
+        <div className="absolute bottom-12 left-2.5 z-50 w-80 max-w-[calc(100vw-84px)] rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <Network
                 size={16}
                 strokeWidth={1.75}
-                className="text-[var(--lm-brand)]"
+                className="shrink-0 text-[var(--lm-brand)]"
               />
-              <span className="text-[13px] font-semibold text-[var(--lm-text-primary)]">
-                本机网络与跃点中继
+              <span className="truncate text-[13px] font-semibold text-[var(--lm-text-primary)]">
+                局域网与中继状态
               </span>
             </div>
             <span
-              className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
+              className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ${
                 status.is_bridge
                   ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
                   : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)]"
               }`}
             >
-              {status.is_bridge ? "双网卡桥接" : "单网段节点"}
+              {status.is_bridge ? "双网卡桥接" : "单网段"}
             </span>
           </div>
 
           {/* Physical NICs */}
           <div className="mb-3">
             <div className="mb-1.5 text-[11px] text-[var(--lm-text-muted)]">
-              活跃物理网卡（已自动过滤虚拟网卡）
+              可用物理网卡
             </div>
             {status.nics.length === 0 ? (
               <div className="rounded-md bg-[var(--lm-surface)] px-3 py-2 text-xs text-[var(--lm-text-muted)]">
-                未检测到物理 IPv4 网卡，可点击下方刷新或使用手动 IP 兜底。
+                未检测到可用物理网卡，可点击刷新或在通讯录使用「指定 IP 直连」。
               </div>
             ) : (
               <div className="max-h-32 space-y-1 overflow-y-auto">
@@ -152,7 +152,7 @@ export function NetworkCapsule({
                   strokeWidth={1.75}
                   className="text-[var(--lm-brand)]"
                 />
-                零落盘 E2EE 转发
+                加密中继转发
               </span>
               <span className="font-mono text-[11px] text-[var(--lm-text-secondary)] tabular-nums">
                 {status.relay_active_streams}/{status.relay_max_streams} 流
@@ -161,8 +161,8 @@ export function NetworkCapsule({
             <div className="grid grid-cols-2 gap-1.5 text-[11px] text-[var(--lm-text-secondary)] tabular-nums">
               <div>实时带宽：{formatSpeed(status.relay_bytes_per_sec)}</div>
               <div>累计转发：{formatBytes(status.relay_total_bytes)}</div>
-              <div>QUIC：{status.quic_addr}</div>
-              <div>发现：{status.discovery_addr}</div>
+              <div>传输端口：{status.quic_addr}</div>
+              <div>发现端口：{status.discovery_addr}</div>
             </div>
           </div>
 
@@ -172,7 +172,7 @@ export function NetworkCapsule({
               strokeWidth={1.75}
               className="shrink-0 text-[#2EA121]"
             />
-            <span>桥接中继全程纯内存流式管道，零磁盘落盘</span>
+            <span>中继全程纯内存端到端加密转发，不写入本机磁盘</span>
           </div>
 
           {/* Actions */}

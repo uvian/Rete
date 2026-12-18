@@ -23,6 +23,7 @@ interface ContactsSidebarProps {
   networkStatus: NetworkStatusDto;
   onToggleRelay: (enabled: boolean) => Promise<void>;
   onRefreshDiscovery: () => Promise<void>;
+  fullWidth?: boolean;
 }
 
 type ContactFilter = "all" | "online" | "blocked";
@@ -37,6 +38,7 @@ export function ContactsSidebar({
   networkStatus,
   onToggleRelay,
   onRefreshDiscovery,
+  fullWidth = false,
 }: ContactsSidebarProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ContactFilter>("all");
@@ -71,7 +73,13 @@ export function ContactsSidebar({
   const blockedCount = peers.filter((p) => !p.is_self && p.is_blocked).length;
 
   return (
-    <section className="flex h-full w-72 shrink-0 flex-col border-r border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)]">
+    <section
+      className={`flex h-full flex-col bg-[var(--lm-sidebar-bg)] ${
+        fullWidth
+          ? "min-w-0 flex-1"
+          : "w-72 shrink-0 border-r border-[var(--lm-border)]"
+      }`}
+    >
       {/* Search & borderless actions */}
       <div className="flex h-13 shrink-0 items-center gap-1.5 border-b border-[var(--lm-border-subtle)] px-3">
         <div className="relative flex-1">
@@ -88,18 +96,18 @@ export function ContactsSidebar({
           />
         </div>
 
-        <Tooltip label="免建群批量群发" side="bottom">
+        <Tooltip label="批量群发" side="bottom">
           <button
             type="button"
             onClick={onOpenBroadcast}
             className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-            aria-label="免建群批量群发"
+            aria-label="批量群发"
           >
             <Send size={15} strokeWidth={1.75} />
           </button>
         </Tooltip>
 
-        <Tooltip label="手动 IP 兜底直连" side="bottom">
+        <Tooltip label="指定 IP 直连" side="bottom">
           <button
             type="button"
             onClick={onSelectManualIp}
@@ -108,7 +116,7 @@ export function ContactsSidebar({
                 ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
                 : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
             }`}
-            aria-label="手动 IP 兜底直连"
+            aria-label="指定 IP 直连"
           >
             <Globe size={16} strokeWidth={1.75} />
           </button>
@@ -155,10 +163,10 @@ export function ContactsSidebar({
           </span>
           <div className="min-w-0 flex-1">
             <div className="text-[13px] font-medium text-[var(--lm-text-primary)]">
-              手动 IP 兜底直连
+              指定 IP 直连
             </div>
             <div className="truncate text-[11px] text-[var(--lm-text-muted)]">
-              跨 VLAN / 禁广播网络直发消息与文件
+              跨网段或禁广播环境下直接收发消息与文件
             </div>
           </div>
         </button>

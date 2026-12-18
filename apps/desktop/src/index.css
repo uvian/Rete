@@ -101,3 +101,12 @@
 .dark ::-webkit-scrollbar-thumb:hover {
   background: rgba(154, 160, 166, 0.42);
 }
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

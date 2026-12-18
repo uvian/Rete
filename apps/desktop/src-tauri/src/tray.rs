@@ -53,8 +53,8 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     let window =
         WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
             .title("Limes")
-            .inner_size(1240.0, 780.0)
-            .min_inner_size(980.0, 620.0)
+            .inner_size(1200.0, 760.0)
+            .min_inner_size(420.0, 540.0)
             .center()
             .resizable(true)
             .build()
@@ -76,7 +76,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
     };
 
     let show_item = MenuItemBuilder::with_id(MENU_SHOW, "显示 Limes 主窗口").build(app)?;
-    let lock_item = MenuItemBuilder::with_id(MENU_LOCK, "立即锁屏 (Session 6B 预留)").build(app)?;
+    let lock_item = MenuItemBuilder::with_id(MENU_LOCK, "锁定应用").build(app)?;
     let relay_item = MenuItemBuilder::with_id(MENU_TOGGLE_RELAY, relay_label).build(app)?;
     let refresh_item =
         MenuItemBuilder::with_id(MENU_REFRESH_NET, "重新发现局域网节点").build(app)?;

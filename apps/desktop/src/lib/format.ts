@@ -128,8 +128,8 @@ export const CONNECTION_META: Record<
       "bg-[#E8F7EA] text-[#1D7F14] dark:bg-[#1E3A24] dark:text-[#6CD368]",
   },
   relayed: {
-    label: "跃点穿透 (E2EE)",
-    shortLabel: "跃点",
+    label: "跨网段中继",
+    shortLabel: "中继",
     pillClass:
       "bg-[#EBF1FF] text-[#245BDB] dark:bg-[#203354] dark:text-[#7AA3FF]",
   },

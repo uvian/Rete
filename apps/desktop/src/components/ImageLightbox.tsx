@@ -197,24 +197,20 @@ export function ImageLightbox({
 
           <div className="mx-1 h-4 w-px bg-slate-700" />
 
-          <Tooltip label="屏幕贴图 (Session 7B 预留)" side="bottom">
+          <Tooltip label="屏幕贴图" side="bottom">
             <button
               type="button"
-              onClick={() =>
-                onNotify("原生 Win32 屏幕贴图将在 Session 7B 上线")
-              }
+              onClick={() => onNotify("桌面贴图功能即将开放")}
               className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-200"
             >
               <Pin size={14} strokeWidth={1.75} />
               贴图
             </button>
           </Tooltip>
-          <Tooltip label="离线 OCR 识别文字 (Session 7A 预留)" side="bottom">
+          <Tooltip label="提取图片文字 (OCR)" side="bottom">
             <button
               type="button"
-              onClick={() =>
-                onNotify("离线 PP-OCRv4 文字识别将在 Session 7A 上线")
-              }
+              onClick={() => onNotify("离线文字识别功能即将开放")}
               className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-200"
             >
               <ScanText size={14} strokeWidth={1.75} />

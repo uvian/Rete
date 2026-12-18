@@ -33,6 +33,7 @@ interface ConversationSidebarProps {
   networkStatus: NetworkStatusDto;
   onToggleRelay: (enabled: boolean) => Promise<void>;
   onRefreshDiscovery: () => Promise<void>;
+  fullWidth?: boolean;
 }
 
 export function ConversationSidebar({
@@ -49,6 +50,7 @@ export function ConversationSidebar({
   networkStatus,
   onToggleRelay,
   onRefreshDiscovery,
+  fullWidth = false,
 }: ConversationSidebarProps) {
   const [query, setQuery] = useState("");
 
@@ -70,7 +72,13 @@ export function ConversationSidebar({
   }, [conversations, query]);
 
   return (
-    <section className="flex h-full w-72 shrink-0 flex-col border-r border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)]">
+    <section
+      className={`flex h-full flex-col bg-[var(--lm-sidebar-bg)] ${
+        fullWidth
+          ? "min-w-0 flex-1"
+          : "w-72 shrink-0 border-r border-[var(--lm-border)]"
+      }`}
+    >
       {/* Feishu-style flat search bar + borderless ghost actions */}
       <div className="flex h-13 shrink-0 items-center gap-1.5 border-b border-[var(--lm-border-subtle)] px-3">
         <div className="relative flex-1">
@@ -104,12 +112,12 @@ export function ConversationSidebar({
           </button>
         </Tooltip>
 
-        <Tooltip label="免建群批量群发" side="bottom">
+        <Tooltip label="批量群发" side="bottom">
           <button
             type="button"
             onClick={onOpenBroadcast}
             className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-            aria-label="免建群批量群发"
+            aria-label="批量群发"
           >
             <Send size={15} strokeWidth={1.75} />
           </button>

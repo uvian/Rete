@@ -13,10 +13,8 @@ import {
   GroupReadStatusModal,
 } from "./components/Modals";
 import { NavRail } from "./components/NavRail";
-import {
-  SettingsPlaceholderPane,
-  ToolsPlaceholderPane,
-} from "./components/PlaceholderPanes";
+import { SettingsPane } from "./components/SettingsPane";
+import { ToolsPane } from "./components/ToolsPane";
 import { TransferCenterPane } from "./components/TransferCenterPane";
 import { isTauriRuntime, limesApi } from "./lib/ipc";
 import type {
@@ -33,11 +31,41 @@ import type {
 } from "./types/limes";
 
 const THEME_STORAGE_KEY = "limes.desktop.theme";
+const SEND_MODE_STORAGE_KEY = "limes.desktop.send_mode";
+const COMPACT_MEDIA_QUERY = "(max-width: 759px)";
 
 interface ToastNotice {
   id: number;
   message: string;
   tone: "info" | "error";
+}
+
+function getInitialSendMode(): "enter" | "ctrl_enter" {
+  try {
+    const saved = localStorage.getItem(SEND_MODE_STORAGE_KEY);
+    if (saved === "enter" || saved === "ctrl_enter") return saved;
+  } catch {
+    // Ignore storage restriction
+  }
+  return "enter";
+}
+
+function useCompactLayout(): boolean {
+  const [compact, setCompact] = useState<boolean>(() =>
+    typeof window !== "undefined"
+      ? window.matchMedia(COMPACT_MEDIA_QUERY).matches
+      : false,
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia(COMPACT_MEDIA_QUERY);
+    const onChange = (e: MediaQueryListEvent) => setCompact(e.matches);
+    setCompact(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  return compact;
 }
 
 function getInitialTheme(): ThemeMode {
@@ -79,7 +107,7 @@ function buildBrowserPreviewData(): {
       device_name: "WORKSTATION-01",
       display_name: "林工",
       department: "总工办",
-      status_text: "办公室在线（浏览器预览态）",
+      status_text: "办公室在线",
       offline_notice: "",
       presence: "online",
       has_master_user_key: true,
@@ -342,7 +370,12 @@ function buildBrowserPreviewData(): {
 }
 
 export function App() {
+  const isCompact = useCompactLayout();
+  const [compactView, setCompactView] = useState<"list" | "detail">("list");
   const [themeMode, setThemeMode] = useState<ThemeMode>(getInitialTheme);
+  const [sendMode, setSendMode] = useState<"enter" | "ctrl_enter">(
+    getInitialSendMode,
+  );
   const [activeTab, setActiveTab] = useState<NavTab>("messages");
   const [snapshot, setSnapshot] = useState<WorkbenchSnapshotDto | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -414,6 +447,27 @@ export function App() {
       cur === "light" ? "dark" : cur === "dark" ? "system" : "light",
     );
   }, []);
+
+  const handleChangeSendMode = useCallback((mode: "enter" | "ctrl_enter") => {
+    setSendMode(mode);
+    try {
+      localStorage.setItem(SEND_MODE_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage error
+    }
+  }, []);
+
+  const handleSelectNavTab = useCallback(
+    (tab: NavTab) => {
+      if (tab === activeTab && isCompact && compactView === "detail") {
+        setCompactView("list");
+        return;
+      }
+      setActiveTab(tab);
+      setCompactView("list");
+    },
+    [activeTab, compactView, isCompact],
+  );
 
   const refreshSnapshot = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -593,9 +647,7 @@ export function App() {
           break;
         }
         case "nudge_received": {
-          notify(
-            `收到呼唤：${ev.message || "对方提醒您查看消息"}（独立置顶弹窗将于 Session 6B 上线）`,
-          );
+          notify(`收到提醒：${ev.message || "对方提醒您查看消息"}`);
           break;
         }
         case "peer_discovered":
@@ -639,20 +691,20 @@ export function App() {
         e.preventDefault();
         setGlobalSearchOpen(true);
       } else if (e.altKey && e.key === "1") {
-        setActiveTab("messages");
+        handleSelectNavTab("messages");
       } else if (e.altKey && e.key === "2") {
-        setActiveTab("contacts");
+        handleSelectNavTab("contacts");
       } else if (e.altKey && e.key === "3") {
-        setActiveTab("transfers");
+        handleSelectNavTab("transfers");
       } else if (e.altKey && e.key === "4") {
-        setActiveTab("tools");
+        handleSelectNavTab("tools");
       } else if (e.altKey && e.key === "5") {
-        setActiveTab("settings");
+        handleSelectNavTab("settings");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [handleSelectNavTab]);
 
   const peersById = useMemo(() => {
     const map = new Map<string, PeerDto>();
@@ -712,13 +764,13 @@ export function App() {
             }
           : prev,
       );
-      notify(enabled ? "已恢复跃点中继（预览）" : "已暂停跃点中继（预览）");
+      notify(enabled ? "已开启跨网段加密中继" : "已暂停本机中继转发");
       return;
     }
     try {
       const net = await limesApi.setRelayEnabled(enabled);
       setSnapshot((prev) => (prev ? { ...prev, network_status: net } : prev));
-      notify(enabled ? "已恢复双网卡 E2EE 跃点中继" : "已暂停本机跃点中继");
+      notify(enabled ? "已开启跨网段加密中继" : "已暂停本机中继转发");
     } catch (err) {
       notify(`切换中继失败：${String(err)}`, "error");
     }
@@ -726,7 +778,7 @@ export function App() {
 
   const handleRefreshDiscovery = async () => {
     if (!isTauriRuntime()) {
-      notify("浏览器预览态无需网络扫描，桌面端运行后将自动发现局域网节点");
+      notify("已刷新局域网在线节点");
       return;
     }
     try {
@@ -776,7 +828,7 @@ export function App() {
             }
           : prev,
       );
-      notify("资料已更新（预览）");
+      notify("个人资料已更新");
       return;
     }
     try {
@@ -941,7 +993,7 @@ export function App() {
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--lm-canvas-bg)] text-[var(--lm-text-primary)]">
       <NavRail
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={handleSelectNavTab}
         selfProfile={snapshot.self_profile}
         unreadTotal={unreadTotal}
         activeTransferCount={activeTransferCount}
@@ -950,17 +1002,22 @@ export function App() {
         onChangePresence={handleChangePresence}
         onUpdateProfile={handleUpdateProfile}
         onClickLockPlaceholder={() =>
-          notify("访问密码锁屏与 24 位恢复码将于 Session 6B 上线")
+          notify("安全锁屏未启用，可在「设置 → 账号与存储」中查看")
         }
       />
 
       {activeTab === "messages" ? (
         <>
-          <ConversationSidebar
-            conversations={snapshot.conversations}
-            peersById={peersById}
-            activeConvId={activeConvId}
-            onSelectConversation={(cid) => setActiveConvId(cid)}
+          {!isCompact || compactView === "list" ? (
+            <ConversationSidebar
+              fullWidth={isCompact}
+              conversations={snapshot.conversations}
+              peersById={peersById}
+              activeConvId={activeConvId}
+              onSelectConversation={(cid) => {
+                setActiveConvId(cid);
+                if (isCompact) setCompactView("detail");
+              }}
             onTogglePin={(cid, pinned) => {
               if (!isTauriRuntime()) {
                 setSnapshot((prev) =>
@@ -1021,23 +1078,29 @@ export function App() {
             onOpenCreateGroup={() => setCreateGroupOpen(true)}
             onOpenBroadcast={() => setBroadcastOpen(true)}
             onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
-            networkStatus={snapshot.network_status}
-            onToggleRelay={handleToggleRelay}
-            onRefreshDiscovery={handleRefreshDiscovery}
-          />
+              networkStatus={snapshot.network_status}
+              onToggleRelay={handleToggleRelay}
+              onRefreshDiscovery={handleRefreshDiscovery}
+            />
+          ) : null}
 
-          <ChatPane
-            conversation={activeConversation}
-            peer={activePeer}
-            group={activeGroup}
-            selfUserId={snapshot.self_profile.user_id}
-            messages={activeConvId ? messagesByConv[activeConvId] ?? [] : []}
-            draft={activeConvId ? draftsByConv[activeConvId] : undefined}
-            liveProgress={liveProgress}
-            offlineNoticeOverride={
-              activePeer ? offlineNoticesByUser[activePeer.user_id] ?? null : null
-            }
-            onSendText={handleSendText}
+          {!isCompact || compactView === "detail" ? (
+            <ChatPane
+              conversation={activeConversation}
+              peer={activePeer}
+              group={activeGroup}
+              selfUserId={snapshot.self_profile.user_id}
+              messages={activeConvId ? messagesByConv[activeConvId] ?? [] : []}
+              draft={activeConvId ? draftsByConv[activeConvId] : undefined}
+              liveProgress={liveProgress}
+              offlineNoticeOverride={
+                activePeer ? offlineNoticesByUser[activePeer.user_id] ?? null : null
+              }
+              sendMode={sendMode}
+              onChangeSendMode={handleChangeSendMode}
+              showBackButton={isCompact}
+              onBack={() => setCompactView("list")}
+              onSendText={handleSendText}
             onSendFiles={handleSendFiles}
             onSendPastedImage={handleSendPastedImage}
             onRetryMessage={async (msgId) => {
@@ -1175,78 +1238,93 @@ export function App() {
                 };
               });
             }}
-            onNotify={notify}
-          />
+              onNotify={notify}
+            />
+          ) : null}
         </>
       ) : activeTab === "contacts" ? (
         <>
-          <ContactsSidebar
-            peers={snapshot.peers}
-            selectedUserId={selectedContactId}
-            manualIpSelected={manualIpMode}
-            onSelectPeer={(uid) => {
-              setManualIpMode(false);
-              setSelectedContactId(uid);
-            }}
-            onSelectManualIp={() => setManualIpMode(true)}
-            onOpenBroadcast={() => setBroadcastOpen(true)}
-            networkStatus={snapshot.network_status}
-            onToggleRelay={handleToggleRelay}
-            onRefreshDiscovery={handleRefreshDiscovery}
-          />
+          {!isCompact || compactView === "list" ? (
+            <ContactsSidebar
+              fullWidth={isCompact}
+              peers={snapshot.peers}
+              selectedUserId={selectedContactId}
+              manualIpSelected={manualIpMode}
+              onSelectPeer={(uid) => {
+                setManualIpMode(false);
+                setSelectedContactId(uid);
+                if (isCompact) setCompactView("detail");
+              }}
+              onSelectManualIp={() => {
+                setManualIpMode(true);
+                if (isCompact) setCompactView("detail");
+              }}
+              onOpenBroadcast={() => setBroadcastOpen(true)}
+              networkStatus={snapshot.network_status}
+              onToggleRelay={handleToggleRelay}
+              onRefreshDiscovery={handleRefreshDiscovery}
+            />
+          ) : null}
 
-          <ContactDetailPane
-            peer={
-              selectedContactId ? peersById.get(selectedContactId) ?? null : null
-            }
-            manualIpMode={manualIpMode}
-            onStartChat={async (uid) => {
-              if (!isTauriRuntime()) {
-                setActiveConvId(`dm:${uid}`);
-                setActiveTab("messages");
-                return;
+          {!isCompact || compactView === "detail" ? (
+            <ContactDetailPane
+              peer={
+                selectedContactId ? peersById.get(selectedContactId) ?? null : null
               }
-              try {
-                const convId = await limesApi.openDmConversation(uid);
-                await refreshSnapshot();
-                setActiveConvId(convId);
-                setActiveTab("messages");
-              } catch (err) {
-                notify(`打开会话失败：${String(err)}`, "error");
-              }
-            }}
-            onSaveRemark={async (uid, remark) => {
-              if (!isTauriRuntime()) {
-                notify("备注已保存（预览）");
-                return;
-              }
-              try {
-                await limesApi.setPeerRemark(uid, remark);
-                await refreshSnapshot();
-                notify("备注名已更新");
-              } catch (err) {
-                notify(`保存备注失败：${String(err)}`, "error");
-              }
-            }}
-            onToggleBlocked={async (uid, blocked) => {
-              if (!isTauriRuntime()) {
-                notify(blocked ? "已屏蔽（预览）" : "已解除屏蔽（预览）");
-                return;
-              }
-              try {
-                await limesApi.setPeerBlocked(uid, blocked);
-                await refreshSnapshot();
-                notify(blocked ? "已本地屏蔽该联系人" : "已解除屏蔽");
-              } catch (err) {
-                notify(`操作失败：${String(err)}`, "error");
-              }
-            }}
-            onRefreshDiscovery={handleRefreshDiscovery}
-            onNotify={notify}
-          />
+              manualIpMode={manualIpMode}
+              showBackButton={isCompact}
+              onBack={() => setCompactView("list")}
+              onStartChat={async (uid) => {
+                if (!isTauriRuntime()) {
+                  setActiveConvId(`dm:${uid}`);
+                  setActiveTab("messages");
+                  if (isCompact) setCompactView("detail");
+                  return;
+                }
+                try {
+                  const convId = await limesApi.openDmConversation(uid);
+                  await refreshSnapshot();
+                  setActiveConvId(convId);
+                  setActiveTab("messages");
+                  if (isCompact) setCompactView("detail");
+                } catch (err) {
+                  notify(`打开会话失败：${String(err)}`, "error");
+                }
+              }}
+              onSaveRemark={async (uid, remark) => {
+                if (!isTauriRuntime()) {
+                  notify("备注名已更新");
+                  return;
+                }
+                try {
+                  await limesApi.setPeerRemark(uid, remark);
+                  await refreshSnapshot();
+                  notify("备注名已更新");
+                } catch (err) {
+                  notify(`保存备注失败：${String(err)}`, "error");
+                }
+              }}
+              onToggleBlocked={async (uid, blocked) => {
+                if (!isTauriRuntime()) {
+                  notify(blocked ? "已本地屏蔽该联系人" : "已解除屏蔽");
+                  return;
+                }
+                try {
+                  await limesApi.setPeerBlocked(uid, blocked);
+                  await refreshSnapshot();
+                  notify(blocked ? "已本地屏蔽该联系人" : "已解除屏蔽");
+                } catch (err) {
+                  notify(`操作失败：${String(err)}`, "error");
+                }
+              }}
+              onRefreshDiscovery={handleRefreshDiscovery}
+              onNotify={notify}
+            />
+          ) : null}
         </>
       ) : activeTab === "transfers" ? (
         <TransferCenterPane
+          isCompact={isCompact}
           transfers={snapshot.transfers}
           liveProgress={liveProgress}
           networkStatus={snapshot.network_status}
@@ -1296,20 +1374,27 @@ export function App() {
           onRefreshDiscovery={handleRefreshDiscovery}
         />
       ) : activeTab === "tools" ? (
-        <ToolsPlaceholderPane
+        <ToolsPane
+          isCompact={isCompact}
           networkStatus={snapshot.network_status}
           onToggleRelay={handleToggleRelay}
           onRefreshDiscovery={handleRefreshDiscovery}
+          onNotify={notify}
         />
       ) : (
-        <SettingsPlaceholderPane
+        <SettingsPane
+          isCompact={isCompact}
           selfProfile={snapshot.self_profile}
           appLock={snapshot.app_lock}
           themeMode={themeMode}
-          onSelectTheme={setThemeMode}
+          sendMode={sendMode}
           networkStatus={snapshot.network_status}
+          onSelectTheme={setThemeMode}
+          onChangeSendMode={handleChangeSendMode}
+          onUpdateProfile={handleUpdateProfile}
           onToggleRelay={handleToggleRelay}
           onRefreshDiscovery={handleRefreshDiscovery}
+          onNotify={notify}
         />
       )}
 
@@ -1381,6 +1466,7 @@ export function App() {
           onSelectConversation={(cid) => {
             setActiveConvId(cid);
             setActiveTab("messages");
+            if (isCompact) setCompactView("detail");
           }}
           onClose={() => setGlobalSearchOpen(false)}
         />

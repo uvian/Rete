@@ -15,6 +15,7 @@ import {
   CalendarSearch,
   Check,
   CheckCheck,
+  ChevronLeft,
   Copy,
   CornerUpLeft,
   ExternalLink,
@@ -71,6 +72,10 @@ interface ChatPaneProps {
   draft: DraftDto | undefined;
   liveProgress: Record<string, LiveTransferProgress>;
   offlineNoticeOverride: string | null;
+  sendMode: "enter" | "ctrl_enter";
+  onChangeSendMode: (mode: "enter" | "ctrl_enter") => void;
+  showBackButton?: boolean;
+  onBack?: () => void;
   onSendText: (
     convId: string,
     text: string,
@@ -145,6 +150,10 @@ export function ChatPane({
   draft,
   liveProgress,
   offlineNoticeOverride,
+  sendMode,
+  onChangeSendMode,
+  showBackButton = false,
+  onBack,
   onSendText,
   onSendFiles,
   onSendPastedImage,
@@ -165,7 +174,6 @@ export function ChatPane({
 }: ChatPaneProps) {
   const [inputText, setInputText] = useState("");
   const [replyTo, setReplyTo] = useState<MessageDto | null>(null);
-  const [sendMode, setSendMode] = useState<"enter" | "ctrl_enter">("enter");
   const [sending, setSending] = useState(false);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const [announcementExpanded, setAnnouncementExpanded] = useState(false);
@@ -494,7 +502,7 @@ export function ChatPane({
 
   if (!conversation) {
     return (
-      <main className="flex flex-1 flex-col items-center justify-center bg-[var(--lm-canvas-bg)] p-8 text-center">
+      <main className="flex min-w-0 flex-1 flex-col items-center justify-center bg-[var(--lm-canvas-bg)] p-8 text-center">
         <MessageSquare
           size={32}
           strokeWidth={1.5}
@@ -504,7 +512,7 @@ export function ChatPane({
           选择一个会话开始沟通
         </p>
         <p className="mt-1 text-xs text-[var(--lm-text-muted)]">
-          局域网直连 · 端到端加密 · 拖放文件夹免压缩直传
+          局域网高速直连 · 端到端加密 · 支持拖入文件与文件夹
         </p>
       </main>
     );
@@ -524,10 +532,23 @@ export function ChatPane({
   const groupTargetCount = group ? Math.max(0, group.members.length - 1) : 0;
 
   return (
-    <main className="relative flex flex-1 flex-col overflow-hidden bg-[var(--lm-canvas-bg)]">
-      {/* Crisp Feishu/DingTalk Chat Header */}
-      <header className="flex h-13 shrink-0 items-center justify-between gap-4 border-b border-[var(--lm-border)] px-5">
-        <div className="flex min-w-0 items-center gap-2.5">
+    <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--lm-canvas-bg)]">
+      {/* Crisp Chat Header with WeChat-style Back button in compact mode */}
+      <header className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-[var(--lm-border)] px-3 sm:px-5">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          {showBackButton && onBack ? (
+            <Tooltip label="返回会话列表" side="bottom">
+              <button
+                type="button"
+                onClick={onBack}
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                aria-label="返回会话列表"
+              >
+                <ChevronLeft size={18} strokeWidth={1.75} />
+              </button>
+            </Tooltip>
+          ) : null}
+
           <Avatar
             name={conversation.title}
             size="sm"
@@ -546,8 +567,8 @@ export function ChatPane({
             showPresenceDot={conversation.conv_type === "dm"}
           />
 
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
               <h1 className="truncate text-[14px] font-semibold text-[var(--lm-text-primary)]">
                 {conversation.title}
               </h1>
@@ -571,13 +592,13 @@ export function ChatPane({
                   </span>
                   {routeMeta ? (
                     <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${routeMeta.pillClass}`}
+                      className={`hidden shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium sm:inline-block ${routeMeta.pillClass}`}
                     >
                       {routeMeta.label}
                     </span>
                   ) : null}
                   {hasDesktop ? (
-                    <Tooltip label="电脑端在线" side="bottom">
+                    <Tooltip label="电脑端在线" side="bottom" className="hidden sm:inline-flex">
                       <Monitor
                         size={13}
                         strokeWidth={1.75}
@@ -586,7 +607,7 @@ export function ChatPane({
                     </Tooltip>
                   ) : null}
                   {hasAndroid ? (
-                    <Tooltip label="安卓端在线" side="bottom">
+                    <Tooltip label="手机端在线" side="bottom" className="hidden sm:inline-flex">
                       <Smartphone
                         size={13}
                         strokeWidth={1.75}
@@ -604,7 +625,7 @@ export function ChatPane({
               </p>
             ) : conversation.conv_type === "self_chat" ? (
               <p className="truncate text-[11px] text-[var(--lm-text-muted)]">
-                同账号自有设备局域网加密同步
+                本人多设备局域网加密互传
               </p>
             ) : null}
           </div>
@@ -638,12 +659,12 @@ export function ChatPane({
             </>
           ) : null}
 
-          <Tooltip label="检索与日历跳转 (Session 6B)" shortcut="Ctrl+K" side="bottom">
+          <Tooltip label="搜索聊天记录" shortcut="Ctrl+K" side="bottom">
             <button
               type="button"
               onClick={onOpenGlobalSearch}
               className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-              aria-label="检索聊天记录"
+              aria-label="搜索聊天记录"
             >
               <CalendarSearch size={16} strokeWidth={1.75} />
             </button>
@@ -819,7 +840,7 @@ export function ChatPane({
                       />
 
                       <div
-                        className={`flex max-w-[72%] flex-col ${
+                        className={`flex min-w-0 max-w-[82%] flex-col sm:max-w-[72%] ${
                           isSelf ? "items-end" : "items-start"
                         }`}
                       >
@@ -955,7 +976,7 @@ export function ChatPane({
                                   return (
                                     <div
                                       key={ft.transfer_id}
-                                      className="w-80 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3"
+                                      className="w-full max-w-80 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3"
                                     >
                                       <div className="flex items-start gap-2.5">
                                         <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
@@ -1267,7 +1288,7 @@ export function ChatPane({
             松开发送给「{conversation.title}」
           </p>
           <p className="mt-1 text-xs text-[var(--lm-text-secondary)]">
-            拖入后将先显示文件数量与总大小以防误拖
+            松开后可确认文件数量与总大小
           </p>
         </div>
       ) : null}
@@ -1323,27 +1344,23 @@ export function ChatPane({
 
             <div className="mx-1 h-3.5 w-px bg-[var(--lm-border)]" />
 
-            <Tooltip label="震动呼唤 (Session 6B)" side="top">
+            <Tooltip label="震动提醒" side="top">
               <button
                 type="button"
-                onClick={() =>
-                  onNotify("自定义文案震动独立置顶弹窗将在 Session 6B 上线")
-                }
+                onClick={() => onNotify("震动提醒功能即将开放")}
                 className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                aria-label="震动呼唤"
+                aria-label="震动提醒"
               >
                 <Bell size={16} strokeWidth={1.75} />
               </button>
             </Tooltip>
 
-            <Tooltip label="截图 (Session 7B)" shortcut="Ctrl+Alt+A" side="top">
+            <Tooltip label="屏幕截图" shortcut="Ctrl+Alt+A" side="top">
               <button
                 type="button"
-                onClick={() =>
-                  onNotify("Win32 原生超级截图与滚动长截屏将在 Session 7B/7C 上线")
-                }
+                onClick={() => onNotify("屏幕截图与滚动长截屏功能即将开放")}
                 className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                aria-label="截图"
+                aria-label="屏幕截图"
               >
                 <Scissors size={16} strokeWidth={1.75} />
               </button>
@@ -1377,20 +1394,24 @@ export function ChatPane({
           <button
             type="button"
             onClick={() =>
-              setSendMode((m) => (m === "enter" ? "ctrl_enter" : "enter"))
+              onChangeSendMode(sendMode === "enter" ? "ctrl_enter" : "enter")
             }
-            className="text-[11px] text-[var(--lm-text-muted)] transition hover:text-[var(--lm-text-secondary)]"
+            className="truncate text-[11px] whitespace-nowrap text-[var(--lm-text-muted)] transition hover:text-[var(--lm-text-secondary)]"
           >
-            {sendMode === "enter"
-              ? "Enter 发送 / Shift+Enter 换行"
-              : "Ctrl+Enter 发送 / Enter 换行"}
+            {showBackButton
+              ? sendMode === "enter"
+                ? "Enter 发送"
+                : "Ctrl+Enter 发送"
+              : sendMode === "enter"
+                ? "Enter 发送 / Shift+Enter 换行"
+                : "Ctrl+Enter 发送 / Enter 换行"}
           </button>
 
           <button
             type="button"
             disabled={sending || !inputText.trim()}
             onClick={() => void handleSubmit()}
-            className="inline-flex h-7 shrink-0 items-center justify-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
+            className="inline-flex h-7 shrink-0 items-center justify-center whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
           >
             发送
           </button>
@@ -1444,7 +1465,7 @@ export function ChatPane({
 function FolderSummaryCard({ content }: { content: string }) {
   const info = parseFolderSummary(content);
   return (
-    <div className="flex w-72 items-center gap-2.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3">
+    <div className="flex w-full max-w-72 items-center gap-2.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3">
       <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[#FFF3E5] text-[#E37318] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
         <Folder size={18} strokeWidth={1.75} />
       </span>

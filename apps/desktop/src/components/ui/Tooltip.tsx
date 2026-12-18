@@ -4,6 +4,7 @@ interface TooltipProps {
   label: string;
   shortcut?: string;
   side?: "top" | "bottom" | "right" | "left";
+  className?: string;
   children: ReactNode;
 }
 
@@ -18,14 +19,17 @@ export function Tooltip({
   label,
   shortcut,
   side = "top",
+  className = "",
   children,
 }: TooltipProps) {
   return (
-    <span className="group/tip relative inline-flex items-center justify-center">
+    <span
+      className={`group/tip relative inline-flex items-center justify-center ${className}`}
+    >
       {children}
       <span
         role="tooltip"
-        className={`pointer-events-none absolute z-50 hidden whitespace-nowrap rounded-md bg-[#1F2329] px-2 py-1 text-[11px] font-normal text-white shadow-md group-hover/tip:inline-flex group-focus-within/tip:inline-flex dark:border dark:border-[#3A3D45] dark:bg-[#2B2D33] ${POSITION_MAP[side]}`}
+        className={`pointer-events-none absolute z-50 hidden whitespace-nowrap rounded-md bg-[#1F2329] px-2 py-1 text-[11px] font-normal text-white shadow-md group-hover/tip:inline-flex dark:border dark:border-[#3A3D45] dark:bg-[#2B2D33] ${POSITION_MAP[side]}`}
       >
         <span>{label}</span>
         {shortcut ? (
