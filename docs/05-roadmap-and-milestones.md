@@ -11,15 +11,15 @@
 - **Commit**：`chore: init limes workspace and verification gates`
 
 ## Session 1：协议与密码学地基（`lm-proto` + `lm-crypto`）
-- **目标**：实现全部协议结构体（Postcard 编解码、版本号、能力位、`PresenceStatus`/个性签名、`ReadReceipt`、`NudgeFrame`、`ProfileSync`、`AutoReply` 标记）、双层身份密钥（Ed25519 `UserID`/`DeviceID` + `DeviceCert` 签发与验签）、X25519+ChaCha20-Poly1305 会话加密、`Argon2id` 访问密码与备份口令派生、BLAKE3 流式分片哈希。
+- **目标**：实现全部协议结构体（Postcard 编解码、版本号、能力位、`app_version`、`network_hash` 团队暗号隔离、`PresenceStatus`/个性签名、`ReadReceipt`、`NudgeFrame`、`GroupAnnouncement`、`FileReject`、`ProfileSync`、`AutoReply` 标记）、双层身份密钥（Ed25519 `UserID`/`DeviceID` + `DeviceCert` 签发与验签）、X25519+ChaCha20-Poly1305 会话加密、`Argon2id` 访问密码/恢复码与备份口令派生、BLAKE3 流式分片哈希。
 - **涉及 crate**：`crates/lm-proto`、`crates/lm-crypto`。
-- **验收标准**：单元测试覆盖正常编解码、伪造签名拦截、E2EE 加解密一致性、`Argon2id` 口令校验、10MB 虚拟文件分片哈希校验；`verify` 脚本全绿。
+- **验收标准**：单元测试覆盖正常编解码、伪造签名拦截、E2EE 加解密一致性、`Argon2id` 口令与恢复码校验、10MB 虚拟文件分片哈希校验；`verify` 脚本全绿。
 - **Commit**：`feat(core): implement lm-proto wire format and lm-crypto dual-tier identity`
 
 ## Session 2：本地持久化层（`lm-storage`）
-- **目标**：实现 SQLite（WAL + FTS5 CJK 插空分词）连接池、自动 Migration 引擎、联系人（含个性签名/离线提示语）/设备/会话/群组/消息/已读回执表/草稿/Outbox CRUD、全文搜索、CAS 小媒体读写去重与 LRU 淘汰、`.part` 同卷原子落盘 + `chunk_bitmap` + 路径安全清洗、以及**数据目录迁移 / 聊天记录快照备份导出与幂等合并 / 存储统计清理**核心接口。
+- **目标**：实现 SQLite（WAL + FTS5 CJK 插空分词）连接池、自动 Migration 引擎、联系人（含个性签名/离线提示语/拉黑屏蔽）/设备/会话/群组（含置顶群公告）/消息/已读回执表/草稿/Outbox CRUD、全文搜索与**按日历日期查询及跳转接口**、CAS 小媒体读写去重与 LRU 淘汰、`.part` 同卷原子落盘 + 磁盘剩余空间预检 + `chunk_bitmap` + 路径安全清洗、以及**数据目录迁移 / 聊天记录快照备份导出与幂等合并 / 存储统计清理**核心接口。
 - **涉及 crate**：`crates/lm-storage`。
-- **验收标准**：使用临时目录跑通集成测试——写入 1000 条中英文消息毫秒级 FTS5 检索（验证 1/2/多字中文命中）、群聊已读回执写入与已读/未读名单查询、模拟传输中断 50% 后重启并续传完成原子重命名、CAS 重复写入同一图片仅生成 1 份文件、验证加密备份导出与跨库幂等合并无数据丢失。
+- **验收标准**：使用临时目录跑通集成测试——写入 1000 条中英文消息毫秒级 FTS5 检索（验证 1/2/多字中文命中）与日历日期列表/跳转查询、群聊已读回执写入与已读/未读名单查询、模拟传输中断 50% 后重启并续传完成原子重命名、CAS 重复写入同一图片仅生成 1 份文件、验证加密备份导出与跨库幂等合并无数据丢失。
 - **Commit**：`feat(storage): implement sqlite wal/fts5, cas cache, resumable parts, and backup/migration`
 
 ## Session 3：单网段发现、QUIC 传输与无头测试节点（`lm-net` Part 1 + `cli-node`）
@@ -35,15 +35,15 @@
 - **Commit**：`feat(net): implement dual-homed ttl-1 gossip and zero-disk e2ee relay`
 
 ## Session 5：业务状态机总控与同账号/群聊同步（`lm-core`）
-- **目标**：串联 `lm-crypto`、`lm-storage`、`lm-net`，对外提供统一异步 API 与事件流（`CoreEvent`）；实现异设备二维码扫码配对、同账号增量同步、去中心化群聊离线补偿、文件夹流式发送队列、**单聊/群聊已读回执统计、震动呼唤（`Nudge`）派发与 15s 冷却限频、在线状态/个性签名/离线提示语预同步、离开自动回复（防循环冷却）与本地访问密码锁屏校验**。
+- **目标**：串联 `lm-crypto`、`lm-storage`、`lm-net`，对外提供统一异步 API 与事件流（`CoreEvent`）；实现异设备二维码扫码配对、同账号增量同步、去中心化群聊离线补偿与群公告、免建群批量群发消息/文件、文件夹流式发送队列（含磁盘余量预检与桌面大文件接收确认阈值）、**单聊/群聊已读回执统计、震动呼唤（`Nudge`）派发与 15s 冷却限频、团队暗号隔离与本地拉黑过滤、在线状态/个性签名/离线提示语预同步、离开自动回复（防循环冷却）与本地访问密码/恢复码锁屏校验**。
 - **涉及 crate**：`crates/lm-core`。
-- **验收标准**：`cli-node` 升级接入 `lm-core`，通过端到端测试验证“同一账号两台设备配对后同步历史消息”“离线群友上线自动补齐消息”“单聊/群聊已读回执”“震动呼唤频控”与“离开自动回复防循环”。
+- **验收标准**：`cli-node` 升级接入 `lm-core`，通过端到端测试验证“同一账号两台设备配对后同步历史消息”“离线群友上线自动补齐消息”“单聊/群聊已读回执”“震动呼唤频控”“离开自动回复防循环”“团队暗号隔离与拉黑拒收”及“磁盘余量不足安全拒收”。
 - **Commit**：`feat(core): wire lm-core state machine, multi-device sync, group catch-up, presence, and nudge`
 
 ## Session 6：Windows 桌面端上线（`apps/desktop` Tauri v2 + React）
-- **目标**：搭建 Tauri v2 + React 19 + TypeScript + Vite + Tailwind CSS + Lucide + `@tanstack/react-virtual` 现代办公界面（严格遵守 `AGENTS.md` 用户体验与 4/8px 网格布局铁律；包含明暗双色、虚拟滚动聊天列表、单聊/群聊已读未读与已读名单、自定义文案震动弹窗呼唤、在线状态切换/自动离开/个性签名/自定义离线提示与自动回复、客户端访问密码锁屏与闲置自动锁屏、引用/撤回/转发/草稿/图片大图查看器/资源管理器定位、拖放与 `Ctrl+V` 发图发文件、传输中心、全局搜索定位、通讯录直连/跃点与手动 IP 兜底、扫码配对与设备吊销、数据目录搬家/接收路径修改/聊天记录备份恢复、开机自启与网络自检），实现托盘最小化销毁 WebView2 与单实例锁。
+- **目标**：搭建 Tauri v2 + React 19 + TypeScript + Vite + Tailwind CSS + Lucide + `@tanstack/react-virtual` 现代办公界面（严格遵守 `AGENTS.md` 用户体验与 4/8px 网格布局铁律；包含明暗双色、虚拟滚动聊天列表、单聊/群聊已读未读与已读名单、自定义文案震动弹窗呼唤、在线状态切换/自动离开/个性签名/自定义离线提示与自动回复、客户端访问密码锁屏+一次性恢复码与闲置自动锁屏、免建群批量群发与置顶群公告、引用/撤回/转发/草稿/图片大图查看器/资源管理器定位、拖放防误拖确认与大文件接收/另存为/拒收、左侧底部极简网络与中继状态胶囊、传输中心、全局搜索定位与**日历日期跳转**、通讯录直连/跃点/团队暗号/拉黑与手动 IP 兜底、扫码配对与设备吊销、数据目录搬家/接收路径修改/聊天记录备份恢复、开机自启与网络自检），实现托盘最小化销毁 WebView2 与单实例锁。
 - **涉及目录**：`apps/desktop`。
-- **验收标准**：打包出 Windows 安装包，主窗口关闭后托盘常驻内存 ≤ 25MB，锁屏与后台传大文件/中继节点均不受影响；完成明暗双色与多 DPI 视觉排版自检无错位截断；两台 Windows 电脑完成全流程实测（含自定义震动弹窗、已读回执与密码锁屏）。
+- **验收标准**：打包出 Windows 安装包，主窗口关闭后托盘常驻内存 ≤ 25MB，锁屏与后台传大文件/中继节点均不受影响；完成明暗双色与多 DPI 视觉排版自检无错位截断；两台 Windows 电脑完成全流程实测（含自定义震动弹窗、已读回执、群发/群公告、日历跳转与密码锁屏恢复码）。
 - **Commit**：`feat(desktop): build tauri v2 react office ui with tray teardown, nudge, app lock, and data migration`
 
 ## Session 7A：离线 OCR 引擎与 iOS 临时网页互传（`lm-ocr` + 临时 Web 服务）

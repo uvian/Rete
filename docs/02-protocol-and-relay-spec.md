@@ -55,6 +55,8 @@ pub enum PresenceStatus {
 
 pub struct DiscoveryBeacon {
     pub proto_version: u16,          // 当前版本: 1
+    pub app_version: String,         // 客户端版本（<= 16 bytes，如 "0.1.0"，用于版本排查与后续内网签名升级提醒）
+    pub network_hash: [u8; 32],      // BLAKE3("limes-net:" || network_id)；默认空串零配置互通，设置团队暗号即隔离
     pub boot_id: u64,                // 进程启动随机 ID（抗重放且容忍局域网时钟漂移）
     pub seq: u64,                    // 单调递增序号
     pub user_id: [u8; 32],
@@ -85,6 +87,7 @@ pub struct DiscoveryBeacon {
 ```rust
 pub struct BridgeGossip {
     pub proto_version: u16,
+    pub network_hash: [u8; 32],      // 仅接收与本机相同团队暗号哈希的 Gossip
     pub boot_id: u64,
     pub epoch: u64,                  // 单调递增 Gossip 轮次号（配合 chunk 聚合与防重放）
     pub chunk_index: u8,             // 当前分包索引（0-based）
@@ -143,8 +146,8 @@ pub struct RemotePeerSummary {
 
 | Stream Tag | 名称 | 用途与关键帧 |
 | :--- | :--- | :--- |
-| `0x01` | Control & Chat | 握手 `DeviceCert` 交换、`ProfileSync`（头像哈希/个性签名/自定义离线提示语）、`ChatMessage`（含 `is_auto_reply` 防循环标记）、送达 `DeliveryAck`、单聊/群聊已读回执 `ReadReceipt`、撤回、**震动强提醒 `NudgeFrame`/`NudgeAck`**（含 `<= 200` 字符自定义呼唤文案，双方强制 15s 频控冷却）、同账号增量同步（`SyncRequest`/`SyncBatch`）、群聊离线补偿 |
-| `0x02` | File Transfer | `FileOffer`（含 `file_id`, `size`, `blake3_file_hash`, `chunk_size=1MB`, `rel_path`）→ `FileAccept { chunk_bitmap }` → 连续分片流（每片带 `chunk_index` + `blake3_chunk`）→ `FileComplete`；全部分片到齐后对 `.part` 做一次异步全文件 BLAKE3 复核再原子重命名 |
+| `0x01` | Control & Chat | 握手 `DeviceCert` 交换（同步校验 `network_hash` 隔离与本地 `is_blocked` 屏蔽过滤）、`ProfileSync`（头像哈希/个性签名/自定义离线提示语）、`ChatMessage`（含 `is_auto_reply` 防循环标记）、`GroupAnnouncement`（群公告置顶更新）、送达 `DeliveryAck`、单聊/群聊已读回执 `ReadReceipt`、撤回、**震动强提醒 `NudgeFrame`/`NudgeAck`**（含 `<= 200` 字符自定义呼唤文案，双方强制 15s 频控冷却）、同账号增量同步（`SyncRequest`/`SyncBatch`）、群聊离线补偿 |
+| `0x02` | File Transfer | `FileOffer`（含 `file_id`, `size`, `blake3_file_hash`, `chunk_size=1MB`, `rel_path`）→ 接收方强制校验目标盘剩余空间（`< size + 512 MiB` 直接回 `FileReject(DiskFull)`）并按阈值回复 `FileAccept { chunk_bitmap }` 或 `FileReject { reason }` → 连续分片流（每片带 `chunk_index` + `blake3_chunk`）→ `FileComplete`；全部分片到齐后对 `.part` 做一次异步全文件 BLAKE3 复核再原子重命名 |
 | `0x03` | Relay Tunnel | 仅用于桥接节点 B 的跃点转发，内层承载完整的 E2EE 加密逻辑流（内部首字节同样为 `0x01`/`0x02`/`0x04`/`0x05`） |
 | `0x04` | Ephemeral | 跨端剪贴板同步（**安全硬约束：仅允许验签同 `UserID` 的自有设备收发，拒绝其他同事账号**）、正在输入状态、在线状态探测（不落库） |
 | `0x05` | Pairing | 一次性扫码配对专用流（基于 `pairing_secret` 加密，配对完毕立即关闭并作废密钥，与正常 `0x01` 业务流隔离） |

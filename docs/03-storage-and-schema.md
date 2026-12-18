@@ -35,8 +35,10 @@
    - 全部分片接收并通过分片 `blake3_chunk` 校验后，执行一次异步流式全文件 `BLAKE3` 校验（核对 `FileOffer.blake3_file_hash`），通过后再执行原子重命名 `rename(".part", final_path)`，确保用户文件夹内永远不会出现半成品或损坏文件。
 3. **秒传与断点续传**：
    - 发送前在后台线程按 1MB 分片流式计算全文件 `blake3_file_hash`（不阻塞 UI）；接收方收到 `FileOffer` 后先查本地 `file_transfers` 是否已有同哈希 `state='done'` 记录，**且必须二次验证该本地文件当前仍存在于磁盘且字节长度匹配**，命中则直接本地复制/归档完成秒传（若已被用户删改则回退正常传输）；未命中再查是否有同哈希未完成的 `.part` 任务（续传并返回 `chunk_bitmap`）。
-4. **移动端大文件保护**：
-   - Android 端收到 `> 20MB`（可配置）的文件消息时，仅入库 `messages` 与 `file_transfers (state='pending_manual')`，不自动落盘本体；用户点击“接收/从电脑拉取”时才启动流式下载。
+4. **双端大文件保护与磁盘余量安全红线**：
+   - **目标盘剩余空间强制预检**：接收任何文件或文件夹前，必须检查目标归档盘可用空间；若 `free_bytes < total_size + disk_free_reserve_mb (默认 512MB)`，立即拒绝接收并向用户明确告警，严禁把磁盘写爆导致 SQLite WAL 损坏。
+   - **桌面端接收确认阈值**：桌面端收到 `<= desktop_auto_accept_max_mb`（默认 `200MB`，可在设置调整或切换“全部自动接收”）的常规文件时自动静默落盘；超过阈值的大文件或大文件夹先入库 `file_transfers (state='pending_manual')`，由用户选择 `[接收]` / `[另存为...]` / `[拒收]`。
+   - **移动端大文件保护**：Android 端收到 `> 20MB`（可配置）的文件消息时，仅入库 `messages` 与 `file_transfers (state='pending_manual')`，不自动落盘本体；用户点击“接收/从电脑拉取”时才启动流式下载。
 
 ## 3. SQLite 初始化参数与全文检索分词规范
 
@@ -77,6 +79,7 @@ CREATE TABLE IF NOT EXISTS peers (
     status_text     TEXT NOT NULL DEFAULT '',    -- 个性签名
     offline_notice  TEXT NOT NULL DEFAULT '',    -- 预同步缓存的自定义离线提示语（对方关机时本地展示）
     profile_version INTEGER NOT NULL DEFAULT 0,
+    is_blocked      INTEGER NOT NULL DEFAULT 0,  -- 本地拉黑/屏蔽标记（1 表示静默拒收其消息/文件/震动）
     is_self         INTEGER NOT NULL DEFAULT 0,
     updated_at      INTEGER NOT NULL
 );
@@ -109,13 +112,15 @@ CREATE TABLE IF NOT EXISTS conversations (
 );
 CREATE INDEX IF NOT EXISTS idx_conv_order ON conversations(is_pinned DESC, last_msg_at DESC);
 
--- 4. 群组元数据与成员表（支撑去中心化群聊版本同步）
+-- 4. 群组元数据与成员表（支撑去中心化群聊版本同步与置顶群公告）
 CREATE TABLE IF NOT EXISTS groups (
-    group_id       TEXT PRIMARY KEY,
-    conv_id        TEXT NOT NULL UNIQUE REFERENCES conversations(conv_id) ON DELETE CASCADE,
-    owner_uid      TEXT NOT NULL,
-    member_version INTEGER NOT NULL DEFAULT 1,
-    updated_at     INTEGER NOT NULL
+    group_id        TEXT PRIMARY KEY,
+    conv_id         TEXT NOT NULL UNIQUE REFERENCES conversations(conv_id) ON DELETE CASCADE,
+    owner_uid       TEXT NOT NULL,
+    member_version  INTEGER NOT NULL DEFAULT 1,
+    announcement    TEXT NOT NULL DEFAULT '',
+    announcement_at INTEGER NOT NULL DEFAULT 0,
+    updated_at      INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS group_members (
@@ -216,7 +221,9 @@ CREATE TABLE IF NOT EXISTS message_read_receipts (
 CREATE INDEX IF NOT EXISTS idx_read_receipts_msg ON message_read_receipts(msg_id);
 ```
 
-> **本地访问密码（App Lock）安全存储说明**：用户开启客户端访问密码时，口令/PIN 经随机 16 字节盐与 `Argon2id` 派生验证哈希后保存于本地配置/密钥文件（绝不存明文）；界面处于锁屏状态时仅遮蔽 UI 与隐藏消息预览，`lm-core` 后台网络发现、消息收存、大文件断点续传与双网卡跃点中继照常运行。
+> **本地访问密码（App Lock）安全存储与恢复说明**：用户开启客户端访问密码时，口令/PIN 经随机 16 字节盐与 `Argon2id` 派生验证哈希后保存于本地密钥文件（绝不存明文）；同时自动生成一段 **一次性 24 位恢复码**（其哈希同样经 `Argon2id` 独立存储）提示用户妥善记录，确保纯离线状态下忘记密码时可通过恢复码安全重置锁屏而不丢失聊天记录。界面处于锁屏状态时仅遮蔽 UI 与隐藏消息预览，`lm-core` 后台网络发现、消息收存、大文件断点续传与双网卡跃点中继照常运行。
+>
+> **按日历日期检索索引**：借助 `idx_msg_conv_time (conv_id, created_at DESC)`，提供按月查询某会话「有消息记录的日期集合」以及按指定日期毫秒区间直接跳转定位当日首条消息的接口。
 
 ## 5. 数据迁移、路径修改与备份恢复规范（默认必备能力）
 

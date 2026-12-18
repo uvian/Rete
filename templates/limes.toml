@@ -39,6 +39,8 @@ auto_lock_idle_mins = 0
 hotkey_lock_app = "Ctrl+Alt+Shift+L"
 
 [network]
+# 可选团队隔离暗号（留空默认零配置全局域网互通；填写相同暗号则仅与同团队节点互相发现和建连）
+network_id = ""
 # UDP 局域网发现端口与组播地址
 discovery_port = 47681
 multicast_addr = "239.255.76.77"
@@ -74,6 +76,10 @@ cas_max_size_mb = 2048
 cas_retention_days = 90
 # 单分片大小（默认 1MB）
 chunk_size_bytes = 1048576
+# 桌面端自动静默接收文件上限（MB，0 表示全部自动接收；超过该值由用户选择接收/另存为/拒收）
+desktop_auto_accept_max_mb = 200
+# 接收文件前目标磁盘必须保留的最小安全余量（MB），防止写爆磁盘损坏数据库
+disk_free_reserve_mb = 512
 # 移动端自动接收文件上限（MB），超过则仅同步元数据卡片
 mobile_auto_download_max_mb = 20
 # 文件夹传输默认忽略规则
