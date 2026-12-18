@@ -28,7 +28,8 @@ use lm_storage::{
     TransferDirection, TransferState, check_disk_space_against, check_disk_space_for_receive,
     expected_chunk_len, part_path_for, resolve_safe_recv_path, verified_bytes_from_bitmap,
 };
-use quinn::{Connection, RecvStream, SendStream};
+use quinn::Connection;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
@@ -158,14 +159,31 @@ pub struct FileReceiveResult {
 // Sender (Stream 0x02)
 // ---------------------------------------------------------------------------
 
-/// Sends a file over a dedicated QUIC Stream `0x02`, honoring receiver resume `chunk_bitmap`
-/// and instant-match deduplication.
+/// Sends a file over a dedicated direct QUIC Stream `0x02`, honoring receiver resume
+/// `chunk_bitmap` and instant-match deduplication.
 pub async fn send_file<F>(
     conn: &Connection,
     req: SendFileRequest,
     on_progress: F,
 ) -> Result<FileSendResult, NetError>
 where
+    F: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    let (send, recv) = conn.open_bi().await?;
+    send_file_on(send, recv, req, on_progress).await
+}
+
+/// Sends a file over any bidirectional stream (`SendStream`/`RecvStream` or an E2EE relayed
+/// stream), writing `StreamTag::FileTransfer` and executing the full resumable chunked protocol.
+pub async fn send_file_on<S, R, F>(
+    mut send: S,
+    mut recv: R,
+    req: SendFileRequest,
+    on_progress: F,
+) -> Result<FileSendResult, NetError>
+where
+    S: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
     F: Fn(TransferProgress) + Send + Sync + 'static,
 {
     if req.chunk_size == 0 || req.chunk_size > MAX_CHUNK_SIZE {
@@ -184,8 +202,7 @@ where
     .await
     .map_err(|e| NetError::TaskJoin(e.to_string()))??;
 
-    // 2. Open dedicated QUIC Stream 0x02 and send FileOffer.
-    let (mut send, mut recv) = conn.open_bi().await?;
+    // 2. Write StreamTag::FileTransfer and FileOffer.
     write_stream_tag(&mut send, StreamTag::FileTransfer).await?;
 
     let offer = FileOffer {
@@ -209,7 +226,7 @@ where
     .await?;
 
     // 3. Await FileAccept or FileReject.
-    let accept = match read_frame::<FileTransferFrame>(&mut recv, MAX_FILE_FRAME_BYTES).await? {
+    let accept = match read_frame::<_, FileTransferFrame>(&mut recv, MAX_FILE_FRAME_BYTES).await? {
         Some(FileTransferFrame::Accept(accept)) => accept,
         Some(FileTransferFrame::Reject(reject)) => {
             return Err(NetError::TransferRejected {
@@ -243,7 +260,7 @@ where
             MAX_FILE_FRAME_BYTES,
         )
         .await?;
-        let _ = send.finish();
+        let _ = send.shutdown().await;
 
         wait_receiver_complete(&mut recv, &req.file_id, &blake3_file_hash, total_size).await?;
         progress_cb(TransferProgress {
@@ -361,7 +378,7 @@ where
         MAX_FILE_FRAME_BYTES,
     )
     .await?;
-    let _ = send.finish();
+    let _ = send.shutdown().await;
 
     wait_receiver_complete(&mut recv, &req.file_id, &blake3_file_hash, total_size).await?;
 
@@ -377,13 +394,16 @@ where
     })
 }
 
-async fn wait_receiver_complete(
-    recv: &mut RecvStream,
+async fn wait_receiver_complete<R>(
+    recv: &mut R,
     expected_file_id: &str,
     expected_hash: &HashBytes,
     expected_size: u64,
-) -> Result<(), NetError> {
-    match read_frame::<FileTransferFrame>(recv, MAX_FILE_FRAME_BYTES).await? {
+) -> Result<(), NetError>
+where
+    R: AsyncRead + Unpin,
+{
+    match read_frame::<_, FileTransferFrame>(recv, MAX_FILE_FRAME_BYTES).await? {
         Some(FileTransferFrame::Complete(done)) => {
             if done.file_id != expected_file_id
                 || done.verified_size != expected_size
@@ -435,18 +455,20 @@ struct ChunkCommitted {
 /// Enforces path sanitization, target volume free-space guard (`DiskFull` rejection), verified
 /// instant-match deduplication, `.part` chunk resume via SQLite `chunk_bitmap`, and full-file
 /// BLAKE3 verification before atomic rename.
-pub async fn accept_file_transfer<F>(
-    mut send: SendStream,
-    mut recv: RecvStream,
+pub async fn accept_file_transfer<S, R, F>(
+    mut send: S,
+    mut recv: R,
     sender_display_name: &str,
     peer_device_id_hex: &str,
     cfg: &FileReceiveConfig,
     on_progress: F,
 ) -> Result<FileReceiveResult, NetError>
 where
+    S: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
     F: Fn(TransferProgress) + Send + Sync + 'static,
 {
-    let offer = match read_frame::<FileTransferFrame>(&mut recv, MAX_FILE_FRAME_BYTES).await? {
+    let offer = match read_frame::<_, FileTransferFrame>(&mut recv, MAX_FILE_FRAME_BYTES).await? {
         Some(FileTransferFrame::Offer(offer)) => offer,
         Some(other) => {
             return Err(NetError::UnexpectedFrame {
@@ -560,7 +582,7 @@ where
 
         // Wait for sender's Complete and reply Complete.
         if let Some(FileTransferFrame::Complete(_)) =
-            read_frame::<FileTransferFrame>(&mut recv, MAX_FILE_FRAME_BYTES).await?
+            read_frame::<_, FileTransferFrame>(&mut recv, MAX_FILE_FRAME_BYTES).await?
         {
             write_frame(
                 &mut send,
@@ -572,7 +594,7 @@ where
                 MAX_FILE_FRAME_BYTES,
             )
             .await?;
-            let _ = send.finish();
+            let _ = send.shutdown().await;
         }
 
         info!(
@@ -839,11 +861,11 @@ where
                 MAX_FILE_FRAME_BYTES,
             )
             .await;
-            let _ = send.finish();
+            let _ = send.shutdown().await;
             break Err(NetError::Storage(err));
         }
 
-        match read_frame::<FileTransferFrame>(&mut recv, MAX_FILE_FRAME_BYTES).await {
+        match read_frame::<_, FileTransferFrame>(&mut recv, MAX_FILE_FRAME_BYTES).await {
             Ok(Some(FileTransferFrame::Chunk(chunk))) => {
                 if chunk.file_id != offer.file_id {
                     break Err(NetError::TransferInterrupted {
@@ -978,7 +1000,7 @@ where
                         MAX_FILE_FRAME_BYTES,
                     )
                     .await;
-                    let _ = send.finish();
+                    let _ = send.shutdown().await;
                     return Err(NetError::Storage(storage_err));
                 }
                 Err(_) => {
@@ -1010,7 +1032,7 @@ where
                 MAX_FILE_FRAME_BYTES,
             )
             .await?;
-            let _ = send.finish();
+            let _ = send.shutdown().await;
 
             info!(
                 file = %offer.file_name,
@@ -1063,12 +1085,15 @@ async fn pause_and_persist(
     let _ = writer_handle.await;
 }
 
-async fn send_reject<T>(
-    send: &mut SendStream,
+async fn send_reject<S, T>(
+    send: &mut S,
     file_id: &str,
     reason: FileRejectReason,
     detail: String,
-) -> Result<T, NetError> {
+) -> Result<T, NetError>
+where
+    S: AsyncWrite + Unpin,
+{
     warn!(%file_id, ?reason, %detail, "rejecting incoming Stream 0x02 FileOffer");
     let _ = write_frame(
         send,
@@ -1080,7 +1105,7 @@ async fn send_reject<T>(
         MAX_FILE_FRAME_BYTES,
     )
     .await;
-    let _ = send.finish();
+    let _ = send.shutdown().await;
     Err(NetError::TransferRejected { reason, detail })
 }
 

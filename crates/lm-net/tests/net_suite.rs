@@ -446,19 +446,19 @@ async fn stream_0x01_chat_network_isolation_and_stream_0x03_rejected() {
         "expected NetworkMismatch, got {err:?}"
     );
 
-    // 3. Stream 0x03 (Session 4 relay) is cleanly rejected without panicking.
+    // 3. Unsupported StreamTag (0x04 Ephemeral, Session 5) is cleanly rejected without panicking.
     let (conn, _) = node_a
         .connect_peer(node_b.quic_addr(), Some(id_b.dev_kp.public_key()))
         .await
         .expect("connect");
     let (mut send, mut recv) = conn.open_bi().await.expect("open bi");
-    write_stream_tag(&mut send, StreamTag::RelayTunnel)
+    write_stream_tag(&mut send, StreamTag::Ephemeral)
         .await
-        .expect("write 0x03 tag");
+        .expect("write 0x04 tag");
     let mut probe = [0u8; 4];
     assert!(
         recv.read(&mut probe).await.is_err() || matches!(recv.read(&mut probe).await, Ok(None)),
-        "Session 3 node must reject Stream 0x03"
+        "node must cleanly reject unsupported StreamTag 0x04"
     );
 
     node_a.shutdown().await;

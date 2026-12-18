@@ -1,6 +1,6 @@
 //! Strongly-typed error definitions for `lm-net`.
 
-use lm_proto::{FileRejectReason, HandshakeRejectReason, StreamTag};
+use lm_proto::{FileRejectReason, HandshakeRejectReason, RelayRejectReason, StreamTag};
 use thiserror::Error;
 
 /// Unified error type returned by `lm-net` networking, discovery, and stream operations.
@@ -59,6 +59,15 @@ pub enum NetError {
 
     #[error("unsupported QUIC stream tag in direct transport: {0:?}")]
     UnsupportedStreamTag(StreamTag),
+
+    #[error("relay tunnel rejected by bridge: {0:?}")]
+    RelayRejected(RelayRejectReason),
+
+    #[error("relay tunnel closed after idle timeout")]
+    RelayIdleTimeout,
+
+    #[error("no direct or relayed route available for peer {device_id}")]
+    PeerUnreachable { device_id: String },
 
     #[error("file transfer rejected ({reason:?}): {detail}")]
     TransferRejected {

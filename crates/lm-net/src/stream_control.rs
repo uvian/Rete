@@ -13,6 +13,7 @@ use lm_proto::{
     StreamTag, UserId,
 };
 use quinn::{Connection, RecvStream, SendStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::warn;
 
 use crate::NetError;
@@ -59,19 +60,24 @@ pub struct ControlHandshakeInfo {
     pub profile_version: u64,
 }
 
-/// Authenticated bidirectional Stream `0x01` (Control & Chat).
-pub struct ControlStream {
-    send: SendStream,
-    recv: RecvStream,
+/// Authenticated bidirectional Stream `0x01` (Control & Chat), supporting both direct QUIC
+/// streams (`SendStream`/`RecvStream`) and in-relay E2EE streams (`E2eeSendHalf`/`E2eeRecvHalf`).
+pub struct ControlStream<S = SendStream, R = RecvStream> {
+    send: S,
+    recv: R,
     peer: ControlHandshakeInfo,
 }
 
-impl ControlStream {
+impl<S, R> ControlStream<S, R>
+where
+    S: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
     pub fn peer(&self) -> &ControlHandshakeInfo {
         &self.peer
     }
 
-    pub fn into_parts(self) -> (SendStream, RecvStream, ControlHandshakeInfo) {
+    pub fn into_parts(self) -> (S, R, ControlHandshakeInfo) {
         (self.send, self.recv, self.peer)
     }
 
@@ -103,21 +109,44 @@ impl ControlStream {
         }
     }
 
-    /// Gracefully closes the outbound half of this control stream.
+    /// Gracefully flushes and closes the outbound half of this control stream.
+    pub async fn shutdown(&mut self) -> Result<(), NetError> {
+        let _ = self.send.shutdown().await;
+        Ok(())
+    }
+}
+
+impl ControlStream<SendStream, RecvStream> {
+    /// Gracefully closes the outbound half of this direct QUIC control stream.
     pub fn finish(&mut self) -> Result<(), NetError> {
         let _ = self.send.finish();
         Ok(())
     }
 }
 
-/// Opens a new Stream `0x01` on `conn`, writes the stream tag, and completes `ControlHello`
+/// Opens a new direct Stream `0x01` on `conn`, writes the stream tag, and completes `ControlHello`
 /// / `ControlHelloAck` mutual `DeviceCert` authentication.
 pub async fn open_control_stream(
     conn: &Connection,
     peer_mtls: PeerCertIdentity,
     local: &LocalControlProfile,
-) -> Result<ControlStream, NetError> {
-    let (mut send, mut recv) = conn.open_bi().await?;
+) -> Result<ControlStream<SendStream, RecvStream>, NetError> {
+    let (send, recv) = conn.open_bi().await?;
+    open_control_stream_on(send, recv, peer_mtls, local).await
+}
+
+/// Runs the initiator side of Stream `0x01` over any bidirectional stream (`SendStream`/`RecvStream`
+/// or an E2EE relayed stream), writing the `0x01` stream tag and completing `ControlHello`/`Ack`.
+pub async fn open_control_stream_on<S, R>(
+    mut send: S,
+    mut recv: R,
+    peer_identity: PeerCertIdentity,
+    local: &LocalControlProfile,
+) -> Result<ControlStream<S, R>, NetError>
+where
+    S: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
     write_stream_tag(&mut send, StreamTag::ControlChat).await?;
 
     let hello = ControlHello {
@@ -136,7 +165,7 @@ pub async fn open_control_stream(
     )
     .await?;
 
-    let ack = match read_frame::<ControlFrame>(&mut recv, MAX_CONTROL_FRAME_BYTES).await? {
+    let ack = match read_frame::<_, ControlFrame>(&mut recv, MAX_CONTROL_FRAME_BYTES).await? {
         Some(ControlFrame::HelloAck(ack)) => ack,
         Some(other) => {
             return Err(NetError::UnexpectedFrame {
@@ -155,10 +184,10 @@ pub async fn open_control_stream(
         .device_cert
         .ok_or(NetError::PeerIdentityMismatch("missing peer DeviceCert"))?;
     let (peer_user_id, peer_device_id) = verify_device_cert(&peer_cert)?;
-    if peer_cert.dev_pk != peer_mtls.dev_pk || peer_device_id != peer_mtls.device_id {
-        warn!("rejected ControlHelloAck whose DeviceCert does not match mTLS certificate key");
+    if peer_cert.dev_pk != peer_identity.dev_pk || peer_device_id != peer_identity.device_id {
+        warn!("rejected ControlHelloAck whose DeviceCert does not match authenticated peer key");
         return Err(NetError::PeerIdentityMismatch(
-            "DeviceCert dev_pk does not match QUIC mTLS peer identity",
+            "DeviceCert dev_pk does not match authenticated peer identity",
         ));
     }
 
@@ -178,15 +207,19 @@ pub async fn open_control_stream(
 }
 
 /// Completes the responder side of a Stream `0x01` handshake (after `StreamTag::ControlChat`
-/// has already been read from `recv`).
-pub async fn accept_control_stream(
-    mut send: SendStream,
-    mut recv: RecvStream,
-    peer_mtls: PeerCertIdentity,
+/// has already been read from `recv`). Works for both direct QUIC and E2EE relayed streams.
+pub async fn accept_control_stream<S, R>(
+    mut send: S,
+    mut recv: R,
+    peer_identity: PeerCertIdentity,
     local: &LocalControlProfile,
     policy: &dyn HandshakePolicy,
-) -> Result<ControlStream, NetError> {
-    let hello = match read_frame::<ControlFrame>(&mut recv, MAX_CONTROL_FRAME_BYTES).await? {
+) -> Result<ControlStream<S, R>, NetError>
+where
+    S: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let hello = match read_frame::<_, ControlFrame>(&mut recv, MAX_CONTROL_FRAME_BYTES).await? {
         Some(ControlFrame::Hello(hello)) => hello,
         Some(other) => {
             return Err(NetError::UnexpectedFrame {
@@ -197,7 +230,7 @@ pub async fn accept_control_stream(
         None => return Err(NetError::UnexpectedEof),
     };
 
-    if let Err(reason) = validate_incoming_hello(&hello, peer_mtls, local, policy) {
+    if let Err(reason) = validate_incoming_hello(&hello, peer_identity, local, policy) {
         let reject_ack = ControlHelloAck {
             accepted: false,
             reject_reason: Some(reason),
@@ -214,7 +247,7 @@ pub async fn accept_control_stream(
             MAX_CONTROL_FRAME_BYTES,
         )
         .await;
-        let _ = send.finish();
+        let _ = send.shutdown().await;
         return Err(NetError::HandshakeRejected(Some(reason)));
     }
 

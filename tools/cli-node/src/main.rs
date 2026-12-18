@@ -1,5 +1,6 @@
 //! Headless Limes CLI node (`cli-node`) for local and multi-machine LAN discovery,
-//! QUIC mTLS chat (Stream `0x01`), and resumable large-file transfer (Stream `0x02`) testing.
+//! dual-homed TTL=1 `BridgeGossip` (`--simulate-subnet`), QUIC mTLS chat (Stream `0x01`),
+//! resumable large-file transfer (Stream `0x02`), and zero-disk E2EE relay (Stream `0x03`).
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -10,12 +11,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use lm_crypto::{DeviceKeypair, UserKeypair, derive_network_hash};
 use lm_net::{
-    DirectNetNode, DiscoveredPeer, DiscoveryConfig, DiscoveryEvent, FileReceiveConfig,
-    LocalControlProfile, NetEvent, NetNodeConfig, NicFilterConfig, SendFileRequest,
+    DEFAULT_MAX_RELAY_MB_PER_SEC, DEFAULT_MAX_RELAY_STREAMS, DirectNetNode, DiscoveryConfig,
+    DiscoveryEvent, FileReceiveConfig, LocalControlProfile, NetEvent, NetNodeConfig,
+    NicFilterConfig, PeerRoute, RelayConfig, Route, RouteEvent, SendFileRequest, SimulatedSubnet,
 };
 use lm_proto::{
-    CAP_DEFAULT_DESKTOP, ChatMessage, DEFAULT_CHUNK_SIZE, DEFAULT_DISCOVERY_PORT,
-    DEFAULT_QUIC_PORT, DeviceCert, DeviceType, MessageKind, PresenceStatus, PublicKeyBytes,
+    CAP_ALLOW_RELAY, CAP_DEFAULT_DESKTOP, ChatMessage, DEFAULT_CHUNK_SIZE, DEFAULT_DISCOVERY_PORT,
+    DEFAULT_QUIC_PORT, DeviceCert, DeviceId, DeviceType, MessageKind, PresenceStatus,
     decode_postcard, encode_postcard,
 };
 use lm_storage::{DEFAULT_DISK_FREE_RESERVE_MB, Storage};
@@ -36,6 +38,10 @@ struct CliArgs {
     static_peers: Vec<SocketAddr>,
     allow_nic_keywords: Vec<String>,
     ignored_nic_keywords: Vec<String>,
+    simulate_subnets: Vec<String>,
+    relay_enabled: bool,
+    max_relay_mb_per_sec: u64,
+    max_relay_streams: usize,
     disk_reserve_mb: u64,
     chunk_size: u32,
     oneshot_msg: Option<(SocketAddr, String)>,
@@ -61,6 +67,10 @@ impl Default for CliArgs {
             static_peers: Vec::new(),
             allow_nic_keywords: Vec::new(),
             ignored_nic_keywords: Vec::new(),
+            simulate_subnets: Vec::new(),
+            relay_enabled: true,
+            max_relay_mb_per_sec: DEFAULT_MAX_RELAY_MB_PER_SEC,
+            max_relay_streams: DEFAULT_MAX_RELAY_STREAMS,
             disk_reserve_mb: DEFAULT_DISK_FREE_RESERVE_MB,
             chunk_size: DEFAULT_CHUNK_SIZE,
             oneshot_msg: None,
@@ -83,6 +93,11 @@ struct LoadedIdentity {
     user_kp: UserKeypair,
     dev_kp: Arc<DeviceKeypair>,
     device_cert: DeviceCert,
+}
+
+enum ResolvedTarget {
+    Peer { device_id: DeviceId, label: String },
+    DirectAddr(SocketAddr),
 }
 
 #[tokio::main]
@@ -109,6 +124,21 @@ async fn main() -> Result<()> {
 
     let network_hash = derive_network_hash(&args.network_id);
 
+    let mut simulated_subnets = Vec::new();
+    for spec in &args.simulate_subnets {
+        let mut sim = SimulatedSubnet::parse(spec, args.discovery_port)?;
+        if !args.beacon_targets.is_empty() {
+            sim.targets = args.beacon_targets.clone();
+        }
+        simulated_subnets.push(sim);
+    }
+
+    let capability_flags = if args.relay_enabled {
+        CAP_DEFAULT_DESKTOP
+    } else {
+        CAP_DEFAULT_DESKTOP & !CAP_ALLOW_RELAY
+    };
+
     let mut discovery_cfg = DiscoveryConfig::new(
         identity.user_kp.user_id(),
         args.display_name.clone(),
@@ -117,6 +147,7 @@ async fn main() -> Result<()> {
         network_hash,
     );
     discovery_cfg.discovery_port = args.discovery_port;
+    discovery_cfg.capability_flags = capability_flags;
     discovery_cfg.nic_filter = NicFilterConfig {
         allow_nic_keywords: args.allow_nic_keywords.clone(),
         ignored_nic_keywords: args.ignored_nic_keywords.clone(),
@@ -124,12 +155,16 @@ async fn main() -> Result<()> {
     };
     discovery_cfg.extra_beacon_targets = args.beacon_targets.clone();
     discovery_cfg.static_peers = args.static_peers.clone();
+    discovery_cfg.simulated_subnets = simulated_subnets;
+    if args.allow_loopback && !discovery_cfg.simulated_subnets.is_empty() {
+        discovery_cfg.simulated_bind_ip = Some(Ipv4Addr::LOCALHOST);
+    }
 
     let local_profile = LocalControlProfile {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         network_hash,
         device_cert: identity.device_cert.clone(),
-        capability_flags: CAP_DEFAULT_DESKTOP,
+        capability_flags,
         presence: PresenceStatus::Online,
         profile_version: 1,
     };
@@ -142,6 +177,12 @@ async fn main() -> Result<()> {
     node_cfg.bind_ip = Ipv4Addr::UNSPECIFIED;
     node_cfg.quic_port = args.quic_port;
     node_cfg.quic_auto_increment = true;
+    node_cfg.relay = RelayConfig {
+        enabled: args.relay_enabled,
+        max_relay_streams: args.max_relay_streams,
+        max_relay_bytes_per_sec: args.max_relay_mb_per_sec.saturating_mul(1024 * 1024),
+        ..RelayConfig::default()
+    };
 
     let node = Arc::new(DirectNetNode::start(Arc::clone(&identity.dev_kp), node_cfg).await?);
 
@@ -153,7 +194,7 @@ async fn main() -> Result<()> {
             node.local_user_id(),
             node.local_device_id(),
             text.clone(),
-            *target_addr,
+            &target_addr.to_string(),
         );
         let ack = node.send_chat_message(*target_addr, None, msg).await?;
         println!(
@@ -210,7 +251,7 @@ async fn main() -> Result<()> {
             match ev {
                 NetEvent::Discovery(DiscoveryEvent::PeerDiscovered(peer)) => {
                     println!(
-                        "[DISCOVERY] + {} (did={}) @ {} nic={} bridge={}",
+                        "[DISCOVERY] + direct {} (did={}) @ {} nic={} bridge={}",
                         peer.display_name,
                         short_hex(&peer.device_id),
                         peer.quic_addr,
@@ -220,11 +261,12 @@ async fn main() -> Result<()> {
                 }
                 NetEvent::Discovery(DiscoveryEvent::PeerUpdated(peer)) => {
                     println!(
-                        "[DISCOVERY] ~ {} (did={}) @ {} presence={:?}",
+                        "[DISCOVERY] ~ direct {} (did={}) @ {} presence={:?} load={}",
                         peer.display_name,
                         short_hex(&peer.device_id),
                         peer.quic_addr,
-                        peer.presence
+                        peer.presence,
+                        peer.bridge_load
                     );
                 }
                 NetEvent::Discovery(DiscoveryEvent::PeerOffline {
@@ -236,6 +278,46 @@ async fn main() -> Result<()> {
                         "[DISCOVERY] - offline {} (did={})",
                         display_name,
                         short_hex(&device_id)
+                    );
+                }
+                NetEvent::Discovery(DiscoveryEvent::RouteChanged(route_ev)) => match route_ev {
+                    RouteEvent::PeerAvailable(pr) => {
+                        println!(
+                            "[ROUTE] + {} (did={}) via {}",
+                            pr.display_name,
+                            short_hex(&pr.device_id),
+                            format_route(&pr.route)
+                        );
+                    }
+                    RouteEvent::RouteUpdated(pr) => {
+                        println!(
+                            "[ROUTE] ~ {} (did={}) via {} (backups={})",
+                            pr.display_name,
+                            short_hex(&pr.device_id),
+                            format_route(&pr.route),
+                            pr.backup_bridges.len()
+                        );
+                    }
+                    RouteEvent::PeerLost {
+                        device_id,
+                        display_name,
+                        ..
+                    } => {
+                        println!(
+                            "[ROUTE] - lost {} (did={})",
+                            display_name,
+                            short_hex(&device_id)
+                        );
+                    }
+                },
+                NetEvent::Discovery(DiscoveryEvent::NetworkTopologyChanged {
+                    nic_snapshot,
+                    reason,
+                }) => {
+                    println!(
+                        "[HEAL] topology refreshed ({reason:?}): nics={} is_bridge={}",
+                        nic_snapshot.nics.len(),
+                        nic_snapshot.is_bridge
                     );
                 }
                 NetEvent::ChatReceived {
@@ -323,7 +405,6 @@ async fn main() -> Result<()> {
                         }
                     }
                     Ok(None) => {
-                        // Stdin closed (e.g., running as background daemon without TTY); wait for Ctrl+C.
                         let _ = (&mut ctrl_c).await;
                         break;
                     }
@@ -350,37 +431,60 @@ async fn handle_repl_command(line: &str, node: &DirectNetNode, args: &CliArgs) -
         "help" => {
             println!("Commands:");
             println!(
-                "  info                         Show local identity, ports, and physical NICs"
+                "  info                         Show local identity, ports, NICs, and relay stats"
             );
-            println!("  peers                        List discovered LAN peers");
+            println!("  peers / routes               List direct and TTL=1 relayed peers");
+            println!("  relay                        Show live Stream 0x03 bridge relay metrics");
             println!("  burst                        Trigger immediate discovery beacon burst");
+            println!("  gossip                       Trigger immediate TTL=1 BridgeGossip round");
+            println!("  heal                         Trigger network-change self-healing refresh");
             println!(
-                "  msg <target> <text...>       Send Stream 0x01 text (target: index | did prefix | name | ip:port)"
+                "  msg <target> <text...>       Send text (direct or E2EE relay; target: index|did|name|ip:port)"
             );
-            println!("  send <target> <file_path>    Send Stream 0x02 resumable file");
+            println!("  send <target> <file_path>    Send resumable file (direct or E2EE relay)");
             println!("  quit / exit                  Graceful shutdown");
         }
         "info" => {
             print_node_banner(node, args);
         }
+        "relay" => {
+            let s = node.relay_stats();
+            println!(
+                "[RELAY] active={}/{} served={} relayed_bytes={} rejected={} idle_timeouts={} load={}",
+                s.active_streams,
+                s.max_relay_streams,
+                s.total_streams_served,
+                s.total_bytes_relayed,
+                s.rejected_streams,
+                s.idle_timeouts,
+                s.bridge_load
+            );
+        }
         "burst" => {
             node.trigger_discovery_burst();
             println!("[DISCOVERY] triggered beacon burst");
         }
-        "peers" => {
-            let mut peers = node.peers();
-            peers.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-            if peers.is_empty() {
+        "gossip" => {
+            node.trigger_gossip();
+            println!("[DISCOVERY] triggered BridgeGossip round");
+        }
+        "heal" => {
+            node.notify_network_change();
+            println!("[HEAL] triggered network topology self-healing");
+        }
+        "peers" | "routes" => {
+            let mut routes = node.routes();
+            routes.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+            if routes.is_empty() {
                 println!("[PEERS] none discovered yet");
             } else {
-                for (i, p) in peers.iter().enumerate() {
+                for (i, r) in routes.iter().enumerate() {
                     println!(
-                        "  [{i}] {} | did={} | quic={} | nic={} | bridge={}",
-                        p.display_name,
-                        short_hex(&p.device_id),
-                        p.quic_addr,
-                        p.nic_name.as_deref().unwrap_or("-"),
-                        p.is_bridge
+                        "  [{i}] {} | did={} | route={} | backups={}",
+                        r.display_name,
+                        short_hex(&r.device_id),
+                        format_route(&r.route),
+                        r.backup_bridges.len()
                     );
                 }
             }
@@ -392,19 +496,37 @@ async fn handle_repl_command(line: &str, node: &DirectNetNode, args: &CliArgs) -
             let text = parts
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("usage: msg <target> <text...>"))?;
-            let (addr, dev_pk) = resolve_target(target, &node.peers())?;
-            let msg = build_text_message(
-                node.local_user_id(),
-                node.local_device_id(),
-                text.to_string(),
-                addr,
-            );
-            let ack = node.send_chat_message(addr, dev_pk, msg).await?;
-            println!(
-                "[CHAT] >> ack msg_id={} from did={}",
-                ack.msg_id,
-                short_hex(&ack.receiver_did)
-            );
+            match resolve_target(target, &node.routes())? {
+                ResolvedTarget::Peer { device_id, label } => {
+                    let msg = build_text_message(
+                        node.local_user_id(),
+                        node.local_device_id(),
+                        text.to_string(),
+                        &label,
+                    );
+                    let ack = node.send_chat_to_peer(device_id, msg).await?;
+                    println!(
+                        "[CHAT] >> ack msg_id={} from did={} ({})",
+                        ack.msg_id,
+                        short_hex(&ack.receiver_did),
+                        label
+                    );
+                }
+                ResolvedTarget::DirectAddr(addr) => {
+                    let msg = build_text_message(
+                        node.local_user_id(),
+                        node.local_device_id(),
+                        text.to_string(),
+                        &addr.to_string(),
+                    );
+                    let ack = node.send_chat_message(addr, None, msg).await?;
+                    println!(
+                        "[CHAT] >> ack msg_id={} from did={}",
+                        ack.msg_id,
+                        short_hex(&ack.receiver_did)
+                    );
+                }
+            }
         }
         "send" => {
             let target = parts
@@ -414,17 +536,27 @@ async fn handle_repl_command(line: &str, node: &DirectNetNode, args: &CliArgs) -
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("usage: send <target> <file_path>"))?
                 .trim_matches('"');
-            let (addr, dev_pk) = resolve_target(target, &node.peers())?;
             let mut req = SendFileRequest::from_path(raw_path)?;
             req.chunk_size = args.chunk_size;
             let started = Instant::now();
             let last_pct = Arc::new(AtomicU64::new(0));
             let last_pct_cb = Arc::clone(&last_pct);
-            let res = node
-                .send_file(addr, dev_pk, req, move |prog| {
-                    print_progress_throttled(">>", &prog, &last_pct_cb, started);
-                })
-                .await?;
+
+            let res = match resolve_target(target, &node.routes())? {
+                ResolvedTarget::Peer { device_id, .. } => {
+                    node.send_file_to_peer(device_id, req, move |prog| {
+                        print_progress_throttled(">>", &prog, &last_pct_cb, started);
+                    })
+                    .await?
+                }
+                ResolvedTarget::DirectAddr(addr) => {
+                    node.send_file(addr, None, req, move |prog| {
+                        print_progress_throttled(">>", &prog, &last_pct_cb, started);
+                    })
+                    .await?
+                }
+            };
+
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             let mb_s = (res.bytes_sent as f64 / (1024.0 * 1024.0)) / elapsed;
             println!(
@@ -445,44 +577,63 @@ async fn handle_repl_command(line: &str, node: &DirectNetNode, args: &CliArgs) -
     Ok(())
 }
 
-fn resolve_target(
-    target: &str,
-    peers: &[DiscoveredPeer],
-) -> Result<(SocketAddr, Option<PublicKeyBytes>)> {
+fn resolve_target(target: &str, routes: &[PeerRoute]) -> Result<ResolvedTarget> {
     if let Ok(addr) = target.parse::<SocketAddr>() {
-        return Ok((addr, None));
+        return Ok(ResolvedTarget::DirectAddr(addr));
     }
 
-    let mut sorted = peers.to_vec();
+    let mut sorted = routes.to_vec();
     sorted.sort_by(|a, b| a.display_name.cmp(&b.display_name));
 
     if let Ok(idx) = target.parse::<usize>()
-        && let Some(p) = sorted.get(idx)
+        && let Some(r) = sorted.get(idx)
     {
-        return Ok((p.quic_addr, Some(p.dev_pk)));
+        return Ok(ResolvedTarget::Peer {
+            device_id: r.device_id,
+            label: r.display_name.clone(),
+        });
     }
 
     let target_lower = target.to_ascii_lowercase();
-    for p in &sorted {
-        let did_hex = blake3::Hash::from(p.device_id).to_hex().to_string();
-        if did_hex.starts_with(&target_lower) || p.display_name.to_ascii_lowercase() == target_lower
+    for r in &sorted {
+        let did_hex = blake3::Hash::from(r.device_id).to_hex().to_string();
+        if did_hex.starts_with(&target_lower) || r.display_name.to_ascii_lowercase() == target_lower
         {
-            return Ok((p.quic_addr, Some(p.dev_pk)));
+            return Ok(ResolvedTarget::Peer {
+                device_id: r.device_id,
+                label: r.display_name.clone(),
+            });
         }
     }
 
     bail!("peer '{target}' not found (use 'peers' or pass an explicit ip:port)")
 }
 
+fn format_route(route: &Route) -> String {
+    match route {
+        Route::Direct(addr) => format!("DIRECT({addr})"),
+        Route::Relayed {
+            bridge_id,
+            bridge_addr,
+            bridge_load,
+            rtt_ms,
+            ..
+        } => format!(
+            "RELAY(bridge={} @ {bridge_addr}, load={bridge_load}, rtt={rtt_ms}ms)",
+            short_hex(bridge_id)
+        ),
+    }
+}
+
 fn build_text_message(
     sender_uid: [u8; 32],
     sender_did: [u8; 32],
     content: String,
-    target_addr: SocketAddr,
+    conv_target: &str,
 ) -> ChatMessage {
     ChatMessage {
         msg_id: ulid::Ulid::new().to_string(),
-        conv_id: format!("dm:{target_addr}"),
+        conv_id: format!("dm:{conv_target}"),
         group_id: None,
         sender_uid,
         sender_did,
@@ -498,6 +649,7 @@ fn build_text_message(
 
 fn print_node_banner(node: &DirectNetNode, args: &CliArgs) {
     let snap = node.nic_snapshot();
+    let stats = node.relay_stats();
     println!(
         "=== Limes cli-node (proto v{}) ===",
         lm_core::protocol_version()
@@ -511,7 +663,13 @@ fn print_node_banner(node: &DirectNetNode, args: &CliArgs) {
     println!("  QUIC Addr  : {}", node.quic_addr());
     println!("  UDP Disc   : {}", node.discovery_addr());
     println!("  DataDir    : {}", args.data_dir.display());
-    println!("  Bridge     : {}", snap.is_bridge);
+    println!(
+        "  Bridge     : {} (relay_enabled={}, max_streams={}, cap={} MB/s)",
+        snap.is_bridge, args.relay_enabled, stats.max_relay_streams, args.max_relay_mb_per_sec
+    );
+    for (name, (net, mask), bound) in node.simulated_subnet_addrs() {
+        println!("  SimSubnet  : {name} ({net}/{mask}) udp={bound}");
+    }
     for nic in &snap.nics {
         println!(
             "  NIC        : {} ({}/{} bcast={})",
@@ -632,6 +790,21 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<Option<CliArgs>>
             "--loopback" => {
                 args.allow_loopback = true;
             }
+            "--simulate-subnet" => {
+                let raw = next_val(&mut iter, "--simulate-subnet")?;
+                for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    args.simulate_subnets.push(part.to_string());
+                }
+            }
+            "--disable-relay" => {
+                args.relay_enabled = false;
+            }
+            "--max-relay-mb" => {
+                args.max_relay_mb_per_sec = next_val(&mut iter, "--max-relay-mb")?.parse()?;
+            }
+            "--max-relay-streams" => {
+                args.max_relay_streams = next_val(&mut iter, "--max-relay-streams")?.parse()?;
+            }
             "--beacon-target" => {
                 let addr: SocketAddr = next_val(&mut iter, "--beacon-target")?.parse()?;
                 args.beacon_targets.push(addr);
@@ -676,7 +849,7 @@ fn next_val(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<Strin
 }
 
 fn print_usage() {
-    println!("Limes Headless CLI Node (Session 3)");
+    println!("Limes Headless CLI Node (Session 4)");
     println!("Usage: cli-node [OPTIONS]");
     println!("  --data-dir <PATH>              Data directory (default: D:\\LimesData\\cli-node)");
     println!("  --name <STRING>                Display name (default: LimesNode)");
@@ -685,6 +858,12 @@ fn print_usage() {
     println!("  --discovery-port <PORT>        UDP discovery port (default: 47681)");
     println!("  --network-id <PASSPHRASE>      Team isolation passphrase (default: empty)");
     println!("  --loopback                     Include loopback interface in discovery");
+    println!(
+        "  --simulate-subnet <SPEC[,..]>  Simulate L2 subnet(s) e.g. 192.168.1.0/24,10.10.0.0/24"
+    );
+    println!("  --disable-relay                Disable Stream 0x03 bridge forwarding");
+    println!("  --max-relay-mb <MB/s>          Shared relay token-bucket cap (default: 40)");
+    println!("  --max-relay-streams <N>        Max concurrent relay streams (default: 64)");
     println!("  --beacon-target <IP:PORT>      Additional UDP beacon target (repeatable)");
     println!("  --static-peer <IP:PORT>        Manual fallback peer address (repeatable)");
     println!("  --allow-nic <KEYWORD>          Force-allow NIC matching keyword (repeatable)");
@@ -735,4 +914,35 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_simulate_subnet_and_relay_flags() {
+        let raw_args = [
+            "--name",
+            "Bridge-B",
+            "--simulate-subnet",
+            "192.168.1.0/24,10.10.0.0/24",
+            "--max-relay-mb",
+            "15",
+            "--max-relay-streams",
+            "32",
+        ]
+        .into_iter()
+        .map(String::from);
+
+        let parsed = parse_args(raw_args).unwrap().unwrap();
+        assert_eq!(parsed.display_name, "Bridge-B");
+        assert_eq!(
+            parsed.simulate_subnets,
+            vec!["192.168.1.0/24", "10.10.0.0/24"]
+        );
+        assert_eq!(parsed.max_relay_mb_per_sec, 15);
+        assert_eq!(parsed.max_relay_streams, 32);
+        assert!(parsed.relay_enabled);
+    }
 }

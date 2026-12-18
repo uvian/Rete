@@ -1,26 +1,31 @@
-//! Multi-NIC UDP `DiscoveryBeacon` broadcaster/listener with first-packet Ed25519 verification
-//! and clock-skew-tolerant `(boot_id, seq)` replay protection.
+//! Multi-NIC UDP `DiscoveryBeacon` + TTL=1 `BridgeGossip` broadcaster/listener with
+//! first-packet Ed25519 verification, clock-skew-tolerant replay protection, `RouteTable`
+//! integration, simulated-subnet support, and network-change / sleep-wake self-healing.
 //!
-//! Enforces `docs/02-protocol-and-relay-spec.md` Section 2:
+//! Enforces `docs/02-protocol-and-relay-spec.md` Sections 2 & 3A–3B:
 //! - Receiver binds `0.0.0.0:<port>` (`SO_REUSEADDR`) and joins `239.255.76.77` on every active
 //!   physical IPv4 interface; incoming neighbor subnets are classified by `(ip, netmask)` matching.
 //! - Sender creates one UDP socket per active physical IPv4 interface (`<iface_ip>:0`,
 //!   `IP_MULTICAST_IF = iface_ip`), transmitting to both multicast and directed subnet broadcast.
-//! - Every received beacon undergoes immediate `BLAKE3(dev_pk) == device_id` + Ed25519 signature
-//!   verification before entering the neighbor table.
-//! - `BridgeGossip` (`0x02`) is intentionally NOT handled in Session 3 (reserved for Session 4).
+//! - Every received `DiscoveryBeacon` and `BridgeGossip` undergoes immediate Ed25519 first-packet
+//!   verification (`BLAKE3(dev_pk) == device_id` + signature) before touching neighbor/route state.
+//! - Dual-homed bridges (`is_bridge == true && ALLOW_RELAY`) advertise direct neighbors from OTHER
+//!   subnets every 10s with strict `TTL = 1` and automatic MTU `<= 1200B` chunking.
+//! - Monitors NIC topology changes and system sleep/wake clock jumps to rebind sockets and emit
+//!   `0s, 1s, 3s` burst beacons automatically.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lm_crypto::{DeviceKeypair, verify_discovery_beacon};
+use lm_crypto::{DeviceKeypair, verify_bridge_gossip, verify_discovery_beacon};
 use lm_proto::{
-    CAP_DEFAULT_DESKTOP, DEFAULT_DISCOVERY_PORT, DEFAULT_MULTICAST_ADDR, DeviceId, DeviceType,
-    DiscoveryBeacon, HashBytes, MAX_UDP_DATAGRAM_BYTES, PROTO_VERSION, PresenceStatus,
-    PublicKeyBytes, UdpDatagram, UserId, decode_udp_datagram, encode_udp_datagram,
+    BridgeGossip, CAP_ALLOW_RELAY, CAP_DEFAULT_DESKTOP, DEFAULT_DISCOVERY_PORT,
+    DEFAULT_MULTICAST_ADDR, DeviceId, DeviceType, DiscoveryBeacon, GOSSIP_TTL, HashBytes,
+    MAX_UDP_DATAGRAM_BYTES, PROTO_VERSION, PresenceStatus, PublicKeyBytes, RemotePeerSummary,
+    UdpDatagram, UserId, decode_udp_datagram, encode_udp_datagram, has_capability,
 };
 use rand::RngCore;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -30,14 +35,27 @@ use tracing::{debug, info, warn};
 
 use crate::NetError;
 use crate::nic::{NicFilterConfig, NicSnapshot, PhysicalNic, enumerate_physical_nics};
+use crate::routing::{PeerRoute, Route, RouteEvent, RouteTable};
 
 /// Default steady-state discovery beacon broadcast period (5 seconds).
 pub const DEFAULT_BEACON_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Default steady-state TTL=1 `BridgeGossip` broadcast period (10 seconds).
+pub const DEFAULT_GOSSIP_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Default peer offline expiration threshold (20 seconds without heartbeat).
 pub const DEFAULT_PEER_OFFLINE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Startup/wake burst delays following the initial `t = 0s` packet: `+1s` (t=1s), `+2s` (t=3s).
+/// Default relayed peer expiration threshold when bridge gossip ceases (30 seconds).
+pub const DEFAULT_GOSSIP_PEER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default interval for polling NIC topology changes and wall-clock sleep/wake jumps (3 seconds).
+pub const DEFAULT_MONITOR_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Default wall-clock / timer jump threshold treated as system sleep/wake (15 seconds).
+pub const DEFAULT_SLEEP_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
+
+/// Startup/wake/reconnect burst delays following the initial `t = 0s` packet: `+1s` (t=1s), `+2s` (t=3s).
 pub const DEFAULT_BURST_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 
 /// Parses the default IPv4 multicast address (`239.255.76.77`).
@@ -47,8 +65,138 @@ pub fn default_multicast_ipv4() -> Ipv4Addr {
         .unwrap_or(Ipv4Addr::new(239, 255, 76, 77))
 }
 
-/// Configuration for the multi-NIC UDP `DiscoveryBeacon` engine.
-#[derive(Debug, Clone)]
+/// Callback returning the current dynamic bridge load (`0..=100`).
+pub type BridgeLoadProvider = Arc<dyn Fn() -> u8 + Send + Sync>;
+
+/// Callback returning the best-known RTT in milliseconds to a directly connected neighbor.
+pub type PeerRttLookup = Arc<dyn Fn(&DeviceId) -> u16 + Send + Sync>;
+
+/// Reason a self-healing network refresh was triggered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkHealReason {
+    /// Active physical NIC set or IPv4 subnets changed (e.g., Wi-Fi switched or Ethernet plugged in).
+    InterfacesChanged,
+    /// Wall-clock jump or OS wake notification indicated resume from sleep/hibernation.
+    SystemWake,
+    /// Caller or user explicitly requested a topology refresh.
+    ManualRefresh,
+}
+
+/// Simulated L2 subnet attachment for single-host multi-subnet & 3-node (A-B-C) relay testing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulatedSubnet {
+    pub name: String,
+    pub network: Ipv4Addr,
+    pub netmask: Ipv4Addr,
+    /// UDP discovery port dedicated to this simulated L2 subnet (`0` = OS ephemeral port).
+    pub discovery_port: u16,
+    /// Optional explicit unicast targets belonging exclusively to this simulated subnet.
+    pub targets: Vec<SocketAddr>,
+}
+
+impl SimulatedSubnet {
+    /// Parses a simulated subnet specification such as `"192.168.1.0/24"`, `"10.10.0.0/24"`,
+    /// or a symbolic label like `"wired"` / `"wifi"`, assigning a deterministic UDP port offset
+    /// from `base_port` so separate `cli-node` processes on the same subnet share one simulated L2.
+    pub fn parse(spec: &str, base_port: u16) -> Result<Self, NetError> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(NetError::InvalidConfig(
+                "simulated subnet specification must not be empty",
+            ));
+        }
+
+        let (network, netmask, canonical) =
+            if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+                let ip: Ipv4Addr = ip_part.parse().map_err(|_| {
+                    NetError::InvalidConfig("invalid IPv4 address in simulated subnet")
+                })?;
+                let prefix_len: u8 = prefix_part.parse().map_err(|_| {
+                    NetError::InvalidConfig("invalid CIDR prefix in simulated subnet")
+                })?;
+                if prefix_len == 0 || prefix_len > 30 {
+                    return Err(NetError::InvalidConfig(
+                        "simulated subnet CIDR prefix must be in 1..=30",
+                    ));
+                }
+                let mask_bits: u32 = !0u32 << (32 - u32::from(prefix_len));
+                let net_bits = u32::from(ip) & mask_bits;
+                let network = Ipv4Addr::from(net_bits);
+                let netmask = Ipv4Addr::from(mask_bits);
+                (network, netmask, format!("{network}/{prefix_len}"))
+            } else {
+                let digest = blake3::hash(trimmed.as_bytes());
+                let b = digest.as_bytes();
+                let network = Ipv4Addr::new(10, b[0], b[1], 0);
+                let netmask = Ipv4Addr::new(255, 255, 255, 0);
+                (network, netmask, trimmed.to_ascii_lowercase())
+            };
+
+        let discovery_port = if base_port == 0 {
+            0
+        } else {
+            let h = blake3::hash(canonical.as_bytes());
+            let hb = h.as_bytes();
+            let offset = (u16::from_le_bytes([hb[0], hb[1]]) % 1000).saturating_add(1);
+            let base = if base_port > 64_000 {
+                48_000
+            } else {
+                base_port
+            };
+            base.saturating_add(offset)
+        };
+
+        Ok(Self {
+            name: format!("sim:{canonical}"),
+            network,
+            netmask,
+            discovery_port,
+            targets: Vec::new(),
+        })
+    }
+
+    /// Creates a simulated subnet with explicit `(network, netmask)` and UDP port (`0` = ephemeral).
+    pub fn with_port(
+        name: impl Into<String>,
+        network: Ipv4Addr,
+        netmask: Ipv4Addr,
+        discovery_port: u16,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            network,
+            netmask,
+            discovery_port,
+            targets: Vec::new(),
+        }
+    }
+
+    pub fn with_targets(mut self, targets: Vec<SocketAddr>) -> Self {
+        self.targets = targets;
+        self
+    }
+
+    pub const fn subnet_key(&self) -> (Ipv4Addr, Ipv4Addr) {
+        (self.network, self.netmask)
+    }
+
+    fn to_physical_nic(&self, bind_ip: Ipv4Addr) -> PhysicalNic {
+        let mask_bits = u32::from(self.netmask);
+        let net_bits = u32::from(self.network) & mask_bits;
+        let broadcast = Ipv4Addr::from(net_bits | !mask_bits);
+        PhysicalNic {
+            name: self.name.clone(),
+            ip: bind_ip,
+            netmask: self.netmask,
+            network: Ipv4Addr::from(net_bits),
+            broadcast,
+            prefix_len: mask_bits.count_ones() as u8,
+        }
+    }
+}
+
+/// Configuration for the multi-NIC UDP `DiscoveryBeacon` + `BridgeGossip` engine.
+#[derive(Clone)]
 pub struct DiscoveryConfig {
     pub discovery_port: u16,
     pub multicast_addr: Ipv4Addr,
@@ -67,14 +215,41 @@ pub struct DiscoveryConfig {
     pub bridge_load: u8,
     pub nic_filter: NicFilterConfig,
     pub beacon_interval: Duration,
+    pub gossip_interval: Duration,
     pub burst_delays: Vec<Duration>,
     pub peer_offline_timeout: Duration,
-    /// Optional extra unicast targets (primarily for deterministic loopback tests).
+    pub gossip_peer_timeout: Duration,
+    pub monitor_interval: Duration,
+    pub sleep_jump_threshold: Duration,
+    /// Optional extra unicast targets (primarily for deterministic loopback/single-subnet tests).
     pub extra_beacon_targets: Vec<SocketAddr>,
     /// Optional static fallback peer addresses (`limes.toml` `static_peers`).
     pub static_peers: Vec<SocketAddr>,
     /// Optional pre-populated NIC snapshot override (useful in unit tests).
     pub override_nic_snapshot: Option<NicSnapshot>,
+    /// Optional simulated L2 subnets for single-host multi-subnet & 3-node (A-B-C) relay testing.
+    pub simulated_subnets: Vec<SimulatedSubnet>,
+    /// Bind IP used for simulated-subnet sender sockets (defaults to real physical IP or `127.0.0.1`).
+    pub simulated_bind_ip: Option<Ipv4Addr>,
+    /// Optional dynamic bridge load provider (overrides static `bridge_load` when set).
+    pub bridge_load_provider: Option<BridgeLoadProvider>,
+    /// Optional RTT lookup for directly connected peers advertised in `BridgeGossip`.
+    pub peer_rtt_lookup: Option<PeerRttLookup>,
+}
+
+impl std::fmt::Debug for DiscoveryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscoveryConfig")
+            .field("discovery_port", &self.discovery_port)
+            .field("multicast_addr", &self.multicast_addr)
+            .field("quic_port", &self.quic_port)
+            .field("display_name", &self.display_name)
+            .field("device_name", &self.device_name)
+            .field("beacon_interval", &self.beacon_interval)
+            .field("gossip_interval", &self.gossip_interval)
+            .field("simulated_subnets", &self.simulated_subnets)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DiscoveryConfig {
@@ -104,16 +279,24 @@ impl DiscoveryConfig {
             bridge_load: 0,
             nic_filter: NicFilterConfig::default(),
             beacon_interval: DEFAULT_BEACON_INTERVAL,
+            gossip_interval: DEFAULT_GOSSIP_INTERVAL,
             burst_delays: DEFAULT_BURST_DELAYS.to_vec(),
             peer_offline_timeout: DEFAULT_PEER_OFFLINE_TIMEOUT,
+            gossip_peer_timeout: DEFAULT_GOSSIP_PEER_TIMEOUT,
+            monitor_interval: DEFAULT_MONITOR_INTERVAL,
+            sleep_jump_threshold: DEFAULT_SLEEP_JUMP_THRESHOLD,
             extra_beacon_targets: Vec::new(),
             static_peers: Vec::new(),
             override_nic_snapshot: None,
+            simulated_subnets: Vec::new(),
+            simulated_bind_ip: None,
+            bridge_load_provider: None,
+            peer_rtt_lookup: None,
         }
     }
 }
 
-/// Verified LAN neighbor tracked by the discovery engine.
+/// Verified direct LAN neighbor tracked by the discovery engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredPeer {
     pub user_id: UserId,
@@ -158,7 +341,7 @@ impl DiscoveredPeer {
     }
 }
 
-/// Events emitted by the discovery engine when neighbors join, update, or time out.
+/// Events emitted by the discovery engine when neighbors, routes, or NIC topology change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscoveryEvent {
     PeerDiscovered(DiscoveredPeer),
@@ -168,28 +351,47 @@ pub enum DiscoveryEvent {
         user_id: UserId,
         display_name: String,
     },
+    /// Unified route table update (covers both direct and TTL=1 relayed peers & bridge failover).
+    RouteChanged(RouteEvent),
+    /// Active physical NICs changed or system resumed from sleep/hibernation.
+    NetworkTopologyChanged {
+        nic_snapshot: NicSnapshot,
+        reason: NetworkHealReason,
+    },
 }
 
-/// Outcome of processing a single inbound UDP discovery datagram (useful for diagnostics & tests).
+/// Outcome of processing a single inbound UDP discovery/gossip datagram.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DatagramOutcome {
     Accepted(Option<Box<DiscoveryEvent>>),
+    AcceptedGossip(Vec<RouteEvent>),
     IgnoredSelf,
     IgnoredNetworkMismatch,
-    IgnoredBridgeGossip,
     RejectedMalformed,
     RejectedInvalidSignature,
     RejectedReplay,
 }
 
-/// Pure, clock-injectable discovery verification and neighbor table state machine.
+#[derive(Debug, Clone)]
+struct GossipReplayState {
+    boot_id: u64,
+    epoch: u64,
+    chunk_total: u8,
+    received_chunks: HashSet<u8>,
+    epoch_peers: HashSet<DeviceId>,
+}
+
+/// Pure, clock-injectable discovery, `BridgeGossip` (TTL=1), and `RouteTable` state machine.
 pub struct DiscoveryState {
     local_device_id: DeviceId,
     network_hash: HashBytes,
     nic_snapshot: NicSnapshot,
     replay_window: HashMap<DeviceId, (u64, u64)>,
+    gossip_replay: HashMap<DeviceId, GossipReplayState>,
     peers: HashMap<DeviceId, DiscoveredPeer>,
+    route_table: RouteTable,
     offline_timeout: Duration,
+    gossip_peer_timeout: Duration,
 }
 
 impl DiscoveryState {
@@ -199,18 +401,41 @@ impl DiscoveryState {
         nic_snapshot: NicSnapshot,
         offline_timeout: Duration,
     ) -> Self {
+        Self::with_gossip_timeout(
+            local_device_id,
+            network_hash,
+            nic_snapshot,
+            offline_timeout,
+            DEFAULT_GOSSIP_PEER_TIMEOUT.max(offline_timeout),
+        )
+    }
+
+    pub fn with_gossip_timeout(
+        local_device_id: DeviceId,
+        network_hash: HashBytes,
+        nic_snapshot: NicSnapshot,
+        offline_timeout: Duration,
+        gossip_peer_timeout: Duration,
+    ) -> Self {
         Self {
             local_device_id,
             network_hash,
             nic_snapshot,
             replay_window: HashMap::new(),
+            gossip_replay: HashMap::new(),
             peers: HashMap::new(),
+            route_table: RouteTable::new(),
             offline_timeout,
+            gossip_peer_timeout,
         }
     }
 
     pub fn nic_snapshot(&self) -> &NicSnapshot {
         &self.nic_snapshot
+    }
+
+    pub fn update_nic_snapshot(&mut self, nic_snapshot: NicSnapshot) {
+        self.nic_snapshot = nic_snapshot;
     }
 
     pub fn peers(&self) -> Vec<DiscoveredPeer> {
@@ -221,11 +446,43 @@ impl DiscoveryState {
         self.peers.get(device_id).cloned()
     }
 
-    /// Decodes, verifies, anti-replay checks, and records a raw UDP discovery datagram.
+    pub fn route_table(&self) -> &RouteTable {
+        &self.route_table
+    }
+
+    pub fn route_table_mut(&mut self) -> &mut RouteTable {
+        &mut self.route_table
+    }
+
+    pub fn resolve_route(&self, device_id: &DeviceId) -> Option<PeerRoute> {
+        self.route_table.resolve(device_id)
+    }
+
+    pub fn candidate_routes(&self, device_id: &DeviceId) -> Vec<Route> {
+        self.route_table.candidate_routes(device_id)
+    }
+
+    pub fn all_routes(&self) -> Vec<PeerRoute> {
+        self.route_table.all_routes()
+    }
+
+    /// Decodes, verifies, anti-replay checks, and records a raw UDP discovery/gossip datagram.
     pub fn process_raw_datagram(
         &mut self,
         raw: &[u8],
         src_addr: SocketAddr,
+        now: Instant,
+    ) -> DatagramOutcome {
+        self.process_raw_datagram_on_subnet(raw, src_addr, None, now)
+    }
+
+    /// Same as [`process_raw_datagram`], with an optional forced `(nic_name, subnet)` tag used by
+    /// simulated-subnet receivers when multiple logical subnets share one host IP.
+    pub fn process_raw_datagram_on_subnet(
+        &mut self,
+        raw: &[u8],
+        src_addr: SocketAddr,
+        forced_subnet: Option<(String, (Ipv4Addr, Ipv4Addr))>,
         now: Instant,
     ) -> DatagramOutcome {
         let datagram = match decode_udp_datagram(raw) {
@@ -237,12 +494,10 @@ impl DiscoveryState {
         };
 
         match datagram {
-            UdpDatagram::BridgeGossip(_) => {
-                // BridgeGossip handling is explicitly deferred to Session 4.
-                debug!(%src_addr, "ignoring BridgeGossip datagram in Session 3 direct discovery");
-                DatagramOutcome::IgnoredBridgeGossip
+            UdpDatagram::DiscoveryBeacon(beacon) => {
+                self.process_beacon_on_subnet(beacon, src_addr, forced_subnet, now)
             }
-            UdpDatagram::DiscoveryBeacon(beacon) => self.process_beacon(beacon, src_addr, now),
+            UdpDatagram::BridgeGossip(gossip) => self.process_gossip(gossip, src_addr, now),
         }
     }
 
@@ -251,6 +506,16 @@ impl DiscoveryState {
         &mut self,
         beacon: DiscoveryBeacon,
         src_addr: SocketAddr,
+        now: Instant,
+    ) -> DatagramOutcome {
+        self.process_beacon_on_subnet(beacon, src_addr, None, now)
+    }
+
+    fn process_beacon_on_subnet(
+        &mut self,
+        beacon: DiscoveryBeacon,
+        src_addr: SocketAddr,
+        forced_subnet: Option<(String, (Ipv4Addr, Ipv4Addr))>,
         now: Instant,
     ) -> DatagramOutcome {
         if beacon.device_id == self.local_device_id {
@@ -285,12 +550,15 @@ impl DiscoveryState {
         self.replay_window
             .insert(beacon.device_id, (beacon.boot_id, beacon.seq));
 
-        let (nic_name, subnet) = match src_addr.ip() {
-            IpAddr::V4(v4) => match self.nic_snapshot.match_peer_nic(v4) {
-                Some(nic) => (Some(nic.name.clone()), Some(nic.subnet_key())),
-                None => (None, None),
+        let (nic_name, subnet) = match forced_subnet {
+            Some((name, key)) => (Some(name), Some(key)),
+            None => match src_addr.ip() {
+                IpAddr::V4(v4) => match self.nic_snapshot.match_peer_nic(v4) {
+                    Some(nic) => (Some(nic.name.clone()), Some(nic.subnet_key())),
+                    None => (None, None),
+                },
+                IpAddr::V6(_) => (None, None),
             },
-            IpAddr::V6(_) => (None, None),
         };
 
         let peer = DiscoveredPeer {
@@ -314,6 +582,13 @@ impl DiscoveryState {
             last_seen: now,
         };
 
+        let _ = self.route_table.upsert_direct(peer.clone());
+        if peer.is_bridge {
+            let _ = self
+                .route_table
+                .update_bridge_load(&peer.device_id, peer.bridge_load);
+        }
+
         let event = match self.peers.get(&peer.device_id) {
             None => {
                 self.peers.insert(peer.device_id, peer.clone());
@@ -333,7 +608,149 @@ impl DiscoveryState {
         DatagramOutcome::Accepted(event)
     }
 
-    /// Expires neighbors that have not sent a valid heartbeat within `offline_timeout`.
+    /// First-packet verifies, anti-replay checks, and applies a decoded TTL=1 `BridgeGossip` chunk.
+    ///
+    /// Strictly enforces `TTL = 1`: entries learned here are placed ONLY in `RouteTable` (never in
+    /// `self.peers`), so a receiving node can never re-advertise gossiped peers to another subnet.
+    pub fn process_gossip(
+        &mut self,
+        gossip: BridgeGossip,
+        src_addr: SocketAddr,
+        now: Instant,
+    ) -> DatagramOutcome {
+        if gossip.bridge_device_id == self.local_device_id {
+            return DatagramOutcome::IgnoredSelf;
+        }
+        if gossip.network_hash != self.network_hash {
+            debug!(%src_addr, "dropped BridgeGossip with different network_hash");
+            return DatagramOutcome::IgnoredNetworkMismatch;
+        }
+
+        // First-packet cryptographic verification: TTL == 1, chunk bounds, BLAKE3(pk) == id
+        // for bridge and every peer summary, and Ed25519 signature over "limes-gossip-v1".
+        if let Err(err) = verify_bridge_gossip(&gossip) {
+            warn!(%src_addr, %err, "rejected BridgeGossip failing first-packet verification");
+            return DatagramOutcome::RejectedInvalidSignature;
+        }
+
+        let bridge_id = gossip.bridge_device_id;
+        let epoch_complete = match self.gossip_replay.get_mut(&bridge_id) {
+            Some(prev) if prev.boot_id == gossip.boot_id => {
+                if gossip.epoch < prev.epoch {
+                    debug!(%src_addr, epoch = gossip.epoch, prev_epoch = prev.epoch, "dropped stale BridgeGossip epoch");
+                    return DatagramOutcome::RejectedReplay;
+                }
+                if gossip.epoch == prev.epoch {
+                    if prev.chunk_total != gossip.chunk_total {
+                        warn!(%src_addr, "dropped BridgeGossip with inconsistent chunk_total within epoch");
+                        return DatagramOutcome::RejectedMalformed;
+                    }
+                    if !prev.received_chunks.insert(gossip.chunk_index) {
+                        debug!(%src_addr, epoch = gossip.epoch, chunk = gossip.chunk_index, "dropped duplicate BridgeGossip chunk");
+                        return DatagramOutcome::RejectedReplay;
+                    }
+                } else {
+                    prev.epoch = gossip.epoch;
+                    prev.chunk_total = gossip.chunk_total;
+                    prev.received_chunks.clear();
+                    prev.received_chunks.insert(gossip.chunk_index);
+                    prev.epoch_peers.clear();
+                }
+                for peer in &gossip.peers {
+                    if peer.device_id != self.local_device_id {
+                        prev.epoch_peers.insert(peer.device_id);
+                    }
+                }
+                prev.received_chunks.len() == usize::from(prev.chunk_total)
+            }
+            _ => {
+                let mut received_chunks = HashSet::new();
+                received_chunks.insert(gossip.chunk_index);
+                let mut epoch_peers = HashSet::new();
+                for peer in &gossip.peers {
+                    if peer.device_id != self.local_device_id {
+                        epoch_peers.insert(peer.device_id);
+                    }
+                }
+                let complete = received_chunks.len() == usize::from(gossip.chunk_total);
+                self.gossip_replay.insert(
+                    bridge_id,
+                    GossipReplayState {
+                        boot_id: gossip.boot_id,
+                        epoch: gossip.epoch,
+                        chunk_total: gossip.chunk_total,
+                        received_chunks,
+                        epoch_peers,
+                    },
+                );
+                complete
+            }
+        };
+
+        let bridge_addr = SocketAddr::new(src_addr.ip(), gossip.bridge_quic_port);
+        let mut route_events = Vec::new();
+
+        for summary in gossip.peers {
+            if summary.device_id == self.local_device_id || summary.device_id == bridge_id {
+                continue;
+            }
+            if let Some(ev) = self.route_table.upsert_relayed(
+                bridge_id,
+                gossip.bridge_dev_pk,
+                bridge_addr,
+                gossip.bridge_load,
+                summary,
+                now,
+            ) {
+                route_events.push(ev);
+            }
+        }
+
+        if epoch_complete && let Some(replay) = self.gossip_replay.get(&bridge_id) {
+            let withdrawn = self
+                .route_table
+                .retain_bridge_epoch_peers(&bridge_id, &replay.epoch_peers);
+            route_events.extend(withdrawn);
+        }
+
+        DatagramOutcome::AcceptedGossip(route_events)
+    }
+
+    /// Collects strictly DIRECT online neighbors from OTHER subnets (never echoing back to
+    /// `target_subnet` and never re-advertising gossiped peers, enforcing `TTL = 1`).
+    pub fn remote_peers_for_subnet(
+        &self,
+        target_subnet: (Ipv4Addr, Ipv4Addr),
+        rtt_lookup: Option<&PeerRttLookup>,
+    ) -> Vec<RemotePeerSummary> {
+        let mut summaries: Vec<RemotePeerSummary> = self
+            .peers
+            .values()
+            .filter(|peer| match peer.subnet {
+                Some(peer_subnet) => peer_subnet != target_subnet,
+                None => false,
+            })
+            .map(|peer| {
+                let rtt_ms = rtt_lookup.map(|f| f(&peer.device_id)).unwrap_or(1);
+                RemotePeerSummary {
+                    user_id: peer.user_id,
+                    device_id: peer.device_id,
+                    dev_pk: peer.dev_pk,
+                    display_name: peer.display_name.clone(),
+                    device_name: peer.device_name.clone(),
+                    device_type: peer.device_type,
+                    presence: peer.presence,
+                    rtt_ms,
+                }
+            })
+            .collect();
+        // Deterministic ordering simplifies chunking and debugging.
+        summaries.sort_by_key(|p| p.device_id);
+        summaries
+    }
+
+    /// Expires stale direct neighbors and stale relayed routes, triggering immediate bridge
+    /// failover whenever a direct bridge peer times out.
     pub fn sweep_expired(&mut self, now: Instant) -> Vec<DiscoveryEvent> {
         let timeout = self.offline_timeout;
         let expired_ids: Vec<DeviceId> = self
@@ -346,6 +763,14 @@ impl DiscoveryState {
         let mut events = Vec::with_capacity(expired_ids.len());
         for id in expired_ids {
             if let Some(peer) = self.peers.remove(&id) {
+                if let Some(route_ev) = self.route_table.remove_direct(&id) {
+                    events.push(DiscoveryEvent::RouteChanged(route_ev));
+                }
+                if peer.is_bridge {
+                    for route_ev in self.route_table.invalidate_bridge(&id) {
+                        events.push(DiscoveryEvent::RouteChanged(route_ev));
+                    }
+                }
                 events.push(DiscoveryEvent::PeerOffline {
                     device_id: peer.device_id,
                     user_id: peer.user_id,
@@ -353,45 +778,226 @@ impl DiscoveryState {
                 });
             }
         }
+
+        for route_ev in self
+            .route_table
+            .sweep_expired_relayed(now, self.gossip_peer_timeout)
+        {
+            events.push(DiscoveryEvent::RouteChanged(route_ev));
+        }
+
         events
     }
+}
+
+/// Encodes and signs a list of `RemotePeerSummary` entries into one or more TTL=1 `BridgeGossip`
+/// UDP datagrams, automatically chunking (`chunk_index / chunk_total`) so EVERY datagram is
+/// strictly `<= MAX_UDP_DATAGRAM_BYTES` (1200 bytes).
+#[allow(clippy::too_many_arguments)]
+pub fn build_signed_gossip_datagrams(
+    device_keypair: &DeviceKeypair,
+    network_hash: HashBytes,
+    boot_id: u64,
+    epoch: u64,
+    bridge_quic_port: u16,
+    bridge_load: u8,
+    peers: &[RemotePeerSummary],
+) -> Result<Vec<Vec<u8>>, NetError> {
+    let timestamp_ms = now_unix_ms();
+    let bridge_device_id = device_keypair.device_id();
+    let bridge_dev_pk = device_keypair.public_key();
+
+    // Partition peers into MTU-safe chunks (<= MAX_UDP_DATAGRAM_BYTES = 1200B).
+    let mut chunks: Vec<Vec<RemotePeerSummary>> = Vec::new();
+    if peers.is_empty() {
+        chunks.push(Vec::new());
+    } else {
+        let mut current: Vec<RemotePeerSummary> = Vec::new();
+        for peer in peers {
+            let mut candidate = current.clone();
+            candidate.push(peer.clone());
+            let probe = BridgeGossip {
+                proto_version: PROTO_VERSION,
+                network_hash,
+                boot_id,
+                epoch,
+                chunk_index: 0,
+                chunk_total: 1,
+                bridge_device_id,
+                bridge_dev_pk,
+                bridge_quic_port,
+                bridge_load,
+                ttl: GOSSIP_TTL,
+                timestamp_ms,
+                peers: candidate,
+                signature: [0u8; 64],
+            };
+            let fits = encode_udp_datagram(&UdpDatagram::BridgeGossip(probe)).is_ok();
+            if fits {
+                current.push(peer.clone());
+            } else if current.is_empty() {
+                // Single peer summary itself cannot fit (impossible with valid protocol string caps).
+                warn!("skipping oversized RemotePeerSummary that exceeds 1200B UDP MTU alone");
+            } else {
+                chunks.push(std::mem::take(&mut current));
+                current.push(peer.clone());
+            }
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
+    }
+
+    if chunks.len() > usize::from(u8::MAX) {
+        chunks.truncate(usize::from(u8::MAX));
+    }
+    let chunk_total = chunks.len() as u8;
+    let mut datagrams = Vec::with_capacity(chunks.len());
+
+    for (idx, chunk_peers) in chunks.into_iter().enumerate() {
+        let mut gossip = BridgeGossip {
+            proto_version: PROTO_VERSION,
+            network_hash,
+            boot_id,
+            epoch,
+            chunk_index: idx as u8,
+            chunk_total,
+            bridge_device_id,
+            bridge_dev_pk,
+            bridge_quic_port,
+            bridge_load,
+            ttl: GOSSIP_TTL,
+            timestamp_ms,
+            peers: chunk_peers,
+            signature: [0u8; 64],
+        };
+        device_keypair.sign_gossip(&mut gossip)?;
+        let encoded = encode_udp_datagram(&UdpDatagram::BridgeGossip(gossip))?;
+        datagrams.push(encoded);
+    }
+
+    Ok(datagrams)
 }
 
 struct NicSenderSocket {
     nic: PhysicalNic,
     socket: UdpSocket,
+    /// Dedicated destination discovery port for this sender (per simulated subnet or global).
+    dest_port: u16,
+    /// Subnet-specific unicast targets (used in simulated-subnet mode).
+    subnet_targets: Vec<SocketAddr>,
+    /// Whether this sender is operating in simulated-subnet mode (suppresses global extra targets).
+    is_simulated: bool,
 }
 
-/// Running multi-NIC UDP discovery service.
+enum HealCommand {
+    Refresh(NetworkHealReason),
+    ApplySnapshot(NicSnapshot, NetworkHealReason),
+}
+
+struct InboundDatagram {
+    bytes: Vec<u8>,
+    src_addr: SocketAddr,
+    forced_subnet: Option<(String, (Ipv4Addr, Ipv4Addr))>,
+}
+
+/// Running multi-NIC UDP discovery, TTL=1 `BridgeGossip`, and self-healing monitor service.
 pub struct DiscoveryService {
     state: Arc<RwLock<DiscoveryState>>,
     local_addr: SocketAddr,
+    simulated_addrs: Vec<(String, (Ipv4Addr, Ipv4Addr), SocketAddr)>,
     events_tx: broadcast::Sender<DiscoveryEvent>,
     burst_tx: mpsc::Sender<()>,
+    gossip_tx: mpsc::Sender<()>,
+    heal_tx: mpsc::Sender<HealCommand>,
     shutdown_tx: watch::Sender<bool>,
     task_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl DiscoveryService {
-    /// Starts the multi-NIC UDP `DiscoveryBeacon` broadcaster and listener.
+    /// Starts the multi-NIC UDP `DiscoveryBeacon`, TTL=1 `BridgeGossip`, and self-healing service.
     pub async fn start(
         device_keypair: Arc<DeviceKeypair>,
         config: DiscoveryConfig,
     ) -> Result<Self, NetError> {
-        let nic_snapshot = match &config.override_nic_snapshot {
-            Some(snap) => snap.clone(),
-            None => enumerate_physical_nics(&config.nic_filter)?,
+        let is_simulated = !config.simulated_subnets.is_empty();
+        let nic_snapshot = if is_simulated {
+            let bind_ip = config.simulated_bind_ip.unwrap_or_else(default_sim_bind_ip);
+            let nics: Vec<PhysicalNic> = config
+                .simulated_subnets
+                .iter()
+                .map(|s| s.to_physical_nic(bind_ip))
+                .collect();
+            let unique_subnets: HashSet<(Ipv4Addr, Ipv4Addr)> =
+                nics.iter().map(PhysicalNic::subnet_key).collect();
+            NicSnapshot {
+                is_bridge: unique_subnets.len() >= 2,
+                nics,
+            }
+        } else {
+            match &config.override_nic_snapshot {
+                Some(snap) => snap.clone(),
+                None => enumerate_physical_nics(&config.nic_filter)?,
+            }
         };
 
-        let recv_socket = bind_discovery_receiver(
-            config.discovery_port,
-            config.multicast_addr,
-            &nic_snapshot.nics,
-        )?;
-        let local_addr = recv_socket.local_addr()?;
-        let effective_port = local_addr.port();
+        let (inbound_tx, mut inbound_rx) = mpsc::channel::<InboundDatagram>(256);
+        let mut recv_handles = Vec::new();
+        let mut simulated_addrs = Vec::new();
+        let mut senders = Vec::new();
+        let local_addr: SocketAddr;
+        let effective_port: u16;
 
-        let senders = build_nic_senders(&nic_snapshot.nics);
+        if is_simulated {
+            let bind_ip = config.simulated_bind_ip.unwrap_or_else(default_sim_bind_ip);
+            let mut first_addr = None;
+            for (sim, nic) in config
+                .simulated_subnets
+                .iter()
+                .zip(nic_snapshot.nics.iter())
+            {
+                let sock = bind_discovery_receiver(
+                    sim.discovery_port,
+                    config.multicast_addr,
+                    std::slice::from_ref(nic),
+                )?;
+                let bound = sock.local_addr()?;
+                if first_addr.is_none() {
+                    first_addr = Some(bound);
+                }
+                simulated_addrs.push((sim.name.clone(), sim.subnet_key(), bound));
+                recv_handles.push(spawn_recv_forwarder(
+                    sock,
+                    Some((sim.name.clone(), sim.subnet_key())),
+                    inbound_tx.clone(),
+                ));
+
+                if let Ok(sender_sock) = bind_nic_sender(bind_ip) {
+                    senders.push(NicSenderSocket {
+                        nic: nic.clone(),
+                        socket: sender_sock,
+                        dest_port: bound.port(),
+                        subnet_targets: sim.targets.clone(),
+                        is_simulated: true,
+                    });
+                }
+            }
+            local_addr = first_addr.ok_or(NetError::InvalidConfig(
+                "simulated_subnets produced no bound socket",
+            ))?;
+            effective_port = local_addr.port();
+        } else {
+            let recv_socket = bind_discovery_receiver(
+                config.discovery_port,
+                config.multicast_addr,
+                &nic_snapshot.nics,
+            )?;
+            local_addr = recv_socket.local_addr()?;
+            effective_port = local_addr.port();
+            recv_handles.push(spawn_recv_forwarder(recv_socket, None, inbound_tx.clone()));
+            senders = build_nic_senders(&nic_snapshot.nics, effective_port);
+        }
+
         let fallback_sender = if senders.is_empty() && !config.extra_beacon_targets.is_empty() {
             Some(bind_fallback_sender()?)
         } else {
@@ -402,30 +1008,41 @@ impl DiscoveryService {
             %local_addr,
             physical_nics = nic_snapshot.nics.len(),
             is_bridge = nic_snapshot.is_bridge,
-            "started multi-NIC UDP discovery service"
+            simulated = is_simulated,
+            "started multi-NIC UDP discovery & TTL=1 BridgeGossip service"
         );
 
-        let state = Arc::new(RwLock::new(DiscoveryState::new(
+        let state = Arc::new(RwLock::new(DiscoveryState::with_gossip_timeout(
             device_keypair.device_id(),
             config.network_hash,
             nic_snapshot.clone(),
             config.peer_offline_timeout,
+            config.gossip_peer_timeout,
         )));
 
-        let (events_tx, _) = broadcast::channel(128);
+        let (events_tx, _) = broadcast::channel(256);
         let (burst_tx, mut burst_rx) = mpsc::channel::<()>(8);
+        let (gossip_tx, mut gossip_rx) = mpsc::channel::<()>(8);
+        let (heal_tx, mut heal_rx) = mpsc::channel::<HealCommand>(8);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let boot_id = random_boot_id();
         let seq = Arc::new(AtomicU64::new(0));
-        let is_bridge = nic_snapshot.is_bridge;
+        let gossip_epoch = Arc::new(AtomicU64::new(0));
+        let auto_poll_nics = !is_simulated && config.override_nic_snapshot.is_none();
 
         let state_bg = Arc::clone(&state);
         let events_bg = events_tx.clone();
         let kp_bg = Arc::clone(&device_keypair);
+        let gossip_tx_bg = gossip_tx.clone();
 
         let task_handle = tokio::spawn(async move {
-            let mut recv_buf = [0u8; MAX_UDP_DATAGRAM_BYTES + 256];
+            let mut current_snapshot = nic_snapshot;
+            let mut senders = senders;
+            let mut fallback_sender = fallback_sender;
+            let mut recv_handles = recv_handles;
+            let mut subnet_had_gossip: HashSet<(Ipv4Addr, Ipv4Addr)> = HashSet::new();
+
             let sweep_period = config
                 .peer_offline_timeout
                 .checked_div(4)
@@ -434,8 +1051,18 @@ impl DiscoveryService {
             let mut sweep_interval = tokio::time::interval(sweep_period);
             sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+            let gossip_period = config.gossip_interval.max(Duration::from_millis(50));
+            let mut gossip_interval = tokio::time::interval(gossip_period);
+            gossip_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let monitor_period = config.monitor_interval.max(Duration::from_millis(50));
+            let mut monitor_interval = tokio::time::interval(monitor_period);
+            monitor_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_monitor_instant = Instant::now();
+            let mut last_monitor_wall = SystemTime::now();
+
             // Schedule initial startup burst: t=0s immediately, then burst_delays, then steady beacon_interval.
-            let mut pending_burst: std::collections::VecDeque<Duration> =
+            let mut pending_burst: VecDeque<Duration> =
                 config.burst_delays.iter().copied().collect();
             let mut send_now = true;
             let next_send = tokio::time::sleep(Duration::ZERO);
@@ -445,14 +1072,21 @@ impl DiscoveryService {
                 if send_now {
                     send_now = false;
                     let next_seq = seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    match build_signed_beacon(&kp_bg, &config, boot_id, next_seq, is_bridge) {
+                    let bridge_load = current_bridge_load(&config);
+                    match build_signed_beacon(
+                        &kp_bg,
+                        &config,
+                        boot_id,
+                        next_seq,
+                        current_snapshot.is_bridge,
+                        bridge_load,
+                    ) {
                         Ok(bytes) => {
-                            broadcast_beacon_bytes(
+                            broadcast_datagram_all(
                                 &bytes,
                                 &senders,
                                 fallback_sender.as_ref(),
                                 config.multicast_addr,
-                                effective_port,
                                 &config.extra_beacon_targets,
                             )
                             .await;
@@ -476,6 +1110,59 @@ impl DiscoveryService {
                             break;
                         }
                     }
+                    Some(heal_cmd) = heal_rx.recv() => {
+                        let (new_snap, reason, rebind_sockets) = match heal_cmd {
+                            HealCommand::Refresh(reason) => {
+                                let snap = if auto_poll_nics {
+                                    enumerate_physical_nics(&config.nic_filter)
+                                        .unwrap_or_else(|_| current_snapshot.clone())
+                                } else {
+                                    current_snapshot.clone()
+                                };
+                                (snap, reason, !is_simulated)
+                            }
+                            HealCommand::ApplySnapshot(snap, reason) => (snap, reason, false),
+                        };
+
+                        if rebind_sockets {
+                            match bind_discovery_receiver(
+                                effective_port,
+                                config.multicast_addr,
+                                &new_snap.nics,
+                            ) {
+                                Ok(new_recv) => {
+                                    for h in recv_handles.drain(..) {
+                                        h.abort();
+                                    }
+                                    recv_handles.push(spawn_recv_forwarder(
+                                        new_recv,
+                                        None,
+                                        inbound_tx.clone(),
+                                    ));
+                                    senders = build_nic_senders(&new_snap.nics, effective_port);
+                                    if senders.is_empty() && !config.extra_beacon_targets.is_empty() && fallback_sender.is_none() {
+                                        fallback_sender = bind_fallback_sender().ok();
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(%err, "failed to rebind UDP discovery receiver during network heal; keeping existing socket");
+                                }
+                            }
+                        }
+
+                        current_snapshot = new_snap.clone();
+                        if let Ok(mut guard) = state_bg.write() {
+                            guard.update_nic_snapshot(new_snap.clone());
+                        }
+                        let _ = events_bg.send(DiscoveryEvent::NetworkTopologyChanged {
+                            nic_snapshot: new_snap,
+                            reason,
+                        });
+                        // Trigger 0s, 1s, 3s burst + immediate gossip round.
+                        pending_burst = config.burst_delays.iter().copied().collect();
+                        send_now = true;
+                        let _ = gossip_tx_bg.try_send(());
+                    }
                     Some(()) = burst_rx.recv() => {
                         pending_burst = config.burst_delays.iter().copied().collect();
                         send_now = true;
@@ -483,44 +1170,155 @@ impl DiscoveryService {
                     () = &mut next_send => {
                         send_now = true;
                     }
+                    Some(()) = gossip_rx.recv() => {
+                        send_bridge_gossip_round(
+                            &kp_bg,
+                            &config,
+                            &state_bg,
+                            &senders,
+                            current_snapshot.is_bridge,
+                            boot_id,
+                            &gossip_epoch,
+                            &mut subnet_had_gossip,
+                        )
+                        .await;
+                    }
+                    _ = gossip_interval.tick() => {
+                        send_bridge_gossip_round(
+                            &kp_bg,
+                            &config,
+                            &state_bg,
+                            &senders,
+                            current_snapshot.is_bridge,
+                            boot_id,
+                            &gossip_epoch,
+                            &mut subnet_had_gossip,
+                        )
+                        .await;
+                    }
+                    _ = monitor_interval.tick() => {
+                        let now_inst = Instant::now();
+                        let now_wall = SystemTime::now();
+                        let mono_elapsed = now_inst.saturating_duration_since(last_monitor_instant);
+                        let wall_jump = now_wall
+                            .duration_since(last_monitor_wall)
+                            .unwrap_or(Duration::ZERO);
+                        last_monitor_instant = now_inst;
+                        last_monitor_wall = now_wall;
+
+                        let sleep_detected = detect_sleep_wake_jump(
+                            mono_elapsed,
+                            wall_jump,
+                            monitor_period,
+                            config.sleep_jump_threshold,
+                        );
+
+                        if sleep_detected {
+                            info!(?mono_elapsed, ?wall_jump, "detected system sleep/wake jump; self-healing discovery");
+                            let _ = heal_tx_try_rebind(
+                                &mut recv_handles,
+                                &mut senders,
+                                &mut fallback_sender,
+                                &mut current_snapshot,
+                                &state_bg,
+                                &events_bg,
+                                &config,
+                                effective_port,
+                                auto_poll_nics,
+                                is_simulated,
+                                &inbound_tx,
+                                NetworkHealReason::SystemWake,
+                            );
+                            pending_burst = config.burst_delays.iter().copied().collect();
+                            send_now = true;
+                            let _ = gossip_tx_bg.try_send(());
+                        } else if auto_poll_nics
+                            && let Ok(fresh_snap) = enumerate_physical_nics(&config.nic_filter)
+                            && nic_topology_changed(&current_snapshot, &fresh_snap)
+                        {
+                            info!(
+                                old_nics = current_snapshot.nics.len(),
+                                new_nics = fresh_snap.nics.len(),
+                                new_is_bridge = fresh_snap.is_bridge,
+                                "detected physical NIC topology change; self-healing discovery"
+                            );
+                            let _ = apply_live_nic_refresh(
+                                fresh_snap,
+                                &mut recv_handles,
+                                &mut senders,
+                                &mut fallback_sender,
+                                &mut current_snapshot,
+                                &state_bg,
+                                &events_bg,
+                                &config,
+                                effective_port,
+                                &inbound_tx,
+                                NetworkHealReason::InterfacesChanged,
+                            );
+                            pending_burst = config.burst_delays.iter().copied().collect();
+                            send_now = true;
+                            let _ = gossip_tx_bg.try_send(());
+                        }
+                    }
                     _ = sweep_interval.tick() => {
                         let expired = match state_bg.write() {
                             Ok(mut guard) => guard.sweep_expired(Instant::now()),
                             Err(_) => Vec::new(),
                         };
+                        let mut any_peer_offline = false;
                         for ev in expired {
+                            if matches!(ev, DiscoveryEvent::PeerOffline { .. }) {
+                                any_peer_offline = true;
+                            }
                             let _ = events_bg.send(ev);
                         }
+                        if any_peer_offline && current_snapshot.is_bridge {
+                            let _ = gossip_tx_bg.try_send(());
+                        }
                     }
-                    res = recv_socket.recv_from(&mut recv_buf) => {
-                        match res {
-                            Ok((len, src_addr)) => {
-                                let outcome = match state_bg.write() {
-                                    Ok(mut guard) => {
-                                        guard.process_raw_datagram(&recv_buf[..len], src_addr, Instant::now())
-                                    }
-                                    Err(_) => DatagramOutcome::RejectedMalformed,
-                                };
-                                if let DatagramOutcome::Accepted(Some(ev)) = outcome {
-                                    let _ = events_bg.send(*ev);
+                    Some(pkt) = inbound_rx.recv() => {
+                        let outcome = match state_bg.write() {
+                            Ok(mut guard) => guard.process_raw_datagram_on_subnet(
+                                &pkt.bytes,
+                                pkt.src_addr,
+                                pkt.forced_subnet,
+                                Instant::now(),
+                            ),
+                            Err(_) => DatagramOutcome::RejectedMalformed,
+                        };
+                        match outcome {
+                            DatagramOutcome::Accepted(Some(ev)) => {
+                                let should_gossip = current_snapshot.is_bridge
+                                    && matches!(ev.as_ref(), DiscoveryEvent::PeerDiscovered(_));
+                                let _ = events_bg.send(*ev);
+                                if should_gossip {
+                                    let _ = gossip_tx_bg.try_send(());
                                 }
                             }
-                            Err(err) => {
-                                // On Windows, UDP sockets can transiently surface WSAECONNRESET
-                                // (10054) when an earlier destination returned ICMP port unreachable.
-                                debug!(%err, "UDP discovery recv_from error (continuing)");
+                            DatagramOutcome::AcceptedGossip(route_events) => {
+                                for rev in route_events {
+                                    let _ = events_bg.send(DiscoveryEvent::RouteChanged(rev));
+                                }
                             }
+                            _ => {}
                         }
                     }
                 }
+            }
+
+            for h in recv_handles {
+                h.abort();
             }
         });
 
         Ok(Self {
             state,
             local_addr,
+            simulated_addrs,
             events_tx,
             burst_tx,
+            gossip_tx,
+            heal_tx,
             shutdown_tx,
             task_handle: Some(task_handle),
         })
@@ -528,6 +1326,11 @@ impl DiscoveryService {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Returns `(subnet_name, (network, netmask), bound_udp_addr)` for each simulated subnet.
+    pub fn simulated_subnet_addrs(&self) -> &[(String, (Ipv4Addr, Ipv4Addr), SocketAddr)] {
+        &self.simulated_addrs
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<DiscoveryEvent> {
@@ -539,7 +1342,25 @@ impl DiscoveryService {
         let _ = self.burst_tx.try_send(());
     }
 
-    /// Returns a snapshot of currently active verified peers.
+    /// Triggers an immediate TTL=1 `BridgeGossip` round (no-op if not a bridge).
+    pub fn trigger_gossip(&self) {
+        let _ = self.gossip_tx.try_send(());
+    }
+
+    /// Notifies the discovery engine of a network interface change or system wake event so it
+    /// rebinds multicast/broadcast sockets and emits a `0s, 1s, 3s` burst immediately.
+    pub fn trigger_network_heal(&self, reason: NetworkHealReason) {
+        let _ = self.heal_tx.try_send(HealCommand::Refresh(reason));
+    }
+
+    /// Applies an explicit `NicSnapshot` through the self-healing pipeline (deterministic tests).
+    pub fn apply_nic_snapshot_for_heal(&self, snapshot: NicSnapshot, reason: NetworkHealReason) {
+        let _ = self
+            .heal_tx
+            .try_send(HealCommand::ApplySnapshot(snapshot, reason));
+    }
+
+    /// Returns a snapshot of currently active verified direct peers.
     pub fn peers(&self) -> Vec<DiscoveredPeer> {
         self.state
             .read()
@@ -547,12 +1368,65 @@ impl DiscoveryService {
             .unwrap_or_default()
     }
 
-    /// Looks up a currently active peer by `DeviceID`.
+    /// Looks up a currently active direct peer by `DeviceID`.
     pub fn get_peer(&self, device_id: &DeviceId) -> Option<DiscoveredPeer> {
         self.state
             .read()
             .ok()
             .and_then(|guard| guard.get_peer(device_id))
+    }
+
+    /// Resolves the best current route (Direct-first, else lowest-load/RTT Bridge) for `device_id`.
+    pub fn resolve_route(&self, device_id: &DeviceId) -> Option<PeerRoute> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|guard| guard.resolve_route(device_id))
+    }
+
+    /// Returns ordered candidate routes (`Direct` first, then bridges sorted by `(load, rtt)`).
+    pub fn candidate_routes(&self, device_id: &DeviceId) -> Vec<Route> {
+        self.state
+            .read()
+            .map(|guard| guard.candidate_routes(device_id))
+            .unwrap_or_default()
+    }
+
+    /// Returns all currently reachable peers (both direct and relayed).
+    pub fn all_routes(&self) -> Vec<PeerRoute> {
+        self.state
+            .read()
+            .map(|guard| guard.all_routes())
+            .unwrap_or_default()
+    }
+
+    /// Returns the known `dev_pk` for `device_id` (direct or relayed).
+    pub fn peer_dev_pk(&self, device_id: &DeviceId) -> Option<PublicKeyBytes> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|guard| guard.route_table().peer_dev_pk(device_id))
+    }
+
+    /// Invalidates a failing bridge across the `RouteTable` to trigger immediate failover.
+    pub fn invalidate_bridge(&self, bridge_id: &DeviceId) {
+        if let Ok(mut guard) = self.state.write() {
+            let events = guard.route_table_mut().invalidate_bridge(bridge_id);
+            for ev in events {
+                let _ = self.events_tx.send(DiscoveryEvent::RouteChanged(ev));
+            }
+        }
+    }
+
+    /// Invalidates a bridge for a specific target peer (e.g., on `TargetUnreachable`).
+    pub fn invalidate_bridge_for_peer(&self, bridge_id: &DeviceId, target_device_id: &DeviceId) {
+        if let Ok(mut guard) = self.state.write()
+            && let Some(ev) = guard
+                .route_table_mut()
+                .invalidate_bridge_for_peer(bridge_id, target_device_id)
+        {
+            let _ = self.events_tx.send(DiscoveryEvent::RouteChanged(ev));
+        }
     }
 
     /// Returns the active physical NIC snapshot used by this discovery service.
@@ -581,6 +1455,233 @@ impl Drop for DiscoveryService {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn send_bridge_gossip_round(
+    device_keypair: &DeviceKeypair,
+    config: &DiscoveryConfig,
+    state: &Arc<RwLock<DiscoveryState>>,
+    senders: &[NicSenderSocket],
+    is_bridge: bool,
+    boot_id: u64,
+    gossip_epoch: &AtomicU64,
+    subnet_had_gossip: &mut HashSet<(Ipv4Addr, Ipv4Addr)>,
+) {
+    if !is_bridge || !has_capability(config.capability_flags, CAP_ALLOW_RELAY) {
+        return;
+    }
+
+    let bridge_load = current_bridge_load(config);
+    let mut seen_subnets: HashSet<(Ipv4Addr, Ipv4Addr)> = HashSet::new();
+
+    for sender in senders {
+        let subnet_key = sender.nic.subnet_key();
+        // Avoid sending duplicate epochs on two NICs attached to the same subnet.
+        if !seen_subnets.insert(subnet_key) {
+            continue;
+        }
+
+        let remote_peers = match state.read() {
+            Ok(guard) => guard.remote_peers_for_subnet(subnet_key, config.peer_rtt_lookup.as_ref()),
+            Err(_) => Vec::new(),
+        };
+
+        if remote_peers.is_empty() && !subnet_had_gossip.contains(&subnet_key) {
+            continue;
+        }
+        if remote_peers.is_empty() {
+            subnet_had_gossip.remove(&subnet_key);
+        } else {
+            subnet_had_gossip.insert(subnet_key);
+        }
+
+        let epoch = gossip_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        match build_signed_gossip_datagrams(
+            device_keypair,
+            config.network_hash,
+            boot_id,
+            epoch,
+            config.quic_port,
+            bridge_load,
+            &remote_peers,
+        ) {
+            Ok(datagrams) => {
+                for bytes in &datagrams {
+                    send_datagram_on_sender(
+                        bytes,
+                        sender,
+                        config.multicast_addr,
+                        &config.extra_beacon_targets,
+                    )
+                    .await;
+                }
+            }
+            Err(err) => {
+                warn!(%err, nic = %sender.nic.name, "failed to encode/sign outbound BridgeGossip");
+            }
+        }
+    }
+}
+
+/// Pure helper detecting sleep/hibernation resume from monotonic overrun or wall-clock jump.
+pub fn detect_sleep_wake_jump(
+    monotonic_elapsed: Duration,
+    wall_clock_elapsed: Duration,
+    expected_interval: Duration,
+    jump_threshold: Duration,
+) -> bool {
+    let mono_overrun = monotonic_elapsed.saturating_sub(expected_interval);
+    let wall_drift = wall_clock_elapsed.saturating_sub(monotonic_elapsed);
+    mono_overrun >= jump_threshold || wall_drift >= jump_threshold
+}
+
+/// Compares two `NicSnapshot`s to determine whether active interfaces or IPv4 subnets changed.
+pub fn nic_topology_changed(old: &NicSnapshot, new: &NicSnapshot) -> bool {
+    if old.is_bridge != new.is_bridge || old.nics.len() != new.nics.len() {
+        return true;
+    }
+    let mut a: Vec<(&str, Ipv4Addr, Ipv4Addr)> = old
+        .nics
+        .iter()
+        .map(|n| (n.name.as_str(), n.ip, n.netmask))
+        .collect();
+    let mut b: Vec<(&str, Ipv4Addr, Ipv4Addr)> = new
+        .nics
+        .iter()
+        .map(|n| (n.name.as_str(), n.ip, n.netmask))
+        .collect();
+    a.sort();
+    b.sort();
+    a != b
+}
+
+#[allow(clippy::too_many_arguments)]
+fn heal_tx_try_rebind(
+    recv_handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    senders: &mut Vec<NicSenderSocket>,
+    fallback_sender: &mut Option<UdpSocket>,
+    current_snapshot: &mut NicSnapshot,
+    state_bg: &Arc<RwLock<DiscoveryState>>,
+    events_bg: &broadcast::Sender<DiscoveryEvent>,
+    config: &DiscoveryConfig,
+    effective_port: u16,
+    auto_poll_nics: bool,
+    is_simulated: bool,
+    inbound_tx: &mpsc::Sender<InboundDatagram>,
+    reason: NetworkHealReason,
+) -> Result<(), NetError> {
+    let fresh_snap = if auto_poll_nics {
+        enumerate_physical_nics(&config.nic_filter).unwrap_or_else(|_| current_snapshot.clone())
+    } else {
+        current_snapshot.clone()
+    };
+    if is_simulated {
+        *current_snapshot = fresh_snap.clone();
+        let _ = events_bg.send(DiscoveryEvent::NetworkTopologyChanged {
+            nic_snapshot: fresh_snap,
+            reason,
+        });
+        return Ok(());
+    }
+    apply_live_nic_refresh(
+        fresh_snap,
+        recv_handles,
+        senders,
+        fallback_sender,
+        current_snapshot,
+        state_bg,
+        events_bg,
+        config,
+        effective_port,
+        inbound_tx,
+        reason,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_live_nic_refresh(
+    fresh_snap: NicSnapshot,
+    recv_handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    senders: &mut Vec<NicSenderSocket>,
+    fallback_sender: &mut Option<UdpSocket>,
+    current_snapshot: &mut NicSnapshot,
+    state_bg: &Arc<RwLock<DiscoveryState>>,
+    events_bg: &broadcast::Sender<DiscoveryEvent>,
+    config: &DiscoveryConfig,
+    effective_port: u16,
+    inbound_tx: &mpsc::Sender<InboundDatagram>,
+    reason: NetworkHealReason,
+) -> Result<(), NetError> {
+    if let Ok(new_recv) =
+        bind_discovery_receiver(effective_port, config.multicast_addr, &fresh_snap.nics)
+    {
+        for h in recv_handles.drain(..) {
+            h.abort();
+        }
+        recv_handles.push(spawn_recv_forwarder(new_recv, None, inbound_tx.clone()));
+        *senders = build_nic_senders(&fresh_snap.nics, effective_port);
+        if senders.is_empty()
+            && !config.extra_beacon_targets.is_empty()
+            && fallback_sender.is_none()
+        {
+            *fallback_sender = bind_fallback_sender().ok();
+        }
+    }
+    *current_snapshot = fresh_snap.clone();
+    if let Ok(mut guard) = state_bg.write() {
+        guard.update_nic_snapshot(fresh_snap.clone());
+    }
+    let _ = events_bg.send(DiscoveryEvent::NetworkTopologyChanged {
+        nic_snapshot: fresh_snap,
+        reason,
+    });
+    Ok(())
+}
+
+fn spawn_recv_forwarder(
+    socket: UdpSocket,
+    forced_subnet: Option<(String, (Ipv4Addr, Ipv4Addr))>,
+    tx: mpsc::Sender<InboundDatagram>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = [0u8; MAX_UDP_DATAGRAM_BYTES + 256];
+        loop {
+            match socket.recv_from(&mut buf).await {
+                Ok((len, src_addr)) => {
+                    if tx
+                        .send(InboundDatagram {
+                            bytes: buf[..len].to_vec(),
+                            src_addr,
+                            forced_subnet: forced_subnet.clone(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    // On Windows, UDP sockets can transiently surface WSAECONNRESET (10054).
+                    debug!(%err, "UDP discovery recv_from error (continuing)");
+                }
+            }
+        }
+    })
+}
+
+fn current_bridge_load(config: &DiscoveryConfig) -> u8 {
+    match &config.bridge_load_provider {
+        Some(f) => f().min(100),
+        None => config.bridge_load.min(100),
+    }
+}
+
+fn default_sim_bind_ip() -> Ipv4Addr {
+    enumerate_physical_nics(&NicFilterConfig::default())
+        .ok()
+        .and_then(|snap| snap.nics.first().map(|n| n.ip))
+        .unwrap_or(Ipv4Addr::LOCALHOST)
+}
+
 fn bind_discovery_receiver(
     port: u16,
     multicast_addr: Ipv4Addr,
@@ -599,7 +1700,11 @@ fn bind_discovery_receiver(
     sock.bind(&bind_addr.into())?;
 
     let mut joined_any = false;
+    let mut joined_ips = HashSet::new();
     for nic in nics {
+        if !joined_ips.insert(nic.ip) {
+            continue;
+        }
         match sock.join_multicast_v4(&multicast_addr, &nic.ip) {
             Ok(()) => {
                 joined_any = true;
@@ -618,13 +1723,16 @@ fn bind_discovery_receiver(
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
-fn build_nic_senders(nics: &[PhysicalNic]) -> Vec<NicSenderSocket> {
+fn build_nic_senders(nics: &[PhysicalNic], dest_port: u16) -> Vec<NicSenderSocket> {
     let mut out = Vec::new();
     for nic in nics {
         match bind_nic_sender(nic.ip) {
             Ok(socket) => out.push(NicSenderSocket {
                 nic: nic.clone(),
                 socket,
+                dest_port,
+                subnet_targets: Vec::new(),
+                is_simulated: false,
             }),
             Err(err) => {
                 warn!(nic = %nic.name, ip = %nic.ip, %err, "failed to bind per-NIC discovery sender socket");
@@ -656,39 +1764,57 @@ fn bind_fallback_sender() -> Result<UdpSocket, NetError> {
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
-async fn broadcast_beacon_bytes(
+async fn send_datagram_on_sender(
     bytes: &[u8],
-    senders: &[NicSenderSocket],
-    fallback_sender: Option<&UdpSocket>,
+    sender: &NicSenderSocket,
     multicast_addr: Ipv4Addr,
-    discovery_port: u16,
-    extra_targets: &[SocketAddr],
+    global_extra_targets: &[SocketAddr],
 ) {
-    let mcast_target = SocketAddr::V4(SocketAddrV4::new(multicast_addr, discovery_port));
+    let mcast_target = SocketAddr::V4(SocketAddrV4::new(multicast_addr, sender.dest_port));
+    if (!sender.is_simulated || sender.subnet_targets.is_empty())
+        && let Err(err) = sender.socket.send_to(bytes, mcast_target).await
+    {
+        debug!(nic = %sender.nic.name, %mcast_target, %err, "multicast discovery send error");
+    }
 
-    for sender in senders {
-        if let Err(err) = sender.socket.send_to(bytes, mcast_target).await {
-            debug!(nic = %sender.nic.name, %mcast_target, %err, "multicast beacon send error");
+    if !sender.is_simulated && !sender.nic.ip.is_loopback() && sender.nic.prefix_len < 31 {
+        let bcast_target =
+            SocketAddr::V4(SocketAddrV4::new(sender.nic.broadcast, sender.dest_port));
+        if let Err(err) = sender.socket.send_to(bytes, bcast_target).await {
+            debug!(nic = %sender.nic.name, %bcast_target, %err, "subnet broadcast send error");
         }
-        // Directed subnet broadcast dual-insurance for cheap switches that drop multicast.
-        if !sender.nic.ip.is_loopback() && sender.nic.prefix_len < 31 {
-            let bcast_target =
-                SocketAddr::V4(SocketAddrV4::new(sender.nic.broadcast, discovery_port));
-            if let Err(err) = sender.socket.send_to(bytes, bcast_target).await {
-                debug!(nic = %sender.nic.name, %bcast_target, %err, "subnet broadcast beacon send error");
-            }
+    }
+
+    for &target in &sender.subnet_targets {
+        if let Err(err) = sender.socket.send_to(bytes, target).await {
+            debug!(nic = %sender.nic.name, %target, %err, "simulated subnet target send error");
         }
-        for &target in extra_targets {
+    }
+
+    if !sender.is_simulated {
+        for &target in global_extra_targets {
             if let Err(err) = sender.socket.send_to(bytes, target).await {
                 debug!(nic = %sender.nic.name, %target, %err, "extra beacon target send error");
             }
         }
     }
+}
+
+async fn broadcast_datagram_all(
+    bytes: &[u8],
+    senders: &[NicSenderSocket],
+    fallback_sender: Option<&UdpSocket>,
+    multicast_addr: Ipv4Addr,
+    global_extra_targets: &[SocketAddr],
+) {
+    for sender in senders {
+        send_datagram_on_sender(bytes, sender, multicast_addr, global_extra_targets).await;
+    }
 
     if senders.is_empty()
         && let Some(sock) = fallback_sender
     {
-        for &target in extra_targets {
+        for &target in global_extra_targets {
             if let Err(err) = sock.send_to(bytes, target).await {
                 debug!(%target, %err, "fallback beacon send error");
             }
@@ -702,6 +1828,7 @@ fn build_signed_beacon(
     boot_id: u64,
     seq: u64,
     is_bridge: bool,
+    bridge_load: u8,
 ) -> Result<Vec<u8>, NetError> {
     let mut beacon = DiscoveryBeacon {
         proto_version: PROTO_VERSION,
@@ -721,7 +1848,7 @@ fn build_signed_beacon(
         profile_version: config.profile_version,
         quic_port: config.quic_port,
         is_bridge,
-        bridge_load: config.bridge_load,
+        bridge_load,
         capability_flags: config.capability_flags,
         timestamp_ms: now_unix_ms(),
         signature: [0u8; 64],
@@ -874,14 +2001,142 @@ mod tests {
             )
         ));
 
-        // 6. Peer expires after 20s without heartbeat.
+        // 6. Peer expires after 20s without heartbeat (emits RouteChanged(PeerLost) + PeerOffline).
         assert!(state.sweep_expired(t0 + Duration::from_secs(24)).is_empty());
         let expired = state.sweep_expired(t0 + Duration::from_secs(26));
-        assert_eq!(expired.len(), 1);
-        assert!(matches!(
-            &expired[0],
+        assert!(expired.iter().any(|ev| matches!(
+            ev,
             DiscoveryEvent::PeerOffline { device_id, .. } if *device_id == peer_kp.device_id()
-        ));
+        )));
         assert!(state.peers().is_empty());
+        assert!(state.all_routes().is_empty());
+    }
+
+    #[test]
+    fn bridge_gossip_chunks_under_1200b_verifies_signatures_and_enforces_ttl_1() {
+        let local_kp = DeviceKeypair::generate();
+        let bridge_kp = DeviceKeypair::generate();
+        let net_hash = derive_network_hash("office-net");
+
+        // Build 25 remote peers -> must automatically split into multiple <= 1200B UDP datagrams.
+        let mut remote_peers = Vec::new();
+        for i in 0..25u8 {
+            let ukp = UserKeypair::generate();
+            let dkp = DeviceKeypair::generate();
+            remote_peers.push(RemotePeerSummary {
+                user_id: ukp.user_id(),
+                device_id: dkp.device_id(),
+                dev_pk: dkp.public_key(),
+                display_name: format!("Colleague-{i:02}-Architect"),
+                device_name: format!("Workstation-{i:02}"),
+                device_type: DeviceType::Desktop,
+                presence: PresenceStatus::Online,
+                rtt_ms: 2 + u16::from(i),
+            });
+        }
+
+        let datagrams =
+            build_signed_gossip_datagrams(&bridge_kp, net_hash, 777, 1, 47682, 12, &remote_peers)
+                .expect("build chunked gossip");
+
+        assert!(
+            datagrams.len() >= 3,
+            "25 peers must split across multiple <=1200B chunks, got {}",
+            datagrams.len()
+        );
+        for (idx, dg) in datagrams.iter().enumerate() {
+            assert!(
+                dg.len() <= MAX_UDP_DATAGRAM_BYTES,
+                "chunk {idx} exceeded 1200B MTU: {} bytes",
+                dg.len()
+            );
+        }
+
+        let nic_snap = NicSnapshot {
+            nics: vec![PhysicalNic {
+                name: "Ethernet".to_string(),
+                ip: Ipv4Addr::new(192, 168, 1, 10),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                network: Ipv4Addr::new(192, 168, 1, 0),
+                broadcast: Ipv4Addr::new(192, 168, 1, 255),
+                prefix_len: 24,
+            }],
+            is_bridge: false,
+        };
+        let mut state = DiscoveryState::new(
+            local_kp.device_id(),
+            net_hash,
+            nic_snap,
+            Duration::from_secs(20),
+        );
+        let bridge_src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 47681);
+        let t0 = Instant::now();
+
+        for dg in &datagrams {
+            let outcome = state.process_raw_datagram(dg, bridge_src, t0);
+            assert!(
+                matches!(outcome, DatagramOutcome::AcceptedGossip(ref evs) if !evs.is_empty()),
+                "expected AcceptedGossip, got {outcome:?}"
+            );
+        }
+
+        // All 25 remote peers must be reachable via Route::Relayed through bridge_kp.
+        assert_eq!(state.all_routes().len(), 25);
+        for p in &remote_peers {
+            let route = state.resolve_route(&p.device_id).expect("relayed route");
+            assert!(matches!(
+                route.route,
+                Route::Relayed { bridge_id, bridge_load, .. }
+                if bridge_id == bridge_kp.device_id() && bridge_load == 12
+            ));
+        }
+
+        // Strict TTL=1: gossiped peers must NEVER enter `self.peers` or be re-advertised.
+        assert!(state.peers().is_empty());
+        assert!(
+            state
+                .remote_peers_for_subnet(
+                    (Ipv4Addr::new(10, 10, 0, 0), Ipv4Addr::new(255, 255, 255, 0)),
+                    None
+                )
+                .is_empty()
+        );
+
+        // Replaying chunk 0 of the same epoch is rejected.
+        assert_eq!(
+            state.process_raw_datagram(&datagrams[0], bridge_src, t0 + Duration::from_secs(1)),
+            DatagramOutcome::RejectedReplay
+        );
+
+        // Forging a signature bit is rejected immediately at first-packet verification.
+        let mut tampered = datagrams[0].clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert_eq!(
+            state.process_raw_datagram(&tampered, bridge_src, t0 + Duration::from_secs(2)),
+            DatagramOutcome::RejectedInvalidSignature
+        );
+    }
+
+    #[test]
+    fn sleep_wake_detector_identifies_jumps_and_ignores_normal_ticks() {
+        assert!(!detect_sleep_wake_jump(
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            Duration::from_secs(15),
+        ));
+        assert!(detect_sleep_wake_jump(
+            Duration::from_secs(25),
+            Duration::from_secs(25),
+            Duration::from_secs(3),
+            Duration::from_secs(15),
+        ));
+        assert!(detect_sleep_wake_jump(
+            Duration::from_secs(3),
+            Duration::from_secs(30),
+            Duration::from_secs(3),
+            Duration::from_secs(15),
+        ));
     }
 }
