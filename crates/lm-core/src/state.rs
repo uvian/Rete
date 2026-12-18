@@ -742,3 +742,18 @@ pub fn msg_type_to_kind(mt: MessageType) -> MessageKind {
         MessageType::System => MessageKind::System,
     }
 }
+
+/// Detects common image MIME types from raw magic bytes (used for avatar CAS storage).
+pub fn detect_avatar_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else {
+        "image/png"
+    }
+}

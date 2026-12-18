@@ -82,6 +82,7 @@ export function NotifyPopupView() {
         conv_type: "dm",
         title: "张建国",
         sender_name: "张建国",
+        avatar_hash: null,
         preview: "地下室配筋校审意见已整理好，请查收。",
         masked: false,
         is_file_offer: false,
@@ -213,6 +214,7 @@ export function NotifyPopupView() {
       <div className="flex flex-1 items-center gap-3 px-3.5 py-2.5">
         <Avatar
           name={item.title}
+          avatarHash={item.avatar_hash}
           size="md"
           variant={item.conv_type === "group" ? "group" : "user"}
         />

@@ -49,11 +49,13 @@ use crate::identity::{
     CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms,
 };
 use crate::state::{
-    ActivePairingSession, LocalProfileState, QueuedSendJob, SharedCoreState, device_type_to_kind,
+    ActivePairingSession, LocalProfileState, QueuedSendJob, SharedCoreState, detect_avatar_mime,
+    device_type_to_kind,
 };
 
 const OUTBOX_MAX_BACKOFF_MS: i64 = 30_000;
 const SYNC_PAGE_LIMIT: u32 = 200;
+const MAX_AVATAR_BYTES: usize = 512 * 1024;
 
 /// Unified headless core engine for Desktop, Android FFI, and `cli-node`.
 pub struct LimesCore {
@@ -419,6 +421,13 @@ impl LimesCore {
             p.offline_notice,
             p.presence,
         )
+    }
+
+    pub fn local_avatar_hash(&self) -> Option<String> {
+        self.state
+            .local_profile_snapshot()
+            .avatar_hash
+            .map(|h| id_to_hex(&h))
     }
 
     pub fn device_name(&self) -> String {
@@ -2341,6 +2350,10 @@ impl LimesCore {
     /// Updates local profile metadata (`display_name`, `department`, `status_text`,
     /// `offline_notice`, optional avatar), persists to SQLite/CAS, increments `profile_version`,
     /// refreshes UDP beacons, and pre-syncs `ProfileSync` to all currently online peers.
+    ///
+    /// Pass `avatar_bytes = Some(non_empty)` to replace the avatar (stored in pinned CAS),
+    /// `avatar_bytes = Some(Vec::new())` to clear the custom avatar back to default initials,
+    /// or `avatar_bytes = None` to keep the current avatar unchanged.
     pub async fn update_profile(
         &self,
         display_name: Option<String>,
@@ -2350,16 +2363,25 @@ impl LimesCore {
         avatar_bytes: Option<Vec<u8>>,
     ) -> Result<ProfileSync, CoreError> {
         let now_ms = now_unix_ms() as i64;
-        let new_avatar_hash = if let Some(bytes) = avatar_bytes {
-            let (cas_rec, _) = self
-                .state
-                .storage
-                .put_cas_object(bytes, "image/png".to_string(), true, now_ms)
-                .await?;
-            Some(hex_to_id(&cas_rec.hash)?)
-        } else {
-            None
+        let avatar_update = match avatar_bytes {
+            Some(bytes) if bytes.is_empty() => Some(None),
+            Some(bytes) => {
+                if bytes.len() > MAX_AVATAR_BYTES {
+                    return Err(CoreError::InvalidArgument(
+                        "avatar exceeds 512 KiB size limit".to_string(),
+                    ));
+                }
+                let mime = detect_avatar_mime(&bytes).to_string();
+                let (cas_rec, _) = self
+                    .state
+                    .storage
+                    .put_cas_object(bytes, mime, true, now_ms)
+                    .await?;
+                Some(Some(hex_to_id(&cas_rec.hash)?))
+            }
+            None => None,
         };
+        let include_avatar_bytes = matches!(avatar_update, Some(Some(_)));
 
         let updated_snap = {
             let mut prof = self
@@ -2379,8 +2401,8 @@ impl LimesCore {
             if let Some(notice) = offline_notice {
                 prof.offline_notice = notice;
             }
-            if let Some(h) = new_avatar_hash {
-                prof.avatar_hash = Some(h);
+            if let Some(next_hash) = avatar_update {
+                prof.avatar_hash = next_hash;
             }
             prof.profile_version = prof.profile_version.saturating_add(1);
             prof.clone()
@@ -2425,7 +2447,7 @@ impl LimesCore {
             });
         }
 
-        push_profile_to_online_peers(&self.state, new_avatar_hash.is_some()).await;
+        push_profile_to_online_peers(&self.state, include_avatar_bytes).await;
         Ok(sync_frame)
     }
 
@@ -3383,7 +3405,7 @@ async fn sync_group_from_device_inner(
     Ok(report)
 }
 
-async fn pull_peer_profile_inner(
+pub(crate) async fn pull_peer_profile_inner(
     state: &Arc<SharedCoreState>,
     peer_device_id: DeviceId,
     need_avatar: bool,
@@ -3396,7 +3418,7 @@ async fn pull_peer_profile_inner(
             true,
         )
         .await?;
-    let profile = match reply {
+    let mut profile = match reply {
         Some(ControlFrame::ProfileSync(p)) => p,
         other => {
             return Err(CoreError::UnexpectedReply {
@@ -3407,13 +3429,42 @@ async fn pull_peer_profile_inner(
     };
     profile.validate()?;
 
+    // If we requested metadata-only (`need_avatar = false`), check whether the peer has an avatar
+    // we haven't cached locally yet; if so, pull the bytes immediately in one follow-up roundtrip.
+    if !need_avatar
+        && profile.avatar_bytes.as_deref().is_none_or(|b| b.is_empty())
+        && let Some(hash) = profile.avatar_hash
+    {
+        let hex = id_to_hex(&hash);
+        let cached = lm_storage::cas_object_path(&state.storage.layout().cas_dir(), &hex)
+            .map(|p| p.is_file())
+            .unwrap_or(false);
+        if !cached
+            && let Ok(Some(ControlFrame::ProfileSync(full))) = net
+                .send_control_frame_to_peer(
+                    peer_device_id,
+                    ControlFrame::ProfileRequest(ProfileRequest { need_avatar: true }),
+                    true,
+                )
+                .await
+            && full.validate().is_ok()
+        {
+            profile = full;
+        }
+    }
+
     let now_ms = now_unix_ms() as i64;
     let mut avatar_hash_hex = profile.avatar_hash.map(|h| id_to_hex(&h));
     if let Some(bytes) = &profile.avatar_bytes
         && !bytes.is_empty()
         && let Ok((cas_rec, _)) = state
             .storage
-            .put_cas_object(bytes.clone(), "image/png".to_string(), false, now_ms)
+            .put_cas_object(
+                bytes.clone(),
+                detect_avatar_mime(bytes).to_string(),
+                true,
+                now_ms,
+            )
             .await
     {
         avatar_hash_hex = Some(cas_rec.hash);

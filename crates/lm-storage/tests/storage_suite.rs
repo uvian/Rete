@@ -1459,3 +1459,213 @@ async fn extended_limes_config_and_search_media_jump_queries() {
     assert_eq!(file_hits.len(), 1);
     assert_eq!(file_hits[0].1, conv_id);
 }
+
+#[tokio::test]
+async fn fix3_filtered_search_and_media_wall_queries() {
+    use lm_storage::{MediaKindFilter, MediaQuery, MessageSearchFilter, day_range_utc_ms};
+
+    let tmp = TestDir::new("fix3-media-wall");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    let conv_a = "dm:alice".to_string();
+    let conv_b = "dm:bob".to_string();
+    for (cid, title) in [(&conv_a, "Alice"), (&conv_b, "Bob")] {
+        storage
+            .upsert_conversation(ConversationRecord {
+                conv_id: cid.clone(),
+                conv_type: ConversationType::Dm,
+                title: title.to_string(),
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: 0,
+            })
+            .await
+            .expect("upsert conv");
+    }
+
+    let (day1_start, day1_end) = day_range_utc_ms(2026, 12, 10, 480).expect("day1");
+    let (day2_start, day2_end) = day_range_utc_ms(2026, 12, 15, 480).expect("day2");
+
+    // Day 1 in conv_a: Alice sends an image and a PDF, Self sends text
+    let entries = vec![
+        (
+            "m1",
+            &conv_a,
+            "alice",
+            MessageType::Image,
+            "现场踏勘_01.png",
+            day1_start + 3_600_000,
+        ),
+        (
+            "m2",
+            &conv_a,
+            "alice",
+            MessageType::File,
+            "地下室配筋校审.pdf",
+            day1_start + 7_200_000,
+        ),
+        (
+            "m3",
+            &conv_a,
+            "self",
+            MessageType::Text,
+            "收到，下午三点开地下室评审会",
+            day1_start + 10_800_000,
+        ),
+        (
+            "m4",
+            &conv_a,
+            "self",
+            MessageType::File,
+            "预算汇总表.xlsx",
+            day2_start + 3_600_000,
+        ),
+        (
+            "m5",
+            &conv_b,
+            "bob",
+            MessageType::Image,
+            "会议白板.jpg",
+            day2_start + 7_200_000,
+        ),
+    ];
+
+    for (mid, cid, sender, mtype, content, ts) in &entries {
+        storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: (*mid).to_string(),
+                    conv_id: (*cid).clone(),
+                    sender_uid: (*sender).to_string(),
+                    sender_did: "dev1".to_string(),
+                    msg_type: *mtype,
+                    content: (*content).to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: *ts,
+                },
+                None,
+            )
+            .await
+            .expect("insert msg");
+
+        if matches!(mtype, MessageType::Image | MessageType::File) {
+            storage
+                .upsert_file_transfer(FileTransferRecord {
+                    transfer_id: format!("tr-{mid}"),
+                    msg_id: (*mid).to_string(),
+                    direction: TransferDirection::Recv,
+                    peer_did: "dev1".to_string(),
+                    file_name: (*content).to_string(),
+                    rel_path: String::new(),
+                    total_size: 2048,
+                    chunk_size: 1024,
+                    blake3_hash: None,
+                    local_path: format!("D:\\LimesData\\RecvFiles\\{content}"),
+                    chunk_bitmap: vec![],
+                    transferred: 2048,
+                    state: TransferState::Done,
+                    updated_at: *ts,
+                })
+                .await
+                .expect("upsert ft");
+        }
+    }
+
+    // 1. Images only in conv_a
+    let imgs_a = storage
+        .query_media_transfers(MediaQuery {
+            conv_id: Some(conv_a.clone()),
+            media_kind: MediaKindFilter::Images,
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .expect("images in conv_a");
+    assert_eq!(imgs_a.len(), 1);
+    assert_eq!(imgs_a[0].transfer.file_name, "现场踏勘_01.png");
+
+    // 2. Global images across all conversations
+    let imgs_all = storage
+        .query_media_transfers(MediaQuery {
+            conv_id: None,
+            media_kind: MediaKindFilter::Images,
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .expect("global images");
+    assert_eq!(imgs_all.len(), 2);
+
+    // 3. Files only in conv_a filtered by sender = "self"
+    let files_self = storage
+        .query_media_transfers(MediaQuery {
+            conv_id: Some(conv_a.clone()),
+            media_kind: MediaKindFilter::Files,
+            sender_uid: Some("self".to_string()),
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .expect("files by self");
+    assert_eq!(files_self.len(), 1);
+    assert_eq!(files_self[0].transfer.file_name, "预算汇总表.xlsx");
+
+    // 4. Files filtered by date range (day1 only)
+    let files_day1 = storage
+        .query_media_transfers(MediaQuery {
+            conv_id: Some(conv_a.clone()),
+            media_kind: MediaKindFilter::Files,
+            start_ts_ms: Some(day1_start),
+            end_ts_ms_exclusive: Some(day1_end),
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .expect("files day1");
+    assert_eq!(files_day1.len(), 1);
+    assert_eq!(files_day1[0].transfer.file_name, "地下室配筋校审.pdf");
+
+    // 5. Filtered message search: keyword + date range
+    let hits = storage
+        .search_messages_filtered(MessageSearchFilter {
+            query: Some("地下室".to_string()),
+            conv_id: Some(conv_a.clone()),
+            start_ts_ms: Some(day1_start),
+            end_ts_ms_exclusive: Some(day1_end),
+            limit: 20,
+            ..Default::default()
+        })
+        .await
+        .expect("search filtered");
+    assert_eq!(hits.len(), 2);
+
+    // 6. Empty keyword + date range browse (day2 across all conversations)
+    let day2_msgs = storage
+        .search_messages_filtered(MessageSearchFilter {
+            query: None,
+            conv_id: None,
+            start_ts_ms: Some(day2_start),
+            end_ts_ms_exclusive: Some(day2_end),
+            limit: 20,
+            ..Default::default()
+        })
+        .await
+        .expect("day2 browse");
+    assert_eq!(day2_msgs.len(), 2);
+
+    // 7. Distinct senders in conv_a & active dates global scope
+    let senders_a = storage
+        .list_media_senders(Some(conv_a.clone()))
+        .await
+        .expect("senders conv_a");
+    assert_eq!(senders_a.len(), 2);
+
+    let active_global = storage
+        .list_active_dates_in_month_scope(None, 2026, 12, 480)
+        .await
+        .expect("active dates global");
+    assert_eq!(active_global, vec![10, 15]);
+}

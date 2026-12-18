@@ -12,14 +12,14 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { limesApi } from "../lib/ipc";
+import { isTauriRuntime, limesApi } from "../lib/ipc";
 import { Tooltip } from "./ui/Tooltip";
 
 export interface LightboxImageItem {
   id: string;
   fileName: string;
   localPath: string;
-  src: string;
+  src?: string;
 }
 
 interface ImageLightboxProps {
@@ -40,13 +40,34 @@ export function ImageLightbox({
   );
   const [scale, setScale] = useState(1);
   const [rotation, setRotation] = useState(0);
+  const [fullSrcMap, setFullSrcMap] = useState<Record<string, string>>({});
 
   const current = items[index];
+  const currentPath = current?.localPath ?? "";
+  const activeSrc =
+    (currentPath ? fullSrcMap[currentPath] : undefined) || current?.src || "";
 
   useEffect(() => {
     setScale(1);
     setRotation(0);
   }, [index]);
+
+  useEffect(() => {
+    if (!currentPath || !isTauriRuntime()) return;
+    if (fullSrcMap[currentPath]) return;
+    let active = true;
+    void limesApi
+      .readImagePreview(currentPath)
+      .then((dataUrl) => {
+        if (active && dataUrl) {
+          setFullSrcMap((prev) => ({ ...prev, [currentPath]: dataUrl }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [currentPath, fullSrcMap]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -66,8 +87,12 @@ export function ImageLightbox({
   if (!current) return null;
 
   const handleCopy = async () => {
+    if (!activeSrc) {
+      onNotify("图片尚未加载完成，请稍候再试", "error");
+      return;
+    }
     try {
-      const resp = await fetch(current.src);
+      const resp = await fetch(activeSrc);
       const blob = await resp.blob();
       if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
         await navigator.clipboard.write([
@@ -256,15 +281,21 @@ export function ImageLightbox({
           </button>
         ) : null}
 
-        <img
-          src={current.src}
-          alt={current.fileName}
-          draggable={false}
-          style={{
-            transform: `scale(${scale}) rotate(${rotation}deg)`,
-          }}
-          className="max-h-full max-w-full rounded-lg object-contain shadow-2xl transition-transform duration-150 select-none"
-        />
+        {activeSrc ? (
+          <img
+            src={activeSrc}
+            alt={current.fileName}
+            draggable={false}
+            style={{
+              transform: `scale(${scale}) rotate(${rotation}deg)`,
+            }}
+            className="max-h-full max-w-full rounded-lg object-contain shadow-2xl transition-transform duration-150 select-none"
+          />
+        ) : (
+          <div className="rounded-lg bg-slate-900/75 px-4 py-2.5 text-xs text-slate-300">
+            正在加载原图...
+          </div>
+        )}
 
         {index < items.length - 1 ? (
           <button

@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params, types::Value as SqlValue};
 
 use crate::StorageError;
 use crate::calendar::{day_of_month_local, month_range_utc_ms};
@@ -11,8 +11,9 @@ use crate::fts::{build_fts_query, extract_searchable_source, prepare_fts_text};
 use crate::models::{
     CasObjectRecord, ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceKind,
     DeviceRecord, DraftRecord, FileTransferRecord, GroupMemberRecord, GroupReadMember,
-    GroupReadStatus, GroupRecord, MessageRecord, MessageStatus, MessageType, PeerRecord,
-    ReadReceiptRecord, SearchHit, SyncCursorRecord, TransferDirection, TransferState,
+    GroupReadStatus, GroupRecord, MediaKindFilter, MediaQuery, MediaTransferRow, MessageRecord,
+    MessageSearchFilter, MessageStatus, MessageType, PeerRecord, ReadReceiptRecord, SearchHit,
+    SyncCursorRecord, TransferDirection, TransferState,
 };
 use crate::part_transfer::part_path_for;
 
@@ -1120,6 +1121,91 @@ pub fn search_messages(
         .collect())
 }
 
+/// Executes a filtered message search supporting optional CJK FTS5 keyword, conversation scope,
+/// sender filter, and `[start_ts_ms, end_ts_ms_exclusive)` date range.
+pub fn search_messages_filtered(
+    conn: &Connection,
+    filter: &MessageSearchFilter,
+) -> Result<Vec<SearchHit>, StorageError> {
+    let limit_i64 = i64::try_from(filter.limit.max(1)).unwrap_or(i64::MAX);
+    let offset_i64 = i64::try_from(filter.offset).unwrap_or(0);
+
+    let trimmed_query = filter
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let fts_query = match trimmed_query {
+        Some(raw) => match build_fts_query(raw) {
+            Some(q) => Some(q),
+            None => return Ok(Vec::new()),
+        },
+        None => None,
+    };
+
+    let mut sql = String::new();
+    let mut values: Vec<SqlValue> = Vec::new();
+    let mut conditions: Vec<String> = Vec::new();
+
+    if let Some(q) = fts_query {
+        sql.push_str(
+            "SELECT m.msg_id, m.conv_id, m.sender_uid, m.sender_did,
+                    m.msg_type, m.content, m.reply_to_id, m.status, m.created_at
+             FROM messages_fts f
+             INNER JOIN messages m ON m.msg_id = f.msg_id",
+        );
+        values.push(SqlValue::Text(q));
+        conditions.push(format!("messages_fts MATCH ?{}", values.len()));
+        conditions.push("m.status != 'recalled'".to_string());
+        if let Some(cid) = filter.conv_id.as_deref().filter(|s| !s.is_empty()) {
+            values.push(SqlValue::Text(cid.to_string()));
+            conditions.push(format!("f.conv_id = ?{}", values.len()));
+        }
+    } else {
+        sql.push_str(
+            "SELECT m.msg_id, m.conv_id, m.sender_uid, m.sender_did,
+                    m.msg_type, m.content, m.reply_to_id, m.status, m.created_at
+             FROM messages m",
+        );
+        conditions.push("m.status != 'recalled'".to_string());
+        if let Some(cid) = filter.conv_id.as_deref().filter(|s| !s.is_empty()) {
+            values.push(SqlValue::Text(cid.to_string()));
+            conditions.push(format!("m.conv_id = ?{}", values.len()));
+        }
+    }
+
+    if let Some(uid) = filter.sender_uid.as_deref().filter(|s| !s.is_empty()) {
+        values.push(SqlValue::Text(uid.to_string()));
+        conditions.push(format!("m.sender_uid = ?{}", values.len()));
+    }
+    if let Some(start) = filter.start_ts_ms {
+        values.push(SqlValue::Integer(start));
+        conditions.push(format!("m.created_at >= ?{}", values.len()));
+    }
+    if let Some(end) = filter.end_ts_ms_exclusive {
+        values.push(SqlValue::Integer(end));
+        conditions.push(format!("m.created_at < ?{}", values.len()));
+    }
+
+    sql.push_str(" WHERE ");
+    sql.push_str(&conditions.join(" AND "));
+    values.push(SqlValue::Integer(limit_i64));
+    let limit_idx = values.len();
+    values.push(SqlValue::Integer(offset_i64));
+    let offset_idx = values.len();
+    sql.push_str(&format!(
+        " ORDER BY m.created_at DESC, m.msg_id DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+    ));
+
+    let stmt = conn.prepare(&sql)?;
+    let messages = collect_rows(stmt, rusqlite::params_from_iter(values), map_message)?;
+    Ok(messages
+        .into_iter()
+        .map(|message| SearchHit { message })
+        .collect())
+}
+
 // ---------------------------------------------------------------------------
 // Calendar date query & jump (leveraging idx_msg_conv_time)
 // ---------------------------------------------------------------------------
@@ -1133,17 +1219,46 @@ pub fn list_active_dates_in_month(
     month: u32,
     tz_offset_minutes: i32,
 ) -> Result<Vec<u32>, StorageError> {
+    list_active_dates_in_month_scope(conn, Some(conv_id), year, month, tz_offset_minutes)
+}
+
+/// Returns the sorted unique local calendar day numbers (`1..=31`) that contain at least one
+/// non-recalled message in `conv_id` (or across all conversations when `conv_id` is `None`)
+/// during `(year, month)` for timezone `tz_offset_minutes`.
+pub fn list_active_dates_in_month_scope(
+    conn: &Connection,
+    conv_id: Option<&str>,
+    year: i32,
+    month: u32,
+    tz_offset_minutes: i32,
+) -> Result<Vec<u32>, StorageError> {
     let (start_ms, end_ms) = month_range_utc_ms(year, month, tz_offset_minutes)?;
-    let mut stmt = conn.prepare(
-        "SELECT created_at FROM messages
-         WHERE conv_id = ?1 AND created_at >= ?2 AND created_at < ?3
-         ORDER BY created_at ASC",
-    )?;
-    let mut rows = stmt.query(params![conv_id, start_ms, end_ms])?;
     let mut days = BTreeSet::new();
-    while let Some(row) = rows.next()? {
-        let ts: i64 = row.get(0)?;
-        days.insert(day_of_month_local(ts, tz_offset_minutes));
+    match conv_id.filter(|s| !s.is_empty()) {
+        Some(cid) => {
+            let mut stmt = conn.prepare(
+                "SELECT created_at FROM messages
+                 WHERE conv_id = ?1 AND created_at >= ?2 AND created_at < ?3
+                 ORDER BY created_at ASC",
+            )?;
+            let mut rows = stmt.query(params![cid, start_ms, end_ms])?;
+            while let Some(row) = rows.next()? {
+                let ts: i64 = row.get(0)?;
+                days.insert(day_of_month_local(ts, tz_offset_minutes));
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT created_at FROM messages
+                 WHERE created_at >= ?1 AND created_at < ?2
+                 ORDER BY created_at ASC",
+            )?;
+            let mut rows = stmt.query(params![start_ms, end_ms])?;
+            while let Some(row) = rows.next()? {
+                let ts: i64 = row.get(0)?;
+                days.insert(day_of_month_local(ts, tz_offset_minutes));
+            }
+        }
     }
     Ok(days.into_iter().collect())
 }
@@ -1351,6 +1466,136 @@ pub fn search_file_transfers(
                 let created_at: i64 = row.get(15)?;
                 Ok((ft, cid, created_at))
             })
+        }
+    }
+}
+
+/// SQL predicate matching common image extensions or explicit `image` message type.
+const IMAGE_TRANSFER_SQL_PREDICATE: &str = "(
+    m.msg_type = 'image'
+    OR LOWER(ft.file_name) LIKE '%.png'
+    OR LOWER(ft.file_name) LIKE '%.jpg'
+    OR LOWER(ft.file_name) LIKE '%.jpeg'
+    OR LOWER(ft.file_name) LIKE '%.webp'
+    OR LOWER(ft.file_name) LIKE '%.gif'
+    OR LOWER(ft.file_name) LIKE '%.bmp'
+)";
+
+/// Queries non-recalled file/image transfers filtered by optional conversation, media kind
+/// (`All` / `Images` / `Files`), filename keyword, sender UID, and UTC millisecond date range.
+pub fn query_media_transfers(
+    conn: &Connection,
+    filter: &MediaQuery,
+) -> Result<Vec<MediaTransferRow>, StorageError> {
+    let limit_i64 = i64::try_from(filter.limit.max(1)).unwrap_or(i64::MAX);
+    let offset_i64 = i64::try_from(filter.offset).unwrap_or(0);
+
+    let mut values: Vec<SqlValue> = Vec::new();
+    let mut conditions: Vec<String> = vec!["m.status != 'recalled'".to_string()];
+
+    if let Some(cid) = filter.conv_id.as_deref().filter(|s| !s.is_empty()) {
+        values.push(SqlValue::Text(cid.to_string()));
+        conditions.push(format!("m.conv_id = ?{}", values.len()));
+    }
+
+    match filter.media_kind {
+        MediaKindFilter::All => {}
+        MediaKindFilter::Images => {
+            conditions.push(IMAGE_TRANSFER_SQL_PREDICATE.to_string());
+        }
+        MediaKindFilter::Files => {
+            conditions.push(format!("NOT {IMAGE_TRANSFER_SQL_PREDICATE}"));
+        }
+    }
+
+    if let Some(q) = filter
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        values.push(SqlValue::Text(format!("%{q}%")));
+        let idx = values.len();
+        conditions.push(format!(
+            "(ft.file_name LIKE ?{idx} OR ft.rel_path LIKE ?{idx})"
+        ));
+    }
+
+    if let Some(uid) = filter.sender_uid.as_deref().filter(|s| !s.is_empty()) {
+        values.push(SqlValue::Text(uid.to_string()));
+        conditions.push(format!("m.sender_uid = ?{}", values.len()));
+    }
+
+    if let Some(start) = filter.start_ts_ms {
+        values.push(SqlValue::Integer(start));
+        conditions.push(format!("m.created_at >= ?{}", values.len()));
+    }
+
+    if let Some(end) = filter.end_ts_ms_exclusive {
+        values.push(SqlValue::Integer(end));
+        conditions.push(format!("m.created_at < ?{}", values.len()));
+    }
+
+    values.push(SqlValue::Integer(limit_i64));
+    let limit_idx = values.len();
+    values.push(SqlValue::Integer(offset_i64));
+    let offset_idx = values.len();
+
+    let sql = format!(
+        "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
+                ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
+                ft.transferred, ft.state, ft.updated_at, m.conv_id, m.created_at, m.sender_uid
+         FROM file_transfers ft
+         INNER JOIN messages m ON m.msg_id = ft.msg_id
+         WHERE {}
+         ORDER BY m.created_at DESC, ft.updated_at DESC
+         LIMIT ?{limit_idx} OFFSET ?{offset_idx}",
+        conditions.join(" AND ")
+    );
+
+    let stmt = conn.prepare(&sql)?;
+    collect_rows(stmt, rusqlite::params_from_iter(values), |row| {
+        let transfer = map_file_transfer(row)?;
+        let conv_id: String = row.get(14)?;
+        let created_at: i64 = row.get(15)?;
+        let sender_uid: String = row.get(16)?;
+        Ok(MediaTransferRow {
+            transfer,
+            conv_id,
+            created_at,
+            sender_uid,
+        })
+    })
+}
+
+/// Lists distinct `sender_uid`s that have sent file/image transfers in `conv_id` (or globally
+/// when `conv_id` is `None`), ordered by most recent transfer first.
+pub fn list_media_senders(
+    conn: &Connection,
+    conv_id: Option<&str>,
+) -> Result<Vec<String>, StorageError> {
+    match conv_id.filter(|s| !s.is_empty()) {
+        Some(cid) => {
+            let stmt = conn.prepare(
+                "SELECT m.sender_uid
+                 FROM file_transfers ft
+                 INNER JOIN messages m ON m.msg_id = ft.msg_id
+                 WHERE m.conv_id = ?1 AND m.status != 'recalled'
+                 GROUP BY m.sender_uid
+                 ORDER BY MAX(m.created_at) DESC",
+            )?;
+            collect_rows(stmt, params![cid], |row| Ok(row.get(0)?))
+        }
+        None => {
+            let stmt = conn.prepare(
+                "SELECT m.sender_uid
+                 FROM file_transfers ft
+                 INNER JOIN messages m ON m.msg_id = ft.msg_id
+                 WHERE m.status != 'recalled'
+                 GROUP BY m.sender_uid
+                 ORDER BY MAX(m.created_at) DESC",
+            )?;
+            collect_rows(stmt, [], |row| Ok(row.get(0)?))
         }
     }
 }

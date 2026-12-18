@@ -565,7 +565,8 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                 })
                 .to_string();
 
-            let sender_name = resolve_peer_name(&state, &message.sender_uid).await;
+            let (sender_name, sender_avatar) =
+                resolve_peer_name_and_avatar(&state, &message.sender_uid).await;
             let title = if conv_type == "group" {
                 conv.as_ref()
                     .map(|c| c.title.clone())
@@ -587,9 +588,14 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                 NotificationDispatchInput {
                     id: message.msg_id.clone(),
                     conv_id: message.conv_id.clone(),
-                    conv_type,
+                    conv_type: conv_type.clone(),
                     title,
                     sender_name,
+                    avatar_hash: if conv_type == "group" {
+                        None
+                    } else {
+                        sender_avatar
+                    },
                     preview,
                     is_file_offer: false,
                     is_muted,
@@ -649,10 +655,10 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                 "dm".to_string()
             };
 
-            let sender_name = if sender_uid_hex.is_empty() {
-                "同事".to_string()
+            let (sender_name, sender_avatar) = if sender_uid_hex.is_empty() {
+                ("同事".to_string(), None)
             } else {
-                resolve_peer_name(&state, &sender_uid_hex).await
+                resolve_peer_name_and_avatar(&state, &sender_uid_hex).await
             };
             let title = if conv_type == "group" {
                 conv.as_ref()
@@ -673,9 +679,14 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                 NotificationDispatchInput {
                     id: transfer_id.clone(),
                     conv_id,
-                    conv_type,
+                    conv_type: conv_type.clone(),
                     title,
                     sender_name,
+                    avatar_hash: if conv_type == "group" {
+                        None
+                    } else {
+                        sender_avatar
+                    },
                     preview: format!("[文件] {file_name}（待确认接收）"),
                     is_file_offer: true,
                     is_muted,
@@ -687,24 +698,21 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
     }
 }
 
-async fn resolve_peer_name(state: &DesktopAppState, user_id_hex: &str) -> String {
-    state
-        .core
-        .storage()
-        .get_peer(user_id_hex.to_string())
-        .await
-        .ok()
-        .flatten()
-        .map(|p| {
-            if !p.remark.trim().is_empty() {
-                p.remark
-            } else if !p.display_name.trim().is_empty() {
-                p.display_name
-            } else {
-                user_id_hex.chars().take(10).collect()
-            }
-        })
-        .unwrap_or_else(|| user_id_hex.chars().take(10).collect())
+async fn resolve_peer_name_and_avatar(
+    state: &DesktopAppState,
+    user_id_hex: &str,
+) -> (String, Option<String>) {
+    if let Ok(Some(p)) = state.core.storage().get_peer(user_id_hex.to_string()).await {
+        let name = if !p.remark.trim().is_empty() {
+            p.remark
+        } else if !p.display_name.trim().is_empty() {
+            p.display_name
+        } else {
+            user_id_hex.chars().take(10).collect()
+        };
+        return (name, p.avatar_hash);
+    }
+    (user_id_hex.chars().take(10).collect(), None)
 }
 
 fn truncate_single_line(raw: &str, max_chars: usize) -> String {

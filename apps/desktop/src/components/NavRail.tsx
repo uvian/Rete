@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeftRight,
+  Camera,
   LayoutGrid,
   Lock,
   MessageSquare,
   Monitor,
   Moon,
+  RotateCcw,
   Settings,
   Sun,
   Users,
@@ -35,6 +37,8 @@ interface NavRailProps {
     statusText: string;
     offlineNotice: string;
   }) => Promise<void>;
+  onOpenAvatarCrop: () => void;
+  onResetAvatar: () => Promise<void>;
   onClickLockPlaceholder: () => void;
 }
 
@@ -55,6 +59,8 @@ export function NavRail({
   onCycleTheme,
   onChangePresence,
   onUpdateProfile,
+  onOpenAvatarCrop,
+  onResetAvatar,
   onClickLockPlaceholder,
 }: NavRailProps) {
   const [profileOpen, setProfileOpen] = useState(false);
@@ -167,6 +173,7 @@ export function NavRail({
             >
               <Avatar
                 name={selfProfile.display_name}
+                avatarHash={selfProfile.avatar_hash}
                 size="md"
                 presence={selfProfile.presence}
                 online
@@ -178,19 +185,56 @@ export function NavRail({
           {profileOpen ? (
             <div className="absolute top-0 left-15 z-50 w-80 max-w-[calc(100vw-76px)] rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl">
               <div className="mb-3 flex items-center gap-3">
-                <Avatar
-                  name={selfProfile.display_name}
-                  size="md"
-                  presence={selfProfile.presence}
-                  online
-                  showPresenceDot
-                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProfileOpen(false);
+                    onOpenAvatarCrop();
+                  }}
+                  title="点击更换头像"
+                  className="group relative inline-flex shrink-0 items-center justify-center rounded-full focus:outline-none"
+                >
+                  <Avatar
+                    name={selfProfile.display_name}
+                    avatarHash={selfProfile.avatar_hash}
+                    size="lg"
+                    presence={selfProfile.presence}
+                    online
+                    showPresenceDot
+                  />
+                  <span className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition group-hover:opacity-100">
+                    <Camera size={15} strokeWidth={1.75} />
+                  </span>
+                </button>
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-sm font-semibold text-[var(--lm-text-primary)]">
                     {selfProfile.display_name}
                   </div>
                   <div className="truncate text-xs text-[var(--lm-text-muted)]">
                     {selfProfile.device_name} · {selfProfile.user_id.slice(0, 8)}
+                  </div>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileOpen(false);
+                        onOpenAvatarCrop();
+                      }}
+                      className="inline-flex h-6 items-center gap-1 rounded bg-[var(--lm-surface)] px-2 text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                    >
+                      <Camera size={11} strokeWidth={1.75} />
+                      更换头像
+                    </button>
+                    {selfProfile.avatar_hash ? (
+                      <button
+                        type="button"
+                        onClick={() => void onResetAvatar()}
+                        className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                      >
+                        <RotateCcw size={11} strokeWidth={1.75} />
+                        恢复默认
+                      </button>
+                    ) : null}
                   </div>
                 </div>
               </div>

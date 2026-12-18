@@ -231,6 +231,7 @@ pub async fn get_workbench_snapshot(
         device_name: core.device_name(),
         display_name,
         department,
+        avatar_hash: core.local_avatar_hash(),
         status_text,
         offline_notice,
         presence: presence.into(),
@@ -1363,6 +1364,177 @@ pub async fn read_image_preview(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+pub async fn read_image_thumbnail(
+    state: State<'_, DesktopAppState>,
+    path: String,
+    max_dim: Option<u32>,
+) -> Result<String, String> {
+    let dim = max_dim.unwrap_or(360).clamp(64, 1024);
+    let p = PathBuf::from(&path);
+    let meta = tokio::fs::metadata(&p)
+        .await
+        .map_err(|_| format!("图片文件不存在: {path}"))?;
+    if !meta.is_file() {
+        return Err(format!("图片文件不存在: {path}"));
+    }
+    let name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    if !is_image_file_name(&name) {
+        return Err("仅支持常见图片格式预览".to_string());
+    }
+    if meta.len() > MAX_IMAGE_PREVIEW_BYTES {
+        return Err("图片体积超过 20 MB".to_string());
+    }
+
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let key_material = format!("{path}|{mtime_ms}|{}|{dim}", meta.len());
+    let key_hash = blake3::hash(key_material.as_bytes()).to_hex().to_string();
+
+    if let Some(cached) = state.get_cached_thumbnail(&key_hash) {
+        return Ok(cached);
+    }
+
+    let thumb_dir = state.data_dir.join("thumbnails");
+    let key_for_worker = key_hash.clone();
+    let data_url = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let jpg_cache = thumb_dir.join(format!("{key_for_worker}.jpg"));
+        if jpg_cache.is_file()
+            && let Ok(bytes) = std::fs::read(&jpg_cache)
+        {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            return Ok(format!("data:image/jpeg;base64,{encoded}"));
+        }
+        let png_cache = thumb_dir.join(format!("{key_for_worker}.png"));
+        if png_cache.is_file()
+            && let Ok(bytes) = std::fs::read(&png_cache)
+        {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            return Ok(format!("data:image/png;base64,{encoded}"));
+        }
+
+        let decoded = image::ImageReader::open(&p)
+            .map_err(err_str)?
+            .with_guessed_format()
+            .map_err(err_str)?
+            .decode();
+
+        let img = match decoded {
+            Ok(img) => img,
+            Err(err) => {
+                if meta.len() <= 1024 * 1024
+                    && let Ok(raw) = std::fs::read(&p)
+                {
+                    let mime = mime_for_image_name(&name);
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
+                    return Ok(format!("data:{mime};base64,{encoded}"));
+                }
+                return Err(format!("解析图片缩略图失败: {err}"));
+            }
+        };
+
+        let resized = if img.width() > dim || img.height() > dim {
+            img.resize(dim, dim, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+
+        let (buf, mime, cache_path) = if resized.color().has_alpha() {
+            let mut out = Vec::new();
+            let encoder = image::codecs::png::PngEncoder::new(&mut out);
+            let rgba = resized.to_rgba8();
+            image::ImageEncoder::write_image(
+                encoder,
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(err_str)?;
+            (out, "image/png", png_cache)
+        } else {
+            let mut out = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
+            let rgb = resized.to_rgb8();
+            encoder
+                .encode(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
+                .map_err(err_str)?;
+            (out, "image/jpeg", jpg_cache)
+        };
+
+        if std::fs::create_dir_all(&thumb_dir).is_ok() {
+            let tmp =
+                cache_path.with_file_name(format!("{key_for_worker}.{}.tmp", ulid::Ulid::new()));
+            if std::fs::write(&tmp, &buf).is_ok() && std::fs::rename(&tmp, &cache_path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(buf);
+        Ok(format!("data:{mime};base64,{encoded}"))
+    })
+    .await
+    .map_err(err_str)??;
+
+    state.put_cached_thumbnail(key_hash, data_url.clone());
+    Ok(data_url)
+}
+
+#[tauri::command]
+pub async fn read_avatar_by_hash(
+    state: State<'_, DesktopAppState>,
+    hash: String,
+) -> Result<Option<String>, String> {
+    let trimmed = hash.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if lm_storage::validate_blake3_hex(&trimmed).is_err() {
+        return Ok(None);
+    }
+
+    let found = state
+        .core
+        .storage()
+        .get_cas_object(trimmed.clone(), now_unix_ms())
+        .await
+        .map_err(err_str)?;
+    let Some((_, bytes)) = found else {
+        return Ok(None);
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+
+    let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else {
+        "image/png"
+    };
+
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(Some(format!("data:{mime};base64,{encoded}")))
+}
+
+#[tauri::command]
 pub async fn save_image_copy(source_path: String, dest_path: String) -> Result<(), String> {
     let src = PathBuf::from(&source_path);
     if !src.is_file() {
@@ -1391,16 +1563,39 @@ pub async fn set_presence(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn update_profile(
     state: State<'_, DesktopAppState>,
     display_name: Option<String>,
     department: Option<String>,
     status_text: Option<String>,
     offline_notice: Option<String>,
+    avatar_bytes: Option<Vec<u8>>,
+    clear_avatar: Option<bool>,
 ) -> Result<(), String> {
+    let avatar_payload = if clear_avatar == Some(true) {
+        Some(Vec::new())
+    } else if let Some(bytes) = avatar_bytes {
+        if bytes.is_empty() {
+            Some(Vec::new())
+        } else {
+            if bytes.len() > 512 * 1024 {
+                return Err("头像图片体积超过 512 KB 限制，请重新裁剪".to_string());
+            }
+            Some(bytes)
+        }
+    } else {
+        None
+    };
     state
         .core
-        .update_profile(display_name, department, status_text, offline_notice, None)
+        .update_profile(
+            display_name,
+            department,
+            status_text,
+            offline_notice,
+            avatar_payload,
+        )
         .await
         .map(|_| ())
         .map_err(err_str)

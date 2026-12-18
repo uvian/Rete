@@ -19,6 +19,8 @@ import type {
   GlobalSearchResultDto,
   GroupDto,
   GroupReadStatusDto,
+  MediaKindFilter,
+  MediaWallResultDto,
   MessageDto,
   MyDeviceDto,
   NetworkDiagnosticReportDto,
@@ -206,6 +208,14 @@ export const limesApi = {
     return invoke<string>("read_image_preview", { path });
   },
 
+  readImageThumbnail(path: string, maxDim = 360): Promise<string> {
+    return invoke<string>("read_image_thumbnail", { path, maxDim });
+  },
+
+  readAvatarByHash(hash: string): Promise<string | null> {
+    return invoke<string | null>("read_avatar_by_hash", { hash });
+  },
+
   saveImageCopy(sourcePath: string, destPath: string): Promise<void> {
     return invoke<void>("save_image_copy", { sourcePath, destPath });
   },
@@ -219,6 +229,8 @@ export const limesApi = {
     department?: string | null;
     statusText?: string | null;
     offlineNotice?: string | null;
+    avatarBytes?: number[] | null;
+    clearAvatar?: boolean | null;
   }): Promise<void> {
     return invoke<void>("update_profile", payload);
   },
@@ -309,12 +321,42 @@ export const limesApi = {
   globalSearch(
     query: string,
     convId?: string | null,
-    limit = 30,
+    limit = 50,
+    options?: {
+      senderUid?: string | null;
+      startTsMs?: number | null;
+      endTsMsExclusive?: number | null;
+    },
   ): Promise<GlobalSearchResultDto> {
     return invoke<GlobalSearchResultDto>("global_search", {
       query,
       convId: convId ?? null,
+      senderUid: options?.senderUid ?? null,
+      startTsMs: options?.startTsMs ?? null,
+      endTsMsExclusive: options?.endTsMsExclusive ?? null,
       limit,
+    });
+  },
+
+  queryMediaWall(params: {
+    convId?: string | null;
+    mediaKind?: MediaKindFilter;
+    query?: string | null;
+    senderUid?: string | null;
+    startTsMs?: number | null;
+    endTsMsExclusive?: number | null;
+    limit?: number;
+    offset?: number;
+  }): Promise<MediaWallResultDto> {
+    return invoke<MediaWallResultDto>("query_media_wall", {
+      convId: params.convId ?? null,
+      mediaKind: params.mediaKind ?? "all",
+      query: params.query ?? null,
+      senderUid: params.senderUid ?? null,
+      startTsMs: params.startTsMs ?? null,
+      endTsMsExclusive: params.endTsMsExclusive ?? null,
+      limit: params.limit ?? 80,
+      offset: params.offset ?? 0,
     });
   },
 
@@ -329,12 +371,12 @@ export const limesApi = {
   },
 
   listActiveDatesInMonth(
-    convId: string,
+    convId: string | null,
     year: number,
     month: number,
   ): Promise<number[]> {
     return invoke<number[]>("list_active_dates_in_month", {
-      convId,
+      convId: convId ?? null,
       year,
       month,
     });

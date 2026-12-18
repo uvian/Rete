@@ -254,6 +254,7 @@ export function ConversationSidebar({
                 >
                   <Avatar
                     name={conv.title}
+                    avatarHash={peer?.avatar_hash ?? null}
                     size="md"
                     variant={variant}
                     presence={peer?.presence ?? "online"}

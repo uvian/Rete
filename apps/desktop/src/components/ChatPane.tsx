@@ -16,7 +16,6 @@ import {
   AlertCircle,
   ArrowDown,
   Bell,
-  CalendarSearch,
   Check,
   CheckCheck,
   ChevronLeft,
@@ -62,6 +61,7 @@ import {
   PRESENCE_META,
   TRANSFER_STATE_META,
 } from "../lib/format";
+import { getCachedThumbnail } from "../lib/imageThumbCache";
 import { isTauriRuntime, limesApi } from "../lib/ipc";
 import type {
   ConversationDto,
@@ -75,12 +75,13 @@ import type {
   ReplyPreviewDto,
   TransferDto,
 } from "../types/limes";
-import { ChatDrawer, type ChatDrawerTab } from "./ChatDrawer";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox";
 import { DropConfirmModal, PasteImageModal } from "./Modals";
 import { Avatar } from "./ui/Avatar";
 import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
+import { LazyThumbImage } from "./ui/LazyThumbImage";
 import { Tooltip } from "./ui/Tooltip";
+import type { UnifiedSearchTab } from "./UnifiedSearchModal";
 
 const COMPOSER_HEIGHT_STORAGE_KEY = "limes.desktop.composer_height";
 const GROUP_MERGE_WINDOW_MS = 2 * 60 * 1000;
@@ -101,8 +102,10 @@ function getInitialComposerHeight(): number {
 interface ChatPaneProps {
   conversation: ConversationDto | null;
   peer: PeerDto | null;
+  peersById: Map<string, PeerDto>;
   group: GroupDto | null;
   selfUserId: string;
+  selfAvatarHash: string | null;
   messages: MessageDto[];
   draft: DraftDto | undefined;
   liveProgress: Record<string, LiveTransferProgress>;
@@ -143,17 +146,11 @@ interface ChatPaneProps {
   onOpenForward: (msg: MessageDto) => void;
   onOpenGroupReadStatus: (groupId: string, msgId: string) => void;
   onOpenGroupManage: (tab: "announcement" | "members") => void;
-  onOpenGlobalSearch: () => void;
+  onOpenChatSearch: (initialTab?: UnifiedSearchTab) => void;
   jumpTargetMsgId?: string | null;
   isHistoryWindow?: boolean;
   onConsumeJumpTarget?: () => void;
   onJumpToMessageAround?: (convId: string, msgId: string) => Promise<void>;
-  onJumpToDate?: (
-    convId: string,
-    year: number,
-    month: number,
-    day: number,
-  ) => Promise<void>;
   onReturnToLatest?: (convId: string) => Promise<void>;
   onAcceptTransfer: (
     transferId: string,
@@ -273,8 +270,10 @@ function buildReplyPreviewFromMessage(msg: MessageDto): ReplyPreviewDto {
 export function ChatPane({
   conversation,
   peer,
+  peersById,
   group,
   selfUserId,
+  selfAvatarHash,
   messages,
   draft,
   liveProgress,
@@ -304,12 +303,11 @@ export function ChatPane({
   onOpenForward,
   onOpenGroupReadStatus,
   onOpenGroupManage,
-  onOpenGlobalSearch,
+  onOpenChatSearch,
   jumpTargetMsgId = null,
   isHistoryWindow = false,
   onConsumeJumpTarget,
   onJumpToMessageAround,
-  onJumpToDate,
   onReturnToLatest,
   onAcceptTransfer,
   onRejectTransfer,
@@ -324,8 +322,6 @@ export function ChatPane({
   const [sending, setSending] = useState(false);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const [announcementExpanded, setAnnouncementExpanded] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<ChatDrawerTab>("calendar");
   const [nudgePopoverOpen, setNudgePopoverOpen] = useState(false);
   const [nudgeText, setNudgeText] = useState("");
   const [nudgeBusy, setNudgeBusy] = useState(false);
@@ -357,8 +353,6 @@ export function ChatPane({
     null,
   );
 
-  const [imageCache, setImageCache] = useState<Record<string, string>>({});
-  const requestedImagesRef = useRef<Set<string>>(new Set());
   const requestedWallpapersRef = useRef<Set<string>>(new Set());
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
@@ -537,49 +531,16 @@ export function ChatPane({
           (ft.is_image || m.msg_type === "image" || isImageName(ft.file_name)) &&
           (ft.state === "done" || ft.direction === "send")
         ) {
-          const src = imageCache[ft.local_path];
-          if (src) {
-            list.push({
-              id: ft.transfer_id,
-              fileName: ft.file_name,
-              localPath: ft.local_path,
-              src,
-            });
-          }
+          list.push({
+            id: ft.transfer_id,
+            fileName: ft.file_name,
+            localPath: ft.local_path,
+            src: getCachedThumbnail(ft.local_path, 480) ?? undefined,
+          });
         }
       }
     }
     return list;
-  }, [messages, imageCache]);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    const queueImage = (localPath: string) => {
-      if (!localPath || requestedImagesRef.current.has(localPath)) return;
-      requestedImagesRef.current.add(localPath);
-      void limesApi
-        .readImagePreview(localPath)
-        .then((dataUrl) => {
-          setImageCache((prev) => ({ ...prev, [localPath]: dataUrl }));
-        })
-        .catch(() => {});
-    };
-
-    for (const m of messages) {
-      if (m.status === "recalled") continue;
-      if (m.reply_preview?.image_path && !m.reply_preview.is_recalled) {
-        queueImage(m.reply_preview.image_path);
-      }
-      for (const ft of m.transfers) {
-        if (
-          ft.local_path &&
-          (ft.is_image || m.msg_type === "image" || isImageName(ft.file_name)) &&
-          (ft.state === "done" || ft.direction === "send")
-        ) {
-          queueImage(ft.local_path);
-        }
-      }
-    }
   }, [messages]);
 
   useEffect(() => {
@@ -1270,6 +1231,7 @@ export function ChatPane({
 
             <Avatar
               name={conversation.title}
+              avatarHash={peer?.avatar_hash ?? null}
               size="sm"
               variant={
                 conversation.conv_type === "self_chat"
@@ -1388,36 +1350,25 @@ export function ChatPane({
               </>
             ) : null}
 
-            <Tooltip label="全局搜索" shortcut="Ctrl+K" side="bottom">
+            <Tooltip label="查找聊天记录" shortcut="Ctrl+F" side="bottom">
               <button
                 type="button"
-                onClick={onOpenGlobalSearch}
+                onClick={() => onOpenChatSearch("all")}
                 className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                aria-label="全局搜索"
+                aria-label="查找聊天记录"
               >
                 <Search size={16} strokeWidth={1.75} />
               </button>
             </Tooltip>
 
-            <Tooltip label="文件 / 图片 / 日历跳转" side="bottom">
+            <Tooltip label="会话文件与图片" side="bottom">
               <button
                 type="button"
-                onClick={() => {
-                  if (drawerOpen) {
-                    setDrawerOpen(false);
-                  } else {
-                    setDrawerTab("calendar");
-                    setDrawerOpen(true);
-                  }
-                }}
-                className={`inline-flex h-8 w-8 items-center justify-center rounded-md transition ${
-                  drawerOpen
-                    ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
-                    : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                }`}
-                aria-label="文件、图片与日历日期跳转"
+                onClick={() => onOpenChatSearch("files")}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                aria-label="会话文件与图片"
               >
-                <CalendarSearch size={16} strokeWidth={1.75} />
+                <FolderOpen size={16} strokeWidth={1.75} />
               </button>
             </Tooltip>
 
@@ -1800,6 +1751,12 @@ export function ChatPane({
                             ) : (
                               <Avatar
                                 name={msg.sender_name}
+                                avatarHash={
+                                  isSelf
+                                    ? selfAvatarHash
+                                    : (peersById.get(msg.sender_uid)
+                                        ?.avatar_hash ?? null)
+                                }
                                 size="sm"
                                 variant={
                                   conversation.conv_type === "self_chat"
@@ -1856,11 +1813,6 @@ export function ChatPane({
                                         <ReplyQuoteCard
                                           replyToId={msg.reply_to_id}
                                           preview={replyPreview}
-                                          thumbSrc={
-                                            replyPreview?.image_path
-                                              ? imageCache[replyPreview.image_path]
-                                              : undefined
-                                          }
                                           onJump={() => {
                                             if (replyPreview?.is_deleted) {
                                               onNotify("原消息已被删除");
@@ -1899,9 +1851,13 @@ export function ChatPane({
                                       ) : null}
 
                                       {msg.transfers.slice(0, 6).map((ft) => {
-                                        const imgSrc = ft.local_path
-                                          ? imageCache[ft.local_path]
-                                          : undefined;
+                                        const isImageTransfer =
+                                          Boolean(ft.local_path) &&
+                                          (ft.is_image ||
+                                            msg.msg_type === "image" ||
+                                            isImageName(ft.file_name)) &&
+                                          (ft.state === "done" ||
+                                            ft.direction === "send");
                                         const live =
                                           liveProgress[ft.transfer_id];
                                         const transferred =
@@ -1926,7 +1882,7 @@ export function ChatPane({
                                           TRANSFER_STATE_META[ft.state];
 
                                         if (
-                                          imgSrc &&
+                                          isImageTransfer &&
                                           ft.state !== "pending_manual"
                                         ) {
                                           const lbIdx =
@@ -1946,10 +1902,12 @@ export function ChatPane({
                                                 }}
                                                 className="block max-w-full overflow-hidden focus:outline-none sm:max-w-xs"
                                               >
-                                                <img
-                                                  src={imgSrc}
+                                                <LazyThumbImage
+                                                  localPath={ft.local_path}
                                                   alt={ft.file_name}
-                                                  className="max-h-60 max-w-full w-auto object-cover transition hover:opacity-95"
+                                                  maxDim={480}
+                                                  className="min-h-24 min-w-36 max-w-full bg-[var(--lm-surface)]"
+                                                  imgClassName="max-h-60 max-w-full w-auto object-cover transition hover:opacity-95"
                                                 />
                                               </button>
                                               <div className="flex min-w-0 items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] text-[var(--lm-text-muted)]">
@@ -2267,17 +2225,17 @@ export function ChatPane({
 
           {replyTo ? (() => {
             const composerReply = buildReplyPreviewFromMessage(replyTo);
-            const composerThumb = composerReply.image_path
-              ? imageCache[composerReply.image_path]
-              : undefined;
             return (
               <div className="flex items-center justify-between gap-2.5 border-b border-[var(--lm-border-subtle)] bg-[var(--lm-canvas-subtle)] px-4 py-2 text-xs">
                 <div className="flex min-w-0 flex-1 items-center gap-2 border-l-2 border-[var(--lm-brand)] pl-2.5">
-                  {composerThumb ? (
-                    <img
-                      src={composerThumb}
+                  {composerReply.image_path ? (
+                    <LazyThumbImage
+                      localPath={composerReply.image_path}
                       alt={composerReply.file_name ?? "图片"}
-                      className="h-7 w-7 shrink-0 rounded object-cover"
+                      maxDim={96}
+                      iconSize={13}
+                      className="h-7 w-7 shrink-0 rounded bg-[var(--lm-surface)]"
+                      imgClassName="h-full w-full object-cover"
                     />
                   ) : composerReply.msg_type === "image" ? (
                     <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
@@ -2518,33 +2476,6 @@ export function ChatPane({
         ) : null}
       </main>
 
-      {drawerOpen ? (
-        <ChatDrawer
-          convId={conversation.conv_id}
-          messages={messages}
-          initialTab={drawerTab}
-          onClose={() => setDrawerOpen(false)}
-          onJumpToMessageId={(mid) => jumpToMessage(mid)}
-          onJumpToDate={async (year, month, day) => {
-            if (onJumpToDate) {
-              await onJumpToDate(conversation.conv_id, year, month, day);
-            }
-          }}
-          onOpenImagePath={(localPath) => {
-            const idx = conversationImages.findIndex(
-              (img) => img.localPath === localPath,
-            );
-            if (idx >= 0) {
-              setLightboxIndex(idx);
-            } else {
-              void onOpenFile(localPath);
-            }
-          }}
-          onOpenFile={onOpenFile}
-          onRevealFile={onRevealFile}
-        />
-      ) : null}
-
       <ContextMenu
         open={msgContextMenu !== null && contextMenuMsg !== null}
         x={msgContextMenu?.x ?? 0}
@@ -2559,12 +2490,10 @@ export function ChatPane({
 function ReplyQuoteCard({
   replyToId,
   preview,
-  thumbSrc,
   onJump,
 }: {
   replyToId: string;
   preview: ReplyPreviewDto | null;
-  thumbSrc?: string;
   onJump: () => void;
 }) {
   const isMutedState = Boolean(preview?.is_recalled || preview?.is_deleted);
@@ -2579,11 +2508,14 @@ function ReplyQuoteCard({
       onClick={onJump}
       className="mb-2 flex w-full min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-md border-l-2 border-[var(--lm-brand)] bg-black/[0.045] px-2.5 py-1.5 text-left transition hover:bg-black/[0.08] dark:bg-white/[0.07] dark:hover:bg-white/[0.12]"
     >
-      {!isMutedState && thumbSrc ? (
-        <img
-          src={thumbSrc}
-          alt={preview?.file_name ?? "引用图片"}
-          className="h-8 w-8 shrink-0 rounded object-cover"
+      {!isMutedState && preview?.image_path ? (
+        <LazyThumbImage
+          localPath={preview.image_path}
+          alt={preview.file_name ?? "引用图片"}
+          maxDim={96}
+          iconSize={14}
+          className="h-8 w-8 shrink-0 rounded bg-[var(--lm-surface)]"
+          imgClassName="h-full w-full object-cover"
         />
       ) : !isMutedState && msgType === "image" ? (
         <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">

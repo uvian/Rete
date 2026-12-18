@@ -206,6 +206,7 @@ export function ContactsSidebar({
                 >
                   <Avatar
                     name={peerLabel(peer)}
+                    avatarHash={peer.avatar_hash}
                     size="md"
                     presence={peer.presence}
                     online={peer.is_online}

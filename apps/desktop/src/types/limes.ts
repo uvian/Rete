@@ -56,6 +56,7 @@ export interface SelfProfileDto {
   device_name: string;
   display_name: string;
   department: string;
+  avatar_hash: string | null;
   status_text: string;
   offline_notice: string;
   presence: UiPresence;
@@ -68,6 +69,7 @@ export interface PeerDto {
   display_name: string;
   remark: string;
   department: string;
+  avatar_hash: string | null;
   status_text: string;
   offline_notice: string;
   is_blocked: boolean;
@@ -464,6 +466,7 @@ export interface SearchPeerHitDto {
   display_name: string;
   remark: string;
   department: string;
+  avatar_hash: string | null;
   is_online: boolean;
   presence: UiPresence;
 }
@@ -491,6 +494,10 @@ export interface SearchFileHitDto {
   msg_id: string;
   conv_id: string;
   conv_title: string;
+  sender_uid: string;
+  sender_name: string;
+  direction: TransferDirection;
+  state: TransferState;
   file_name: string;
   rel_path: string;
   total_size: number;
@@ -505,6 +512,36 @@ export interface GlobalSearchResultDto {
   groups: SearchGroupHitDto[];
   messages: SearchMessageHitDto[];
   files: SearchFileHitDto[];
+}
+
+export type MediaKindFilter = "all" | "images" | "files";
+
+export interface MediaWallItemDto {
+  transfer_id: string;
+  msg_id: string;
+  conv_id: string;
+  conv_title: string;
+  direction: TransferDirection;
+  sender_uid: string;
+  sender_name: string;
+  file_name: string;
+  rel_path: string;
+  total_size: number;
+  local_path: string;
+  state: TransferState;
+  is_image: boolean;
+  created_at: number;
+}
+
+export interface MediaSenderOptionDto {
+  user_id: string;
+  display_name: string;
+}
+
+export interface MediaWallResultDto {
+  items: MediaWallItemDto[];
+  senders: MediaSenderOptionDto[];
+  has_more: boolean;
 }
 
 export interface ConversationMediaItemDto {
@@ -544,6 +581,7 @@ export interface DesktopNotificationDto {
   conv_type: string;
   title: string;
   sender_name: string;
+  avatar_hash: string | null;
   preview: string;
   masked: boolean;
   is_file_offer: boolean;

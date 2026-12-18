@@ -407,3 +407,49 @@ pub struct GroupReadStatus {
     pub unread_count: usize,
     pub total_target_count: usize,
 }
+
+/// Media category filter for unified search and conversation media/file wall queries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKindFilter {
+    #[default]
+    All,
+    Images,
+    Files,
+}
+
+/// Query parameters for filtering messages by optional CJK FTS5 keyword, conversation,
+/// sender, and UTC millisecond timestamp range.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageSearchFilter {
+    pub query: Option<String>,
+    pub conv_id: Option<String>,
+    pub sender_uid: Option<String>,
+    pub start_ts_ms: Option<i64>,
+    pub end_ts_ms_exclusive: Option<i64>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// Query parameters for filtering file & image transfers by conversation, media kind,
+/// filename keyword, sender, and UTC millisecond timestamp range.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaQuery {
+    pub conv_id: Option<String>,
+    pub media_kind: MediaKindFilter,
+    pub query: Option<String>,
+    pub sender_uid: Option<String>,
+    pub start_ts_ms: Option<i64>,
+    pub end_ts_ms_exclusive: Option<i64>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// Enriched media/file transfer row joined with parent message metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaTransferRow {
+    pub transfer: FileTransferRecord,
+    pub conv_id: String,
+    pub created_at: i64,
+    pub sender_uid: String,
+}

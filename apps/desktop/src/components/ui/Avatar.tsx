@@ -1,5 +1,6 @@
-import type { CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { FolderSync, Users } from "lucide-react";
+import { useAvatarSrc } from "../../lib/avatarCache";
 import { initialsOf, PRESENCE_META } from "../../lib/format";
 import type { UiPresence } from "../../types/limes";
 
@@ -7,6 +8,8 @@ interface AvatarProps {
   name: string;
   size?: "sm" | "md" | "lg";
   variant?: "user" | "group" | "self";
+  avatarHash?: string | null;
+  avatarSrc?: string | null;
   presence?: UiPresence;
   online?: boolean;
   showPresenceDot?: boolean;
@@ -57,10 +60,21 @@ export function Avatar({
   name,
   size = "md",
   variant = "user",
+  avatarHash = null,
+  avatarSrc = null,
   presence = "online",
   online = true,
   showPresenceDot = false,
 }: AvatarProps) {
+  const cachedSrc = useAvatarSrc(variant === "user" ? avatarHash : null);
+  const effectiveSrc = variant === "user" ? (avatarSrc ?? cachedSrc) : null;
+  const [broken, setBroken] = useState(false);
+
+  useEffect(() => {
+    setBroken(false);
+  }, [effectiveSrc]);
+
+  const showImage = Boolean(effectiveSrc && !broken);
   const dotColor = online ? PRESENCE_META[presence].dotClass : "bg-[#BBBFD0]";
   const dotSpec = DOT_SPEC[size];
   const maskStyle: CSSProperties | undefined = showPresenceDot
@@ -74,15 +88,25 @@ export function Avatar({
     <div className="relative inline-flex shrink-0 items-center justify-center">
       <div
         style={maskStyle}
-        className={`inline-flex items-center justify-center rounded-full font-medium tracking-tight select-none ${SIZE_CLASSES[size]} ${
-          variant === "self"
-            ? "bg-[var(--lm-brand)] text-white"
-            : variant === "group"
-              ? "bg-[#0097A7] text-white dark:bg-[#0D8A99]"
-              : paletteFor(name)
+        className={`inline-flex items-center justify-center overflow-hidden rounded-full font-medium tracking-tight select-none ${SIZE_CLASSES[size]} ${
+          showImage
+            ? "bg-[var(--lm-surface)]"
+            : variant === "self"
+              ? "bg-[var(--lm-brand)] text-white"
+              : variant === "group"
+                ? "bg-[#0097A7] text-white dark:bg-[#0D8A99]"
+                : paletteFor(name)
         }`}
       >
-        {variant === "self" ? (
+        {showImage && effectiveSrc ? (
+          <img
+            src={effectiveSrc}
+            alt={name}
+            draggable={false}
+            onError={() => setBroken(true)}
+            className="h-full w-full object-cover"
+          />
+        ) : variant === "self" ? (
           <FolderSync size={size === "sm" ? 15 : 17} strokeWidth={1.75} />
         ) : variant === "group" ? (
           <Users size={size === "sm" ? 15 : 17} strokeWidth={1.75} />

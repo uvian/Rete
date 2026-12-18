@@ -185,6 +185,8 @@ pub fn run() {
             commands::reveal_in_explorer,
             commands::open_local_file,
             commands::read_image_preview,
+            commands::read_image_thumbnail,
+            commands::read_avatar_by_hash,
             commands::save_image_copy,
             commands::set_presence,
             commands::update_profile,
@@ -204,6 +206,7 @@ pub fn run() {
             commands::send_nudge,
             // Session 6B commands
             commands_6b::global_search,
+            commands_6b::query_media_wall,
             commands_6b::list_conversation_media,
             commands_6b::list_active_dates_in_month,
             commands_6b::jump_to_date,

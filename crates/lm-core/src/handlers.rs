@@ -32,7 +32,10 @@ use tracing::{debug, info, warn};
 
 use crate::events::CoreEvent;
 use crate::identity::{dm_conv_id, group_conv_id, id_to_hex, now_unix_ms};
-use crate::state::{PendingTransferEntry, SharedCoreState, device_type_to_kind, msg_kind_to_type};
+use crate::state::{
+    PendingTransferEntry, SharedCoreState, detect_avatar_mime, device_type_to_kind,
+    msg_kind_to_type,
+};
 
 // ---------------------------------------------------------------------------
 // 1. HandshakePolicy (Stream 0x01 Blocklist + Device Revocation)
@@ -463,15 +466,31 @@ async fn handle_incoming_profile_sync(
     }
     let now_ms = now_unix_ms() as i64;
     let mut avatar_hash_hex = profile.avatar_hash.map(|h| id_to_hex(&h));
+    let mut received_avatar_bytes = false;
     if let Some(bytes) = &profile.avatar_bytes
         && !bytes.is_empty()
         && let Ok((cas_rec, _)) = state
             .storage
-            .put_cas_object(bytes.clone(), "image/png".to_string(), false, now_ms)
+            .put_cas_object(
+                bytes.clone(),
+                detect_avatar_mime(bytes).to_string(),
+                true,
+                now_ms,
+            )
             .await
     {
         avatar_hash_hex = Some(cas_rec.hash);
+        received_avatar_bytes = true;
     }
+
+    // If the peer advertised an avatar_hash without bytes and we don't have it in local CAS yet,
+    // fetch it in the background so avatars stay synced across reconnects and partial pushes.
+    let should_fetch_avatar = !received_avatar_bytes
+        && avatar_hash_hex.as_deref().is_some_and(|hex| {
+            !lm_storage::cas_object_path(&state.storage.layout().cas_dir(), hex)
+                .map(|p| p.is_file())
+                .unwrap_or(false)
+        });
 
     let uid_hex = id_to_hex(&profile.user_id);
     if let Ok(updated) = state
@@ -496,6 +515,14 @@ async fn handle_incoming_profile_sync(
             status_text: profile.status_text,
             offline_notice: profile.offline_notice,
             profile_version: profile.profile_version,
+        });
+    }
+
+    if should_fetch_avatar {
+        let st = Arc::clone(state);
+        let peer_did = peer.peer_device_id;
+        tokio::spawn(async move {
+            let _ = crate::engine::pull_peer_profile_inner(&st, peer_did, true).await;
         });
     }
 }

@@ -1659,3 +1659,110 @@ async fn app_lock_password_background_continuity_and_24_char_recovery_code() {
     alice.shutdown().await;
     bob.shutdown().await;
 }
+
+#[tokio::test]
+async fn fix3_custom_avatar_sync_pinned_cas_and_clear() {
+    let dir_a = TempDir::new("fix3-avatar-a");
+    let dir_b = TempDir::new("fix3-avatar-b");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "Alice",
+            "PC-A",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_b.path(),
+            "Bob",
+            "PC-B",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    let bob_uid = bob.user_id();
+    let bob_did = bob.device_id();
+    let bob_uid_hex = id_to_hex(&bob_uid);
+
+    wait_for_peer(&alice, bob_did, Duration::from_secs(5)).await;
+    wait_for_peer(&bob, alice.device_id(), Duration::from_secs(5)).await;
+
+    // 1. Bob uploads a custom WebP/PNG avatar -> stored pinned in local CAS & pushed to Alice.
+    let fake_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let mut alice_ev = alice.subscribe();
+    let set_sync = bob
+        .update_profile(None, None, None, None, Some(fake_png.clone()))
+        .await
+        .expect("bob set avatar");
+
+    let expected_hash = bob.local_avatar_hash().expect("bob local avatar hash");
+    let _ = wait_event(&mut alice_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::PeerProfileUpdated {
+            user_id,
+            profile_version,
+            ..
+        } if user_id == bob_uid && profile_version >= set_sync.profile_version => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Alice should have Bob's avatar_hash persisted and the CAS blob pinned so cleanup never deletes it!
+    let bob_rec = alice
+        .storage()
+        .get_peer(bob_uid_hex.clone())
+        .await
+        .unwrap()
+        .expect("alice has bob peer record");
+    assert_eq!(bob_rec.avatar_hash.as_deref(), Some(expected_hash.as_str()));
+
+    let cas_meta = alice
+        .storage()
+        .get_cas_object_meta(expected_hash.clone())
+        .await
+        .unwrap()
+        .expect("alice has bob avatar cas meta");
+    assert!(cas_meta.is_pinned, "received peer avatar MUST be pinned");
+
+    let eviction = alice.storage().clear_unpinned_cas().await.unwrap();
+    assert_eq!(eviction.removed_count, 0);
+    let (_, stored_bytes) = alice
+        .storage()
+        .get_cas_object(expected_hash.clone(), 1_766_000_000_000)
+        .await
+        .unwrap()
+        .expect("pinned peer avatar survives unpinned cleanup");
+    assert_eq!(stored_bytes, fake_png);
+
+    // 2. Bob clears avatar back to default -> synced to Alice as None.
+    let clear_sync = bob
+        .update_profile(None, None, None, None, Some(Vec::new()))
+        .await
+        .expect("bob clear avatar");
+    assert!(bob.local_avatar_hash().is_none());
+
+    let _ = wait_event(&mut alice_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::PeerProfileUpdated {
+            user_id,
+            profile_version,
+            ..
+        } if user_id == bob_uid && profile_version >= clear_sync.profile_version => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let cleared_rec = alice
+        .storage()
+        .get_peer(bob_uid_hex)
+        .await
+        .unwrap()
+        .expect("bob peer record");
+    assert!(cleared_rec.avatar_hash.is_none());
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+}

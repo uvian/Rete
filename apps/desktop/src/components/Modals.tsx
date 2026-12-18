@@ -194,6 +194,7 @@ export function BroadcastModal({
                       </span>
                       <Avatar
                         name={peerLabel(peer)}
+                        avatarHash={peer.avatar_hash}
                         size="sm"
                         online={peer.is_online}
                         presence={peer.presence}
@@ -454,6 +455,7 @@ export function CreateGroupModal({
                       </span>
                       <Avatar
                         name={peerLabel(peer)}
+                        avatarHash={peer.avatar_hash}
                         size="sm"
                         online={peer.is_online}
                         presence={peer.presence}
@@ -670,7 +672,14 @@ export function GroupManageModal({
                   className="flex items-center justify-between rounded-md bg-[var(--lm-surface)] px-3 py-2 text-xs"
                 >
                   <div className="flex items-center gap-2.5">
-                    <Avatar name={m.display_name} size="sm" />
+                    <Avatar
+                      name={m.display_name}
+                      avatarHash={
+                        peers.find((p) => p.user_id === m.user_id)?.avatar_hash ??
+                        null
+                      }
+                      size="sm"
+                    />
                     <span className="font-medium text-[var(--lm-text-primary)]">
                       {m.display_name}
                     </span>

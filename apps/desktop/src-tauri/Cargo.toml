@@ -24,6 +24,8 @@ lm-proto = { path = "../../../crates/lm-proto" }
 lm-storage = { path = "../../../crates/lm-storage" }
 
 base64 = "0.22"
+blake3 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 qrcode = { version = "0.14", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

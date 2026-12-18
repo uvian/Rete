@@ -259,6 +259,7 @@ export function ContactDetailPane({
               <div className="flex min-w-0 items-center gap-3.5">
               <Avatar
                 name={peerLabel(peer)}
+                avatarHash={peer.avatar_hash}
                 size="lg"
                 presence={peer.presence}
                 online={peer.is_online}

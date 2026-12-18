@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, X } from "lucide-react";
 import { AppLockScreen } from "./components/AppLockScreen";
+import { AvatarCropModal } from "./components/AvatarCropModal";
 import { ChatPane } from "./components/ChatPane";
 import { ContactDetailPane } from "./components/ContactDetailPane";
 import { ContactsSidebar } from "./components/ContactsSidebar";
 import { ConversationSidebar } from "./components/ConversationSidebar";
-import { GlobalSearchModal } from "./components/GlobalSearchModal";
 import {
   BroadcastModal,
   CreateGroupModal,
@@ -19,10 +19,15 @@ import { ToolsPane } from "./components/ToolsPane";
 import { TransferCenterPane } from "./components/TransferCenterPane";
 import { BrandLogo } from "./components/ui/BrandLogo";
 import {
+  UnifiedSearchModal,
+  type UnifiedSearchTab,
+} from "./components/UnifiedSearchModal";
+import {
   applyAppearanceToDocument,
   loadCachedAppearance,
   resolveIsDark,
 } from "./lib/appearance";
+import { primeAvatarCache } from "./lib/avatarCache";
 import { isTauriRuntime, limesApi } from "./lib/ipc";
 import type {
   AppSettingsDto,
@@ -109,6 +114,7 @@ function buildBrowserPreviewData(): {
       device_name: "WORKSTATION-01",
       display_name: "林工",
       department: "总工办",
+      avatar_hash: null,
       status_text: "办公室在线",
       offline_notice: "",
       presence: "online",
@@ -165,6 +171,7 @@ function buildBrowserPreviewData(): {
         display_name: "张建国",
         remark: "",
         department: "结构设计一组",
+        avatar_hash: null,
         status_text: "审查施工图中",
         offline_notice: "",
         is_blocked: false,
@@ -195,6 +202,7 @@ function buildBrowserPreviewData(): {
         display_name: "陈思雨",
         remark: "",
         department: "机电暖通组",
+        avatar_hash: null,
         status_text: "现场踏勘",
         offline_notice: "下午在工地现场，急事请直接发图纸留言",
         is_blocked: false,
@@ -528,7 +536,11 @@ export function App() {
     tab: "announcement" | "members";
   } | null>(null);
   const [forwardMsg, setForwardMsg] = useState<MessageDto | null>(null);
-  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [searchModalState, setSearchModalState] = useState<{
+    scope: "current" | "all";
+    tab: UnifiedSearchTab;
+  } | null>(null);
+  const [avatarCropOpen, setAvatarCropOpen] = useState(false);
   const [groupReadModal, setGroupReadModal] = useState<{
     loading: boolean;
     status: GroupReadStatusDto | null;
@@ -1007,12 +1019,15 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        (e.key.toLowerCase() === "k" || e.key.toLowerCase() === "f")
-      ) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setGlobalSearchOpen(true);
+        setSearchModalState({ scope: "all", tab: "all" });
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setSearchModalState({
+          scope: activeConvIdRef.current ? "current" : "all",
+          tab: "all",
+        });
       } else if (e.altKey && e.key === "1") {
         handleSelectNavTab("messages");
       } else if (e.altKey && e.key === "2") {
@@ -1160,6 +1175,57 @@ export function App() {
       notify("个人资料已同步至在线同事");
     } catch (err) {
       notify(`更新资料失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleSaveAvatar = async (bytes: number[], previewDataUrl: string) => {
+    if (!isTauriRuntime()) {
+      const mockHash = `preview-${Date.now()}`;
+      primeAvatarCache(mockHash, previewDataUrl);
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              self_profile: { ...prev.self_profile, avatar_hash: mockHash },
+            }
+          : prev,
+      );
+      notify("头像已更新");
+      return;
+    }
+    try {
+      await limesApi.updateProfile({ avatarBytes: bytes });
+      const snap = await limesApi.getWorkbenchSnapshot();
+      if (snap.self_profile.avatar_hash) {
+        primeAvatarCache(snap.self_profile.avatar_hash, previewDataUrl);
+      }
+      setSnapshot(snap);
+      notify("个人头像已更新并同步至在线同事");
+    } catch (err) {
+      notify(`更新头像失败：${String(err)}`, "error");
+      throw err;
+    }
+  };
+
+  const handleResetAvatar = async () => {
+    if (!isTauriRuntime()) {
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              self_profile: { ...prev.self_profile, avatar_hash: null },
+            }
+          : prev,
+      );
+      notify("已恢复默认头像");
+      return;
+    }
+    try {
+      await limesApi.updateProfile({ clearAvatar: true });
+      await refreshSnapshot();
+      notify("已恢复默认头像并同步至在线同事");
+    } catch (err) {
+      notify(`恢复默认头像失败：${String(err)}`, "error");
     }
   };
 
@@ -1445,6 +1511,8 @@ export function App() {
         onCycleTheme={cycleTheme}
         onChangePresence={handleChangePresence}
         onUpdateProfile={handleUpdateProfile}
+        onOpenAvatarCrop={() => setAvatarCropOpen(true)}
+        onResetAvatar={handleResetAvatar}
         onClickLockPlaceholder={handleClickLockRail}
       />
 
@@ -1554,7 +1622,9 @@ export function App() {
             }}
             onOpenCreateGroup={() => setCreateGroupOpen(true)}
             onOpenBroadcast={() => setBroadcastOpen(true)}
-            onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
+            onOpenGlobalSearch={() =>
+              setSearchModalState({ scope: "all", tab: "all" })
+            }
               networkStatus={snapshot.network_status}
               onToggleRelay={handleToggleRelay}
               onRefreshDiscovery={handleRefreshDiscovery}
@@ -1565,8 +1635,10 @@ export function App() {
             <ChatPane
               conversation={activeConversation}
               peer={activePeer}
+              peersById={peersById}
               group={activeGroup}
               selfUserId={snapshot.self_profile.user_id}
+              selfAvatarHash={snapshot.self_profile.avatar_hash}
               messages={activeConvId ? messagesByConv[activeConvId] ?? [] : []}
               draft={activeConvId ? draftsByConv[activeConvId] : undefined}
               liveProgress={liveProgress}
@@ -1660,12 +1732,16 @@ export function App() {
                 setGroupManageState({ groupId: activeGroup.group_id, tab });
               }
             }}
-            onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
+            onOpenChatSearch={(initialTab = "all") =>
+              setSearchModalState({
+                scope: activeConvId ? "current" : "all",
+                tab: initialTab,
+              })
+            }
             jumpTargetMsgId={jumpTargetMsgId}
             isHistoryWindow={historyWindowConvId === activeConvId && activeConvId !== null}
             onConsumeJumpTarget={() => setJumpTargetMsgId(null)}
             onJumpToMessageAround={(cid, mid) => handleJumpToConversation(cid, mid)}
-            onJumpToDate={handleJumpToDate}
             onReturnToLatest={handleReturnToLatest}
             onAcceptTransfer={async (tid, customPath) => {
               try {
@@ -1903,6 +1979,8 @@ export function App() {
           onReloadSettings={loadAppSettings}
           onRefreshSnapshot={refreshSnapshot}
           onUpdateProfile={handleUpdateProfile}
+          onOpenAvatarCrop={() => setAvatarCropOpen(true)}
+          onResetAvatar={handleResetAvatar}
           onToggleRelay={handleToggleRelay}
           onRefreshDiscovery={handleRefreshDiscovery}
           onNotify={notify}
@@ -1971,17 +2049,45 @@ export function App() {
         />
       ) : null}
 
-      {globalSearchOpen ? (
-        <GlobalSearchModal
+      {searchModalState ? (
+        <UnifiedSearchModal
           conversations={snapshot.conversations}
           peers={snapshot.peers}
+          selfProfile={snapshot.self_profile}
           groups={snapshot.groups}
           messagesByConv={messagesByConv}
           activeConvId={activeConvId}
+          initialScope={searchModalState.scope}
+          initialTab={searchModalState.tab}
           onJumpToConversation={(cid, mid) => {
             void handleJumpToConversation(cid, mid);
           }}
-          onClose={() => setGlobalSearchOpen(false)}
+          onJumpToDate={handleJumpToDate}
+          onOpenFile={async (path) => {
+            try {
+              await limesApi.openLocalFile(path);
+            } catch (err) {
+              notify(`打开文件失败：${String(err)}`, "error");
+            }
+          }}
+          onRevealFile={async (path) => {
+            try {
+              await limesApi.revealInExplorer(path);
+            } catch (err) {
+              notify(`定位文件失败：${String(err)}`, "error");
+            }
+          }}
+          onNotify={notify}
+          onClose={() => setSearchModalState(null)}
+        />
+      ) : null}
+
+      {avatarCropOpen ? (
+        <AvatarCropModal
+          displayName={snapshot.self_profile.display_name}
+          onConfirm={handleSaveAvatar}
+          onClose={() => setAvatarCropOpen(false)}
+          onNotify={notify}
         />
       ) : null}
 

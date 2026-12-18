@@ -123,6 +123,7 @@ pub struct SelfProfileDto {
     pub device_name: String,
     pub display_name: String,
     pub department: String,
+    pub avatar_hash: Option<String>,
     pub status_text: String,
     pub offline_notice: String,
     pub presence: UiPresence,
@@ -136,6 +137,7 @@ pub struct PeerDto {
     pub display_name: String,
     pub remark: String,
     pub department: String,
+    pub avatar_hash: Option<String>,
     pub status_text: String,
     pub offline_notice: String,
     pub is_blocked: bool,
@@ -181,6 +183,7 @@ impl PeerDto {
             display_name: record.display_name.clone(),
             remark: record.remark.clone(),
             department: record.department.clone(),
+            avatar_hash: record.avatar_hash.clone(),
             status_text: record.status_text.clone(),
             offline_notice: record.offline_notice.clone(),
             is_blocked: record.is_blocked,
@@ -595,6 +598,7 @@ pub struct SearchPeerHitDto {
     pub display_name: String,
     pub remark: String,
     pub department: String,
+    pub avatar_hash: Option<String>,
     pub is_online: bool,
     pub presence: UiPresence,
 }
@@ -625,6 +629,10 @@ pub struct SearchFileHitDto {
     pub msg_id: String,
     pub conv_id: String,
     pub conv_title: String,
+    pub sender_uid: String,
+    pub sender_name: String,
+    pub direction: TransferDirection,
+    pub state: TransferState,
     pub file_name: String,
     pub rel_path: String,
     pub total_size: u64,
@@ -640,6 +648,37 @@ pub struct GlobalSearchResultDto {
     pub groups: Vec<SearchGroupHitDto>,
     pub messages: Vec<SearchMessageHitDto>,
     pub files: Vec<SearchFileHitDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaWallItemDto {
+    pub transfer_id: String,
+    pub msg_id: String,
+    pub conv_id: String,
+    pub conv_title: String,
+    pub direction: TransferDirection,
+    pub sender_uid: String,
+    pub sender_name: String,
+    pub file_name: String,
+    pub rel_path: String,
+    pub total_size: u64,
+    pub local_path: String,
+    pub state: TransferState,
+    pub is_image: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaSenderOptionDto {
+    pub user_id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaWallResultDto {
+    pub items: Vec<MediaWallItemDto>,
+    pub senders: Vec<MediaSenderOptionDto>,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

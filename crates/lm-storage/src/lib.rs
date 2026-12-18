@@ -58,8 +58,9 @@ pub use migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS, run_migrations};
 pub use models::{
     CasObjectRecord, ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceKind,
     DeviceRecord, DraftRecord, FileTransferRecord, GroupMemberRecord, GroupReadMember,
-    GroupReadStatus, GroupRecord, GroupRole, MessageRecord, MessageStatus, MessageType, PeerRecord,
-    ReadReceiptRecord, SearchHit, SyncCursorRecord, TransferDirection, TransferState,
+    GroupReadStatus, GroupRecord, GroupRole, MediaKindFilter, MediaQuery, MediaTransferRow,
+    MessageRecord, MessageSearchFilter, MessageStatus, MessageType, PeerRecord, ReadReceiptRecord,
+    SearchHit, SyncCursorRecord, TransferDirection, TransferState,
 };
 pub use part_transfer::{
     PartTransferWriter, expected_chunk_len, missing_chunk_count, part_path_for,
@@ -511,6 +512,15 @@ impl Storage {
             .await
     }
 
+    pub async fn search_messages_filtered(
+        &self,
+        filter: MessageSearchFilter,
+    ) -> Result<Vec<SearchHit>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::search_messages_filtered(conn, &filter))
+            .await
+    }
+
     pub async fn list_active_dates_in_month(
         &self,
         conv_id: String,
@@ -521,6 +531,26 @@ impl Storage {
         self.db
             .with_reader_async(move |conn| {
                 repo::list_active_dates_in_month(conn, &conv_id, year, month, tz_offset_minutes)
+            })
+            .await
+    }
+
+    pub async fn list_active_dates_in_month_scope(
+        &self,
+        conv_id: Option<String>,
+        year: i32,
+        month: u32,
+        tz_offset_minutes: i32,
+    ) -> Result<Vec<u32>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::list_active_dates_in_month_scope(
+                    conn,
+                    conv_id.as_deref(),
+                    year,
+                    month,
+                    tz_offset_minutes,
+                )
             })
             .await
     }
@@ -653,6 +683,24 @@ impl Storage {
             .with_reader_async(move |conn| {
                 repo::search_file_transfers(conn, &query, conv_id.as_deref(), limit)
             })
+            .await
+    }
+
+    pub async fn query_media_transfers(
+        &self,
+        filter: MediaQuery,
+    ) -> Result<Vec<MediaTransferRow>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::query_media_transfers(conn, &filter))
+            .await
+    }
+
+    pub async fn list_media_senders(
+        &self,
+        conv_id: Option<String>,
+    ) -> Result<Vec<String>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::list_media_senders(conn, conv_id.as_deref()))
             .await
     }
 
@@ -830,6 +878,15 @@ impl Storage {
         tokio::task::spawn_blocking(move || cas::get_cas_object_sync(&db, &cas_root, &hash, now_ms))
             .await
             .map_err(|e| StorageError::TaskJoin(e.to_string()))?
+    }
+
+    pub async fn get_cas_object_meta(
+        &self,
+        hash: String,
+    ) -> Result<Option<CasObjectRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_cas_object_meta(conn, &hash))
+            .await
     }
 
     pub async fn set_cas_pinned(&self, hash: String, pinned: bool) -> Result<bool, StorageError> {

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
@@ -31,6 +32,35 @@ pub struct DesktopAppState {
     pub tray_blink_running: Arc<AtomicBool>,
     pub pending_nav_conv: Mutex<Option<String>>,
     pub hotkeys: Mutex<Option<GlobalHotkeyManager>>,
+    pub thumb_cache: Mutex<BoundedThumbCache>,
+}
+
+const MAX_MEMORY_THUMB_ENTRIES: usize = 256;
+
+#[derive(Default)]
+pub struct BoundedThumbCache {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedThumbCache {
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.map.get(key).cloned()
+    }
+
+    pub fn insert(&mut self, key: String, data_url: String) {
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = data_url;
+            return;
+        }
+        while self.order.len() >= MAX_MEMORY_THUMB_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, data_url);
+    }
 }
 
 impl DesktopAppState {
@@ -50,6 +80,7 @@ impl DesktopAppState {
             tray_blink_running: Arc::new(AtomicBool::new(false)),
             pending_nav_conv: Mutex::new(None),
             hotkeys: Mutex::new(None),
+            thumb_cache: Mutex::new(BoundedThumbCache::default()),
         }
     }
 
@@ -126,6 +157,16 @@ impl DesktopAppState {
     pub fn set_hotkey_manager(&self, manager: GlobalHotkeyManager) {
         if let Ok(mut guard) = self.hotkeys.lock() {
             *guard = Some(manager);
+        }
+    }
+
+    pub fn get_cached_thumbnail(&self, key: &str) -> Option<String> {
+        self.thumb_cache.lock().ok().and_then(|c| c.get(key))
+    }
+
+    pub fn put_cached_thumbnail(&self, key: String, data_url: String) {
+        if let Ok(mut c) = self.thumb_cache.lock() {
+            c.insert(key, data_url);
         }
     }
 }

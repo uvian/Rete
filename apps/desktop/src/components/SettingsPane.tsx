@@ -6,6 +6,7 @@ import {
   Bell,
   BellOff,
   BellRing,
+  Camera,
   Check,
   CheckCircle2,
   FileDown,
@@ -86,6 +87,8 @@ interface SettingsPaneProps {
     statusText: string;
     offlineNotice: string;
   }) => Promise<void>;
+  onOpenAvatarCrop: () => void;
+  onResetAvatar: () => Promise<void>;
   onToggleRelay: (enabled: boolean) => Promise<void>;
   onRefreshDiscovery: () => Promise<void>;
   onNotify: (msg: string, tone?: "info" | "error") => void;
@@ -157,6 +160,8 @@ export function SettingsPane({
   onReloadSettings,
   onRefreshSnapshot,
   onUpdateProfile,
+  onOpenAvatarCrop,
+  onResetAvatar,
   onToggleRelay,
   onRefreshDiscovery,
   onNotify,
@@ -451,13 +456,24 @@ export function SettingsPane({
                 <div className="py-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex min-w-0 items-center gap-3">
-                      <Avatar
-                        name={selfProfile.display_name}
-                        size="md"
-                        presence={selfProfile.presence}
-                        online
-                        showPresenceDot
-                      />
+                      <button
+                        type="button"
+                        onClick={onOpenAvatarCrop}
+                        title="点击更换头像"
+                        className="group relative inline-flex shrink-0 items-center justify-center rounded-full focus:outline-none"
+                      >
+                        <Avatar
+                          name={selfProfile.display_name}
+                          avatarHash={selfProfile.avatar_hash}
+                          size="lg"
+                          presence={selfProfile.presence}
+                          online
+                          showPresenceDot
+                        />
+                        <span className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition group-hover:opacity-100">
+                          <Camera size={15} strokeWidth={1.75} />
+                        </span>
+                      </button>
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <span className="truncate text-sm font-medium text-[var(--lm-text-primary)]">
@@ -478,13 +494,31 @@ export function SettingsPane({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => setEditingProfile((v) => !v)}
-                      className={actionButtonClass}
-                    >
-                      {editingProfile ? "收起" : "编辑资料"}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={onOpenAvatarCrop}
+                        className={actionButtonClass}
+                      >
+                        更换头像
+                      </button>
+                      {selfProfile.avatar_hash ? (
+                        <button
+                          type="button"
+                          onClick={() => void onResetAvatar()}
+                          className={actionButtonClass}
+                        >
+                          恢复默认
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => setEditingProfile((v) => !v)}
+                        className={actionButtonClass}
+                      >
+                        {editingProfile ? "收起" : "编辑资料"}
+                      </button>
+                    </div>
                   </div>
 
                   {editingProfile ? (

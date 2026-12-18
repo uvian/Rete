@@ -18,8 +18,8 @@ use lm_core::{AutoReplyConfig, LimesCore, SELF_CONV_ID, hex_to_id, id_to_hex};
 use lm_net::Route;
 use lm_proto::PresenceStatus;
 use lm_storage::{
-    BackupExportOptions, BootstrapConfig, DataDirLayout, DeviceKind, LimesConfig,
-    ReadableExportFormat, available_disk_bytes, day_range_utc_ms,
+    BackupExportOptions, BootstrapConfig, DataDirLayout, DeviceKind, LimesConfig, MediaKindFilter,
+    MediaQuery, MessageSearchFilter, ReadableExportFormat, available_disk_bytes, day_range_utc_ms,
     migrate_data_dir as storage_migrate_data_dir, restore_backup_full_sync,
     verify_app_lock_password,
 };
@@ -32,9 +32,10 @@ use crate::diag_zip::SimpleZipWriter;
 use crate::dto::{
     AppLockResetDto, AppLockStatusDto, AppSettingsDto, BackupExportDto, BackupMergeDto,
     CleanupResultDto, ConversationMediaItemDto, DataDirMigrationDto, DateJumpResultDto,
-    DiagnosticExportDto, GlobalSearchResultDto, MyDeviceDto, PairingQrDto, RecvDirMigrationDto,
-    SearchFileHitDto, SearchGroupHitDto, SearchMessageHitDto, SearchPeerHitDto, StorageStatsDto,
-    UiConnectionKind, UiDeviceType, UiPresence, is_image_file_name, mime_for_image_name,
+    DiagnosticExportDto, GlobalSearchResultDto, MediaSenderOptionDto, MediaWallItemDto,
+    MediaWallResultDto, MyDeviceDto, PairingQrDto, RecvDirMigrationDto, SearchFileHitDto,
+    SearchGroupHitDto, SearchMessageHitDto, SearchPeerHitDto, StorageStatsDto, UiConnectionKind,
+    UiDeviceType, UiPresence, is_image_file_name, mime_for_image_name,
 };
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::notify::{
@@ -181,14 +182,21 @@ async fn build_conv_title_map(
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn global_search(
     state: State<'_, DesktopAppState>,
     query: String,
     conv_id: Option<String>,
+    sender_uid: Option<String>,
+    start_ts_ms: Option<i64>,
+    end_ts_ms_exclusive: Option<i64>,
     limit: Option<usize>,
 ) -> Result<GlobalSearchResultDto, String> {
     let trimmed = query.trim().to_string();
-    if trimmed.is_empty() {
+    let has_time_or_sender = start_ts_ms.is_some()
+        || end_ts_ms_exclusive.is_some()
+        || sender_uid.as_deref().is_some_and(|s| !s.is_empty());
+    if trimmed.is_empty() && !has_time_or_sender {
         return Ok(GlobalSearchResultDto {
             query: String::new(),
             peers: Vec::new(),
@@ -199,7 +207,7 @@ pub async fn global_search(
     }
 
     let core = &state.core;
-    let max_items = limit.unwrap_or(30).clamp(1, 100);
+    let max_items = limit.unwrap_or(50).clamp(1, 200);
     let peer_names = build_peer_name_map(core).await;
     let conv_titles = build_conv_title_map(core, &peer_names).await;
 
@@ -213,8 +221,8 @@ pub async fn global_search(
         }
     }
 
-    // 1) Contacts (peers)
-    let peers = if conv_id.is_none() {
+    // 1) Contacts (peers) - only when searching globally with a non-empty keyword
+    let peers = if conv_id.is_none() && !trimmed.is_empty() {
         let matched = core
             .storage()
             .search_peers(trimmed.clone())
@@ -234,6 +242,7 @@ pub async fn global_search(
                     display_name: p.display_name,
                     remark: p.remark,
                     department: p.department,
+                    avatar_hash: p.avatar_hash,
                 }
             })
             .collect()
@@ -241,8 +250,8 @@ pub async fn global_search(
         Vec::new()
     };
 
-    // 2) Groups
-    let groups = if conv_id.is_none() {
+    // 2) Groups - only when searching globally with a non-empty keyword
+    let groups = if conv_id.is_none() && !trimmed.is_empty() {
         core.storage()
             .search_groups(trimmed.clone(), max_items)
             .await
@@ -259,10 +268,22 @@ pub async fn global_search(
         Vec::new()
     };
 
-    // 3) Messages via CJK-aware FTS5
+    // 3) Messages via CJK-aware FTS5 + optional date/sender filters
     let msg_hits = core
         .storage()
-        .search_messages(trimmed.clone(), conv_id.clone(), max_items, 0)
+        .search_messages_filtered(MessageSearchFilter {
+            query: if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.clone())
+            },
+            conv_id: conv_id.clone(),
+            sender_uid: sender_uid.clone(),
+            start_ts_ms,
+            end_ts_ms_exclusive,
+            limit: max_items,
+            offset: 0,
+        })
         .await
         .map_err(err_str)?;
     let messages = msg_hits
@@ -290,31 +311,53 @@ pub async fn global_search(
         })
         .collect();
 
-    // 4) File transfers by filename / rel_path
-    let file_hits = core
+    // 4) File & image transfers matching keyword / sender / date range
+    let file_rows = core
         .storage()
-        .search_file_transfers(trimmed.clone(), conv_id, max_items)
+        .query_media_transfers(MediaQuery {
+            conv_id,
+            media_kind: MediaKindFilter::All,
+            query: if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.clone())
+            },
+            sender_uid,
+            start_ts_ms,
+            end_ts_ms_exclusive,
+            limit: max_items,
+            offset: 0,
+        })
         .await
         .map_err(err_str)?;
-    let files = file_hits
+    let files = file_rows
         .into_iter()
-        .map(|(ft, cid, created_at)| {
+        .map(|row| {
+            let ft = row.transfer;
             let conv_title = conv_titles
-                .get(&cid)
+                .get(&row.conv_id)
                 .cloned()
-                .unwrap_or_else(|| cid.clone());
+                .unwrap_or_else(|| row.conv_id.clone());
+            let sender_name = peer_names
+                .get(&row.sender_uid)
+                .cloned()
+                .unwrap_or_else(|| row.sender_uid.chars().take(10).collect());
             let is_image = is_image_file_name(&ft.file_name);
             SearchFileHitDto {
                 transfer_id: ft.transfer_id,
                 msg_id: ft.msg_id,
-                conv_id: cid,
+                conv_id: row.conv_id,
                 conv_title,
+                sender_uid: row.sender_uid,
+                sender_name,
+                direction: ft.direction,
+                state: ft.state,
                 file_name: ft.file_name,
                 rel_path: ft.rel_path,
                 total_size: ft.total_size,
                 local_path: ft.local_path,
                 is_image,
-                created_at,
+                created_at: row.created_at,
             }
         })
         .collect();
@@ -325,6 +368,109 @@ pub async fn global_search(
         groups,
         messages,
         files,
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn query_media_wall(
+    state: State<'_, DesktopAppState>,
+    conv_id: Option<String>,
+    media_kind: Option<String>,
+    query: Option<String>,
+    sender_uid: Option<String>,
+    start_ts_ms: Option<i64>,
+    end_ts_ms_exclusive: Option<i64>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> Result<MediaWallResultDto, String> {
+    let core = &state.core;
+    let page_size = limit.unwrap_or(80).clamp(1, 300);
+    let page_offset = offset.unwrap_or(0);
+    let kind = match media_kind.as_deref() {
+        Some("images") => MediaKindFilter::Images,
+        Some("files") => MediaKindFilter::Files,
+        _ => MediaKindFilter::All,
+    };
+
+    let peer_names = build_peer_name_map(core).await;
+    let conv_titles = build_conv_title_map(core, &peer_names).await;
+
+    let mut rows = core
+        .storage()
+        .query_media_transfers(MediaQuery {
+            conv_id: conv_id.clone(),
+            media_kind: kind,
+            query,
+            sender_uid,
+            start_ts_ms,
+            end_ts_ms_exclusive,
+            limit: page_size + 1,
+            offset: page_offset,
+        })
+        .await
+        .map_err(err_str)?;
+
+    let has_more = rows.len() > page_size;
+    if has_more {
+        rows.truncate(page_size);
+    }
+
+    let sender_uids = core
+        .storage()
+        .list_media_senders(conv_id)
+        .await
+        .unwrap_or_default();
+    let senders = sender_uids
+        .into_iter()
+        .map(|uid| {
+            let display_name = peer_names
+                .get(&uid)
+                .cloned()
+                .unwrap_or_else(|| uid.chars().take(10).collect());
+            MediaSenderOptionDto {
+                user_id: uid,
+                display_name,
+            }
+        })
+        .collect();
+
+    let items = rows
+        .into_iter()
+        .map(|row| {
+            let ft = row.transfer;
+            let conv_title = conv_titles
+                .get(&row.conv_id)
+                .cloned()
+                .unwrap_or_else(|| row.conv_id.clone());
+            let sender_name = peer_names
+                .get(&row.sender_uid)
+                .cloned()
+                .unwrap_or_else(|| row.sender_uid.chars().take(10).collect());
+            let is_image = is_image_file_name(&ft.file_name);
+            MediaWallItemDto {
+                transfer_id: ft.transfer_id,
+                msg_id: ft.msg_id,
+                conv_id: row.conv_id,
+                conv_title,
+                direction: ft.direction,
+                sender_uid: row.sender_uid,
+                sender_name,
+                file_name: ft.file_name,
+                rel_path: ft.rel_path,
+                total_size: ft.total_size,
+                local_path: ft.local_path,
+                state: ft.state,
+                is_image,
+                created_at: row.created_at,
+            }
+        })
+        .collect();
+
+    Ok(MediaWallResultDto {
+        items,
+        senders,
+        has_more,
     })
 }
 
@@ -371,7 +517,7 @@ pub async fn list_conversation_media(
 #[tauri::command]
 pub async fn list_active_dates_in_month(
     state: State<'_, DesktopAppState>,
-    conv_id: String,
+    conv_id: Option<String>,
     year: i32,
     month: u32,
 ) -> Result<Vec<u32>, String> {
@@ -379,7 +525,7 @@ pub async fn list_active_dates_in_month(
     state
         .core
         .storage()
-        .list_active_dates_in_month(conv_id, year, month, tz)
+        .list_active_dates_in_month_scope(conv_id, year, month, tz)
         .await
         .map_err(err_str)
 }
@@ -546,6 +692,7 @@ pub fn preview_desktop_notification(
             conv_type: "dm".to_string(),
             title: "张建国".to_string(),
             sender_name: "张建国".to_string(),
+            avatar_hash: None,
             preview,
             masked,
             is_file_offer: false,
