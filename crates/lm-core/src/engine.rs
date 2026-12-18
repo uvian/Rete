@@ -387,6 +387,45 @@ impl LimesCore {
         Ok(self.state.net()?.relay_stats())
     }
 
+    pub fn is_relay_enabled(&self) -> bool {
+        self.state
+            .net()
+            .map(|n| n.is_relay_enabled())
+            .unwrap_or(false)
+    }
+
+    pub fn set_relay_enabled(&self, enabled: bool) {
+        if let Ok(net) = self.state.net() {
+            net.set_relay_enabled(enabled);
+        }
+    }
+
+    pub fn relay_bytes_per_sec(&self) -> u64 {
+        self.state
+            .net()
+            .map(|n| n.relay_bytes_per_sec())
+            .unwrap_or(0)
+    }
+
+    pub fn local_profile(&self) -> (String, String, String, String, PresenceStatus) {
+        let p = self.state.local_profile_snapshot();
+        (
+            p.display_name,
+            p.department,
+            p.status_text,
+            p.offline_notice,
+            p.presence,
+        )
+    }
+
+    pub fn device_name(&self) -> String {
+        self.state
+            .identity
+            .read()
+            .map(|id| id.device_name().to_string())
+            .unwrap_or_default()
+    }
+
     pub fn routes(&self) -> Vec<PeerRoute> {
         self.state.net().map(|n| n.routes()).unwrap_or_default()
     }

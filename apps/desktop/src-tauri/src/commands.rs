@@ -1,0 +1,1546 @@
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use lm_core::{
+    BroadcastStatus, LimesCore, SELF_CONV_ID, SendMessageReport, dm_conv_id, hex_to_id, id_to_hex,
+};
+use lm_net::{PeerRoute, Route};
+use lm_proto::UserId;
+use lm_storage::{
+    ConversationRecord, ConversationType, DraftRecord, FileTransferRecord, MessageRecord,
+    MessageStatus, MessageType, PeerRecord, TransferDirection, TransferState, sanitize_file_name,
+};
+use tauri::{AppHandle, Emitter, State};
+use tracing::{info, warn};
+
+use crate::dto::{
+    AppLockStatusDto, BroadcastOutcomeDto, BroadcastResultDto, ConversationDto, DraftDto,
+    DroppedItemInfoDto, GroupDto, GroupReadStatusDto, MessageDto, NetworkStatusDto, PeerDto,
+    SelfProfileDto, TransferDto, UiConnectionKind, UiPresence, WorkbenchSnapshotDto,
+    is_image_file_name, mime_for_image_name,
+};
+use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
+use crate::state::DesktopAppState;
+
+const MAX_IMAGE_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_INSPECT_FILES: usize = 50_000;
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn err_str(err: impl std::fmt::Display) -> String {
+    err.to_string()
+}
+
+fn parse_user_id(hex: &str) -> Result<UserId, String> {
+    hex_to_id(hex).map_err(err_str)
+}
+
+fn best_peer_display_name(peer: &PeerRecord) -> String {
+    if !peer.remark.trim().is_empty() {
+        peer.remark.clone()
+    } else if !peer.display_name.trim().is_empty() {
+        peer.display_name.clone()
+    } else {
+        peer.user_id.chars().take(10).collect()
+    }
+}
+
+async fn build_peer_name_map(core: &LimesCore) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Ok(peers) = core.storage().list_peers(true).await {
+        for p in peers {
+            map.insert(p.user_id.clone(), best_peer_display_name(&p));
+        }
+    }
+    let self_uid = id_to_hex(&core.user_id());
+    let (dn, _, _, _, _) = core.local_profile();
+    map.entry(self_uid).or_insert(dn);
+    map
+}
+
+fn build_device_route_maps(
+    routes: &[PeerRoute],
+) -> (HashMap<String, UiConnectionKind>, HashMap<String, String>) {
+    let mut conn_map = HashMap::new();
+    let mut name_map = HashMap::new();
+    for r in routes {
+        let did_hex = id_to_hex(&r.device_id);
+        let kind = match r.route {
+            Route::Direct(_) => UiConnectionKind::Direct,
+            Route::Relayed { .. } => UiConnectionKind::Relayed,
+        };
+        conn_map.insert(did_hex.clone(), kind);
+        name_map.insert(did_hex, r.display_name.clone());
+    }
+    (conn_map, name_map)
+}
+
+fn build_network_status_inner(core: &LimesCore) -> NetworkStatusDto {
+    let routes = core.routes();
+    let local_did = core.device_id();
+    let mut online_users = HashSet::new();
+    let mut online_devices = 0usize;
+    for r in &routes {
+        if r.device_id != local_did {
+            online_devices += 1;
+            online_users.insert(r.user_id);
+        }
+    }
+    let relay_stats = core.relay_stats().unwrap_or(lm_net::RelayStats {
+        active_streams: 0,
+        max_relay_streams: 64,
+        total_streams_served: 0,
+        total_bytes_relayed: 0,
+        rejected_streams: 0,
+        idle_timeouts: 0,
+        bridge_load: 0,
+    });
+    NetworkStatusDto::build(
+        online_users.len(),
+        online_devices,
+        core.nic_snapshot(),
+        core.is_relay_enabled(),
+        core.relay_bytes_per_sec(),
+        relay_stats,
+        core.quic_addr().to_string(),
+        core.discovery_addr().to_string(),
+    )
+}
+
+fn message_preview_text(msg: &MessageRecord) -> String {
+    if msg.status == MessageStatus::Recalled {
+        return "[消息已撤回]".to_string();
+    }
+    match msg.msg_type {
+        MessageType::Text | MessageType::System => msg.content.clone(),
+        MessageType::Image => format!("[图片] {}", msg.content),
+        MessageType::File => {
+            if is_image_file_name(&msg.content) {
+                format!("[图片] {}", msg.content)
+            } else {
+                format!("[文件] {}", msg.content)
+            }
+        }
+        MessageType::Folder => {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg.content)
+                && let Some(name) = val.get("folder_name").and_then(|v| v.as_str())
+            {
+                let count = val.get("total_files").and_then(|v| v.as_u64()).unwrap_or(0);
+                return format!("[文件夹] {name} ({count} 项)");
+            }
+            format!("[文件夹] {}", msg.content)
+        }
+    }
+}
+
+async fn ensure_self_conversation_exists(core: &LimesCore) -> Result<(), String> {
+    if core
+        .storage()
+        .get_conversation(SELF_CONV_ID.to_string())
+        .await
+        .map_err(err_str)?
+        .is_none()
+    {
+        core.storage()
+            .upsert_conversation(ConversationRecord {
+                conv_id: SELF_CONV_ID.to_string(),
+                conv_type: ConversationType::SelfChat,
+                title: "我的设备（文件传输助手）".to_string(),
+                is_pinned: true,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: now_unix_ms(),
+            })
+            .await
+            .map_err(err_str)?;
+    }
+    Ok(())
+}
+
+async fn list_all_transfers_inner(core: &LimesCore) -> Result<Vec<TransferDto>, String> {
+    let states = vec![
+        TransferState::PendingManual,
+        TransferState::Queued,
+        TransferState::Transferring,
+        TransferState::Paused,
+        TransferState::Done,
+        TransferState::Failed,
+        TransferState::Canceled,
+    ];
+    let records = core
+        .storage()
+        .list_file_transfers_by_state(states)
+        .await
+        .map_err(err_str)?;
+    let routes = core.routes();
+    let (conn_map, dev_name_map) = build_device_route_maps(&routes);
+    let peer_names = build_peer_name_map(core).await;
+    let self_did_hex = id_to_hex(&core.device_id());
+
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        let conn_kind = conn_map
+            .get(&rec.peer_did)
+            .cloned()
+            .unwrap_or(UiConnectionKind::Offline);
+        let peer_name = if rec.peer_did == self_did_hex {
+            "本机设备".to_string()
+        } else if let Some(n) = dev_name_map.get(&rec.peer_did) {
+            n.clone()
+        } else if let Ok(Some(dev)) = core.storage().get_device(rec.peer_did.clone()).await {
+            peer_names
+                .get(&dev.user_id)
+                .cloned()
+                .unwrap_or(dev.device_name)
+        } else {
+            rec.peer_did.chars().take(10).collect()
+        };
+        out.push(TransferDto::from_record(rec, peer_name, conn_kind));
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Snapshot & Network Status
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_workbench_snapshot(
+    state: State<'_, DesktopAppState>,
+) -> Result<WorkbenchSnapshotDto, String> {
+    let core = &state.core;
+    ensure_self_conversation_exists(core).await?;
+
+    let (display_name, department, status_text, offline_notice, presence) = core.local_profile();
+    let self_uid_hex = id_to_hex(&core.user_id());
+    let self_did_hex = id_to_hex(&core.device_id());
+
+    let self_profile = SelfProfileDto {
+        user_id: self_uid_hex.clone(),
+        device_id: self_did_hex,
+        device_name: core.device_name(),
+        display_name,
+        department,
+        status_text,
+        offline_notice,
+        presence: presence.into(),
+        has_master_user_key: core.has_master_user_key(),
+        data_dir: state.data_dir.to_string_lossy().into_owned(),
+    };
+
+    let routes = core.routes();
+    let mut routes_by_user: HashMap<String, Vec<PeerRoute>> = HashMap::new();
+    for r in &routes {
+        if r.device_id != core.device_id() {
+            routes_by_user
+                .entry(id_to_hex(&r.user_id))
+                .or_default()
+                .push(r.clone());
+        }
+    }
+
+    let peer_records = core.storage().list_peers(true).await.map_err(err_str)?;
+    let mut peer_names = HashMap::new();
+    let mut peers = Vec::with_capacity(peer_records.len());
+    for rec in &peer_records {
+        peer_names.insert(rec.user_id.clone(), best_peer_display_name(rec));
+        let user_routes = routes_by_user
+            .get(&rec.user_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        peers.push(PeerDto::from_record_and_routes(rec, user_routes));
+    }
+
+    let conv_records = core.storage().list_conversations().await.map_err(err_str)?;
+    let mut conversations = Vec::with_capacity(conv_records.len());
+    let mut drafts = Vec::new();
+    let mut conv_titles: HashMap<String, String> = HashMap::new();
+
+    for mut conv in conv_records {
+        // Resolve human-friendly DM title from peer remark / display_name.
+        if let Some(uid_hex) = conv.conv_id.strip_prefix("dm:")
+            && let Some(name) = peer_names.get(uid_hex)
+        {
+            conv.title = name.clone();
+        } else if conv.conv_id == SELF_CONV_ID {
+            conv.title = "我的设备（文件传输助手）".to_string();
+        }
+        conv_titles.insert(conv.conv_id.clone(), conv.title.clone());
+
+        let last_msg_preview = if let Some(mid) = &conv.last_msg_id {
+            core.storage()
+                .get_message(mid.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|m| message_preview_text(&m))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let draft = core
+            .storage()
+            .get_draft(conv.conv_id.clone())
+            .await
+            .ok()
+            .flatten();
+        let draft_content = draft.as_ref().map(|d| d.content.clone());
+        if let Some(d) = draft {
+            drafts.push(DraftDto {
+                conv_id: d.conv_id,
+                content: d.content,
+                reply_to_id: d.reply_to_id,
+                updated_at: d.updated_at,
+            });
+        }
+
+        conversations.push(ConversationDto::from_record(
+            conv,
+            last_msg_preview,
+            draft_content,
+        ));
+    }
+
+    let group_records = core.storage().list_groups().await.map_err(err_str)?;
+    let mut groups = Vec::with_capacity(group_records.len());
+    for g in group_records {
+        let members = core
+            .storage()
+            .list_group_members(g.group_id.clone())
+            .await
+            .map_err(err_str)?;
+        let named_members = members
+            .into_iter()
+            .map(|m| {
+                let name = peer_names
+                    .get(&m.user_id)
+                    .cloned()
+                    .unwrap_or_else(|| m.user_id.chars().take(10).collect());
+                (m, name)
+            })
+            .collect();
+        let g_name = conv_titles
+            .get(&g.conv_id)
+            .cloned()
+            .unwrap_or_else(|| format!("群聊 {}", &g.group_id[..g.group_id.len().min(8)]));
+        groups.push(GroupDto::from_records(g, g_name, named_members));
+    }
+
+    let transfers = list_all_transfers_inner(core).await?;
+    let network_status = build_network_status_inner(core);
+    let lock = core.app_lock_status();
+
+    Ok(WorkbenchSnapshotDto {
+        self_profile,
+        conversations,
+        peers,
+        groups,
+        drafts,
+        transfers,
+        network_status,
+        app_lock: AppLockStatusDto {
+            enabled: lock.enabled,
+            locked: lock.locked,
+        },
+    })
+}
+
+#[tauri::command]
+pub async fn get_network_status(
+    state: State<'_, DesktopAppState>,
+) -> Result<NetworkStatusDto, String> {
+    Ok(build_network_status_inner(&state.core))
+}
+
+// ---------------------------------------------------------------------------
+// 2. Conversations & Messages
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn list_messages(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+    before_ts: Option<i64>,
+    limit: Option<usize>,
+) -> Result<Vec<MessageDto>, String> {
+    let core = &state.core;
+    let limit = limit.unwrap_or(200).clamp(1, 500);
+    let mut records = core
+        .storage()
+        .list_messages(conv_id, before_ts, limit)
+        .await
+        .map_err(err_str)?;
+    // Ensure ascending chronological order for chat timeline rendering.
+    records.sort_by_key(|m| m.created_at);
+
+    let peer_names = build_peer_name_map(core).await;
+    let routes = core.routes();
+    let (conn_map, dev_name_map) = build_device_route_maps(&routes);
+
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        let sender_name = peer_names
+            .get(&rec.sender_uid)
+            .cloned()
+            .unwrap_or_else(|| rec.sender_uid.chars().take(10).collect());
+
+        let receipts = core
+            .get_message_read_receipts(rec.msg_id.clone())
+            .await
+            .unwrap_or_default();
+        let read_count = receipts
+            .iter()
+            .filter(|r| r.user_id != rec.sender_uid)
+            .count();
+
+        let transfers_raw = core
+            .storage()
+            .list_file_transfers_for_message(rec.msg_id.clone())
+            .await
+            .unwrap_or_default();
+        let transfers = transfers_raw
+            .into_iter()
+            .map(|ft| {
+                let conn_kind = conn_map
+                    .get(&ft.peer_did)
+                    .cloned()
+                    .unwrap_or(UiConnectionKind::Offline);
+                let p_name = dev_name_map
+                    .get(&ft.peer_did)
+                    .cloned()
+                    .unwrap_or_else(|| sender_name.clone());
+                TransferDto::from_record(ft, p_name, conn_kind)
+            })
+            .collect();
+
+        out.push(MessageDto::from_record(
+            rec,
+            sender_name,
+            read_count,
+            transfers,
+        ));
+    }
+
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn open_dm_conversation(
+    state: State<'_, DesktopAppState>,
+    user_id: String,
+) -> Result<String, String> {
+    let core = &state.core;
+    let uid = parse_user_id(&user_id)?;
+    if uid == core.user_id() {
+        ensure_self_conversation_exists(core).await?;
+        return Ok(SELF_CONV_ID.to_string());
+    }
+    let conv_id = dm_conv_id(&uid);
+    if core
+        .storage()
+        .get_conversation(conv_id.clone())
+        .await
+        .map_err(err_str)?
+        .is_none()
+    {
+        let title = core
+            .storage()
+            .get_peer(user_id.clone())
+            .await
+            .ok()
+            .flatten()
+            .map(|p| best_peer_display_name(&p))
+            .unwrap_or_else(|| user_id.chars().take(10).collect());
+
+        core.storage()
+            .upsert_conversation(ConversationRecord {
+                conv_id: conv_id.clone(),
+                conv_type: ConversationType::Dm,
+                title,
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: now_unix_ms(),
+            })
+            .await
+            .map_err(err_str)?;
+    }
+    Ok(conv_id)
+}
+
+#[tauri::command]
+pub async fn send_dm_message(
+    state: State<'_, DesktopAppState>,
+    target_user_id: String,
+    text: String,
+    reply_to_id: Option<String>,
+) -> Result<SendMessageReport, String> {
+    let uid = parse_user_id(&target_user_id)?;
+    let report = state
+        .core
+        .send_direct_message(uid, text, reply_to_id)
+        .await
+        .map_err(err_str)?;
+    let _ = state
+        .core
+        .storage()
+        .delete_draft(report.conv_id.clone())
+        .await;
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn send_self_note(
+    state: State<'_, DesktopAppState>,
+    text: String,
+) -> Result<SendMessageReport, String> {
+    let report = state.core.send_self_note(text).await.map_err(err_str)?;
+    let _ = state
+        .core
+        .storage()
+        .delete_draft(SELF_CONV_ID.to_string())
+        .await;
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn send_group_message(
+    state: State<'_, DesktopAppState>,
+    group_id: String,
+    text: String,
+    reply_to_id: Option<String>,
+    mentions: Vec<String>,
+    mention_all: bool,
+) -> Result<SendMessageReport, String> {
+    let mut mention_uids = Vec::with_capacity(mentions.len());
+    for m in mentions {
+        if let Ok(uid) = parse_user_id(&m) {
+            mention_uids.push(uid);
+        }
+    }
+    let report = state
+        .core
+        .send_group_message(group_id, text, reply_to_id, mention_uids, mention_all)
+        .await
+        .map_err(err_str)?;
+    let _ = state
+        .core
+        .storage()
+        .delete_draft(report.conv_id.clone())
+        .await;
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn retry_message(
+    state: State<'_, DesktopAppState>,
+    msg_id: String,
+) -> Result<SendMessageReport, String> {
+    let core = &state.core;
+    let msg = core
+        .storage()
+        .get_message(msg_id.clone())
+        .await
+        .map_err(err_str)?
+        .ok_or_else(|| format!("message not found: {msg_id}"))?;
+
+    if let Some(uid_hex) = msg.conv_id.strip_prefix("dm:") {
+        let uid = parse_user_id(uid_hex)?;
+        let flushed = core.flush_outbox_for_user(Some(uid)).await.unwrap_or(0);
+        if flushed > 0 {
+            return Ok(SendMessageReport {
+                msg_id,
+                conv_id: msg.conv_id,
+                delivered_devices: flushed,
+                queued_offline: false,
+                offline_notice: None,
+            });
+        }
+        return core
+            .send_direct_message(uid, msg.content, msg.reply_to_id)
+            .await
+            .map_err(err_str);
+    }
+
+    if let Some(gid) = msg.conv_id.strip_prefix("grp:") {
+        return core
+            .send_group_message(
+                gid.to_string(),
+                msg.content,
+                msg.reply_to_id,
+                Vec::new(),
+                false,
+            )
+            .await
+            .map_err(err_str);
+    }
+
+    core.send_self_note(msg.content).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn recall_message(
+    state: State<'_, DesktopAppState>,
+    msg_id: String,
+) -> Result<bool, String> {
+    state.core.recall_message(msg_id).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn delete_message(
+    state: State<'_, DesktopAppState>,
+    msg_id: String,
+) -> Result<bool, String> {
+    state
+        .core
+        .storage()
+        .delete_message(msg_id)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn forward_message(
+    state: State<'_, DesktopAppState>,
+    msg_id: String,
+    target_conv_ids: Vec<String>,
+) -> Result<usize, String> {
+    let core = &state.core;
+    let msg = core
+        .storage()
+        .get_message(msg_id.clone())
+        .await
+        .map_err(err_str)?
+        .ok_or_else(|| format!("message not found: {msg_id}"))?;
+
+    let transfers = core
+        .storage()
+        .list_file_transfers_for_message(msg_id)
+        .await
+        .unwrap_or_default();
+    let local_file = transfers
+        .into_iter()
+        .find(|t| !t.local_path.is_empty() && Path::new(&t.local_path).is_file())
+        .map(|t| PathBuf::from(t.local_path));
+
+    let mut sent = 0usize;
+    for target in target_conv_ids {
+        if let Some(ref file_path) = local_file {
+            if send_single_path_to_conv(core, &target, file_path.clone())
+                .await
+                .is_ok()
+            {
+                sent += 1;
+            }
+        } else if target == SELF_CONV_ID {
+            if core.send_self_note(msg.content.clone()).await.is_ok() {
+                sent += 1;
+            }
+        } else if let Some(uid_hex) = target.strip_prefix("dm:") {
+            if let Ok(uid) = parse_user_id(uid_hex)
+                && core
+                    .send_direct_message(uid, msg.content.clone(), None)
+                    .await
+                    .is_ok()
+            {
+                sent += 1;
+            }
+        } else if let Some(gid) = target.strip_prefix("grp:")
+            && core
+                .send_group_message(
+                    gid.to_string(),
+                    msg.content.clone(),
+                    None,
+                    Vec::new(),
+                    false,
+                )
+                .await
+                .is_ok()
+        {
+            sent += 1;
+        }
+    }
+    Ok(sent)
+}
+
+#[tauri::command]
+pub async fn mark_conversation_read(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+    msg_ids: Vec<String>,
+) -> Result<usize, String> {
+    state
+        .core
+        .mark_messages_read(conv_id, msg_ids)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn get_group_message_read_status(
+    state: State<'_, DesktopAppState>,
+    group_id: String,
+    msg_id: String,
+) -> Result<GroupReadStatusDto, String> {
+    let status = state
+        .core
+        .get_group_message_read_status(group_id, msg_id)
+        .await
+        .map_err(err_str)?;
+    let peer_names = build_peer_name_map(&state.core).await;
+    Ok(GroupReadStatusDto::from_status(status, |uid| {
+        peer_names
+            .get(uid)
+            .cloned()
+            .unwrap_or_else(|| uid.chars().take(10).collect())
+    }))
+}
+
+#[tauri::command]
+pub async fn set_conversation_pinned(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+    pinned: bool,
+) -> Result<bool, String> {
+    state
+        .core
+        .storage()
+        .set_conversation_pinned(conv_id, pinned)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn set_conversation_muted(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+    muted: bool,
+) -> Result<bool, String> {
+    state
+        .core
+        .storage()
+        .set_conversation_muted(conv_id, muted)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn delete_conversation(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+) -> Result<bool, String> {
+    if conv_id == SELF_CONV_ID {
+        return Err("文件传输助手会话不可删除".to_string());
+    }
+    state
+        .core
+        .storage()
+        .delete_conversation(conv_id)
+        .await
+        .map_err(err_str)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Drafts
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn save_draft(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+    content: String,
+    reply_to_id: Option<String>,
+) -> Result<(), String> {
+    if content.trim().is_empty() && reply_to_id.is_none() {
+        let _ = state.core.storage().delete_draft(conv_id).await;
+        return Ok(());
+    }
+    state
+        .core
+        .storage()
+        .save_draft(DraftRecord {
+            conv_id,
+            content,
+            reply_to_id,
+            updated_at: now_unix_ms(),
+        })
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn delete_draft(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+) -> Result<bool, String> {
+    state
+        .core
+        .storage()
+        .delete_draft(conv_id)
+        .await
+        .map_err(err_str)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Files, Folders, Images & OS Shell Helpers
+// ---------------------------------------------------------------------------
+
+fn inspect_path_blocking(path: &Path) -> Result<DroppedItemInfoDto, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("无法读取路径 {}: {e}", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("未命名")
+        .to_string();
+
+    if meta.is_file() {
+        return Ok(DroppedItemInfoDto {
+            path: path.to_string_lossy().into_owned(),
+            is_image: is_image_file_name(&name),
+            name,
+            is_dir: false,
+            file_count: 1,
+            total_bytes: meta.len(),
+        });
+    }
+
+    if meta.is_dir() {
+        let mut stack = vec![path.to_path_buf()];
+        let mut file_count = 0usize;
+        let mut total_bytes = 0u64;
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    stack.push(entry.path());
+                } else if ft.is_file() {
+                    file_count += 1;
+                    if let Ok(m) = entry.metadata() {
+                        total_bytes = total_bytes.saturating_add(m.len());
+                    }
+                    if file_count >= MAX_INSPECT_FILES {
+                        break;
+                    }
+                }
+            }
+            if file_count >= MAX_INSPECT_FILES {
+                break;
+            }
+        }
+        return Ok(DroppedItemInfoDto {
+            path: path.to_string_lossy().into_owned(),
+            name,
+            is_dir: true,
+            file_count,
+            total_bytes,
+            is_image: false,
+        });
+    }
+
+    Err(format!("不支持的文件系统类型: {}", path.display()))
+}
+
+#[tauri::command]
+pub async fn inspect_dropped_paths(paths: Vec<String>) -> Result<Vec<DroppedItemInfoDto>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut items = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let p = PathBuf::from(&raw);
+            if p.exists() {
+                items.push(inspect_path_blocking(&p)?);
+            }
+        }
+        Ok(items)
+    })
+    .await
+    .map_err(err_str)?
+}
+
+async fn record_local_self_file(core: &LimesCore, path: &Path) -> Result<(), String> {
+    let meta = tokio::fs::metadata(path).await.map_err(err_str)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let now_ms = now_unix_ms();
+    let msg_id = ulid::Ulid::new().to_string();
+    let transfer_id = ulid::Ulid::new().to_string();
+    let self_uid = id_to_hex(&core.user_id());
+    let self_did = id_to_hex(&core.device_id());
+    let msg_type = if meta.is_dir() {
+        MessageType::Folder
+    } else if is_image_file_name(&name) {
+        MessageType::Image
+    } else {
+        MessageType::File
+    };
+
+    ensure_self_conversation_exists(core).await?;
+    core.storage()
+        .insert_message(
+            MessageRecord {
+                msg_id: msg_id.clone(),
+                conv_id: SELF_CONV_ID.to_string(),
+                sender_uid: self_uid,
+                sender_did: self_did.clone(),
+                msg_type,
+                content: name.clone(),
+                reply_to_id: None,
+                status: MessageStatus::Delivered,
+                created_at: now_ms,
+            },
+            Some(name.clone()),
+        )
+        .await
+        .map_err(err_str)?;
+
+    if meta.is_file() {
+        core.storage()
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id,
+                msg_id,
+                direction: TransferDirection::Send,
+                peer_did: self_did,
+                file_name: name,
+                rel_path: String::new(),
+                total_size: meta.len(),
+                chunk_size: lm_proto::DEFAULT_CHUNK_SIZE,
+                blake3_hash: None,
+                local_path: path.to_string_lossy().into_owned(),
+                chunk_bitmap: Vec::new(),
+                transferred: meta.len(),
+                state: TransferState::Done,
+                updated_at: now_ms,
+            })
+            .await
+            .map_err(err_str)?;
+    }
+    Ok(())
+}
+
+async fn send_single_path_to_conv(
+    core: &LimesCore,
+    conv_id: &str,
+    path: PathBuf,
+) -> Result<(), String> {
+    let meta = tokio::fs::metadata(&path).await.map_err(err_str)?;
+    let is_dir = meta.is_dir();
+
+    if conv_id == SELF_CONV_ID {
+        let own_uid = core.user_id();
+        let online_own = core.online_devices_for_user(own_uid);
+        if online_own.is_empty() {
+            return record_local_self_file(core, &path).await;
+        }
+        if is_dir {
+            core.enqueue_folder_send(own_uid, path)
+                .await
+                .map_err(err_str)?;
+        } else {
+            core.enqueue_file_send(own_uid, path)
+                .await
+                .map_err(err_str)?;
+        }
+        return Ok(());
+    }
+
+    if let Some(uid_hex) = conv_id.strip_prefix("dm:") {
+        let uid = parse_user_id(uid_hex)?;
+        if is_dir {
+            core.enqueue_folder_send(uid, path).await.map_err(err_str)?;
+        } else {
+            core.enqueue_file_send(uid, path).await.map_err(err_str)?;
+        }
+        return Ok(());
+    }
+
+    if let Some(gid) = conv_id.strip_prefix("grp:") {
+        let members = core
+            .storage()
+            .list_group_members(gid.to_string())
+            .await
+            .map_err(err_str)?;
+        let local_uid_hex = id_to_hex(&core.user_id());
+        let mut dispatched = 0usize;
+        for m in members {
+            if m.user_id == local_uid_hex {
+                continue;
+            }
+            if let Ok(uid) = parse_user_id(&m.user_id) {
+                let devices = core.online_devices_for_user(uid);
+                if let Some(&did) = devices.first() {
+                    let res = if is_dir {
+                        core.enqueue_folder_send_to_device(
+                            did,
+                            path.clone(),
+                            Some(conv_id.to_string()),
+                        )
+                        .await
+                        .map(|_| ())
+                    } else {
+                        core.enqueue_file_send_to_device(
+                            did,
+                            path.clone(),
+                            Some(conv_id.to_string()),
+                        )
+                        .await
+                        .map(|_| ())
+                    };
+                    if res.is_ok() {
+                        dispatched += 1;
+                    }
+                }
+            }
+        }
+        if dispatched == 0 {
+            return Err("当前群聊中没有在线成员可接收文件".to_string());
+        }
+        return Ok(());
+    }
+
+    Err(format!("未知会话标识: {conv_id}"))
+}
+
+#[tauri::command]
+pub async fn send_files_to_conversation(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+    paths: Vec<String>,
+) -> Result<usize, String> {
+    let mut count = 0usize;
+    for raw in paths {
+        send_single_path_to_conv(&state.core, &conv_id, PathBuf::from(raw)).await?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+pub async fn send_pasted_image(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("粘贴的图片内容为空".to_string());
+    }
+    if bytes.len() as u64 > MAX_IMAGE_PREVIEW_BYTES {
+        return Err("粘贴图片超过 20 MB 限制，请改用文件发送".to_string());
+    }
+
+    let safe_name = sanitize_file_name(&file_name).unwrap_or_else(|_| "clipboard.png".to_string());
+    let staging_dir = state.data_dir.join("PastedMedia");
+    tokio::fs::create_dir_all(&staging_dir)
+        .await
+        .map_err(err_str)?;
+    let target = staging_dir.join(format!("{}_{}", ulid::Ulid::new(), safe_name));
+    tokio::fs::write(&target, &bytes).await.map_err(err_str)?;
+
+    send_single_path_to_conv(&state.core, &conv_id, target.clone()).await?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub async fn accept_pending_transfer(
+    state: State<'_, DesktopAppState>,
+    transfer_id: String,
+    custom_save_path: Option<String>,
+) -> Result<(), String> {
+    let custom = custom_save_path
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    state
+        .core
+        .accept_pending_transfer(transfer_id, custom)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn reject_pending_transfer(
+    state: State<'_, DesktopAppState>,
+    transfer_id: String,
+) -> Result<(), String> {
+    state
+        .core
+        .reject_pending_transfer(transfer_id)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn cancel_transfer(
+    state: State<'_, DesktopAppState>,
+    transfer_id: String,
+) -> Result<bool, String> {
+    state
+        .core
+        .cancel_transfer(transfer_id)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn list_all_transfers(
+    state: State<'_, DesktopAppState>,
+) -> Result<Vec<TransferDto>, String> {
+    list_all_transfers_inner(&state.core).await
+}
+
+#[tauri::command]
+pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.exists() {
+        return Err(format!("文件或目录不存在: {path}"));
+    }
+    let canonical = target.canonicalize().unwrap_or(target);
+    let display_path = canonical
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{display_path}"))
+            .spawn()
+            .map_err(|e| format!("无法启动资源管理器: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = display_path;
+        Err("当前系统暂不支持 explorer /select".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn open_local_file(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.exists() {
+        return Err(format!("文件不存在: {path}"));
+    }
+    let canonical = target.canonicalize().unwrap_or(target);
+    let display_path = canonical
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&display_path)
+            .spawn()
+            .map_err(|e| format!("无法打开文件: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = display_path;
+        Err("当前系统暂不支持打开本地文件".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn read_image_preview(path: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        if !p.is_file() {
+            return Err(format!("图片文件不存在: {path}"));
+        }
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        if !is_image_file_name(name) {
+            return Err("仅支持常见图片格式预览".to_string());
+        }
+        let meta = std::fs::metadata(&p).map_err(err_str)?;
+        if meta.len() > MAX_IMAGE_PREVIEW_BYTES {
+            return Err("图片体积超过 20 MB，请使用系统图片查看器打开".to_string());
+        }
+        let bytes = std::fs::read(&p).map_err(err_str)?;
+        let mime = mime_for_image_name(name);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(format!("data:{mime};base64,{encoded}"))
+    })
+    .await
+    .map_err(err_str)?
+}
+
+#[tauri::command]
+pub async fn save_image_copy(source_path: String, dest_path: String) -> Result<(), String> {
+    let src = PathBuf::from(&source_path);
+    if !src.is_file() {
+        return Err(format!("源文件不存在: {source_path}"));
+    }
+    tokio::fs::copy(&src, &dest_path)
+        .await
+        .map(|_| ())
+        .map_err(err_str)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Presence, Contacts, Groups, Broadcast & Manual IP Fallback
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn set_presence(
+    state: State<'_, DesktopAppState>,
+    presence: UiPresence,
+) -> Result<(), String> {
+    state
+        .core
+        .set_presence(presence.into())
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn update_profile(
+    state: State<'_, DesktopAppState>,
+    display_name: Option<String>,
+    department: Option<String>,
+    status_text: Option<String>,
+    offline_notice: Option<String>,
+) -> Result<(), String> {
+    state
+        .core
+        .update_profile(display_name, department, status_text, offline_notice, None)
+        .await
+        .map(|_| ())
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn set_peer_remark(
+    state: State<'_, DesktopAppState>,
+    user_id: String,
+    remark: String,
+) -> Result<bool, String> {
+    state
+        .core
+        .storage()
+        .set_peer_remark(user_id, remark, now_unix_ms())
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn set_peer_blocked(
+    state: State<'_, DesktopAppState>,
+    user_id: String,
+    blocked: bool,
+) -> Result<(), String> {
+    let uid = parse_user_id(&user_id)?;
+    state
+        .core
+        .set_peer_blocked(uid, blocked)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn create_group(
+    state: State<'_, DesktopAppState>,
+    name: String,
+    member_user_ids: Vec<String>,
+) -> Result<GroupDto, String> {
+    let mut uids = Vec::with_capacity(member_user_ids.len());
+    for raw in member_user_ids {
+        uids.push(parse_user_id(&raw)?);
+    }
+    let rec = state
+        .core
+        .create_group(name.clone(), uids)
+        .await
+        .map_err(err_str)?;
+    let peer_names = build_peer_name_map(&state.core).await;
+    let members = state
+        .core
+        .storage()
+        .list_group_members(rec.group_id.clone())
+        .await
+        .map_err(err_str)?
+        .into_iter()
+        .map(|m| {
+            let dn = peer_names
+                .get(&m.user_id)
+                .cloned()
+                .unwrap_or_else(|| m.user_id.chars().take(10).collect());
+            (m, dn)
+        })
+        .collect();
+    Ok(GroupDto::from_records(rec, name, members))
+}
+
+#[tauri::command]
+pub async fn update_group_members(
+    state: State<'_, DesktopAppState>,
+    group_id: String,
+    member_user_ids: Vec<String>,
+) -> Result<GroupDto, String> {
+    let mut uids = Vec::with_capacity(member_user_ids.len());
+    for raw in member_user_ids {
+        uids.push(parse_user_id(&raw)?);
+    }
+    let rec = state
+        .core
+        .update_group_members(group_id.clone(), uids)
+        .await
+        .map_err(err_str)?;
+    let conv_name = state
+        .core
+        .storage()
+        .get_conversation(rec.conv_id.clone())
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.title)
+        .unwrap_or_else(|| format!("群聊 {}", &group_id[..group_id.len().min(8)]));
+    let peer_names = build_peer_name_map(&state.core).await;
+    let members = state
+        .core
+        .storage()
+        .list_group_members(group_id)
+        .await
+        .map_err(err_str)?
+        .into_iter()
+        .map(|m| {
+            let dn = peer_names
+                .get(&m.user_id)
+                .cloned()
+                .unwrap_or_else(|| m.user_id.chars().take(10).collect());
+            (m, dn)
+        })
+        .collect();
+    Ok(GroupDto::from_records(rec, conv_name, members))
+}
+
+#[tauri::command]
+pub async fn publish_group_announcement(
+    state: State<'_, DesktopAppState>,
+    group_id: String,
+    announcement: String,
+) -> Result<String, String> {
+    let ann = state
+        .core
+        .publish_group_announcement(group_id, announcement)
+        .await
+        .map_err(err_str)?;
+    Ok(ann.msg_id)
+}
+
+#[tauri::command]
+pub async fn sync_group(
+    state: State<'_, DesktopAppState>,
+    group_id: String,
+) -> Result<usize, String> {
+    let rep = state.core.sync_group(group_id).await.map_err(err_str)?;
+    Ok(rep.messages_inserted)
+}
+
+#[tauri::command]
+pub async fn broadcast_text(
+    state: State<'_, DesktopAppState>,
+    target_user_ids: Vec<String>,
+    text: String,
+) -> Result<BroadcastResultDto, String> {
+    if target_user_ids.is_empty() {
+        return Err("请至少选择一名接收同事".to_string());
+    }
+    let mut uids = Vec::with_capacity(target_user_ids.len());
+    for raw in target_user_ids {
+        uids.push(parse_user_id(&raw)?);
+    }
+    let report = state
+        .core
+        .broadcast_text_message(uids, text)
+        .await
+        .map_err(err_str)?;
+    let peer_names = build_peer_name_map(&state.core).await;
+    Ok(map_broadcast_result(report, &peer_names))
+}
+
+#[tauri::command]
+pub async fn broadcast_file(
+    state: State<'_, DesktopAppState>,
+    target_user_ids: Vec<String>,
+    file_path: String,
+) -> Result<BroadcastResultDto, String> {
+    if target_user_ids.is_empty() {
+        return Err("请至少选择一名接收同事".to_string());
+    }
+    let mut uids = Vec::with_capacity(target_user_ids.len());
+    for raw in target_user_ids {
+        uids.push(parse_user_id(&raw)?);
+    }
+    let report = state
+        .core
+        .broadcast_file(uids, PathBuf::from(file_path))
+        .await
+        .map_err(err_str)?;
+    let peer_names = build_peer_name_map(&state.core).await;
+    Ok(map_broadcast_result(report, &peer_names))
+}
+
+fn map_broadcast_result(
+    report: lm_core::BroadcastReport,
+    peer_names: &HashMap<String, String>,
+) -> BroadcastResultDto {
+    let outcomes = report
+        .outcomes
+        .into_iter()
+        .map(|o| {
+            let uid_hex = id_to_hex(&o.user_id);
+            let display_name = peer_names
+                .get(&uid_hex)
+                .cloned()
+                .unwrap_or_else(|| uid_hex.chars().take(10).collect());
+            let (status, detail) = match o.status {
+                BroadcastStatus::Delivered { delivered_devices } => (
+                    "delivered".to_string(),
+                    Some(format!("已送达 {delivered_devices} 台设备")),
+                ),
+                BroadcastStatus::QueuedOffline { offline_notice } => (
+                    "queued_offline".to_string(),
+                    offline_notice.or_else(|| Some("对方离线，已加入自动补发队列".to_string())),
+                ),
+                BroadcastStatus::QueuedTransfer { transfer_id } => (
+                    "queued_transfer".to_string(),
+                    Some(format!(
+                        "已加入文件队列 ({})",
+                        &transfer_id[..transfer_id.len().min(8)]
+                    )),
+                ),
+                BroadcastStatus::Failed(reason) => ("failed".to_string(), Some(reason)),
+            };
+            BroadcastOutcomeDto {
+                user_id: uid_hex,
+                display_name,
+                msg_id: o.msg_id,
+                status,
+                detail,
+            }
+        })
+        .collect();
+    BroadcastResultDto { outcomes }
+}
+
+fn parse_manual_socket_addr(raw: &str) -> Result<SocketAddr, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入对端 IP 地址".to_string());
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    format!("{trimmed}:{}", lm_proto::DEFAULT_QUIC_PORT)
+        .parse::<SocketAddr>()
+        .map_err(|_| {
+            format!("无效的 IP 或端口格式: {trimmed}（示例: 192.168.1.50 或 192.168.1.50:47682）")
+        })
+}
+
+#[tauri::command]
+pub async fn send_manual_ip_message(
+    state: State<'_, DesktopAppState>,
+    addr: String,
+    text: String,
+) -> Result<String, String> {
+    let sock = parse_manual_socket_addr(&addr)?;
+    let ack = state
+        .core
+        .send_direct_message_to_addr(sock, text)
+        .await
+        .map_err(err_str)?;
+    info!(%sock, msg_id = %ack.msg_id, "manual IP message delivered");
+    Ok(ack.msg_id)
+}
+
+#[tauri::command]
+pub async fn send_manual_ip_file(
+    state: State<'_, DesktopAppState>,
+    addr: String,
+    file_path: String,
+) -> Result<String, String> {
+    let sock = parse_manual_socket_addr(&addr)?;
+    let res = state
+        .core
+        .send_file_now_to_addr(sock, PathBuf::from(file_path))
+        .await
+        .map_err(err_str)?;
+    info!(%sock, transfer_id = %res.transfer_id, "manual IP file delivered");
+    Ok(res.transfer_id)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Network & Relay Controls + Nudge Hook
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn set_relay_enabled(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    enabled: bool,
+) -> Result<NetworkStatusDto, String> {
+    state.core.set_relay_enabled(enabled);
+    state.sync_relay_menu_label();
+    let _ = app.emit(CORE_EVENT_CHANNEL, UiCoreEvent::RelayToggled { enabled });
+    Ok(build_network_status_inner(&state.core))
+}
+
+#[tauri::command]
+pub async fn trigger_discovery_burst(state: State<'_, DesktopAppState>) -> Result<(), String> {
+    state.core.trigger_discovery_burst();
+    state.core.trigger_gossip();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn notify_network_change(state: State<'_, DesktopAppState>) -> Result<(), String> {
+    state.core.notify_network_change();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_nudge(
+    state: State<'_, DesktopAppState>,
+    target_user_id: String,
+    conv_id: Option<String>,
+    message: String,
+) -> Result<String, String> {
+    let uid = parse_user_id(&target_user_id)?;
+    let ack = state
+        .core
+        .send_nudge(uid, conv_id, message)
+        .await
+        .map_err(|err| {
+            warn!(%err, "send_nudge failed");
+            err.to_string()
+        })?;
+    Ok(format!("{:?}", ack.status))
+}

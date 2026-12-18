@@ -1,0 +1,154 @@
+use std::sync::atomic::Ordering;
+
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
+use tracing::{info, warn};
+
+use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
+use crate::state::DesktopAppState;
+
+pub const MAIN_WINDOW_LABEL: &str = "main";
+
+const MENU_SHOW: &str = "tray_show";
+const MENU_LOCK: &str = "tray_lock";
+const MENU_TOGGLE_RELAY: &str = "tray_toggle_relay";
+const MENU_REFRESH_NET: &str = "tray_refresh_net";
+const MENU_QUIT: &str = "tray_quit";
+
+/// Attaches the strict WebView2 teardown handler to the main window.
+///
+/// Per `AGENTS.md` Section 1.4 & `docs/04-ui-and-productivity-spec.md`:
+/// closing the main window MUST call `window.destroy()` (NEVER `hide()`) so the WebView2
+/// rendering processes (~150-250MB RAM) are completely freed while `LimesCore` stays alive
+/// in the tray via `RunEvent::ExitRequested { api.prevent_exit() }`.
+pub fn attach_close_to_tray_handler(window: &WebviewWindow) {
+    let win_clone = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            info!("Main window close requested: destroying WebView2 to release RAM while keeping lm-core in tray");
+            if let Err(err) = win_clone.destroy() {
+                warn!(%err, "failed to destroy main WebView2 window on close");
+            }
+        }
+    });
+}
+
+/// Focuses the existing `main` window or rebuilds a fresh WebView2 window on demand.
+///
+/// Once rebuilt, the React frontend hydrates its complete workbench snapshot via
+/// `get_workbench_snapshot` and resumes listening to `limes://core-event`.
+pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(existing);
+    }
+
+    info!("Rebuilding main WebView2 window from tray / single-instance activation");
+    let window =
+        WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
+            .title("Limes")
+            .inner_size(1240.0, 780.0)
+            .min_inner_size(980.0, 620.0)
+            .center()
+            .resizable(true)
+            .build()
+            .map_err(|err| format!("failed to rebuild main window: {err}"))?;
+
+    attach_close_to_tray_handler(&window);
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(window)
+}
+
+/// Builds the persistent system tray icon and native menu.
+pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
+    let state = app.state::<DesktopAppState>();
+    let relay_label = if state.core.is_relay_enabled() {
+        "暂停中继转发"
+    } else {
+        "恢复中继转发"
+    };
+
+    let show_item = MenuItemBuilder::with_id(MENU_SHOW, "显示 Limes 主窗口").build(app)?;
+    let lock_item = MenuItemBuilder::with_id(MENU_LOCK, "立即锁屏 (Session 6B 预留)").build(app)?;
+    let relay_item = MenuItemBuilder::with_id(MENU_TOGGLE_RELAY, relay_label).build(app)?;
+    let refresh_item =
+        MenuItemBuilder::with_id(MENU_REFRESH_NET, "重新发现局域网节点").build(app)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItemBuilder::with_id(MENU_QUIT, "彻底退出 Limes").build(app)?;
+
+    state.set_relay_menu_item(relay_item.clone());
+
+    let menu = MenuBuilder::new(app)
+        .items(&[
+            &show_item,
+            &lock_item,
+            &relay_item,
+            &refresh_item,
+            &sep1,
+            &quit_item,
+        ])
+        .build()?;
+
+    let mut tray_builder = TrayIconBuilder::with_id("limes-tray")
+        .menu(&menu)
+        .tooltip("Limes — 局域网办公即时通讯")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| {
+            let state = app.state::<DesktopAppState>();
+            match event.id().as_ref() {
+                MENU_SHOW => {
+                    if let Err(err) = ensure_main_window(app) {
+                        warn!(%err, "tray show main window failed");
+                    }
+                }
+                MENU_LOCK => {
+                    if let Err(err) = state.core.lock_app() {
+                        info!(%err, "tray lock skipped (app lock not yet configured in Session 6A)");
+                    }
+                }
+                MENU_TOGGLE_RELAY => {
+                    let next = !state.core.is_relay_enabled();
+                    state.core.set_relay_enabled(next);
+                    state.sync_relay_menu_label();
+                    let _ = app.emit(CORE_EVENT_CHANNEL, UiCoreEvent::RelayToggled { enabled: next });
+                }
+                MENU_REFRESH_NET => {
+                    state.core.trigger_discovery_burst();
+                    state.core.trigger_gossip();
+                }
+                MENU_QUIT => {
+                    info!("Tray quit requested: shutting down Limes cleanly");
+                    state.allow_exit.store(true, Ordering::Release);
+                    app.exit(0);
+                }
+                _ => {}
+            }
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Err(err) = ensure_main_window(app) {
+                    warn!(%err, "tray click restore failed");
+                }
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        tray_builder = tray_builder.icon(icon);
+    }
+
+    tray_builder.build(app)?;
+    Ok(())
+}

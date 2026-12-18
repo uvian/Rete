@@ -15,7 +15,7 @@
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -148,6 +148,16 @@ impl SharedTokenBucket {
 
     pub fn total_bytes_relayed(&self) -> u64 {
         self.total_bytes_relayed.load(Ordering::Relaxed)
+    }
+
+    /// Returns the estimated recent throughput in bytes/sec across the shared token bucket.
+    pub fn recent_bytes_per_sec(&self) -> u64 {
+        let Ok(mut guard) = self.inner.lock() else {
+            return 0;
+        };
+        let now = Instant::now();
+        Self::roll_window(&mut guard, now);
+        guard.recent_bytes_per_sec
     }
 
     /// Estimates recent bandwidth utilization as a percentage (`0..=100`).
@@ -451,6 +461,7 @@ impl Drop for RelayStreamPermit {
 /// Bridge-wide relay controller managing concurrency limits, shared bandwidth bucket, and metrics.
 pub struct RelayRuntime {
     config: RelayConfig,
+    enabled: AtomicBool,
     semaphore: Arc<Semaphore>,
     bucket: Arc<SharedTokenBucket>,
     active_streams: Arc<AtomicUsize>,
@@ -462,9 +473,11 @@ pub struct RelayRuntime {
 impl RelayRuntime {
     pub fn new(config: RelayConfig) -> Self {
         let permits = config.max_relay_streams;
+        let enabled = config.enabled;
         let bucket = Arc::new(SharedTokenBucket::new(config.max_relay_bytes_per_sec));
         Self {
             config,
+            enabled: AtomicBool::new(enabled),
             semaphore: Arc::new(Semaphore::new(permits)),
             bucket,
             active_streams: Arc::new(AtomicUsize::new(0)),
@@ -472,6 +485,18 @@ impl RelayRuntime {
             rejected_streams: AtomicU64::new(0),
             idle_timeouts: AtomicU64::new(0),
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn recent_bytes_per_sec(&self) -> u64 {
+        self.bucket.recent_bytes_per_sec()
     }
 
     pub fn config(&self) -> &RelayConfig {

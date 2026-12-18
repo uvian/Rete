@@ -412,6 +412,35 @@ impl DirectNetNode {
         self.relay_runtime.stats()
     }
 
+    /// Returns whether Stream `0x03` bridge relay forwarding is currently enabled.
+    pub fn is_relay_enabled(&self) -> bool {
+        self.relay_runtime.is_enabled()
+    }
+
+    /// Dynamically pauses or resumes Stream `0x03` bridge relay forwarding and refreshes capability flags.
+    pub fn set_relay_enabled(&self, enabled: bool) {
+        self.relay_runtime.set_enabled(enabled);
+        self.update_local_profile(|p| {
+            if enabled {
+                p.capability_flags |= CAP_ALLOW_RELAY;
+            } else {
+                p.capability_flags &= !CAP_ALLOW_RELAY;
+            }
+        });
+        self.discovery.update_profile(|p| {
+            if enabled {
+                p.capability_flags |= CAP_ALLOW_RELAY;
+            } else {
+                p.capability_flags &= !CAP_ALLOW_RELAY;
+            }
+        });
+    }
+
+    /// Returns the recent aggregate relay throughput in bytes/sec.
+    pub fn relay_bytes_per_sec(&self) -> u64 {
+        self.relay_runtime.recent_bytes_per_sec()
+    }
+
     pub fn trigger_discovery_burst(&self) {
         self.discovery.trigger_burst();
     }
@@ -1712,7 +1741,7 @@ async fn handle_relay_tunnel_stream(
     }
 
     // Case 2: We are Bridge B! Validate policy, mTLS src_device_id, concurrency, and direct target C.
-    if !relay_runtime.config().enabled
+    if !relay_runtime.is_enabled()
         || !has_capability(profile_snap.capability_flags, CAP_ALLOW_RELAY)
     {
         relay_runtime.record_rejection();
