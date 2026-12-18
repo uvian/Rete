@@ -69,13 +69,16 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 -- 1. 联系人（按 UserID 聚合，异设备同账号只显示一条）
 CREATE TABLE IF NOT EXISTS peers (
-    user_id       TEXT PRIMARY KEY,
-    display_name  TEXT NOT NULL,
-    department    TEXT NOT NULL DEFAULT '',
-    avatar_hash   TEXT,
-    remark        TEXT NOT NULL DEFAULT '',
-    is_self       INTEGER NOT NULL DEFAULT 0,
-    updated_at    INTEGER NOT NULL
+    user_id         TEXT PRIMARY KEY,
+    display_name    TEXT NOT NULL,
+    department      TEXT NOT NULL DEFAULT '',
+    avatar_hash     TEXT,
+    remark          TEXT NOT NULL DEFAULT '',
+    status_text     TEXT NOT NULL DEFAULT '',    -- 个性签名
+    offline_notice  TEXT NOT NULL DEFAULT '',    -- 预同步缓存的自定义离线提示语（对方关机时本地展示）
+    profile_version INTEGER NOT NULL DEFAULT 0,
+    is_self         INTEGER NOT NULL DEFAULT 0,
+    updated_at      INTEGER NOT NULL
 );
 
 -- 2. 设备表（归属于某个 UserID）
@@ -202,7 +205,18 @@ CREATE TABLE IF NOT EXISTS drafts (
     reply_to_id   TEXT,
     updated_at    INTEGER NOT NULL
 );
+
+-- 12. 群聊/单聊精细已读回执表（支撑群聊“已读人数 + 已读/未读成员名单”查询）
+CREATE TABLE IF NOT EXISTS message_read_receipts (
+    msg_id        TEXT NOT NULL REFERENCES messages(msg_id) ON DELETE CASCADE,
+    user_id       TEXT NOT NULL,
+    read_at       INTEGER NOT NULL,
+    PRIMARY KEY (msg_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_read_receipts_msg ON message_read_receipts(msg_id);
 ```
+
+> **本地访问密码（App Lock）安全存储说明**：用户开启客户端访问密码时，口令/PIN 经随机 16 字节盐与 `Argon2id` 派生验证哈希后保存于本地配置/密钥文件（绝不存明文）；界面处于锁屏状态时仅遮蔽 UI 与隐藏消息预览，`lm-core` 后台网络发现、消息收存、大文件断点续传与双网卡跃点中继照常运行。
 
 ## 5. 数据迁移、路径修改与备份恢复规范（默认必备能力）
 

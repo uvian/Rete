@@ -4,6 +4,39 @@
 display_name = ""
 department = ""
 device_name = ""
+# 个性签名（<= 128 字节，随局域网发现实时同步）
+status_text = ""
+# 自定义离线提示语（在线时预同步缓存至同事端，本机关机离线后向同事展示）
+offline_notice = ""
+# 默认初始在线状态: "online" | "busy" | "away" | "dnd"
+default_presence = "online"
+
+[presence]
+# 键鼠无操作超过 N 分钟自动切为“离开”（0 表示关闭）
+auto_away_mins = 10
+# 是否向对方发送已读回执
+send_read_receipts = true
+# 离开/忙碌/勿扰状态下是否启用自动回复
+auto_reply_enabled = false
+auto_reply_text = "暂时离开工位，稍后回复您。"
+# 对同一同事的自动回复冷却时间（秒，防双机循环互回）
+auto_reply_cooldown_secs = 600
+
+[nudge]
+# 是否允许接收并弹出震动强提醒弹窗
+allow_nudge_popup = true
+# 本机处于“忙碌/勿扰”状态时是否将震动弹窗静默降级（防止投影汇报时打扰）
+mute_nudge_when_busy = true
+# 对同一目标发送/接收震动的最小冷却间隔（秒）
+nudge_cooldown_secs = 15
+
+[security]
+# 客户端访问密码锁屏（口令哈希经 Argon2id 另行加密存储，此处仅控制开关与策略）
+app_lock_enabled = false
+require_unlock_on_startup = false
+# 键鼠无操作超过 N 分钟自动锁屏（0 表示关闭）
+auto_lock_idle_mins = 0
+hotkey_lock_app = "Ctrl+Alt+Shift+L"
 
 [network]
 # UDP 局域网发现端口与组播地址

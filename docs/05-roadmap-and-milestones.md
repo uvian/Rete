@@ -11,15 +11,15 @@
 - **Commit**：`chore: init limes workspace and verification gates`
 
 ## Session 1：协议与密码学地基（`lm-proto` + `lm-crypto`）
-- **目标**：实现全部协议结构体（Postcard 编解码、版本号、能力位）、双层身份密钥（Ed25519 `UserID`/`DeviceID` + `DeviceCert` 签发与验签）、X25519+ChaCha20-Poly1305 会话加密、BLAKE3 流式分片哈希。
+- **目标**：实现全部协议结构体（Postcard 编解码、版本号、能力位、`PresenceStatus`/个性签名、`ReadReceipt`、`NudgeFrame`、`ProfileSync`、`AutoReply` 标记）、双层身份密钥（Ed25519 `UserID`/`DeviceID` + `DeviceCert` 签发与验签）、X25519+ChaCha20-Poly1305 会话加密、`Argon2id` 访问密码与备份口令派生、BLAKE3 流式分片哈希。
 - **涉及 crate**：`crates/lm-proto`、`crates/lm-crypto`。
-- **验收标准**：单元测试覆盖正常编解码、伪造签名拦截、E2EE 加解密一致性、10MB 虚拟文件分片哈希校验；`verify` 脚本全绿。
+- **验收标准**：单元测试覆盖正常编解码、伪造签名拦截、E2EE 加解密一致性、`Argon2id` 口令校验、10MB 虚拟文件分片哈希校验；`verify` 脚本全绿。
 - **Commit**：`feat(core): implement lm-proto wire format and lm-crypto dual-tier identity`
 
 ## Session 2：本地持久化层（`lm-storage`）
-- **目标**：实现 SQLite（WAL + FTS5 CJK 插空分词）连接池、自动 Migration 引擎、联系人/设备/会话/群组/消息/草稿/Outbox CRUD、全文搜索、CAS 小媒体读写去重与 LRU 淘汰、`.part` 同卷原子落盘 + `chunk_bitmap` + 路径安全清洗、以及**数据目录迁移 / 聊天记录快照备份导出与幂等合并 / 存储统计清理**核心接口。
+- **目标**：实现 SQLite（WAL + FTS5 CJK 插空分词）连接池、自动 Migration 引擎、联系人（含个性签名/离线提示语）/设备/会话/群组/消息/已读回执表/草稿/Outbox CRUD、全文搜索、CAS 小媒体读写去重与 LRU 淘汰、`.part` 同卷原子落盘 + `chunk_bitmap` + 路径安全清洗、以及**数据目录迁移 / 聊天记录快照备份导出与幂等合并 / 存储统计清理**核心接口。
 - **涉及 crate**：`crates/lm-storage`。
-- **验收标准**：使用临时目录跑通集成测试——写入 1000 条中英文消息毫秒级 FTS5 检索（验证 1/2/多字中文命中）、模拟传输中断 50% 后重启并续传完成原子重命名、CAS 重复写入同一图片仅生成 1 份文件、验证加密备份导出与跨库幂等合并无数据丢失。
+- **验收标准**：使用临时目录跑通集成测试——写入 1000 条中英文消息毫秒级 FTS5 检索（验证 1/2/多字中文命中）、群聊已读回执写入与已读/未读名单查询、模拟传输中断 50% 后重启并续传完成原子重命名、CAS 重复写入同一图片仅生成 1 份文件、验证加密备份导出与跨库幂等合并无数据丢失。
 - **Commit**：`feat(storage): implement sqlite wal/fts5, cas cache, resumable parts, and backup/migration`
 
 ## Session 3：单网段发现、QUIC 传输与无头测试节点（`lm-net` Part 1 + `cli-node`）
@@ -35,16 +35,16 @@
 - **Commit**：`feat(net): implement dual-homed ttl-1 gossip and zero-disk e2ee relay`
 
 ## Session 5：业务状态机总控与同账号/群聊同步（`lm-core`）
-- **目标**：串联 `lm-crypto`、`lm-storage`、`lm-net`，对外提供统一异步 API 与事件流（`CoreEvent`）；实现异设备二维码扫码配对、同账号增量同步、去中心化群聊离线补偿、文件夹流式发送队列。
+- **目标**：串联 `lm-crypto`、`lm-storage`、`lm-net`，对外提供统一异步 API 与事件流（`CoreEvent`）；实现异设备二维码扫码配对、同账号增量同步、去中心化群聊离线补偿、文件夹流式发送队列、**单聊/群聊已读回执统计、震动呼唤（`Nudge`）派发与 15s 冷却限频、在线状态/个性签名/离线提示语预同步、离开自动回复（防循环冷却）与本地访问密码锁屏校验**。
 - **涉及 crate**：`crates/lm-core`。
-- **验收标准**：`cli-node` 升级接入 `lm-core`，通过端到端测试验证“同一账号两台设备配对后同步历史消息”与“离线群友上线自动补齐消息”。
-- **Commit**：`feat(core): wire lm-core state machine, multi-device sync, and group catch-up`
+- **验收标准**：`cli-node` 升级接入 `lm-core`，通过端到端测试验证“同一账号两台设备配对后同步历史消息”“离线群友上线自动补齐消息”“单聊/群聊已读回执”“震动呼唤频控”与“离开自动回复防循环”。
+- **Commit**：`feat(core): wire lm-core state machine, multi-device sync, group catch-up, presence, and nudge`
 
 ## Session 6：Windows 桌面端上线（`apps/desktop` Tauri v2 + React）
-- **目标**：搭建 Tauri v2 + React 19 + TypeScript + Vite + Tailwind CSS + Lucide + `@tanstack/react-virtual` 现代办公界面（严格遵守 `AGENTS.md` 用户体验与 4/8px 网格布局铁律；包含明暗双色、虚拟滚动聊天列表、引用/撤回/转发/草稿/图片大图查看器/资源管理器定位、拖放与 `Ctrl+V` 发图发文件、传输中心、全局搜索定位、通讯录直连/跃点与手动 IP 兜底、扫码配对与设备吊销、数据目录搬家/接收路径修改/聊天记录备份恢复、开机自启与网络自检），实现托盘最小化销毁 WebView2 与单实例锁。
+- **目标**：搭建 Tauri v2 + React 19 + TypeScript + Vite + Tailwind CSS + Lucide + `@tanstack/react-virtual` 现代办公界面（严格遵守 `AGENTS.md` 用户体验与 4/8px 网格布局铁律；包含明暗双色、虚拟滚动聊天列表、单聊/群聊已读未读与已读名单、自定义文案震动弹窗呼唤、在线状态切换/自动离开/个性签名/自定义离线提示与自动回复、客户端访问密码锁屏与闲置自动锁屏、引用/撤回/转发/草稿/图片大图查看器/资源管理器定位、拖放与 `Ctrl+V` 发图发文件、传输中心、全局搜索定位、通讯录直连/跃点与手动 IP 兜底、扫码配对与设备吊销、数据目录搬家/接收路径修改/聊天记录备份恢复、开机自启与网络自检），实现托盘最小化销毁 WebView2 与单实例锁。
 - **涉及目录**：`apps/desktop`。
-- **验收标准**：打包出 Windows 安装包，主窗口关闭后托盘常驻内存 ≤ 25MB，后台传大文件与充当中继节点均不受影响；完成明暗双色与多 DPI 视觉排版自检无错位截断；两台 Windows 电脑完成全流程实测。
-- **Commit**：`feat(desktop): build tauri v2 react office ui with tray teardown and data migration`
+- **验收标准**：打包出 Windows 安装包，主窗口关闭后托盘常驻内存 ≤ 25MB，锁屏与后台传大文件/中继节点均不受影响；完成明暗双色与多 DPI 视觉排版自检无错位截断；两台 Windows 电脑完成全流程实测（含自定义震动弹窗、已读回执与密码锁屏）。
+- **Commit**：`feat(desktop): build tauri v2 react office ui with tray teardown, nudge, app lock, and data migration`
 
 ## Session 7A：离线 OCR 引擎与 iOS 临时网页互传（`lm-ocr` + 临时 Web 服务）
 - **目标**：实现 `lm-ocr`（基于 `ort` + `ndarray` + `imageproc` 加载本地 PP-OCRv4 ONNX 模型，完成 DBNet 检测后处理、方向分类、CTC 识别解码、懒加载与 10 分钟空闲释放、缺失模型优雅降级），并在桌面端/独立模块中实现按需启停、带 128-bit Token 与自动过期的局域网 `axum` 二维码临时互传页（供 iPhone 扫码）。
@@ -68,7 +68,7 @@
 - **Commit**：`feat(desktop): add scrolling screenshot engine with sticky-header removal and ncc stitching`
 
 ## Session 8：原生 Android 客户端与全端联调（`lm-ffi` + `apps/android`）
-- **目标**：使用 `UniFFI` 导出 `lm-core` 接口并交叉编译 Android `.so`；使用 Kotlin + Jetpack Compose 实现 4 个核心页面（消息、通讯录、传输、我的/扫码配对）、Share Sheet 分享接入、ForegroundService 常驻保活、大文件元数据卡片按需拉取与跨端剪贴板。
+- **目标**：使用 `UniFFI` 导出 `lm-core` 接口并交叉编译 Android `.so`；使用 Kotlin + Jetpack Compose 实现 4 个核心页面（消息、通讯录、传输、我的/扫码配对）、Share Sheet 分享接入、ForegroundService 常驻保活、大文件元数据卡片按需拉取、跨端剪贴板、**高优先级震动呼唤横幅通知（含自定义文案与手机振动）、单聊/群聊已读未读状态、在线状态/个性签名展示以及访问密码 + 指纹/人脸生物识别解锁（`BiometricPrompt`）**。
 - **涉及目录**：`crates/lm-ffi`、`apps/android`。
-- **验收标准**：安卓手机连办公室 Wi-Fi，通过双网卡电脑跃点穿透，与纯有线台式机实现扫码同账号绑定、聊天同步、微信/相册直接分享文件到台式机。
+- **验收标准**：安卓手机连办公室 Wi-Fi，通过双网卡电脑跃点穿透，与纯有线台式机实现扫码同账号绑定、聊天同步、自定义震动呼唤互弹、已读回执互通与微信/相册直接分享文件到台式机。
 - **Commit**：`feat(android): add uniffi bindings and native jetpack compose client`

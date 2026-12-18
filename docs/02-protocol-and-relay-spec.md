@@ -46,6 +46,13 @@
   - 桌面端设置页内置**网络与防火墙一键自检**（检测 Windows 当前网络配置文件是否为“公用网络 Public”、检测本地端口绑定与最近心跳接收状态），帮助普通办公同事 1 分钟定位防火墙拦截问题。
 
 ```rust
+pub enum PresenceStatus {
+    Online = 0,       // 在线
+    Busy = 1,         // 忙碌（可自动降级震动弹窗）
+    Away = 2,         // 离开（支持无操作自动切换）
+    DoNotDisturb = 3, // 勿扰 / 会议中（静默声音与震动弹窗）
+}
+
 pub struct DiscoveryBeacon {
     pub proto_version: u16,          // 当前版本: 1
     pub boot_id: u64,                // 进程启动随机 ID（抗重放且容忍局域网时钟漂移）
@@ -57,10 +64,13 @@ pub struct DiscoveryBeacon {
     pub department: String,          // <= 64 bytes
     pub device_name: String,         // <= 64 bytes
     pub device_type: DeviceType,     // Desktop | Android
+    pub presence: PresenceStatus,    // 当前在线状态（在线/忙碌/离开/勿扰）
+    pub status_text: String,         // 个性签名（<= 128 bytes）
+    pub profile_version: u64,        // 资料版本号（变化时通过 QUIC 0x01 按需拉取头像与离线提示语）
     pub quic_port: u16,              // 默认 47682（冲突时自动顺延）
     pub is_bridge: bool,
     pub bridge_load: u8,             // 0..=100，当前中继负载评分（越低越空闲）
-    pub capability_flags: u32,       // bit0: ALLOW_RELAY, bit1: FOLDER_STREAM, bit2: CLIPBOARD
+    pub capability_flags: u32,       // bit0: ALLOW_RELAY, bit1: FOLDER_STREAM, bit2: CLIPBOARD, bit3: NUDGE
     pub timestamp_ms: u64,
     pub signature: [u8; 64],         // dev_sk 对上述字段（域分离前缀 "limes-beacon-v1"）的 Ed25519 签名
 }
@@ -96,6 +106,7 @@ pub struct RemotePeerSummary {
     pub display_name: String,
     pub device_name: String,
     pub device_type: DeviceType,
+    pub presence: PresenceStatus,
     pub rtt_ms: u16,
 }
 ```
@@ -132,7 +143,7 @@ pub struct RemotePeerSummary {
 
 | Stream Tag | 名称 | 用途与关键帧 |
 | :--- | :--- | :--- |
-| `0x01` | Control & Chat | 握手 `DeviceCert` 交换、`ChatMessage`、已读/送达 ACK、撤回、同账号增量同步（`SyncRequest`/`SyncBatch`）、群聊离线补偿 |
+| `0x01` | Control & Chat | 握手 `DeviceCert` 交换、`ProfileSync`（头像哈希/个性签名/自定义离线提示语）、`ChatMessage`（含 `is_auto_reply` 防循环标记）、送达 `DeliveryAck`、单聊/群聊已读回执 `ReadReceipt`、撤回、**震动强提醒 `NudgeFrame`/`NudgeAck`**（含 `<= 200` 字符自定义呼唤文案，双方强制 15s 频控冷却）、同账号增量同步（`SyncRequest`/`SyncBatch`）、群聊离线补偿 |
 | `0x02` | File Transfer | `FileOffer`（含 `file_id`, `size`, `blake3_file_hash`, `chunk_size=1MB`, `rel_path`）→ `FileAccept { chunk_bitmap }` → 连续分片流（每片带 `chunk_index` + `blake3_chunk`）→ `FileComplete`；全部分片到齐后对 `.part` 做一次异步全文件 BLAKE3 复核再原子重命名 |
 | `0x03` | Relay Tunnel | 仅用于桥接节点 B 的跃点转发，内层承载完整的 E2EE 加密逻辑流（内部首字节同样为 `0x01`/`0x02`/`0x04`/`0x05`） |
 | `0x04` | Ephemeral | 跨端剪贴板同步（**安全硬约束：仅允许验签同 `UserID` 的自有设备收发，拒绝其他同事账号**）、正在输入状态、在线状态探测（不落库） |
@@ -142,3 +153,6 @@ pub struct RemotePeerSummary {
 - **单聊离线补偿（Outbox）**：发给离线同事（无任何在线设备）的消息持久化至 `delivery_outbox` 表；一旦通过 `DiscoveryBeacon` 或 `BridgeGossip` 检测到目标同事任意设备重新上线，立即自动投递并清理 Outbox；若对方拥有多台在线设备，优先向全部在线设备投递，未在线设备后续通过其同账号增量同步补齐。
 - **群聊版本与同步**：群组由创建者生成 `group_id = ULID`，在本地 `groups` 表持久化维护成员 `UserID` 列表、群主 `owner_uid` 与递增的 `member_version`（成员变更由群主签名广播）。
 - **抗时钟漂移的增量拉取**：离线成员重新上线或同账号同步时，向在线群友 / 同账号在线设备发送 `GroupSyncRequest { group_id, since_ts }` 或 `SelfSyncRequest { since_ts }`，其中 `since_ts` 主动向前**回溯 10 分钟安全重叠窗口**（`last_msg_ts.saturating_sub(600_000)`），拉取后按 `msg_id`（ULID 主键）幂等去重入库，彻底避免办公室电脑系统时间不一致导致的漏消息问题。
+- **去中心化自定义离线提示与自动回复**：
+  - **离开/忙碌实时自动回复**：当本机状态为 `Away` / `Busy` / `DoNotDisturb` 且用户开启自动回复时，收到普通单聊消息自动回复预设文案并置位 `is_auto_reply = true`；系统强制执行双保险防循环——对同一同事冷却 `600 秒` 内最多自动回复 1 次，且收到 `is_auto_reply == true` 的消息**绝不**再次触发自动回复。
+  - **彻底关机离线提示语（预同步缓存）**：用户预设的 `offline_notice`（如“出差至周五，急事电联”）随 `ProfileSync` 在自己在线时自动同步并持久化至同事本地的 `peers.offline_notice`；当用户关机离线后，同事向其发消息时本地即刻展示该离线提示横幅，同时消息进入 `delivery_outbox` 等待其下次开机自动送达。
