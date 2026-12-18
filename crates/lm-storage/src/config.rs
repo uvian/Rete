@@ -1,0 +1,291 @@
+//! Data directory layout, `bootstrap.toml`, `limes.toml`, and Argon2id App Lock persistence.
+
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use lm_crypto::{
+    generate_recovery_code, hash_recovery_code, hash_secret_argon2id, verify_recovery_code,
+    verify_secret_argon2id,
+};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::StorageError;
+use crate::disk::DEFAULT_DISK_FREE_RESERVE_MB;
+use crate::migrations::now_unix_ms;
+
+/// Default CAS media cache size limit (2 GiB).
+pub const DEFAULT_CAS_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default CAS media retention period (90 days).
+pub const DEFAULT_CAS_RETENTION_DAYS: u32 = 90;
+/// Default desktop auto-accept file threshold (200 MiB).
+pub const DEFAULT_DESKTOP_AUTO_ACCEPT_MAX_MB: u64 = 200;
+/// Default Android auto-accept file threshold (20 MiB).
+pub const DEFAULT_ANDROID_AUTO_ACCEPT_MAX_MB: u64 = 20;
+
+/// Canonical directory layout under `<DataDir>` (`docs/03-storage-and-schema.md` Section 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataDirLayout {
+    root: PathBuf,
+}
+
+impl DataDirLayout {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.root.join("limes.toml")
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.root.join("limes.db")
+    }
+
+    pub fn identity_key_path(&self) -> PathBuf {
+        self.root.join("identity.key")
+    }
+
+    pub fn app_lock_path(&self) -> PathBuf {
+        self.root.join("app_lock.toml")
+    }
+
+    pub fn cas_dir(&self) -> PathBuf {
+        self.root.join("cas")
+    }
+
+    pub fn default_recv_files_dir(&self) -> PathBuf {
+        self.root.join("RecvFiles")
+    }
+
+    pub fn recv_files_dir(&self, custom_recv_dir: Option<&Path>) -> PathBuf {
+        match custom_recv_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => self.default_recv_files_dir(),
+        }
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    /// Creates `<DataDir>` and all standard subdirectories (`cas/`, `RecvFiles/`, `logs/`).
+    pub fn ensure_dirs(&self) -> Result<(), StorageError> {
+        std::fs::create_dir_all(&self.root)?;
+        std::fs::create_dir_all(self.cas_dir())?;
+        std::fs::create_dir_all(self.default_recv_files_dir())?;
+        std::fs::create_dir_all(self.logs_dir())?;
+        Ok(())
+    }
+}
+
+/// Atomically writes `bytes` to `path` using a sibling temporary file + `sync_all` + `rename`.
+pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp_path = path.with_file_name(format!("{file_name}.{}.tmp", ulid::Ulid::new()));
+
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.file_name().and_then(|s| s.to_str()) == Some("app_lock.toml")
+            || path.file_name().and_then(|s| s.to_str()) == Some("identity.key")
+        {
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    // On Windows, `std::fs::rename` fails if destination exists on older filesystems/scenarios,
+    // whereas Rust std uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` which replaces atomically.
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(StorageError::Io(err));
+    }
+    Ok(())
+}
+
+/// Pointer file saved at `%APPDATA%\Limes\bootstrap.toml` enabling one-click `<DataDir>` migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapConfig {
+    pub data_dir: PathBuf,
+}
+
+impl BootstrapConfig {
+    pub fn load(path: &Path) -> Result<Option<Self>, StorageError> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(path)?;
+        let cfg: Self = toml::from_str(&raw)?;
+        Ok(Some(cfg))
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<(), StorageError> {
+        let content = toml::to_string_pretty(self)?;
+        atomic_write_bytes(path, content.as_bytes())
+    }
+}
+
+/// `[storage]` section persisted in `<DataDir>/limes.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    pub recv_dir: Option<PathBuf>,
+    pub cas_max_bytes: u64,
+    pub cas_retention_days: u32,
+    pub disk_free_reserve_mb: u64,
+    pub desktop_auto_accept_max_mb: u64,
+    pub desktop_auto_accept_all: bool,
+    pub android_auto_accept_max_mb: u64,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            recv_dir: None,
+            cas_max_bytes: DEFAULT_CAS_MAX_BYTES,
+            cas_retention_days: DEFAULT_CAS_RETENTION_DAYS,
+            disk_free_reserve_mb: DEFAULT_DISK_FREE_RESERVE_MB,
+            desktop_auto_accept_max_mb: DEFAULT_DESKTOP_AUTO_ACCEPT_MAX_MB,
+            desktop_auto_accept_all: false,
+            android_auto_accept_max_mb: DEFAULT_ANDROID_AUTO_ACCEPT_MAX_MB,
+        }
+    }
+}
+
+/// Root configuration stored in `<DataDir>/limes.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimesConfig {
+    pub storage: StorageConfig,
+}
+
+impl LimesConfig {
+    pub fn load_or_default(path: &Path) -> Result<Self, StorageError> {
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path)?;
+        let cfg: Self = toml::from_str(&raw)?;
+        Ok(cfg)
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<(), StorageError> {
+        let content = toml::to_string_pretty(self)?;
+        atomic_write_bytes(path, content.as_bytes())
+    }
+}
+
+/// Offline App Lock secret store (`<DataDir>/app_lock.toml`).
+///
+/// Stores ONLY Argon2id PHC verification hashes (never plaintext password/PIN or recovery code).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppLockRecord {
+    pub password_hash: String,
+    pub recovery_code_hash: String,
+    pub updated_at: i64,
+}
+
+/// Configures a new App Lock password/PIN, returning the one-time 24-character recovery code
+/// that the user must record offline.
+pub fn setup_app_lock(path: &Path, password: &str) -> Result<Zeroizing<String>, StorageError> {
+    if password.is_empty() {
+        return Err(StorageError::InvalidArgument(
+            "app lock password must not be empty",
+        ));
+    }
+    let password_hash = hash_secret_argon2id(password)?;
+    let recovery_code = generate_recovery_code();
+    let recovery_code_hash = hash_recovery_code(&recovery_code)?;
+
+    let record = AppLockRecord {
+        password_hash,
+        recovery_code_hash,
+        updated_at: now_unix_ms(),
+    };
+    let toml_str = toml::to_string_pretty(&record)?;
+    atomic_write_bytes(path, toml_str.as_bytes())?;
+    Ok(recovery_code)
+}
+
+/// Returns `true` if App Lock is currently configured at `path`.
+pub fn is_app_lock_enabled(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn load_app_lock(path: &Path) -> Result<AppLockRecord, StorageError> {
+    if !path.is_file() {
+        return Err(StorageError::AppLockNotConfigured);
+    }
+    let raw = std::fs::read_to_string(path)?;
+    Ok(toml::from_str(&raw)?)
+}
+
+/// Verifies a plaintext password/PIN against the stored Argon2id PHC hash.
+pub fn verify_app_lock_password(path: &Path, password: &str) -> Result<bool, StorageError> {
+    let record = load_app_lock(path)?;
+    Ok(verify_secret_argon2id(password, &record.password_hash)?)
+}
+
+/// Disables App Lock after verifying the current password.
+pub fn disable_app_lock(path: &Path, current_password: &str) -> Result<bool, StorageError> {
+    if !verify_app_lock_password(path, current_password)? {
+        return Ok(false);
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(StorageError::Io(err)),
+    }
+}
+
+/// Resets App Lock using the one-time 24-character recovery code without touching chat history.
+///
+/// - Returns `Ok(None)` if the recovery code is invalid.
+/// - If valid and `new_password` is `None`: removes App Lock and returns `Ok(Some(None))`.
+/// - If valid and `new_password` is `Some(pw)`: sets the new password and rotates to a fresh
+///   one-time recovery code, returning `Ok(Some(Some(new_recovery_code)))`.
+pub fn reset_app_lock_with_recovery_code(
+    path: &Path,
+    recovery_code_input: &str,
+    new_password: Option<&str>,
+) -> Result<Option<Option<Zeroizing<String>>>, StorageError> {
+    let record = load_app_lock(path)?;
+    if !verify_recovery_code(recovery_code_input, &record.recovery_code_hash)? {
+        return Ok(None);
+    }
+
+    match new_password {
+        None => {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StorageError::Io(err)),
+            }
+            Ok(Some(None))
+        }
+        Some(pw) => {
+            let new_code = setup_app_lock(path, pw)?;
+            Ok(Some(Some(new_code)))
+        }
+    }
+}

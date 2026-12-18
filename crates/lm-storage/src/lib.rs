@@ -1,8 +1,865 @@
-//! Limes local persistence layer: SQLite WAL+FTS5, CAS cache, .part transfers, and migrations.
+//! Limes local persistence layer (`lm-storage`):
+//! - SQLite WAL + `r2d2_sqlite` read pool + single-writer serialization (`tokio::task::spawn_blocking`)
+//! - Automatic transactional Schema Migration engine (`migrations/0001_init.sql`)
+//! - Zero-dependency CJK space-insertion FTS5 full-text search
+//! - Calendar active-date queries & day-jump positioning
+//! - Group & DM fine-grained read receipt tracking (`message_read_receipts`)
+//! - Content-Addressed Storage (CAS) small media deduplication & LRU eviction
+//! - Strict path sanitization, disk-free-space guard, and same-volume resumable `.part` transfers
+//! - Encrypted `.limes-backup` snapshot export, cross-DB idempotent merge, Markdown/TXT export,
+//!   `<DataDir>` & `recv_dir` migration, storage stats, and Argon2id App Lock persistence.
+
+pub mod backup;
+pub mod calendar;
+pub mod cas;
+pub mod config;
+pub mod db;
+pub mod disk;
+pub mod error;
+pub mod fts;
+pub mod migration_ops;
+pub mod migrations;
+pub mod models;
+pub mod part_transfer;
+pub mod path_guard;
+pub mod repo;
+
+use std::path::{Path, PathBuf};
+
+pub use backup::{
+    BackupExportOptions, BackupExportReport, BackupMergeReport, ReadableExportFormat,
+    restore_backup_full_sync,
+};
+pub use calendar::{
+    civil_from_days, day_of_month_local, day_range_utc_ms, days_from_civil, days_in_month,
+    format_timestamp_local, format_year_month_local, is_leap_year, month_range_utc_ms,
+};
+pub use cas::{CasEvictionReport, cas_object_path, validate_blake3_hex};
+pub use config::{
+    AppLockRecord, BootstrapConfig, DEFAULT_ANDROID_AUTO_ACCEPT_MAX_MB, DEFAULT_CAS_MAX_BYTES,
+    DEFAULT_CAS_RETENTION_DAYS, DEFAULT_DESKTOP_AUTO_ACCEPT_MAX_MB, DataDirLayout, LimesConfig,
+    StorageConfig, disable_app_lock, is_app_lock_enabled, reset_app_lock_with_recovery_code,
+    setup_app_lock, verify_app_lock_password,
+};
+pub use db::DbHandle;
+pub use disk::{
+    DEFAULT_DISK_FREE_RESERVE_MB, available_disk_bytes, check_disk_space_against,
+    check_disk_space_for_receive,
+};
+pub use error::StorageError;
+pub use fts::{build_fts_query, extract_searchable_source, is_cjk_ideograph, prepare_fts_text};
+pub use migration_ops::{
+    CleanupReport, DataDirMigrationReport, MigrationProgress, RecvDirMigrationReport, StorageStats,
+    migrate_data_dir,
+};
+pub use migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS, run_migrations};
+pub use models::{
+    CasObjectRecord, ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceKind,
+    DeviceRecord, DraftRecord, FileTransferRecord, GroupMemberRecord, GroupReadMember,
+    GroupReadStatus, GroupRecord, GroupRole, MessageRecord, MessageStatus, MessageType, PeerRecord,
+    ReadReceiptRecord, SearchHit, SyncCursorRecord, TransferDirection, TransferState,
+};
+pub use part_transfer::{
+    PartTransferWriter, expected_chunk_len, missing_chunk_count, part_path_for,
+    verified_bytes_from_bitmap,
+};
+pub use path_guard::{
+    allocate_unique_path, ensure_strictly_within_root, is_windows_reserved_name,
+    resolve_safe_recv_path, sanitize_file_name, sanitize_rel_path, sanitize_sender_name,
+};
+
+/// Default maximum number of pooled SQLite read connections.
+pub const DEFAULT_READ_POOL_SIZE: u32 = 8;
 
 /// Returns the crate identifier for smoke verification.
 pub fn crate_name() -> &'static str {
     "lm-storage"
+}
+
+/// High-level async & sync facade over a Limes `<DataDir>` instance.
+#[derive(Clone)]
+pub struct Storage {
+    layout: DataDirLayout,
+    db: DbHandle,
+}
+
+impl Storage {
+    /// Opens or initializes a Limes `<DataDir>` at `root`, creates subdirectories, configures
+    /// SQLite WAL/FTS5 PRAGMAs, and applies pending schema migrations.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, StorageError> {
+        Self::open_with_pool_size(root, DEFAULT_READ_POOL_SIZE)
+    }
+
+    /// Opens or initializes `<DataDir>` with an explicit `r2d2_sqlite` read pool size.
+    pub fn open_with_pool_size(
+        root: impl Into<PathBuf>,
+        read_pool_size: u32,
+    ) -> Result<Self, StorageError> {
+        let layout = DataDirLayout::new(root);
+        layout.ensure_dirs()?;
+        let db = DbHandle::open(&layout.db_path(), read_pool_size)?;
+        Ok(Self { layout, db })
+    }
+
+    pub fn layout(&self) -> &DataDirLayout {
+        &self.layout
+    }
+
+    pub fn db(&self) -> &DbHandle {
+        &self.db
+    }
+
+    pub fn load_config(&self) -> Result<LimesConfig, StorageError> {
+        LimesConfig::load_or_default(&self.layout.config_path())
+    }
+
+    pub fn save_config(&self, config: &LimesConfig) -> Result<(), StorageError> {
+        config.save_atomic(&self.layout.config_path())
+    }
+
+    // -----------------------------------------------------------------------
+    // Peers (async)
+    // -----------------------------------------------------------------------
+
+    pub async fn upsert_peer(&self, peer: PeerRecord) -> Result<(), StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::upsert_peer(conn, &peer))
+            .await
+    }
+
+    pub async fn get_peer(&self, user_id: String) -> Result<Option<PeerRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_peer(conn, &user_id))
+            .await
+    }
+
+    pub async fn list_peers(&self, include_blocked: bool) -> Result<Vec<PeerRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::list_peers(conn, include_blocked))
+            .await
+    }
+
+    pub async fn set_peer_blocked(
+        &self,
+        user_id: String,
+        blocked: bool,
+        updated_at: i64,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::set_peer_blocked(conn, &user_id, blocked, updated_at)
+            })
+            .await
+    }
+
+    pub async fn set_peer_remark(
+        &self,
+        user_id: String,
+        remark: String,
+        updated_at: i64,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::set_peer_remark(conn, &user_id, &remark, updated_at)
+            })
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_peer_profile(
+        &self,
+        user_id: String,
+        display_name: String,
+        department: String,
+        avatar_hash: Option<String>,
+        status_text: String,
+        offline_notice: String,
+        profile_version: i64,
+        updated_at: i64,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::update_peer_profile(
+                    conn,
+                    &user_id,
+                    &display_name,
+                    &department,
+                    avatar_hash.as_deref(),
+                    &status_text,
+                    &offline_notice,
+                    profile_version,
+                    updated_at,
+                )
+            })
+            .await
+    }
+
+    pub async fn search_peers(&self, query: String) -> Result<Vec<PeerRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::search_peers(conn, &query))
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Devices (async)
+    // -----------------------------------------------------------------------
+
+    pub async fn upsert_device(&self, dev: DeviceRecord) -> Result<(), StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::upsert_device(conn, &dev))
+            .await
+    }
+
+    pub async fn get_device(
+        &self,
+        device_id: String,
+    ) -> Result<Option<DeviceRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_device(conn, &device_id))
+            .await
+    }
+
+    pub async fn list_devices_for_user(
+        &self,
+        user_id: String,
+    ) -> Result<Vec<DeviceRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::list_devices_for_user(conn, &user_id))
+            .await
+    }
+
+    pub async fn revoke_device(&self, device_id: String) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::revoke_device(conn, &device_id))
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Conversations (async)
+    // -----------------------------------------------------------------------
+
+    pub async fn upsert_conversation(&self, conv: ConversationRecord) -> Result<(), StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::upsert_conversation(conn, &conv))
+            .await
+    }
+
+    pub async fn get_conversation(
+        &self,
+        conv_id: String,
+    ) -> Result<Option<ConversationRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_conversation(conn, &conv_id))
+            .await
+    }
+
+    pub async fn list_conversations(&self) -> Result<Vec<ConversationRecord>, StorageError> {
+        self.db.with_reader_async(repo::list_conversations).await
+    }
+
+    pub async fn set_conversation_pinned(
+        &self,
+        conv_id: String,
+        pinned: bool,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::set_conversation_pinned(conn, &conv_id, pinned))
+            .await
+    }
+
+    pub async fn set_conversation_muted(
+        &self,
+        conv_id: String,
+        muted: bool,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::set_conversation_muted(conn, &conv_id, muted))
+            .await
+    }
+
+    pub async fn increment_unread(
+        &self,
+        conv_id: String,
+        delta: i64,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::increment_unread(conn, &conv_id, delta))
+            .await
+    }
+
+    pub async fn clear_unread(&self, conv_id: String) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::clear_unread(conn, &conv_id))
+            .await
+    }
+
+    pub async fn delete_conversation(&self, conv_id: String) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::delete_conversation(conn, &conv_id))
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Groups & Members (async)
+    // -----------------------------------------------------------------------
+
+    pub async fn upsert_group_with_members(
+        &self,
+        group: GroupRecord,
+        members: Vec<GroupMemberRecord>,
+    ) -> Result<(), StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::upsert_group_with_members(conn, &group, &members))
+            .await
+    }
+
+    pub async fn get_group(&self, group_id: String) -> Result<Option<GroupRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_group(conn, &group_id))
+            .await
+    }
+
+    pub async fn get_group_by_conv(
+        &self,
+        conv_id: String,
+    ) -> Result<Option<GroupRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_group_by_conv(conn, &conv_id))
+            .await
+    }
+
+    pub async fn list_group_members(
+        &self,
+        group_id: String,
+    ) -> Result<Vec<GroupMemberRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::list_group_members(conn, &group_id))
+            .await
+    }
+
+    pub async fn update_group_announcement(
+        &self,
+        group_id: String,
+        announcement: String,
+        announcement_at: i64,
+        updated_at: i64,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::update_group_announcement(
+                    conn,
+                    &group_id,
+                    &announcement,
+                    announcement_at,
+                    updated_at,
+                )
+            })
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Messages, FTS5 Search, Calendar Jump & Read Receipts (async)
+    // -----------------------------------------------------------------------
+
+    pub async fn insert_message(
+        &self,
+        msg: MessageRecord,
+        searchable_override: Option<String>,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::insert_message(conn, &msg, searchable_override.as_deref())
+            })
+            .await
+    }
+
+    pub async fn insert_messages_batch(
+        &self,
+        messages: Vec<MessageRecord>,
+    ) -> Result<usize, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::insert_messages_batch(conn, &messages))
+            .await
+    }
+
+    pub async fn get_message(&self, msg_id: String) -> Result<Option<MessageRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_message(conn, &msg_id))
+            .await
+    }
+
+    pub async fn list_messages(
+        &self,
+        conv_id: String,
+        before_ts: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::list_messages(conn, &conv_id, before_ts, limit))
+            .await
+    }
+
+    pub async fn list_messages_since(
+        &self,
+        conv_id: String,
+        since_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::list_messages_since(conn, &conv_id, since_ts, limit)
+            })
+            .await
+    }
+
+    pub async fn update_message_status(
+        &self,
+        msg_id: String,
+        status: MessageStatus,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::update_message_status(conn, &msg_id, status))
+            .await
+    }
+
+    pub async fn recall_message(&self, msg_id: String) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::recall_message(conn, &msg_id))
+            .await
+    }
+
+    pub async fn delete_message(&self, msg_id: String) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::delete_message(conn, &msg_id))
+            .await
+    }
+
+    pub async fn search_messages(
+        &self,
+        query: String,
+        conv_id: Option<String>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<SearchHit>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::search_messages(conn, &query, conv_id.as_deref(), limit, offset)
+            })
+            .await
+    }
+
+    pub async fn list_active_dates_in_month(
+        &self,
+        conv_id: String,
+        year: i32,
+        month: u32,
+        tz_offset_minutes: i32,
+    ) -> Result<Vec<u32>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::list_active_dates_in_month(conn, &conv_id, year, month, tz_offset_minutes)
+            })
+            .await
+    }
+
+    pub async fn find_first_message_in_range(
+        &self,
+        conv_id: String,
+        day_start_ms: i64,
+        day_end_ms_exclusive: i64,
+    ) -> Result<Option<MessageRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::find_first_message_in_range(
+                    conn,
+                    &conv_id,
+                    day_start_ms,
+                    day_end_ms_exclusive,
+                )
+            })
+            .await
+    }
+
+    pub async fn record_read_receipts(
+        &self,
+        msg_ids: Vec<String>,
+        reader_uid: String,
+        read_at: i64,
+    ) -> Result<usize, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::record_read_receipts(conn, &msg_ids, &reader_uid, read_at)
+            })
+            .await
+    }
+
+    pub async fn list_read_receipts(
+        &self,
+        msg_id: String,
+    ) -> Result<Vec<ReadReceiptRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::list_read_receipts(conn, &msg_id))
+            .await
+    }
+
+    pub async fn get_group_message_read_status(
+        &self,
+        group_id: String,
+        msg_id: String,
+        exclude_sender_uid: Option<String>,
+    ) -> Result<GroupReadStatus, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::get_group_message_read_status(
+                    conn,
+                    &group_id,
+                    &msg_id,
+                    exclude_sender_uid.as_deref(),
+                )
+            })
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // File Transfers, Drafts, Outbox, Sync Cursors (async)
+    // -----------------------------------------------------------------------
+
+    pub async fn upsert_file_transfer(&self, ft: FileTransferRecord) -> Result<(), StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::upsert_file_transfer(conn, &ft))
+            .await
+    }
+
+    pub async fn get_file_transfer(
+        &self,
+        transfer_id: String,
+    ) -> Result<Option<FileTransferRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_file_transfer(conn, &transfer_id))
+            .await
+    }
+
+    pub async fn update_transfer_progress(
+        &self,
+        transfer_id: String,
+        chunk_bitmap: Vec<u8>,
+        transferred: u64,
+        state: TransferState,
+        updated_at: i64,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::update_transfer_progress(
+                    conn,
+                    &transfer_id,
+                    &chunk_bitmap,
+                    transferred,
+                    state,
+                    updated_at,
+                )
+            })
+            .await
+    }
+
+    pub async fn update_transfer_state(
+        &self,
+        transfer_id: String,
+        state: TransferState,
+        local_path: Option<String>,
+        updated_at: i64,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::update_transfer_state(
+                    conn,
+                    &transfer_id,
+                    state,
+                    local_path.as_deref(),
+                    updated_at,
+                )
+            })
+            .await
+    }
+
+    pub async fn find_verified_instant_match(
+        &self,
+        blake3_hash: String,
+        expected_size: u64,
+    ) -> Result<Option<FileTransferRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::find_verified_instant_match(conn, &blake3_hash, expected_size)
+            })
+            .await
+    }
+
+    pub async fn find_resumable_transfer(
+        &self,
+        blake3_hash: String,
+        total_size: u64,
+        chunk_size: u32,
+    ) -> Result<Option<FileTransferRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::find_resumable_transfer(conn, &blake3_hash, total_size, chunk_size)
+            })
+            .await
+    }
+
+    pub async fn save_draft(&self, draft: DraftRecord) -> Result<(), StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::save_draft(conn, &draft))
+            .await
+    }
+
+    pub async fn get_draft(&self, conv_id: String) -> Result<Option<DraftRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_draft(conn, &conv_id))
+            .await
+    }
+
+    pub async fn delete_draft(&self, conv_id: String) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::delete_draft(conn, &conv_id))
+            .await
+    }
+
+    pub async fn enqueue_outbox(&self, entry: DeliveryOutboxRecord) -> Result<(), StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::enqueue_outbox(conn, &entry))
+            .await
+    }
+
+    pub async fn list_due_outbox(
+        &self,
+        target_user_id: Option<String>,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<DeliveryOutboxRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::list_due_outbox(conn, target_user_id.as_deref(), now_ms, limit)
+            })
+            .await
+    }
+
+    pub async fn mark_outbox_attempt(
+        &self,
+        msg_id: String,
+        target_user_id: String,
+        next_retry_at: i64,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::mark_outbox_attempt(conn, &msg_id, &target_user_id, next_retry_at)
+            })
+            .await
+    }
+
+    pub async fn remove_outbox_entry(
+        &self,
+        msg_id: String,
+        target_user_id: String,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::remove_outbox_entry(conn, &msg_id, &target_user_id)
+            })
+            .await
+    }
+
+    pub async fn get_sync_cursor(
+        &self,
+        scope_id: String,
+    ) -> Result<Option<SyncCursorRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_sync_cursor(conn, &scope_id))
+            .await
+    }
+
+    pub async fn upsert_sync_cursor(&self, cursor: SyncCursorRecord) -> Result<(), StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::upsert_sync_cursor(conn, &cursor))
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // CAS Media Cache (async)
+    // -----------------------------------------------------------------------
+
+    pub async fn put_cas_object(
+        &self,
+        data: Vec<u8>,
+        mime_type: String,
+        is_pinned: bool,
+        now_ms: i64,
+    ) -> Result<(CasObjectRecord, PathBuf), StorageError> {
+        let db = self.db.clone();
+        let cas_root = self.layout.cas_dir();
+        tokio::task::spawn_blocking(move || {
+            cas::put_cas_object_sync(&db, &cas_root, &data, &mime_type, is_pinned, now_ms)
+        })
+        .await
+        .map_err(|e| StorageError::TaskJoin(e.to_string()))?
+    }
+
+    pub async fn get_cas_object(
+        &self,
+        hash: String,
+        now_ms: i64,
+    ) -> Result<Option<(PathBuf, Vec<u8>)>, StorageError> {
+        let db = self.db.clone();
+        let cas_root = self.layout.cas_dir();
+        tokio::task::spawn_blocking(move || cas::get_cas_object_sync(&db, &cas_root, &hash, now_ms))
+            .await
+            .map_err(|e| StorageError::TaskJoin(e.to_string()))?
+    }
+
+    pub async fn set_cas_pinned(&self, hash: String, pinned: bool) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::set_cas_object_pinned(conn, &hash, pinned))
+            .await
+    }
+
+    pub async fn evict_cas_lru(
+        &self,
+        max_bytes: u64,
+        retention_days: u32,
+        now_ms: i64,
+    ) -> Result<CasEvictionReport, StorageError> {
+        let db = self.db.clone();
+        let cas_root = self.layout.cas_dir();
+        tokio::task::spawn_blocking(move || {
+            cas::evict_cas_lru_sync(&db, &cas_root, max_bytes, retention_days, now_ms)
+        })
+        .await
+        .map_err(|e| StorageError::TaskJoin(e.to_string()))?
+    }
+
+    pub async fn clear_unpinned_cas(&self) -> Result<CasEvictionReport, StorageError> {
+        let db = self.db.clone();
+        let cas_root = self.layout.cas_dir();
+        tokio::task::spawn_blocking(move || cas::clear_unpinned_cas_sync(&db, &cas_root))
+            .await
+            .map_err(|e| StorageError::TaskJoin(e.to_string()))?
+    }
+
+    // -----------------------------------------------------------------------
+    // Backup, Merge, Readable Export, Stats & Maintenance (async)
+    // -----------------------------------------------------------------------
+
+    pub async fn export_backup(
+        &self,
+        output_path: PathBuf,
+        options: BackupExportOptions,
+    ) -> Result<BackupExportReport, StorageError> {
+        let layout = self.layout.clone();
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            backup::export_backup_sync(&layout, &db, &output_path, &options)
+        })
+        .await
+        .map_err(|e| StorageError::TaskJoin(e.to_string()))?
+    }
+
+    pub async fn merge_backup(
+        &self,
+        backup_path: PathBuf,
+        passphrase: Option<String>,
+    ) -> Result<BackupMergeReport, StorageError> {
+        let layout = self.layout.clone();
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            backup::merge_backup_sync(&layout, &db, &backup_path, passphrase.as_deref())
+        })
+        .await
+        .map_err(|e| StorageError::TaskJoin(e.to_string()))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn export_conversation_readable(
+        &self,
+        conv_id: String,
+        start_ms: i64,
+        end_ms_exclusive: i64,
+        tz_offset_minutes: i32,
+        format: ReadableExportFormat,
+        output_path: PathBuf,
+    ) -> Result<usize, StorageError> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            backup::export_conversation_readable_sync(
+                &db,
+                &conv_id,
+                start_ms,
+                end_ms_exclusive,
+                tz_offset_minutes,
+                format,
+                &output_path,
+            )
+        })
+        .await
+        .map_err(|e| StorageError::TaskJoin(e.to_string()))?
+    }
+
+    pub async fn compute_storage_stats(
+        &self,
+        custom_recv_dir: Option<PathBuf>,
+    ) -> Result<StorageStats, StorageError> {
+        let layout = self.layout.clone();
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            migration_ops::compute_storage_stats_sync(&layout, &db, custom_recv_dir.as_deref())
+        })
+        .await
+        .map_err(|e| StorageError::TaskJoin(e.to_string()))?
+    }
+
+    pub async fn cleanup_old_logs(
+        &self,
+        keep_newest: usize,
+    ) -> Result<CleanupReport, StorageError> {
+        let logs_dir = self.layout.logs_dir();
+        tokio::task::spawn_blocking(move || {
+            migration_ops::cleanup_old_logs_sync(&logs_dir, keep_newest)
+        })
+        .await
+        .map_err(|e| StorageError::TaskJoin(e.to_string()))?
+    }
+
+    pub async fn checkpoint_wal_truncate(&self) -> Result<(), StorageError> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || db.checkpoint_wal_truncate())
+            .await
+            .map_err(|e| StorageError::TaskJoin(e.to_string()))?
+    }
+
+    pub async fn vacuum(&self) -> Result<(), StorageError> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || db.vacuum())
+            .await
+            .map_err(|e| StorageError::TaskJoin(e.to_string()))?
+    }
+
+    pub fn migrate_recv_dir<F>(
+        &self,
+        new_recv_dir: &Path,
+        move_existing_files: bool,
+        disk_free_reserve_mb: u64,
+        on_progress: F,
+    ) -> Result<RecvDirMigrationReport, StorageError>
+    where
+        F: FnMut(MigrationProgress),
+    {
+        migration_ops::migrate_recv_dir_sync(
+            &self.layout,
+            &self.db,
+            new_recv_dir,
+            move_existing_files,
+            disk_free_reserve_mb,
+            on_progress,
+        )
+    }
 }
 
 #[cfg(test)]

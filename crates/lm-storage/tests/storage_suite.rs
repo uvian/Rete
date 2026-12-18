@@ -1,0 +1,1327 @@
+//! Comprehensive integration test suite for `lm-storage` (Session 2 acceptance gates).
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use lm_crypto::hash_reader_chunked;
+use lm_proto::{bitmap_has_chunk, chunk_count};
+use lm_storage::{
+    BackupExportOptions, BootstrapConfig, ConversationRecord, ConversationType,
+    DeliveryOutboxRecord, DeviceKind, DeviceRecord, DraftRecord, FileTransferRecord,
+    GroupMemberRecord, GroupRecord, GroupRole, LATEST_SCHEMA_VERSION, MessageRecord, MessageStatus,
+    MessageType, PartTransferWriter, PeerRecord, ReadableExportFormat, Storage, StorageError,
+    SyncCursorRecord, TransferDirection, TransferState, check_disk_space_against, day_range_utc_ms,
+    disable_app_lock, is_app_lock_enabled, migrate_data_dir, part_path_for,
+    reset_app_lock_with_recovery_code, resolve_safe_recv_path, restore_backup_full_sync,
+    sanitize_file_name, sanitize_rel_path, setup_app_lock, verify_app_lock_password,
+};
+
+/// RAII temporary test directory placed under `D:\LimesData\test-tmp` on Windows (when `D:\` exists)
+/// to honor the repository's D-drive disk discipline, falling back to `std::env::temp_dir()`.
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let base = if cfg!(windows) && Path::new("D:\\").exists() {
+            PathBuf::from("D:\\LimesData\\test-tmp")
+        } else {
+            std::env::temp_dir().join("limes-test-tmp")
+        };
+        let path = base.join(format!("{label}-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&path).expect("create test temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn make_peer(uid: &str, name: &str, dept: &str, is_self: bool) -> PeerRecord {
+    PeerRecord {
+        user_id: uid.to_string(),
+        display_name: name.to_string(),
+        department: dept.to_string(),
+        avatar_hash: None,
+        remark: String::new(),
+        status_text: "在岗办公".to_string(),
+        offline_notice: "外出踏勘，有急事请电话联系".to_string(),
+        profile_version: 1,
+        is_blocked: false,
+        is_self,
+        updated_at: 1_700_000_000_000,
+    }
+}
+
+fn make_conv(conv_id: &str, conv_type: ConversationType, title: &str) -> ConversationRecord {
+    ConversationRecord {
+        conv_id: conv_id.to_string(),
+        conv_type,
+        title: title.to_string(),
+        is_pinned: false,
+        is_muted: false,
+        unread_count: 0,
+        last_msg_id: None,
+        last_msg_at: 0,
+    }
+}
+
+fn make_text_msg(
+    msg_id: &str,
+    conv_id: &str,
+    sender_uid: &str,
+    content: &str,
+    created_at: i64,
+) -> MessageRecord {
+    MessageRecord {
+        msg_id: msg_id.to_string(),
+        conv_id: conv_id.to_string(),
+        sender_uid: sender_uid.to_string(),
+        sender_did: format!("dev-{sender_uid}"),
+        msg_type: MessageType::Text,
+        content: content.to_string(),
+        reply_to_id: None,
+        status: MessageStatus::Delivered,
+        created_at,
+    }
+}
+
+#[tokio::test]
+async fn wal_pragmas_migrations_and_core_crud() {
+    let tmp = TestDir::new("crud");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    // Verify WAL mode, foreign_keys, and schema_migrations version.
+    let (journal_mode, foreign_keys, schema_ver) = storage
+        .db()
+        .with_reader(|conn| {
+            let jm: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+            let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+            let ver: i64 =
+                conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })?;
+            Ok((jm, fk, ver))
+        })
+        .expect("query pragmas");
+    assert_eq!(journal_mode.to_lowercase(), "wal");
+    assert_eq!(foreign_keys, 1);
+    assert_eq!(schema_ver, LATEST_SCHEMA_VERSION);
+
+    // Peers + profile updates + block/remark.
+    let peer = make_peer("u_zhang", "张三", "规划一所", false);
+    storage.upsert_peer(peer).await.expect("upsert peer");
+    assert!(
+        storage
+            .set_peer_remark("u_zhang".into(), "张工".into(), 1_700_000_001_000)
+            .await
+            .expect("set remark")
+    );
+    assert!(
+        storage
+            .update_peer_profile(
+                "u_zhang".into(),
+                "张三".into(),
+                "总体规划所".into(),
+                Some("aa".repeat(32)),
+                "评审会进行中".into(),
+                "下午三点后回复".into(),
+                2,
+                1_700_000_002_000,
+            )
+            .await
+            .expect("update profile")
+    );
+    let fetched = storage
+        .get_peer("u_zhang".into())
+        .await
+        .expect("get peer")
+        .expect("peer exists");
+    assert_eq!(fetched.remark, "张工");
+    assert_eq!(fetched.status_text, "评审会进行中");
+    assert_eq!(fetched.offline_notice, "下午三点后回复");
+    assert_eq!(fetched.profile_version, 2);
+
+    assert!(
+        storage
+            .set_peer_blocked("u_zhang".into(), true, 1_700_000_003_000)
+            .await
+            .expect("block peer")
+    );
+    assert_eq!(storage.list_peers(false).await.expect("unblocked").len(), 0);
+    assert_eq!(storage.list_peers(true).await.expect("all peers").len(), 1);
+    assert_eq!(
+        storage
+            .search_peers("张工".into())
+            .await
+            .expect("search")
+            .len(),
+        1
+    );
+
+    // Devices + revocation.
+    let dev = DeviceRecord {
+        device_id: "d_zhang_pc".into(),
+        user_id: "u_zhang".into(),
+        device_name: "张工台式机".into(),
+        device_type: DeviceKind::Desktop,
+        pub_key: vec![1u8; 32],
+        dh_pub_key: vec![2u8; 32],
+        cert_sig: vec![3u8; 64],
+        issued_at: 1_700_000_000_000,
+        is_revoked: false,
+        last_seen_at: 1_700_000_005_000,
+    };
+    storage.upsert_device(dev).await.expect("upsert device");
+    assert!(
+        storage
+            .revoke_device("d_zhang_pc".into())
+            .await
+            .expect("revoke device")
+    );
+    let dev_after = storage
+        .get_device("d_zhang_pc".into())
+        .await
+        .expect("get dev")
+        .expect("dev exists");
+    assert!(dev_after.is_revoked);
+
+    // Conversations ordering (pinned first, then last_msg_at DESC).
+    storage
+        .upsert_conversation(make_conv("dm:u_zhang", ConversationType::Dm, "张三"))
+        .await
+        .expect("conv1");
+    storage
+        .upsert_conversation(make_conv("self", ConversationType::SelfChat, "我的设备"))
+        .await
+        .expect("conv2");
+    storage
+        .set_conversation_pinned("self".into(), true)
+        .await
+        .expect("pin self");
+    storage
+        .increment_unread("dm:u_zhang".into(), 3)
+        .await
+        .expect("inc unread");
+
+    let convs = storage.list_conversations().await.expect("list convs");
+    assert_eq!(convs[0].conv_id, "self");
+    assert_eq!(convs[1].conv_id, "dm:u_zhang");
+    assert_eq!(convs[1].unread_count, 3);
+
+    // Drafts, Outbox, and Sync Cursors.
+    storage
+        .save_draft(DraftRecord {
+            conv_id: "dm:u_zhang".into(),
+            content: "未发送的控规修改意见".into(),
+            reply_to_id: None,
+            updated_at: 1_700_000_010_000,
+        })
+        .await
+        .expect("save draft");
+    assert_eq!(
+        storage
+            .get_draft("dm:u_zhang".into())
+            .await
+            .expect("get draft")
+            .expect("draft")
+            .content,
+        "未发送的控规修改意见"
+    );
+
+    let m1 = make_text_msg(
+        "01JTESTMSG0000000000000001",
+        "dm:u_zhang",
+        "u_me",
+        "测试",
+        1_700_000_020_000,
+    );
+    assert!(storage.insert_message(m1, None).await.expect("insert msg"));
+
+    storage
+        .enqueue_outbox(DeliveryOutboxRecord {
+            msg_id: "01JTESTMSG0000000000000001".into(),
+            target_user_id: "u_zhang".into(),
+            attempts: 0,
+            next_retry_at: 1_700_000_025_000,
+            created_at: 1_700_000_020_000,
+        })
+        .await
+        .expect("enqueue outbox");
+    let due = storage
+        .list_due_outbox(Some("u_zhang".into()), 1_700_000_030_000, 10)
+        .await
+        .expect("due outbox");
+    assert_eq!(due.len(), 1);
+    storage
+        .mark_outbox_attempt(
+            "01JTESTMSG0000000000000001".into(),
+            "u_zhang".into(),
+            1_700_000_060_000,
+        )
+        .await
+        .expect("mark attempt");
+    storage
+        .remove_outbox_entry("01JTESTMSG0000000000000001".into(), "u_zhang".into())
+        .await
+        .expect("remove outbox");
+    assert!(
+        storage
+            .list_due_outbox(None, 1_800_000_000_000, 10)
+            .await
+            .expect("empty outbox")
+            .is_empty()
+    );
+
+    storage
+        .upsert_sync_cursor(SyncCursorRecord {
+            scope_id: "self:d_me".into(),
+            last_msg_ts: 1_700_000_050_000,
+            updated_at: 1_700_000_050_000,
+        })
+        .await
+        .expect("sync cursor");
+    assert_eq!(
+        storage
+            .get_sync_cursor("self:d_me".into())
+            .await
+            .expect("get cursor")
+            .expect("cursor")
+            .last_msg_ts,
+        1_700_000_050_000
+    );
+
+    // Reopening existing DB must be idempotent.
+    drop(storage);
+    let reopened = Storage::open(tmp.path()).expect("reopen storage");
+    assert_eq!(
+        reopened
+            .list_conversations()
+            .await
+            .expect("reopen convs")
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn fts5_1000_bilingual_messages_and_calendar_date_jump() {
+    let tmp = TestDir::new("fts-calendar");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    storage
+        .upsert_conversation(make_conv("dm:u_li", ConversationType::Dm, "李四"))
+        .await
+        .expect("conv");
+
+    // Base timestamps in UTC+8 (+480 min) across several dates in December 2026:
+    // Dec 4 23:55 UTC+8, Dec 5 00:05 UTC+8, Dec 18 09:00..11:00 UTC+8, Dec 25 14:30 UTC+8.
+    let (dec4_start, dec4_end) = day_range_utc_ms(2026, 12, 4, 480).expect("dec4");
+    let (dec5_start, _) = day_range_utc_ms(2026, 12, 5, 480).expect("dec5");
+    let (dec18_start, dec18_end) = day_range_utc_ms(2026, 12, 18, 480).expect("dec18");
+    let (dec19_start, dec19_end) = day_range_utc_ms(2026, 12, 19, 480).expect("dec19");
+    let (dec25_start, _) = day_range_utc_ms(2026, 12, 25, 480).expect("dec25");
+
+    let mut batch = Vec::with_capacity(1000);
+    // 1 message near midnight on Dec 4 UTC+8
+    batch.push(make_text_msg(
+        &format!("01JMSG{:020}", 0),
+        "dm:u_li",
+        "u_li",
+        "夜班提交建筑方案草图草稿",
+        dec4_end - 5 * 60_000,
+    ));
+    // 1 message just after midnight on Dec 5 UTC+8
+    batch.push(make_text_msg(
+        &format!("01JMSG{:020}", 1),
+        "dm:u_li",
+        "u_me",
+        "收到，明早核对图纸尺寸",
+        dec5_start + 5 * 60_000,
+    ));
+
+    // 996 messages on Dec 18 UTC+8
+    for i in 2..998usize {
+        let content = match i {
+            100 => "明天开控规总图_v3.dwg评审会，请准备汇报材料".to_string(),
+            200 => "关于智慧园区规划方案V2评审意见纪要".to_string(),
+            300 => "Special target phrase: Architecture Blueprint 2026Q4".to_string(),
+            400 => "这条保密消息稍后将被撤回不应被搜到".to_string(),
+            _ => format!("日常工作同步记录编号 #{i} — 常规任务进度更新 alpha_{i}"),
+        };
+        batch.push(make_text_msg(
+            &format!("01JMSG{:020}", i),
+            "dm:u_li",
+            if i % 2 == 0 { "u_me" } else { "u_li" },
+            &content,
+            dec18_start + (i as i64) * 1000,
+        ));
+    }
+
+    // 1 file message (JSON content) on Dec 18
+    batch.push(MessageRecord {
+        msg_id: format!("01JMSG{:020}", 998),
+        conv_id: "dm:u_li".into(),
+        sender_uid: "u_li".into(),
+        sender_did: "dev-li".into(),
+        msg_type: MessageType::File,
+        content: r#"{"file_name":"给排水管网综合图_final.pdf","size":1048576}"#.into(),
+        reply_to_id: None,
+        status: MessageStatus::Delivered,
+        created_at: dec18_start + 998_000,
+    });
+
+    // 1 message on Dec 25 UTC+8
+    batch.push(make_text_msg(
+        &format!("01JMSG{:020}", 999),
+        "dm:u_li",
+        "u_me",
+        "年终总结材料已归档",
+        dec25_start + 14 * 3_600_000,
+    ));
+
+    assert_eq!(batch.len(), 1000);
+    let inserted = storage
+        .insert_messages_batch(batch)
+        .await
+        .expect("batch insert 1000 messages");
+    assert_eq!(inserted, 1000);
+
+    // Millisecond FTS5 search verification: 1-char, 2-char, multi-char Chinese & English prefix.
+    let t0 = Instant::now();
+    let hit_1char = storage
+        .search_messages("控".into(), Some("dm:u_li".into()), 20, 0)
+        .await
+        .expect("1-char search");
+    let hit_2char = storage
+        .search_messages("控规".into(), Some("dm:u_li".into()), 20, 0)
+        .await
+        .expect("2-char search");
+    let hit_multi = storage
+        .search_messages("控规总图 v3".into(), Some("dm:u_li".into()), 20, 0)
+        .await
+        .expect("multi-char + english search");
+    let hit_english = storage
+        .search_messages("Bluepr 2026Q4".into(), None, 20, 0)
+        .await
+        .expect("english prefix search");
+    let hit_file = storage
+        .search_messages("管网综合图 pdf".into(), None, 20, 0)
+        .await
+        .expect("file json metadata search");
+    let elapsed_ms = t0.elapsed().as_millis();
+
+    assert_eq!(hit_1char.len(), 1);
+    assert_eq!(hit_2char.len(), 1);
+    assert_eq!(hit_multi.len(), 1);
+    assert_eq!(hit_multi[0].message.msg_id, format!("01JMSG{:020}", 100));
+    assert_eq!(hit_english.len(), 1);
+    assert_eq!(hit_english[0].message.msg_id, format!("01JMSG{:020}", 300));
+    assert_eq!(hit_file.len(), 1);
+    assert_eq!(hit_file[0].message.msg_id, format!("01JMSG{:020}", 998));
+    assert!(
+        elapsed_ms < 500,
+        "5 FTS5 queries over 1000 messages should be fast, took {elapsed_ms}ms"
+    );
+
+    // Recalling a message must purge it from FTS5.
+    assert!(
+        storage
+            .recall_message(format!("01JMSG{:020}", 400))
+            .await
+            .expect("recall")
+    );
+    let after_recall = storage
+        .search_messages("保密消息".into(), None, 10, 0)
+        .await
+        .expect("search after recall");
+    assert!(after_recall.is_empty());
+
+    // Calendar active dates query for 2026-12 in UTC+8.
+    let active_days = storage
+        .list_active_dates_in_month("dm:u_li".into(), 2026, 12, 480)
+        .await
+        .expect("active dates");
+    assert_eq!(active_days, vec![4, 5, 18, 25]);
+
+    // Calendar jump: earliest message on Dec 4 and Dec 18, None on Dec 19.
+    let first_dec4 = storage
+        .find_first_message_in_range("dm:u_li".into(), dec4_start, dec4_end)
+        .await
+        .expect("first dec4")
+        .expect("dec4 msg");
+    assert_eq!(first_dec4.msg_id, format!("01JMSG{:020}", 0));
+
+    let first_dec18 = storage
+        .find_first_message_in_range("dm:u_li".into(), dec18_start, dec18_end)
+        .await
+        .expect("first dec18")
+        .expect("dec18 msg");
+    assert_eq!(first_dec18.msg_id, format!("01JMSG{:020}", 2));
+
+    let first_dec19 = storage
+        .find_first_message_in_range("dm:u_li".into(), dec19_start, dec19_end)
+        .await
+        .expect("first dec19");
+    assert!(first_dec19.is_none());
+}
+
+#[tokio::test]
+async fn group_announcements_and_read_unread_member_receipts() {
+    let tmp = TestDir::new("group-receipts");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    storage
+        .upsert_conversation(make_conv(
+            "grp:g_design",
+            ConversationType::Group,
+            "总图评审群",
+        ))
+        .await
+        .expect("group conv");
+
+    let group = GroupRecord {
+        group_id: "g_design".into(),
+        conv_id: "grp:g_design".into(),
+        owner_uid: "u_owner".into(),
+        member_version: 1,
+        announcement: "本周五下午两点三楼会议室评审".into(),
+        announcement_at: 1_700_000_100_000,
+        updated_at: 1_700_000_100_000,
+    };
+    let members = vec![
+        GroupMemberRecord {
+            group_id: "g_design".into(),
+            user_id: "u_owner".into(),
+            role: GroupRole::Owner,
+            joined_at: 1_700_000_000_000,
+        },
+        GroupMemberRecord {
+            group_id: "g_design".into(),
+            user_id: "u_a".into(),
+            role: GroupRole::Member,
+            joined_at: 1_700_000_001_000,
+        },
+        GroupMemberRecord {
+            group_id: "g_design".into(),
+            user_id: "u_b".into(),
+            role: GroupRole::Member,
+            joined_at: 1_700_000_002_000,
+        },
+        GroupMemberRecord {
+            group_id: "g_design".into(),
+            user_id: "u_c".into(),
+            role: GroupRole::Member,
+            joined_at: 1_700_000_003_000,
+        },
+        GroupMemberRecord {
+            group_id: "g_design".into(),
+            user_id: "u_d".into(),
+            role: GroupRole::Member,
+            joined_at: 1_700_000_004_000,
+        },
+    ];
+    storage
+        .upsert_group_with_members(group, members)
+        .await
+        .expect("upsert group");
+
+    // Update pinned announcement.
+    assert!(
+        storage
+            .update_group_announcement(
+                "g_design".into(),
+                "最新群公告：图纸请于周四下班前上传".into(),
+                1_700_000_200_000,
+                1_700_000_200_000,
+            )
+            .await
+            .expect("update announcement")
+    );
+    let grp = storage
+        .get_group_by_conv("grp:g_design".into())
+        .await
+        .expect("get group")
+        .expect("exists");
+    assert_eq!(grp.announcement, "最新群公告：图纸请于周四下班前上传");
+
+    // Owner sends a group message.
+    let msg = make_text_msg(
+        "01JGRPMSG00000000000000001",
+        "grp:g_design",
+        "u_owner",
+        "请大家确认收到最新群公告",
+        1_700_000_201_000,
+    );
+    storage
+        .insert_message(msg, None)
+        .await
+        .expect("insert grp msg");
+
+    // u_a and u_c read the message (record u_a twice to verify idempotency).
+    let n1 = storage
+        .record_read_receipts(
+            vec!["01JGRPMSG00000000000000001".into()],
+            "u_a".into(),
+            1_700_000_210_000,
+        )
+        .await
+        .expect("receipt u_a");
+    let n_dup = storage
+        .record_read_receipts(
+            vec!["01JGRPMSG00000000000000001".into()],
+            "u_a".into(),
+            1_700_000_215_000,
+        )
+        .await
+        .expect("receipt u_a dup");
+    let n2 = storage
+        .record_read_receipts(
+            vec!["01JGRPMSG00000000000000001".into()],
+            "u_c".into(),
+            1_700_000_220_000,
+        )
+        .await
+        .expect("receipt u_c");
+    assert_eq!(n1, 1);
+    assert_eq!(n_dup, 0);
+    assert_eq!(n2, 1);
+
+    let status = storage
+        .get_group_message_read_status("g_design".into(), "01JGRPMSG00000000000000001".into(), None)
+        .await
+        .expect("read status");
+    assert_eq!(status.total_target_count, 4);
+    assert_eq!(status.read_count, 2);
+    assert_eq!(status.unread_count, 2);
+    assert_eq!(
+        status
+            .read_members
+            .iter()
+            .map(|m| m.user_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u_a", "u_c"]
+    );
+    assert_eq!(status.unread_members, vec!["u_b", "u_d"]);
+}
+
+#[tokio::test]
+async fn resumable_part_transfer_50pct_restart_atomic_rename_and_instant_match() {
+    let tmp = TestDir::new("part-resume");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    storage
+        .upsert_conversation(make_conv("dm:u_wang", ConversationType::Dm, "王工"))
+        .await
+        .expect("conv");
+    let msg = MessageRecord {
+        msg_id: "01JFILEMSG0000000000000001".into(),
+        conv_id: "dm:u_wang".into(),
+        sender_uid: "u_wang".into(),
+        sender_did: "dev-wang".into(),
+        msg_type: MessageType::File,
+        content: r#"{"file_name":"控规总图_v3.dwg"}"#.into(),
+        reply_to_id: None,
+        status: MessageStatus::Delivered,
+        created_at: 1_766_000_000_000,
+    };
+    storage
+        .insert_message(msg, None)
+        .await
+        .expect("insert file msg");
+
+    // Path sanitization checks.
+    assert!(sanitize_file_name("../evil.exe").is_err());
+    assert!(sanitize_rel_path("folder/../../etc/passwd").is_err());
+    assert!(sanitize_rel_path("C:\\Windows\\win.ini").is_err());
+    assert!(sanitize_rel_path("doc.txt:Zone.Identifier").is_err());
+    assert_eq!(sanitize_file_name("CON.dwg").expect("reserved"), "_CON.dwg");
+
+    // Disk guard check (pure deterministic unit check against tight reserve).
+    let disk_err = check_disk_space_against(tmp.path(), 100 * 1024 * 1024, 50 * 1024 * 1024, 512)
+        .expect_err("must reject when free < size + reserve");
+    assert!(matches!(
+        disk_err,
+        StorageError::InsufficientDiskSpace { .. }
+    ));
+
+    // Prepare a 2.5 MiB deterministic payload with 256 KiB chunks (10 chunks).
+    let chunk_size: u32 = 256 * 1024;
+    let total_size: usize = 2 * 1024 * 1024 + 512 * 1024;
+    let payload: Vec<u8> = (0..total_size)
+        .map(|i| ((i * 31 + 17) % 251) as u8)
+        .collect();
+    let chunked = hash_reader_chunked(Cursor::new(&payload), chunk_size).expect("hash payload");
+    let file_hash_hex = blake3::Hash::from(chunked.file_hash).to_hex().to_string();
+    assert_eq!(chunked.chunks.len(), 10);
+    assert_eq!(chunk_count(total_size as u64, chunk_size), 10);
+
+    let recv_root = storage.layout().default_recv_files_dir();
+    let final_path = resolve_safe_recv_path(
+        &recv_root,
+        1_766_000_000_000,
+        480,
+        "王工",
+        "控规总图_v3.dwg",
+        "",
+    )
+    .expect("safe recv path");
+    assert!(final_path.starts_with(&recv_root));
+
+    // Phase 1: receive first 5 chunks (50%), persist bitmap, and simulate abrupt restart.
+    let ft_id = "ft_resume_001".to_string();
+    storage
+        .upsert_file_transfer(FileTransferRecord {
+            transfer_id: ft_id.clone(),
+            msg_id: "01JFILEMSG0000000000000001".into(),
+            direction: TransferDirection::Recv,
+            peer_did: "dev-wang".into(),
+            file_name: "控规总图_v3.dwg".into(),
+            rel_path: String::new(),
+            total_size: total_size as u64,
+            chunk_size,
+            blake3_hash: Some(file_hash_hex.clone()),
+            local_path: final_path.to_string_lossy().into_owned(),
+            chunk_bitmap: Vec::new(),
+            transferred: 0,
+            state: TransferState::Transferring,
+            updated_at: 1_766_000_001_000,
+        })
+        .await
+        .expect("insert transfer");
+
+    {
+        let mut writer = PartTransferWriter::open_or_resume(
+            final_path.clone(),
+            total_size as u64,
+            chunk_size,
+            chunked.file_hash,
+            Vec::new(),
+            1, // small reserve so test runs on any disk
+        )
+        .expect("open part writer");
+
+        for info in &chunked.chunks[0..5] {
+            let start = (info.chunk_index as usize) * (chunk_size as usize);
+            let end = start + (info.size as usize);
+            let transferred = writer
+                .write_verified_chunk(info.chunk_index, &payload[start..end], &info.hash)
+                .expect("write chunk");
+            storage
+                .update_transfer_progress(
+                    ft_id.clone(),
+                    writer.chunk_bitmap().to_vec(),
+                    transferred,
+                    TransferState::Transferring,
+                    1_766_000_002_000,
+                )
+                .await
+                .expect("save bitmap");
+        }
+        writer.sync_data().expect("sync part");
+    }
+
+    // Simulate process restart: drop Storage and reopen from disk.
+    drop(storage);
+    assert!(
+        !final_path.exists(),
+        "final path must not exist before 100%"
+    );
+    assert!(
+        part_path_for(&final_path).is_file(),
+        ".part must exist in same directory"
+    );
+
+    // Phase 2: reopen Storage, discover resumable transfer, reject corrupt chunk, finish 5..10.
+    let storage = Storage::open(tmp.path()).expect("reopen storage");
+    let resumed = storage
+        .find_resumable_transfer(file_hash_hex.clone(), total_size as u64, chunk_size)
+        .await
+        .expect("find resumable")
+        .expect("resumable record exists");
+    assert_eq!(resumed.transfer_id, ft_id);
+    for i in 0..5 {
+        assert!(bitmap_has_chunk(&resumed.chunk_bitmap, i));
+    }
+    for i in 5..10 {
+        assert!(!bitmap_has_chunk(&resumed.chunk_bitmap, i));
+    }
+
+    let mut writer = PartTransferWriter::open_or_resume(
+        PathBuf::from(&resumed.local_path),
+        resumed.total_size,
+        resumed.chunk_size,
+        chunked.file_hash,
+        resumed.chunk_bitmap.clone(),
+        1,
+    )
+    .expect("resume part writer");
+
+    // Corrupt chunk must be rejected before writing.
+    let bad_chunk = vec![0xFFu8; chunk_size as usize];
+    let bad_res = writer.write_verified_chunk(5, &bad_chunk, &chunked.chunks[5].hash);
+    assert!(matches!(
+        bad_res,
+        Err(StorageError::ChunkHashMismatch { chunk_index: 5 })
+    ));
+
+    // Write remaining chunks 5..10.
+    for info in &chunked.chunks[5..10] {
+        let start = (info.chunk_index as usize) * (chunk_size as usize);
+        let end = start + (info.size as usize);
+        let transferred = writer
+            .write_verified_chunk(info.chunk_index, &payload[start..end], &info.hash)
+            .expect("write remaining chunk");
+        storage
+            .update_transfer_progress(
+                ft_id.clone(),
+                writer.chunk_bitmap().to_vec(),
+                transferred,
+                TransferState::Transferring,
+                1_766_000_003_000,
+            )
+            .await
+            .expect("save bitmap");
+    }
+
+    let committed_path = writer.finalize_and_rename().expect("atomic finalize");
+    assert_eq!(committed_path, final_path);
+    assert!(!part_path_for(&final_path).exists());
+    assert_eq!(std::fs::read(&final_path).expect("read committed"), payload);
+
+    storage
+        .update_transfer_state(
+            ft_id.clone(),
+            TransferState::Done,
+            Some(committed_path.to_string_lossy().into_owned()),
+            1_766_000_004_000,
+        )
+        .await
+        .expect("mark done");
+
+    // Duplicate filename allocation must append ` (1)` without overwriting.
+    let second_path = resolve_safe_recv_path(
+        &recv_root,
+        1_766_000_000_000,
+        480,
+        "王工",
+        "控规总图_v3.dwg",
+        "",
+    )
+    .expect("second unique path");
+    assert_eq!(
+        second_path.file_name().and_then(|s| s.to_str()),
+        Some("控规总图_v3 (1).dwg")
+    );
+
+    // Instant match must hit while file exists with exact size, and miss if deleted.
+    let matched = storage
+        .find_verified_instant_match(file_hash_hex.clone(), total_size as u64)
+        .await
+        .expect("instant match");
+    assert!(matched.is_some());
+
+    std::fs::remove_file(&final_path).expect("delete committed file");
+    let after_delete = storage
+        .find_verified_instant_match(file_hash_hex, total_size as u64)
+        .await
+        .expect("instant match after delete");
+    assert!(after_delete.is_none());
+}
+
+#[tokio::test]
+async fn cas_deduplication_and_lru_eviction_with_pin_protection() {
+    let tmp = TestDir::new("cas-lru");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    let img_bytes = vec![0x89u8, b'P', b'N', b'G', 1, 2, 3, 4, 5, 6, 7, 8];
+    let mut first_hash = String::new();
+    let mut first_path = PathBuf::new();
+
+    // Write the exact same image 20 times -> must result in only 1 physical CAS file.
+    for i in 0..20i64 {
+        let (rec, path) = storage
+            .put_cas_object(img_bytes.clone(), "image/png".into(), false, 1_000 + i)
+            .await
+            .expect("put cas");
+        if i == 0 {
+            first_hash = rec.hash;
+            first_path = path;
+        } else {
+            assert_eq!(rec.hash, first_hash);
+            assert_eq!(path, first_path);
+        }
+    }
+
+    // Count physical .bin files under cas/
+    let count_cas_files = |cas_dir: &Path| -> usize {
+        let mut count = 0;
+        if let Ok(buckets) = std::fs::read_dir(cas_dir) {
+            for b in buckets.flatten() {
+                if let Ok(files) = std::fs::read_dir(b.path()) {
+                    count += files
+                        .flatten()
+                        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bin"))
+                        .count();
+                }
+            }
+        }
+        count
+    };
+    assert_eq!(count_cas_files(&storage.layout().cas_dir()), 1);
+
+    // Add 3 more objects: one pinned old, one unpinned old, one unpinned recent.
+    let (pinned_rec, pinned_path) = storage
+        .put_cas_object(vec![0xAA; 100], "image/jpeg".into(), true, 100)
+        .await
+        .expect("put pinned");
+    let (old_unpinned, old_path) = storage
+        .put_cas_object(vec![0xBB; 100], "image/jpeg".into(), false, 200)
+        .await
+        .expect("put old unpinned");
+    let (new_unpinned, new_path) = storage
+        .put_cas_object(vec![0xCC; 100], "image/jpeg".into(), false, 5_000)
+        .await
+        .expect("put new unpinned");
+
+    // Touch img_bytes at t=4_000 so LRU order among unpinned is: old_unpinned (200) -> img (4000) -> new (5000).
+    let read_back = storage
+        .get_cas_object(first_hash.clone(), 4_000)
+        .await
+        .expect("get cas")
+        .expect("cas exists");
+    assert_eq!(read_back.1, img_bytes);
+
+    // Evict down to max_bytes = 220 (total is 12 + 100 + 100 + 100 = 312).
+    // Pinned (100B) MUST survive; old_unpinned (100B) must be evicted first -> remaining 212 <= 220.
+    let report = storage
+        .evict_cas_lru(220, 90, 5_100)
+        .await
+        .expect("evict lru");
+    assert_eq!(report.removed_count, 1);
+    assert_eq!(report.freed_bytes, 100);
+    assert!(!old_path.exists());
+    assert!(pinned_path.is_file());
+    assert!(new_path.is_file());
+    assert!(first_path.is_file());
+    assert!(
+        storage
+            .get_cas_object(old_unpinned.hash, 5_200)
+            .await
+            .expect("get evicted")
+            .is_none()
+    );
+    assert!(
+        storage
+            .get_cas_object(pinned_rec.hash, 5_200)
+            .await
+            .expect("get pinned")
+            .is_some()
+    );
+    assert!(
+        storage
+            .get_cas_object(new_unpinned.hash, 5_200)
+            .await
+            .expect("get new")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn encrypted_backup_full_restore_idempotent_merge_and_readable_export() {
+    let tmp = TestDir::new("backup-merge");
+    let dir_a = tmp.path().join("node_a");
+    let dir_restored = tmp.path().join("node_restored");
+    let dir_b = tmp.path().join("node_b");
+    let backup_file = tmp.path().join("limes-export.limes-backup");
+
+    // 1. Populate Node A with peer, conversation, messages, read receipts, CAS media, and identity.key.
+    let storage_a = Storage::open(&dir_a).expect("open A");
+    std::fs::write(
+        storage_a.layout().identity_key_path(),
+        b"fake-encrypted-identity-key",
+    )
+    .expect("write identity.key");
+
+    storage_a
+        .upsert_peer(make_peer("u_alice", "Alice", "设计部", false))
+        .await
+        .expect("peer");
+    storage_a
+        .upsert_conversation(make_conv("dm:u_alice", ConversationType::Dm, "Alice"))
+        .await
+        .expect("conv");
+    storage_a
+        .insert_message(
+            make_text_msg(
+                "01JSHARED00000000000000001",
+                "dm:u_alice",
+                "u_alice",
+                "共享消息：施工图会审",
+                1_766_000_001_000,
+            ),
+            None,
+        )
+        .await
+        .expect("m1");
+    storage_a
+        .insert_message(
+            make_text_msg(
+                "01JONLYA000000000000000002",
+                "dm:u_alice",
+                "u_me",
+                "来自电脑A的独有记录：管综方案",
+                1_766_000_002_000,
+            ),
+            None,
+        )
+        .await
+        .expect("m2");
+    storage_a
+        .record_read_receipts(
+            vec!["01JONLYA000000000000000002".into()],
+            "u_alice".into(),
+            1_766_000_003_000,
+        )
+        .await
+        .expect("receipt");
+    let (cas_a, _) = storage_a
+        .put_cas_object(
+            b"cas-image-from-node-a".to_vec(),
+            "image/png".into(),
+            true,
+            1_766_000_004_000,
+        )
+        .await
+        .expect("cas A");
+
+    // Security gate: including identity.key without passphrase MUST fail.
+    let err = storage_a
+        .export_backup(
+            backup_file.clone(),
+            BackupExportOptions {
+                include_identity_key: true,
+                passphrase: None,
+            },
+        )
+        .await
+        .expect_err("must require passphrase");
+    assert!(matches!(err, StorageError::InvalidArgument(_)));
+
+    // Export encrypted backup with passphrase.
+    let export_report = storage_a
+        .export_backup(
+            backup_file.clone(),
+            BackupExportOptions {
+                include_identity_key: true,
+                passphrase: Some("Limes#Backup2026!".into()),
+            },
+        )
+        .await
+        .expect("export encrypted backup");
+    assert!(export_report.encrypted);
+    assert!(export_report.included_identity_key);
+    assert_eq!(export_report.cas_file_count, 1);
+
+    // Wrong passphrase must fail restoration.
+    let restored_layout = lm_storage::DataDirLayout::new(&dir_restored);
+    let wrong_err = restore_backup_full_sync(&restored_layout, &backup_file, Some("wrong-pass"))
+        .expect_err("wrong passphrase");
+    assert!(matches!(wrong_err, StorageError::Crypto(_)));
+
+    // 2. Full restore into clean directory.
+    let restore_report =
+        restore_backup_full_sync(&restored_layout, &backup_file, Some("Limes#Backup2026!"))
+            .expect("full restore");
+    assert!(restore_report.restored_identity_key);
+    assert_eq!(restore_report.merged_messages, 2);
+    assert_eq!(
+        std::fs::read(restored_layout.identity_key_path()).expect("read restored key"),
+        b"fake-encrypted-identity-key"
+    );
+    let storage_restored = Storage::open(&dir_restored).expect("open restored");
+    assert_eq!(
+        storage_restored
+            .search_messages("管综方案".into(), None, 10, 0)
+            .await
+            .expect("fts restored")
+            .len(),
+        1
+    );
+
+    // 3. Idempotent cross-DB merge into Node B (which already has 1 overlapping + 1 unique message).
+    let storage_b = Storage::open(&dir_b).expect("open B");
+    storage_b
+        .upsert_peer(make_peer("u_alice", "Alice", "设计部", false))
+        .await
+        .expect("peer b");
+    storage_b
+        .upsert_conversation(make_conv("dm:u_alice", ConversationType::Dm, "Alice"))
+        .await
+        .expect("conv b");
+    storage_b
+        .insert_message(
+            make_text_msg(
+                "01JSHARED00000000000000001",
+                "dm:u_alice",
+                "u_alice",
+                "共享消息：施工图会审",
+                1_766_000_001_000,
+            ),
+            None,
+        )
+        .await
+        .expect("shared msg on B");
+    storage_b
+        .insert_message(
+            make_text_msg(
+                "01JONLYB000000000000000003",
+                "dm:u_alice",
+                "u_me",
+                "来自电脑B的独有记录：消防验收",
+                1_766_000_005_000,
+            ),
+            None,
+        )
+        .await
+        .expect("unique msg on B");
+
+    let merge1 = storage_b
+        .merge_backup(backup_file.clone(), Some("Limes#Backup2026!".into()))
+        .await
+        .expect("first merge");
+    assert_eq!(merge1.merged_messages, 1); // only 01JONLYA... was new!
+    assert_eq!(merge1.merged_read_receipts, 1);
+    assert_eq!(merge1.rebuilt_fts_entries, 3);
+
+    // Second merge must be 100% idempotent (0 new rows, no duplicates).
+    let merge2 = storage_b
+        .merge_backup(backup_file.clone(), Some("Limes#Backup2026!".into()))
+        .await
+        .expect("second idempotent merge");
+    assert_eq!(merge2.merged_messages, 0);
+    assert_eq!(merge2.merged_read_receipts, 0);
+
+    let all_msgs = storage_b
+        .list_messages("dm:u_alice".into(), None, 50)
+        .await
+        .expect("list merged");
+    assert_eq!(all_msgs.len(), 3);
+    assert_eq!(
+        storage_b
+            .search_messages("管综方案".into(), None, 10, 0)
+            .await
+            .expect("fts merged A")
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage_b
+            .search_messages("消防验收".into(), None, 10, 0)
+            .await
+            .expect("fts merged B")
+            .len(),
+        1
+    );
+    let cas_from_b = storage_b
+        .get_cas_object(cas_a.hash, 1_766_000_009_000)
+        .await
+        .expect("cas merged")
+        .expect("cas copied");
+    assert_eq!(cas_from_b.1, b"cas-image-from-node-a");
+
+    // 4. Readable Markdown & TXT conversation archive export.
+    let md_path = tmp.path().join("chat_export.md");
+    let txt_path = tmp.path().join("chat_export.txt");
+    let md_count = storage_b
+        .export_conversation_readable(
+            "dm:u_alice".into(),
+            0,
+            i64::MAX,
+            480,
+            ReadableExportFormat::Markdown,
+            md_path.clone(),
+        )
+        .await
+        .expect("export md");
+    let txt_count = storage_b
+        .export_conversation_readable(
+            "dm:u_alice".into(),
+            0,
+            i64::MAX,
+            480,
+            ReadableExportFormat::PlainText,
+            txt_path.clone(),
+        )
+        .await
+        .expect("export txt");
+    assert_eq!(md_count, 3);
+    assert_eq!(txt_count, 3);
+    let md_body = std::fs::read_to_string(&md_path).expect("read md");
+    assert!(md_body.contains("# Alice"));
+    assert!(md_body.contains("管综方案"));
+    assert!(md_body.contains("消防验收"));
+}
+
+#[tokio::test]
+async fn data_dir_migration_recv_dir_migration_stats_cleanup_and_app_lock() {
+    let tmp = TestDir::new("migration-applock");
+    let dir_old = tmp.path().join("data_old");
+    let dir_new = tmp.path().join("data_new");
+    let new_recv = tmp.path().join("custom_recv");
+    let bootstrap_path = tmp.path().join("bootstrap.toml");
+
+    // 1. Seed source data dir with DB, CAS, logs, and a completed received file.
+    let storage = Storage::open(&dir_old).expect("open old");
+    storage
+        .upsert_conversation(make_conv("dm:u_zhao", ConversationType::Dm, "赵工"))
+        .await
+        .expect("conv");
+    storage
+        .insert_message(
+            make_text_msg(
+                "01JMIG00000000000000000001",
+                "dm:u_zhao",
+                "u_zhao",
+                "数据目录搬家测试消息",
+                1_766_000_010_000,
+            ),
+            None,
+        )
+        .await
+        .expect("msg");
+    storage
+        .put_cas_object(
+            vec![0x55; 2048],
+            "image/webp".into(),
+            false,
+            1_766_000_011_000,
+        )
+        .await
+        .expect("cas");
+
+    // Create 5 dummy logs and test cleanup keeping 2.
+    for i in 0..5 {
+        let lp = storage
+            .layout()
+            .logs_dir()
+            .join(format!("limes-2026-12-0{i}.log"));
+        std::fs::write(&lp, vec![b'L'; 512]).expect("write log");
+    }
+
+    // Create a completed received file under default RecvFiles and test recv_dir migration.
+    let recv_file = storage
+        .layout()
+        .default_recv_files_dir()
+        .join("2026-12")
+        .join("赵工")
+        .join("cad.dwg");
+    std::fs::create_dir_all(recv_file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&recv_file, b"DWG-PAYLOAD-BYTES-123456").expect("write recv file");
+    storage
+        .upsert_file_transfer(FileTransferRecord {
+            transfer_id: "ft_mig_1".into(),
+            msg_id: "01JMIG00000000000000000001".into(),
+            direction: TransferDirection::Recv,
+            peer_did: "dev-zhao".into(),
+            file_name: "cad.dwg".into(),
+            rel_path: String::new(),
+            total_size: 24,
+            chunk_size: 1_048_576,
+            blake3_hash: Some("bb".repeat(32)),
+            local_path: recv_file.to_string_lossy().into_owned(),
+            chunk_bitmap: vec![1],
+            transferred: 24,
+            state: TransferState::Done,
+            updated_at: 1_766_000_012_000,
+        })
+        .await
+        .expect("insert ft");
+
+    let stats = storage.compute_storage_stats(None).await.expect("stats");
+    assert!(stats.db_bytes > 0);
+    assert_eq!(stats.cas_unpinned_bytes, 2048);
+    assert_eq!(stats.logs_bytes, 5 * 512);
+    assert_eq!(stats.recv_files_bytes, 24);
+
+    let log_cleanup = storage.cleanup_old_logs(2).await.expect("cleanup logs");
+    assert_eq!(log_cleanup.removed_files, 3);
+
+    // Migrate recv_dir with historical file move.
+    let recv_report = storage
+        .migrate_recv_dir(&new_recv, true, 1, |_| {})
+        .expect("migrate recv_dir");
+    assert_eq!(recv_report.files_migrated, 1);
+    assert_eq!(recv_report.db_rows_updated, 1);
+    let updated_ft = storage
+        .get_file_transfer("ft_mig_1".into())
+        .await
+        .expect("get ft")
+        .expect("ft");
+    assert!(Path::new(&updated_ft.local_path).starts_with(&new_recv));
+    assert_eq!(
+        std::fs::read(&updated_ft.local_path).expect("read migrated recv file"),
+        b"DWG-PAYLOAD-BYTES-123456"
+    );
+
+    // Clear unpinned CAS + vacuum.
+    let cas_clean = storage.clear_unpinned_cas().await.expect("clear unpinned");
+    assert_eq!(cas_clean.removed_count, 1);
+    storage.vacuum().await.expect("vacuum");
+    storage.checkpoint_wal_truncate().await.expect("checkpoint");
+
+    // 2. App Lock Argon2id password & one-time 24-char recovery code flow.
+    let lock_path = storage.layout().app_lock_path();
+    assert!(!is_app_lock_enabled(&lock_path));
+    let recovery_code = setup_app_lock(&lock_path, "Office#2026").expect("setup lock");
+    assert!(is_app_lock_enabled(&lock_path));
+    assert!(verify_app_lock_password(&lock_path, "Office#2026").expect("verify ok"));
+    assert!(!verify_app_lock_password(&lock_path, "wrong").expect("verify bad"));
+
+    // Reset with recovery code (lowercase + spaces tolerated) to a new password.
+    let formatted_input = recovery_code.to_lowercase().replace('-', " ");
+    let rotated =
+        reset_app_lock_with_recovery_code(&lock_path, &formatted_input, Some("NewPass#9999"))
+            .expect("reset with recovery")
+            .expect("recovery accepted")
+            .expect("new recovery code returned");
+    assert_ne!(*rotated, *recovery_code);
+    assert!(verify_app_lock_password(&lock_path, "NewPass#9999").expect("verify new pw"));
+    assert!(!verify_app_lock_password(&lock_path, "Office#2026").expect("old pw invalid"));
+
+    assert!(!disable_app_lock(&lock_path, "wrong").expect("disable wrong"));
+    assert!(disable_app_lock(&lock_path, "NewPass#9999").expect("disable ok"));
+    assert!(!is_app_lock_enabled(&lock_path));
+
+    // 3. One-click <DataDir> migration + bootstrap.toml pointer switch.
+    drop(storage);
+    let mut progress_events = 0usize;
+    let mig_report = migrate_data_dir(&dir_old, &dir_new, &bootstrap_path, 1, |_| {
+        progress_events += 1;
+    })
+    .expect("migrate data dir");
+    assert!(mig_report.files_copied >= 2);
+    assert_eq!(mig_report.verified_schema_version, LATEST_SCHEMA_VERSION);
+    assert!(progress_events > 0);
+
+    let boot = BootstrapConfig::load(&bootstrap_path)
+        .expect("load bootstrap")
+        .expect("bootstrap exists");
+    assert_eq!(boot.data_dir, mig_report.target_dir);
+
+    let migrated_storage = Storage::open(&dir_new).expect("open migrated dir");
+    let hits = migrated_storage
+        .search_messages("搬家测试".into(), None, 10, 0)
+        .await
+        .expect("fts after migration");
+    assert_eq!(hits.len(), 1);
+}

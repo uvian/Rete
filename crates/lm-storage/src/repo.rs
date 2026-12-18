@@ -1,0 +1,1632 @@
+//! SQLite CRUD repositories, FTS5 search, calendar date jump, and group read receipts.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::StorageError;
+use crate::calendar::{day_of_month_local, month_range_utc_ms};
+use crate::fts::{build_fts_query, extract_searchable_source, prepare_fts_text};
+use crate::models::{
+    CasObjectRecord, ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceKind,
+    DeviceRecord, DraftRecord, FileTransferRecord, GroupMemberRecord, GroupReadMember,
+    GroupReadStatus, GroupRecord, MessageRecord, MessageStatus, MessageType, PeerRecord,
+    ReadReceiptRecord, SearchHit, SyncCursorRecord, TransferDirection, TransferState,
+};
+use crate::part_transfer::part_path_for;
+
+// ---------------------------------------------------------------------------
+// Row mappers
+// ---------------------------------------------------------------------------
+
+fn map_peer(row: &Row<'_>) -> Result<PeerRecord, StorageError> {
+    Ok(PeerRecord {
+        user_id: row.get(0)?,
+        display_name: row.get(1)?,
+        department: row.get(2)?,
+        avatar_hash: row.get(3)?,
+        remark: row.get(4)?,
+        status_text: row.get(5)?,
+        offline_notice: row.get(6)?,
+        profile_version: row.get(7)?,
+        is_blocked: row.get::<_, i64>(8)? != 0,
+        is_self: row.get::<_, i64>(9)? != 0,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn map_device(row: &Row<'_>) -> Result<DeviceRecord, StorageError> {
+    let device_type_raw: String = row.get(3)?;
+    Ok(DeviceRecord {
+        device_id: row.get(0)?,
+        user_id: row.get(1)?,
+        device_name: row.get(2)?,
+        device_type: DeviceKind::from_db(&device_type_raw)?,
+        pub_key: row.get(4)?,
+        dh_pub_key: row.get(5)?,
+        cert_sig: row.get(6)?,
+        issued_at: row.get(7)?,
+        is_revoked: row.get::<_, i64>(8)? != 0,
+        last_seen_at: row.get(9)?,
+    })
+}
+
+fn map_conversation(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
+    let conv_type_raw: String = row.get(1)?;
+    Ok(ConversationRecord {
+        conv_id: row.get(0)?,
+        conv_type: ConversationType::from_db(&conv_type_raw)?,
+        title: row.get(2)?,
+        is_pinned: row.get::<_, i64>(3)? != 0,
+        is_muted: row.get::<_, i64>(4)? != 0,
+        unread_count: row.get(5)?,
+        last_msg_id: row.get(6)?,
+        last_msg_at: row.get(7)?,
+    })
+}
+
+fn map_group(row: &Row<'_>) -> Result<GroupRecord, StorageError> {
+    Ok(GroupRecord {
+        group_id: row.get(0)?,
+        conv_id: row.get(1)?,
+        owner_uid: row.get(2)?,
+        member_version: row.get(3)?,
+        announcement: row.get(4)?,
+        announcement_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
+fn map_group_member(row: &Row<'_>) -> Result<GroupMemberRecord, StorageError> {
+    let role_raw: String = row.get(2)?;
+    Ok(GroupMemberRecord {
+        group_id: row.get(0)?,
+        user_id: row.get(1)?,
+        role: crate::models::GroupRole::from_db(&role_raw)?,
+        joined_at: row.get(3)?,
+    })
+}
+
+fn map_message(row: &Row<'_>) -> Result<MessageRecord, StorageError> {
+    let msg_type_raw: String = row.get(4)?;
+    let status_raw: String = row.get(7)?;
+    Ok(MessageRecord {
+        msg_id: row.get(0)?,
+        conv_id: row.get(1)?,
+        sender_uid: row.get(2)?,
+        sender_did: row.get(3)?,
+        msg_type: MessageType::from_db(&msg_type_raw)?,
+        content: row.get(5)?,
+        reply_to_id: row.get(6)?,
+        status: MessageStatus::from_db(&status_raw)?,
+        created_at: row.get(8)?,
+    })
+}
+
+fn map_file_transfer(row: &Row<'_>) -> Result<FileTransferRecord, StorageError> {
+    let dir_raw: String = row.get(2)?;
+    let state_raw: String = row.get(12)?;
+    let total_size_i64: i64 = row.get(6)?;
+    let chunk_size_i64: i64 = row.get(7)?;
+    let transferred_i64: i64 = row.get(11)?;
+    let bitmap_opt: Option<Vec<u8>> = row.get(10)?;
+
+    Ok(FileTransferRecord {
+        transfer_id: row.get(0)?,
+        msg_id: row.get(1)?,
+        direction: TransferDirection::from_db(&dir_raw)?,
+        peer_did: row.get(3)?,
+        file_name: row.get(4)?,
+        rel_path: row.get(5)?,
+        total_size: u64::try_from(total_size_i64).unwrap_or(0),
+        chunk_size: u32::try_from(chunk_size_i64).unwrap_or(0),
+        blake3_hash: row.get(8)?,
+        local_path: row.get(9)?,
+        chunk_bitmap: bitmap_opt.unwrap_or_default(),
+        transferred: u64::try_from(transferred_i64).unwrap_or(0),
+        state: TransferState::from_db(&state_raw)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+fn map_outbox(row: &Row<'_>) -> Result<DeliveryOutboxRecord, StorageError> {
+    Ok(DeliveryOutboxRecord {
+        msg_id: row.get(0)?,
+        target_user_id: row.get(1)?,
+        attempts: row.get(2)?,
+        next_retry_at: row.get(3)?,
+        created_at: row.get(4)?,
+    })
+}
+
+fn map_cas_object(row: &Row<'_>) -> Result<CasObjectRecord, StorageError> {
+    let size_i64: i64 = row.get(1)?;
+    Ok(CasObjectRecord {
+        hash: row.get(0)?,
+        size_bytes: u64::try_from(size_i64).unwrap_or(0),
+        mime_type: row.get(2)?,
+        is_pinned: row.get::<_, i64>(3)? != 0,
+        last_accessed_at: row.get(4)?,
+        created_at: row.get(5)?,
+    })
+}
+
+fn map_sync_cursor(row: &Row<'_>) -> Result<SyncCursorRecord, StorageError> {
+    Ok(SyncCursorRecord {
+        scope_id: row.get(0)?,
+        last_msg_ts: row.get(1)?,
+        updated_at: row.get(2)?,
+    })
+}
+
+fn map_draft(row: &Row<'_>) -> Result<DraftRecord, StorageError> {
+    Ok(DraftRecord {
+        conv_id: row.get(0)?,
+        content: row.get(1)?,
+        reply_to_id: row.get(2)?,
+        updated_at: row.get(3)?,
+    })
+}
+
+fn map_read_receipt(row: &Row<'_>) -> Result<ReadReceiptRecord, StorageError> {
+    Ok(ReadReceiptRecord {
+        msg_id: row.get(0)?,
+        user_id: row.get(1)?,
+        read_at: row.get(2)?,
+    })
+}
+
+fn collect_rows<T>(
+    mut stmt: rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+    mapper: impl Fn(&Row<'_>) -> Result<T, StorageError>,
+) -> Result<Vec<T>, StorageError> {
+    let mut rows = stmt.query(params)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(mapper(row)?);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Peers
+// ---------------------------------------------------------------------------
+
+pub fn upsert_peer(conn: &Connection, peer: &PeerRecord) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO peers (
+            user_id, display_name, department, avatar_hash, remark,
+            status_text, offline_notice, profile_version, is_blocked, is_self, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        ON CONFLICT(user_id) DO UPDATE SET
+            display_name = excluded.display_name,
+            department = excluded.department,
+            avatar_hash = excluded.avatar_hash,
+            remark = excluded.remark,
+            status_text = excluded.status_text,
+            offline_notice = excluded.offline_notice,
+            profile_version = excluded.profile_version,
+            is_blocked = excluded.is_blocked,
+            is_self = excluded.is_self,
+            updated_at = excluded.updated_at",
+        params![
+            peer.user_id,
+            peer.display_name,
+            peer.department,
+            peer.avatar_hash,
+            peer.remark,
+            peer.status_text,
+            peer.offline_notice,
+            peer.profile_version,
+            i64::from(peer.is_blocked),
+            i64::from(peer.is_self),
+            peer.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_peer(conn: &Connection, user_id: &str) -> Result<Option<PeerRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT user_id, display_name, department, avatar_hash, remark,
+                status_text, offline_notice, profile_version, is_blocked, is_self, updated_at
+         FROM peers WHERE user_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![user_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(map_peer(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn list_peers(
+    conn: &Connection,
+    include_blocked: bool,
+) -> Result<Vec<PeerRecord>, StorageError> {
+    let sql = if include_blocked {
+        "SELECT user_id, display_name, department, avatar_hash, remark,
+                status_text, offline_notice, profile_version, is_blocked, is_self, updated_at
+         FROM peers ORDER BY is_self DESC, display_name COLLATE NOCASE ASC"
+    } else {
+        "SELECT user_id, display_name, department, avatar_hash, remark,
+                status_text, offline_notice, profile_version, is_blocked, is_self, updated_at
+         FROM peers WHERE is_blocked = 0 ORDER BY is_self DESC, display_name COLLATE NOCASE ASC"
+    };
+    let stmt = conn.prepare(sql)?;
+    collect_rows(stmt, [], map_peer)
+}
+
+pub fn set_peer_blocked(
+    conn: &Connection,
+    user_id: &str,
+    blocked: bool,
+    updated_at: i64,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE peers SET is_blocked = ?1, updated_at = ?2 WHERE user_id = ?3",
+        params![i64::from(blocked), updated_at, user_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn set_peer_remark(
+    conn: &Connection,
+    user_id: &str,
+    remark: &str,
+    updated_at: i64,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE peers SET remark = ?1, updated_at = ?2 WHERE user_id = ?3",
+        params![remark, updated_at, user_id],
+    )?;
+    Ok(changed > 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_peer_profile(
+    conn: &Connection,
+    user_id: &str,
+    display_name: &str,
+    department: &str,
+    avatar_hash: Option<&str>,
+    status_text: &str,
+    offline_notice: &str,
+    profile_version: i64,
+    updated_at: i64,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE peers SET
+            display_name = ?1,
+            department = ?2,
+            avatar_hash = ?3,
+            status_text = ?4,
+            offline_notice = ?5,
+            profile_version = ?6,
+            updated_at = ?7
+         WHERE user_id = ?8 AND profile_version <= ?6",
+        params![
+            display_name,
+            department,
+            avatar_hash,
+            status_text,
+            offline_notice,
+            profile_version,
+            updated_at,
+            user_id,
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn search_peers(conn: &Connection, query: &str) -> Result<Vec<PeerRecord>, StorageError> {
+    let pattern = format!("%{}%", query.trim());
+    let stmt = conn.prepare(
+        "SELECT user_id, display_name, department, avatar_hash, remark,
+                status_text, offline_notice, profile_version, is_blocked, is_self, updated_at
+         FROM peers
+         WHERE display_name LIKE ?1 OR remark LIKE ?1 OR department LIKE ?1
+         ORDER BY is_self DESC, display_name COLLATE NOCASE ASC",
+    )?;
+    collect_rows(stmt, params![pattern], map_peer)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Devices
+// ---------------------------------------------------------------------------
+
+pub fn upsert_device(conn: &Connection, dev: &DeviceRecord) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO devices (
+            device_id, user_id, device_name, device_type,
+            pub_key, dh_pub_key, cert_sig, issued_at, is_revoked, last_seen_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ON CONFLICT(device_id) DO UPDATE SET
+            user_id = excluded.user_id,
+            device_name = excluded.device_name,
+            device_type = excluded.device_type,
+            pub_key = excluded.pub_key,
+            dh_pub_key = excluded.dh_pub_key,
+            cert_sig = excluded.cert_sig,
+            issued_at = excluded.issued_at,
+            is_revoked = excluded.is_revoked,
+            last_seen_at = excluded.last_seen_at",
+        params![
+            dev.device_id,
+            dev.user_id,
+            dev.device_name,
+            dev.device_type.as_str(),
+            dev.pub_key,
+            dev.dh_pub_key,
+            dev.cert_sig,
+            dev.issued_at,
+            i64::from(dev.is_revoked),
+            dev.last_seen_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_device(
+    conn: &Connection,
+    device_id: &str,
+) -> Result<Option<DeviceRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT device_id, user_id, device_name, device_type,
+                pub_key, dh_pub_key, cert_sig, issued_at, is_revoked, last_seen_at
+         FROM devices WHERE device_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![device_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(map_device(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn list_devices_for_user(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<Vec<DeviceRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT device_id, user_id, device_name, device_type,
+                pub_key, dh_pub_key, cert_sig, issued_at, is_revoked, last_seen_at
+         FROM devices WHERE user_id = ?1 ORDER BY last_seen_at DESC",
+    )?;
+    collect_rows(stmt, params![user_id], map_device)
+}
+
+pub fn revoke_device(conn: &Connection, device_id: &str) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE devices SET is_revoked = 1 WHERE device_id = ?1",
+        params![device_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn touch_device_last_seen(
+    conn: &Connection,
+    device_id: &str,
+    last_seen_at: i64,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE devices SET last_seen_at = ?1 WHERE device_id = ?2",
+        params![last_seen_at, device_id],
+    )?;
+    Ok(changed > 0)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Conversations
+// ---------------------------------------------------------------------------
+
+pub fn upsert_conversation(
+    conn: &Connection,
+    conv: &ConversationRecord,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO conversations (
+            conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        ON CONFLICT(conv_id) DO UPDATE SET
+            conv_type = excluded.conv_type,
+            title = excluded.title,
+            is_pinned = excluded.is_pinned,
+            is_muted = excluded.is_muted,
+            unread_count = excluded.unread_count,
+            last_msg_id = excluded.last_msg_id,
+            last_msg_at = excluded.last_msg_at",
+        params![
+            conv.conv_id,
+            conv.conv_type.as_str(),
+            conv.title,
+            i64::from(conv.is_pinned),
+            i64::from(conv.is_muted),
+            conv.unread_count,
+            conv.last_msg_id,
+            conv.last_msg_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_conversation(
+    conn: &Connection,
+    conv_id: &str,
+) -> Result<Option<ConversationRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at
+         FROM conversations WHERE conv_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![conv_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(map_conversation(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn list_conversations(conn: &Connection) -> Result<Vec<ConversationRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at
+         FROM conversations ORDER BY is_pinned DESC, last_msg_at DESC",
+    )?;
+    collect_rows(stmt, [], map_conversation)
+}
+
+pub fn set_conversation_pinned(
+    conn: &Connection,
+    conv_id: &str,
+    pinned: bool,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE conversations SET is_pinned = ?1 WHERE conv_id = ?2",
+        params![i64::from(pinned), conv_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn set_conversation_muted(
+    conn: &Connection,
+    conv_id: &str,
+    muted: bool,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE conversations SET is_muted = ?1 WHERE conv_id = ?2",
+        params![i64::from(muted), conv_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn increment_unread(
+    conn: &Connection,
+    conv_id: &str,
+    delta: i64,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE conversations SET unread_count = MAX(0, unread_count + ?1) WHERE conv_id = ?2",
+        params![delta, conv_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn clear_unread(conn: &Connection, conv_id: &str) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE conversations SET unread_count = 0 WHERE conv_id = ?1",
+        params![conv_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn delete_conversation(conn: &mut Connection, conv_id: &str) -> Result<bool, StorageError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM messages_fts WHERE conv_id = ?1",
+        params![conv_id],
+    )?;
+    let changed = tx.execute(
+        "DELETE FROM conversations WHERE conv_id = ?1",
+        params![conv_id],
+    )?;
+    tx.commit()?;
+    Ok(changed > 0)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Groups & Group Members
+// ---------------------------------------------------------------------------
+
+pub fn upsert_group_with_members(
+    conn: &mut Connection,
+    group: &GroupRecord,
+    members: &[GroupMemberRecord],
+) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO groups (
+            group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(group_id) DO UPDATE SET
+            conv_id = excluded.conv_id,
+            owner_uid = excluded.owner_uid,
+            member_version = excluded.member_version,
+            announcement = excluded.announcement,
+            announcement_at = excluded.announcement_at,
+            updated_at = excluded.updated_at",
+        params![
+            group.group_id,
+            group.conv_id,
+            group.owner_uid,
+            group.member_version,
+            group.announcement,
+            group.announcement_at,
+            group.updated_at,
+        ],
+    )?;
+
+    tx.execute(
+        "DELETE FROM group_members WHERE group_id = ?1",
+        params![group.group_id],
+    )?;
+
+    for member in members {
+        tx.execute(
+            "INSERT INTO group_members (group_id, user_id, role, joined_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                group.group_id,
+                member.user_id,
+                member.role.as_str(),
+                member.joined_at,
+            ],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn get_group(conn: &Connection, group_id: &str) -> Result<Option<GroupRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at
+         FROM groups WHERE group_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![group_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(map_group(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn get_group_by_conv(
+    conn: &Connection,
+    conv_id: &str,
+) -> Result<Option<GroupRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at
+         FROM groups WHERE conv_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![conv_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(map_group(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn list_group_members(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Vec<GroupMemberRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT group_id, user_id, role, joined_at
+         FROM group_members WHERE group_id = ?1
+         ORDER BY CASE role WHEN 'owner' THEN 0 ELSE 1 END, joined_at ASC, user_id ASC",
+    )?;
+    collect_rows(stmt, params![group_id], map_group_member)
+}
+
+pub fn add_group_member(conn: &Connection, member: &GroupMemberRecord) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO group_members (group_id, user_id, role, joined_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(group_id, user_id) DO UPDATE SET
+            role = excluded.role,
+            joined_at = excluded.joined_at",
+        params![
+            member.group_id,
+            member.user_id,
+            member.role.as_str(),
+            member.joined_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn remove_group_member(
+    conn: &Connection,
+    group_id: &str,
+    user_id: &str,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "DELETE FROM group_members WHERE group_id = ?1 AND user_id = ?2",
+        params![group_id, user_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn update_group_announcement(
+    conn: &Connection,
+    group_id: &str,
+    announcement: &str,
+    announcement_at: i64,
+    updated_at: i64,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE groups
+         SET announcement = ?1, announcement_at = ?2, updated_at = ?3
+         WHERE group_id = ?4",
+        params![announcement, announcement_at, updated_at, group_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn delete_group(conn: &Connection, group_id: &str) -> Result<bool, StorageError> {
+    let changed = conn.execute("DELETE FROM groups WHERE group_id = ?1", params![group_id])?;
+    Ok(changed > 0)
+}
+
+// ---------------------------------------------------------------------------
+// 5 & 6. Messages & FTS5 Search
+// ---------------------------------------------------------------------------
+
+/// Inserts a message idempotently (`INSERT OR IGNORE`), updates conversation `last_msg_*`,
+/// and indexes its CJK-tokenized text into `messages_fts`.
+///
+/// Returns `Ok(true)` if the message was newly inserted, or `Ok(false)` if `msg_id` already existed.
+pub fn insert_message(
+    conn: &mut Connection,
+    msg: &MessageRecord,
+    searchable_override: Option<&str>,
+) -> Result<bool, StorageError> {
+    let tx = conn.transaction()?;
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO messages (
+            msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            msg.msg_id,
+            msg.conv_id,
+            msg.sender_uid,
+            msg.sender_did,
+            msg.msg_type.as_str(),
+            msg.content,
+            msg.reply_to_id,
+            msg.status.as_str(),
+            msg.created_at,
+        ],
+    )?;
+
+    if inserted > 0 {
+        tx.execute(
+            "UPDATE conversations
+             SET last_msg_id = ?1, last_msg_at = ?2
+             WHERE conv_id = ?3 AND last_msg_at <= ?2",
+            params![msg.msg_id, msg.created_at, msg.conv_id],
+        )?;
+
+        if msg.status != MessageStatus::Recalled {
+            let source = match searchable_override {
+                Some(s) => s.to_string(),
+                None => extract_searchable_source(msg.msg_type.as_str(), &msg.content),
+            };
+            let indexed = prepare_fts_text(&source);
+            if !indexed.is_empty() {
+                tx.execute(
+                    "INSERT INTO messages_fts (msg_id, conv_id, searchable_text)
+                     VALUES (?1, ?2, ?3)",
+                    params![msg.msg_id, msg.conv_id, indexed],
+                )?;
+            }
+        }
+    }
+
+    tx.commit()?;
+    Ok(inserted > 0)
+}
+
+/// Inserts a batch of messages inside a single SQLite transaction (high throughput for sync/bulk tests).
+pub fn insert_messages_batch(
+    conn: &mut Connection,
+    messages: &[MessageRecord],
+) -> Result<usize, StorageError> {
+    let tx = conn.transaction()?;
+    let mut inserted_count = 0usize;
+
+    {
+        let mut insert_msg_stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO messages (
+                msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        let mut update_conv_stmt = tx.prepare_cached(
+            "UPDATE conversations
+             SET last_msg_id = ?1, last_msg_at = ?2
+             WHERE conv_id = ?3 AND last_msg_at <= ?2",
+        )?;
+        let mut insert_fts_stmt = tx.prepare_cached(
+            "INSERT INTO messages_fts (msg_id, conv_id, searchable_text)
+             VALUES (?1, ?2, ?3)",
+        )?;
+
+        for msg in messages {
+            let inserted = insert_msg_stmt.execute(params![
+                msg.msg_id,
+                msg.conv_id,
+                msg.sender_uid,
+                msg.sender_did,
+                msg.msg_type.as_str(),
+                msg.content,
+                msg.reply_to_id,
+                msg.status.as_str(),
+                msg.created_at,
+            ])?;
+            if inserted > 0 {
+                inserted_count += 1;
+                update_conv_stmt.execute(params![msg.msg_id, msg.created_at, msg.conv_id])?;
+                if msg.status != MessageStatus::Recalled {
+                    let source = extract_searchable_source(msg.msg_type.as_str(), &msg.content);
+                    let indexed = prepare_fts_text(&source);
+                    if !indexed.is_empty() {
+                        insert_fts_stmt.execute(params![msg.msg_id, msg.conv_id, indexed])?;
+                    }
+                }
+            }
+        }
+    }
+
+    tx.commit()?;
+    Ok(inserted_count)
+}
+
+pub fn get_message(conn: &Connection, msg_id: &str) -> Result<Option<MessageRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+         FROM messages WHERE msg_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![msg_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(map_message(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn list_messages(
+    conn: &Connection,
+    conv_id: &str,
+    before_ts: Option<i64>,
+    limit: usize,
+) -> Result<Vec<MessageRecord>, StorageError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    match before_ts {
+        Some(ts) => {
+            let stmt = conn.prepare(
+                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+                 FROM messages
+                 WHERE conv_id = ?1 AND created_at < ?2
+                 ORDER BY created_at DESC, msg_id DESC
+                 LIMIT ?3",
+            )?;
+            collect_rows(stmt, params![conv_id, ts, limit_i64], map_message)
+        }
+        None => {
+            let stmt = conn.prepare(
+                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+                 FROM messages
+                 WHERE conv_id = ?1
+                 ORDER BY created_at DESC, msg_id DESC
+                 LIMIT ?2",
+            )?;
+            collect_rows(stmt, params![conv_id, limit_i64], map_message)
+        }
+    }
+}
+
+pub fn list_messages_since(
+    conn: &Connection,
+    conv_id: &str,
+    since_ts: i64,
+    limit: usize,
+) -> Result<Vec<MessageRecord>, StorageError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let stmt = conn.prepare(
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+         FROM messages
+         WHERE conv_id = ?1 AND created_at >= ?2
+         ORDER BY created_at ASC, msg_id ASC
+         LIMIT ?3",
+    )?;
+    collect_rows(stmt, params![conv_id, since_ts, limit_i64], map_message)
+}
+
+pub fn list_messages_in_range(
+    conn: &Connection,
+    conv_id: &str,
+    start_ts_ms: i64,
+    end_ts_ms_exclusive: i64,
+) -> Result<Vec<MessageRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+         FROM messages
+         WHERE conv_id = ?1 AND created_at >= ?2 AND created_at < ?3
+         ORDER BY created_at ASC, msg_id ASC",
+    )?;
+    collect_rows(
+        stmt,
+        params![conv_id, start_ts_ms, end_ts_ms_exclusive],
+        map_message,
+    )
+}
+
+pub fn update_message_status(
+    conn: &Connection,
+    msg_id: &str,
+    status: MessageStatus,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE messages SET status = ?1 WHERE msg_id = ?2",
+        params![status.as_str(), msg_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn recall_message(conn: &mut Connection, msg_id: &str) -> Result<bool, StorageError> {
+    let tx = conn.transaction()?;
+    let changed = tx.execute(
+        "UPDATE messages SET status = 'recalled', content = '' WHERE msg_id = ?1",
+        params![msg_id],
+    )?;
+    tx.execute(
+        "DELETE FROM messages_fts WHERE msg_id = ?1",
+        params![msg_id],
+    )?;
+    tx.commit()?;
+    Ok(changed > 0)
+}
+
+pub fn delete_message(conn: &mut Connection, msg_id: &str) -> Result<bool, StorageError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM messages_fts WHERE msg_id = ?1",
+        params![msg_id],
+    )?;
+    let changed = tx.execute("DELETE FROM messages WHERE msg_id = ?1", params![msg_id])?;
+    tx.commit()?;
+    Ok(changed > 0)
+}
+
+pub fn clear_conversation_messages(
+    conn: &mut Connection,
+    conv_id: &str,
+) -> Result<usize, StorageError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM messages_fts WHERE conv_id = ?1",
+        params![conv_id],
+    )?;
+    let deleted = tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![conv_id])?;
+    tx.execute(
+        "UPDATE conversations SET last_msg_id = NULL, last_msg_at = 0, unread_count = 0 WHERE conv_id = ?1",
+        params![conv_id],
+    )?;
+    tx.commit()?;
+    Ok(deleted)
+}
+
+/// Rebuilds the entire `messages_fts` index from non-recalled rows in `messages`.
+pub fn rebuild_fts_index(conn: &mut Connection) -> Result<usize, StorageError> {
+    let tx = conn.transaction()?;
+    let count = rebuild_fts_in_tx(&tx)?;
+    tx.commit()?;
+    Ok(count)
+}
+
+pub(crate) fn rebuild_fts_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize, StorageError> {
+    tx.execute("DELETE FROM messages_fts", [])?;
+    let mut select_stmt = tx.prepare(
+        "SELECT msg_id, conv_id, msg_type, content FROM messages WHERE status != 'recalled'",
+    )?;
+    let mut insert_stmt = tx.prepare(
+        "INSERT INTO messages_fts (msg_id, conv_id, searchable_text) VALUES (?1, ?2, ?3)",
+    )?;
+    let mut rows = select_stmt.query([])?;
+    let mut indexed_count = 0usize;
+    while let Some(row) = rows.next()? {
+        let msg_id: String = row.get(0)?;
+        let conv_id: String = row.get(1)?;
+        let msg_type: String = row.get(2)?;
+        let content: String = row.get(3)?;
+        let source = extract_searchable_source(&msg_type, &content);
+        let tokens = prepare_fts_text(&source);
+        if !tokens.is_empty() {
+            insert_stmt.execute(params![msg_id, conv_id, tokens])?;
+            indexed_count += 1;
+        }
+    }
+    Ok(indexed_count)
+}
+
+/// Executes a CJK-aware FTS5 full-text search across all conversations or within a single `conv_id`.
+pub fn search_messages(
+    conn: &Connection,
+    raw_query: &str,
+    conv_id: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<SearchHit>, StorageError> {
+    let Some(fts_query) = build_fts_query(raw_query) else {
+        return Ok(Vec::new());
+    };
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let offset_i64 = i64::try_from(offset).unwrap_or(0);
+
+    let messages = match conv_id {
+        Some(cid) => {
+            let stmt = conn.prepare(
+                "SELECT m.msg_id, m.conv_id, m.sender_uid, m.sender_did,
+                        m.msg_type, m.content, m.reply_to_id, m.status, m.created_at
+                 FROM messages_fts f
+                 INNER JOIN messages m ON m.msg_id = f.msg_id
+                 WHERE messages_fts MATCH ?1 AND f.conv_id = ?2
+                 ORDER BY m.created_at DESC, m.msg_id DESC
+                 LIMIT ?3 OFFSET ?4",
+            )?;
+            collect_rows(
+                stmt,
+                params![fts_query, cid, limit_i64, offset_i64],
+                map_message,
+            )?
+        }
+        None => {
+            let stmt = conn.prepare(
+                "SELECT m.msg_id, m.conv_id, m.sender_uid, m.sender_did,
+                        m.msg_type, m.content, m.reply_to_id, m.status, m.created_at
+                 FROM messages_fts f
+                 INNER JOIN messages m ON m.msg_id = f.msg_id
+                 WHERE messages_fts MATCH ?1
+                 ORDER BY m.created_at DESC, m.msg_id DESC
+                 LIMIT ?2 OFFSET ?3",
+            )?;
+            collect_rows(stmt, params![fts_query, limit_i64, offset_i64], map_message)?
+        }
+    };
+
+    Ok(messages
+        .into_iter()
+        .map(|message| SearchHit { message })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Calendar date query & jump (leveraging idx_msg_conv_time)
+// ---------------------------------------------------------------------------
+
+/// Returns the sorted unique local calendar day numbers (`1..=31`) that contain at least one
+/// message in `conv_id` during `(year, month)` for timezone `tz_offset_minutes`.
+pub fn list_active_dates_in_month(
+    conn: &Connection,
+    conv_id: &str,
+    year: i32,
+    month: u32,
+    tz_offset_minutes: i32,
+) -> Result<Vec<u32>, StorageError> {
+    let (start_ms, end_ms) = month_range_utc_ms(year, month, tz_offset_minutes)?;
+    let mut stmt = conn.prepare(
+        "SELECT created_at FROM messages
+         WHERE conv_id = ?1 AND created_at >= ?2 AND created_at < ?3
+         ORDER BY created_at ASC",
+    )?;
+    let mut rows = stmt.query(params![conv_id, start_ms, end_ms])?;
+    let mut days = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let ts: i64 = row.get(0)?;
+        days.insert(day_of_month_local(ts, tz_offset_minutes));
+    }
+    Ok(days.into_iter().collect())
+}
+
+/// Returns the earliest message in `conv_id` within `[day_start_ms, day_end_ms_exclusive)`
+/// for direct calendar-date jump positioning.
+pub fn find_first_message_in_range(
+    conn: &Connection,
+    conv_id: &str,
+    day_start_ms: i64,
+    day_end_ms_exclusive: i64,
+) -> Result<Option<MessageRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+         FROM messages
+         WHERE conv_id = ?1 AND created_at >= ?2 AND created_at < ?3
+         ORDER BY created_at ASC, msg_id ASC
+         LIMIT 1",
+    )?;
+    let mut rows = stmt.query(params![conv_id, day_start_ms, day_end_ms_exclusive])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(map_message(row)?)),
+        None => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. File Transfers
+// ---------------------------------------------------------------------------
+
+pub fn upsert_file_transfer(
+    conn: &Connection,
+    ft: &FileTransferRecord,
+) -> Result<(), StorageError> {
+    let total_size_i64 = i64::try_from(ft.total_size)
+        .map_err(|_| StorageError::InvalidArgument("total_size overflows i64"))?;
+    let transferred_i64 = i64::try_from(ft.transferred)
+        .map_err(|_| StorageError::InvalidArgument("transferred overflows i64"))?;
+
+    conn.execute(
+        "INSERT INTO file_transfers (
+            transfer_id, msg_id, direction, peer_did, file_name, rel_path,
+            total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
+            transferred, state, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        ON CONFLICT(transfer_id) DO UPDATE SET
+            msg_id = excluded.msg_id,
+            direction = excluded.direction,
+            peer_did = excluded.peer_did,
+            file_name = excluded.file_name,
+            rel_path = excluded.rel_path,
+            total_size = excluded.total_size,
+            chunk_size = excluded.chunk_size,
+            blake3_hash = excluded.blake3_hash,
+            local_path = excluded.local_path,
+            chunk_bitmap = excluded.chunk_bitmap,
+            transferred = excluded.transferred,
+            state = excluded.state,
+            updated_at = excluded.updated_at",
+        params![
+            ft.transfer_id,
+            ft.msg_id,
+            ft.direction.as_str(),
+            ft.peer_did,
+            ft.file_name,
+            ft.rel_path,
+            total_size_i64,
+            i64::from(ft.chunk_size),
+            ft.blake3_hash,
+            ft.local_path,
+            ft.chunk_bitmap,
+            transferred_i64,
+            ft.state.as_str(),
+            ft.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_file_transfer(
+    conn: &Connection,
+    transfer_id: &str,
+) -> Result<Option<FileTransferRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT transfer_id, msg_id, direction, peer_did, file_name, rel_path,
+                total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
+                transferred, state, updated_at
+         FROM file_transfers WHERE transfer_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![transfer_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(map_file_transfer(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn list_file_transfers_for_message(
+    conn: &Connection,
+    msg_id: &str,
+) -> Result<Vec<FileTransferRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT transfer_id, msg_id, direction, peer_did, file_name, rel_path,
+                total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
+                transferred, state, updated_at
+         FROM file_transfers WHERE msg_id = ?1 ORDER BY rel_path ASC, file_name ASC",
+    )?;
+    collect_rows(stmt, params![msg_id], map_file_transfer)
+}
+
+pub fn list_file_transfers_by_state(
+    conn: &Connection,
+    states: &[TransferState],
+) -> Result<Vec<FileTransferRecord>, StorageError> {
+    if states.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stmt = conn.prepare(
+        "SELECT transfer_id, msg_id, direction, peer_did, file_name, rel_path,
+                total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
+                transferred, state, updated_at
+         FROM file_transfers ORDER BY updated_at DESC",
+    )?;
+    let all = collect_rows(stmt, [], map_file_transfer)?;
+    Ok(all
+        .into_iter()
+        .filter(|ft| states.contains(&ft.state))
+        .collect())
+}
+
+pub fn update_transfer_progress(
+    conn: &Connection,
+    transfer_id: &str,
+    chunk_bitmap: &[u8],
+    transferred: u64,
+    state: TransferState,
+    updated_at: i64,
+) -> Result<bool, StorageError> {
+    let transferred_i64 = i64::try_from(transferred)
+        .map_err(|_| StorageError::InvalidArgument("transferred overflows i64"))?;
+    let changed = conn.execute(
+        "UPDATE file_transfers
+         SET chunk_bitmap = ?1, transferred = ?2, state = ?3, updated_at = ?4
+         WHERE transfer_id = ?5",
+        params![
+            chunk_bitmap,
+            transferred_i64,
+            state.as_str(),
+            updated_at,
+            transfer_id,
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn update_transfer_state(
+    conn: &Connection,
+    transfer_id: &str,
+    state: TransferState,
+    local_path: Option<&str>,
+    updated_at: i64,
+) -> Result<bool, StorageError> {
+    let changed = match local_path {
+        Some(path) => conn.execute(
+            "UPDATE file_transfers SET state = ?1, local_path = ?2, updated_at = ?3 WHERE transfer_id = ?4",
+            params![state.as_str(), path, updated_at, transfer_id],
+        )?,
+        None => conn.execute(
+            "UPDATE file_transfers SET state = ?1, updated_at = ?2 WHERE transfer_id = ?3",
+            params![state.as_str(), updated_at, transfer_id],
+        )?,
+    };
+    Ok(changed > 0)
+}
+
+/// Searches `file_transfers` for a completed record with matching `blake3_hash` AND verifies
+/// on disk that `local_path` still exists as a file with exact byte length `expected_size`.
+///
+/// Implements the instant-match safety contract in `docs/03-storage-and-schema.md` Section 2.3.
+pub fn find_verified_instant_match(
+    conn: &Connection,
+    blake3_hash: &str,
+    expected_size: u64,
+) -> Result<Option<FileTransferRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT transfer_id, msg_id, direction, peer_did, file_name, rel_path,
+                total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
+                transferred, state, updated_at
+         FROM file_transfers
+         WHERE blake3_hash = ?1 AND state = 'done'
+         ORDER BY updated_at DESC",
+    )?;
+    let candidates = collect_rows(stmt, params![blake3_hash], map_file_transfer)?;
+    for candidate in candidates {
+        if candidate.total_size != expected_size {
+            continue;
+        }
+        let path = Path::new(&candidate.local_path);
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.is_file()
+            && meta.len() == expected_size
+        {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+/// Searches `file_transfers` for an incomplete receive task with matching `blake3_hash`,
+/// `total_size`, and `chunk_size` whose `<local_path>.part` file still exists on disk.
+pub fn find_resumable_transfer(
+    conn: &Connection,
+    blake3_hash: &str,
+    total_size: u64,
+    chunk_size: u32,
+) -> Result<Option<FileTransferRecord>, StorageError> {
+    let total_size_i64 = i64::try_from(total_size)
+        .map_err(|_| StorageError::InvalidArgument("total_size overflows i64"))?;
+    let stmt = conn.prepare(
+        "SELECT transfer_id, msg_id, direction, peer_did, file_name, rel_path,
+                total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
+                transferred, state, updated_at
+         FROM file_transfers
+         WHERE direction = 'recv'
+           AND blake3_hash = ?1
+           AND total_size = ?2
+           AND chunk_size = ?3
+           AND state IN ('queued', 'transferring', 'paused', 'failed')
+         ORDER BY updated_at DESC",
+    )?;
+    let candidates = collect_rows(
+        stmt,
+        params![blake3_hash, total_size_i64, i64::from(chunk_size)],
+        map_file_transfer,
+    )?;
+    for candidate in candidates {
+        let part_path = part_path_for(Path::new(&candidate.local_path));
+        if part_path.is_file() {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// 8. Delivery Outbox
+// ---------------------------------------------------------------------------
+
+pub fn enqueue_outbox(conn: &Connection, entry: &DeliveryOutboxRecord) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO delivery_outbox (msg_id, target_user_id, attempts, next_retry_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(msg_id, target_user_id) DO UPDATE SET
+            next_retry_at = MIN(delivery_outbox.next_retry_at, excluded.next_retry_at)",
+        params![
+            entry.msg_id,
+            entry.target_user_id,
+            entry.attempts,
+            entry.next_retry_at,
+            entry.created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_due_outbox(
+    conn: &Connection,
+    target_user_id: Option<&str>,
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<DeliveryOutboxRecord>, StorageError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    match target_user_id {
+        Some(uid) => {
+            let stmt = conn.prepare(
+                "SELECT msg_id, target_user_id, attempts, next_retry_at, created_at
+                 FROM delivery_outbox
+                 WHERE target_user_id = ?1 AND next_retry_at <= ?2
+                 ORDER BY next_retry_at ASC, created_at ASC
+                 LIMIT ?3",
+            )?;
+            collect_rows(stmt, params![uid, now_ms, limit_i64], map_outbox)
+        }
+        None => {
+            let stmt = conn.prepare(
+                "SELECT msg_id, target_user_id, attempts, next_retry_at, created_at
+                 FROM delivery_outbox
+                 WHERE next_retry_at <= ?1
+                 ORDER BY next_retry_at ASC, created_at ASC
+                 LIMIT ?2",
+            )?;
+            collect_rows(stmt, params![now_ms, limit_i64], map_outbox)
+        }
+    }
+}
+
+pub fn mark_outbox_attempt(
+    conn: &Connection,
+    msg_id: &str,
+    target_user_id: &str,
+    next_retry_at: i64,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE delivery_outbox
+         SET attempts = attempts + 1, next_retry_at = ?1
+         WHERE msg_id = ?2 AND target_user_id = ?3",
+        params![next_retry_at, msg_id, target_user_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn remove_outbox_entry(
+    conn: &Connection,
+    msg_id: &str,
+    target_user_id: &str,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "DELETE FROM delivery_outbox WHERE msg_id = ?1 AND target_user_id = ?2",
+        params![msg_id, target_user_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn remove_outbox_for_message(conn: &Connection, msg_id: &str) -> Result<usize, StorageError> {
+    let changed = conn.execute(
+        "DELETE FROM delivery_outbox WHERE msg_id = ?1",
+        params![msg_id],
+    )?;
+    Ok(changed)
+}
+
+// ---------------------------------------------------------------------------
+// 9. CAS Objects metadata
+// ---------------------------------------------------------------------------
+
+pub fn upsert_cas_object(conn: &Connection, obj: &CasObjectRecord) -> Result<(), StorageError> {
+    let size_i64 = i64::try_from(obj.size_bytes)
+        .map_err(|_| StorageError::InvalidArgument("cas size_bytes overflows i64"))?;
+    conn.execute(
+        "INSERT INTO cas_objects (hash, size_bytes, mime_type, is_pinned, last_accessed_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(hash) DO UPDATE SET
+            is_pinned = MAX(cas_objects.is_pinned, excluded.is_pinned),
+            last_accessed_at = MAX(cas_objects.last_accessed_at, excluded.last_accessed_at)",
+        params![
+            obj.hash,
+            size_i64,
+            obj.mime_type,
+            i64::from(obj.is_pinned),
+            obj.last_accessed_at,
+            obj.created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_cas_object_meta(
+    conn: &Connection,
+    hash: &str,
+) -> Result<Option<CasObjectRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT hash, size_bytes, mime_type, is_pinned, last_accessed_at, created_at
+         FROM cas_objects WHERE hash = ?1",
+    )?;
+    let mut rows = stmt.query(params![hash])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(map_cas_object(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn touch_cas_object(
+    conn: &Connection,
+    hash: &str,
+    last_accessed_at: i64,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE cas_objects SET last_accessed_at = ?1 WHERE hash = ?2",
+        params![last_accessed_at, hash],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn set_cas_object_pinned(
+    conn: &Connection,
+    hash: &str,
+    pinned: bool,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE cas_objects SET is_pinned = ?1 WHERE hash = ?2",
+        params![i64::from(pinned), hash],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn list_unpinned_cas_lru(conn: &Connection) -> Result<Vec<CasObjectRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT hash, size_bytes, mime_type, is_pinned, last_accessed_at, created_at
+         FROM cas_objects
+         WHERE is_pinned = 0
+         ORDER BY last_accessed_at ASC, hash ASC",
+    )?;
+    collect_rows(stmt, [], map_cas_object)
+}
+
+pub fn total_cas_bytes(conn: &Connection) -> Result<u64, StorageError> {
+    let sum: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(size_bytes), 0) FROM cas_objects",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(sum).unwrap_or(0))
+}
+
+pub fn delete_cas_object_meta(conn: &Connection, hash: &str) -> Result<bool, StorageError> {
+    let changed = conn.execute("DELETE FROM cas_objects WHERE hash = ?1", params![hash])?;
+    Ok(changed > 0)
+}
+
+// ---------------------------------------------------------------------------
+// 10. Sync Cursors
+// ---------------------------------------------------------------------------
+
+pub fn get_sync_cursor(
+    conn: &Connection,
+    scope_id: &str,
+) -> Result<Option<SyncCursorRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT scope_id, last_msg_ts, updated_at FROM sync_cursors WHERE scope_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![scope_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(map_sync_cursor(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn upsert_sync_cursor(
+    conn: &Connection,
+    cursor: &SyncCursorRecord,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO sync_cursors (scope_id, last_msg_ts, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(scope_id) DO UPDATE SET
+            last_msg_ts = MAX(sync_cursors.last_msg_ts, excluded.last_msg_ts),
+            updated_at = excluded.updated_at",
+        params![cursor.scope_id, cursor.last_msg_ts, cursor.updated_at],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 11. Drafts
+// ---------------------------------------------------------------------------
+
+pub fn save_draft(conn: &Connection, draft: &DraftRecord) -> Result<(), StorageError> {
+    if draft.content.is_empty() && draft.reply_to_id.is_none() {
+        conn.execute(
+            "DELETE FROM drafts WHERE conv_id = ?1",
+            params![draft.conv_id],
+        )?;
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO drafts (conv_id, content, reply_to_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(conv_id) DO UPDATE SET
+            content = excluded.content,
+            reply_to_id = excluded.reply_to_id,
+            updated_at = excluded.updated_at",
+        params![
+            draft.conv_id,
+            draft.content,
+            draft.reply_to_id,
+            draft.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_draft(conn: &Connection, conv_id: &str) -> Result<Option<DraftRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT conv_id, content, reply_to_id, updated_at FROM drafts WHERE conv_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![conv_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(map_draft(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn delete_draft(conn: &Connection, conv_id: &str) -> Result<bool, StorageError> {
+    let changed = conn.execute("DELETE FROM drafts WHERE conv_id = ?1", params![conv_id])?;
+    Ok(changed > 0)
+}
+
+// ---------------------------------------------------------------------------
+// 12. Message Read Receipts & Group Read/Unread Member Queries
+// ---------------------------------------------------------------------------
+
+/// Records read receipts idempotently (`INSERT OR IGNORE`) for one or more messages in a transaction.
+pub fn record_read_receipts(
+    conn: &mut Connection,
+    msg_ids: &[String],
+    reader_uid: &str,
+    read_at: i64,
+) -> Result<usize, StorageError> {
+    if msg_ids.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.transaction()?;
+    let mut inserted = 0usize;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO message_read_receipts (msg_id, user_id, read_at)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for msg_id in msg_ids {
+            inserted += stmt.execute(params![msg_id, reader_uid, read_at])?;
+        }
+    }
+    tx.commit()?;
+    Ok(inserted)
+}
+
+pub fn list_read_receipts(
+    conn: &Connection,
+    msg_id: &str,
+) -> Result<Vec<ReadReceiptRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT msg_id, user_id, read_at
+         FROM message_read_receipts
+         WHERE msg_id = ?1
+         ORDER BY read_at ASC, user_id ASC",
+    )?;
+    collect_rows(stmt, params![msg_id], map_read_receipt)
+}
+
+/// Computes the exact read and unread member lists for a group message.
+///
+/// If `exclude_sender_uid` is `None`, automatically excludes the message's `sender_uid`
+/// from the target member count (standard group chat semantics: sender is not counted as unread).
+pub fn get_group_message_read_status(
+    conn: &Connection,
+    group_id: &str,
+    msg_id: &str,
+    exclude_sender_uid: Option<&str>,
+) -> Result<GroupReadStatus, StorageError> {
+    let inferred_sender: Option<String> = match exclude_sender_uid {
+        Some(uid) => Some(uid.to_string()),
+        None => conn
+            .query_row(
+                "SELECT sender_uid FROM messages WHERE msg_id = ?1",
+                params![msg_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+    };
+
+    let members = list_group_members(conn, group_id)?;
+    let receipts = list_read_receipts(conn, msg_id)?;
+    let receipt_map: HashMap<String, i64> = receipts
+        .into_iter()
+        .map(|r| (r.user_id, r.read_at))
+        .collect();
+
+    let mut read_members = Vec::new();
+    let mut unread_members = Vec::new();
+
+    for member in members {
+        if inferred_sender.as_deref() == Some(member.user_id.as_str()) {
+            continue;
+        }
+        if let Some(&read_at) = receipt_map.get(&member.user_id) {
+            read_members.push(GroupReadMember {
+                user_id: member.user_id,
+                read_at,
+            });
+        } else {
+            unread_members.push(member.user_id);
+        }
+    }
+
+    read_members.sort_by(|a, b| {
+        a.read_at
+            .cmp(&b.read_at)
+            .then_with(|| a.user_id.cmp(&b.user_id))
+    });
+
+    let read_count = read_members.len();
+    let unread_count = unread_members.len();
+    Ok(GroupReadStatus {
+        group_id: group_id.to_string(),
+        msg_id: msg_id.to_string(),
+        read_members,
+        unread_members,
+        read_count,
+        unread_count,
+        total_target_count: read_count + unread_count,
+    })
+}
