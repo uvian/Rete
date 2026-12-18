@@ -1,0 +1,737 @@
+//! Shared runtime state, rate limiters, auto-reply loop guard, and storage sync helpers.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use lm_crypto::verify_device_cert;
+use lm_net::{DirectNetNode, FileOfferDecision};
+use lm_proto::{
+    ChatMessage, DeviceCert, DeviceId, DeviceType, GroupMetaSync, HashBytes, MessageKind,
+    PresenceStatus, ProfileSync, PublicKeyBytes, ReadReceipt, SyncBatch, SyncScope, UserId,
+};
+use lm_storage::{
+    ConversationRecord, ConversationType, DeviceKind, DeviceRecord, MessageRecord, MessageStatus,
+    MessageType, PeerRecord, Storage, SyncCursorRecord,
+};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tracing::debug;
+use zeroize::Zeroizing;
+
+use crate::config::{AutoReplyConfig, CoreConfig};
+use crate::error::CoreError;
+use crate::events::CoreEvent;
+use crate::identity::{
+    CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms,
+};
+
+/// Mutable local user profile broadcast via UDP beacons and Stream `0x01` `ProfileSync`.
+#[derive(Debug, Clone)]
+pub struct LocalProfileState {
+    pub display_name: String,
+    pub department: String,
+    pub avatar_hash: Option<HashBytes>,
+    pub presence: PresenceStatus,
+    pub status_text: String,
+    pub offline_notice: String,
+    pub profile_version: u64,
+}
+
+/// Active one-time Stream `0x05` QR pairing secret held on the primary desktop device.
+pub struct ActivePairingSession {
+    pub pairing_secret: Zeroizing<[u8; 32]>,
+    pub expires_at_ms: u64,
+}
+
+/// Pending incoming file transfer awaiting user `[Accept]` / `[Save As]` / `[Decline]`.
+pub struct PendingTransferEntry {
+    pub decision_tx: oneshot::Sender<FileOfferDecision>,
+    pub transfer_id: String,
+    pub msg_id: String,
+    pub file_name: String,
+    pub total_size: u64,
+    pub default_final_path: PathBuf,
+}
+
+/// Outbound file or folder-entry transfer queued for the streaming send worker.
+#[derive(Debug, Clone)]
+pub struct QueuedSendJob {
+    pub transfer_id: String,
+    pub msg_id: String,
+    pub target_device_id: DeviceId,
+    pub source_path: PathBuf,
+    pub file_name: String,
+    pub rel_path: String,
+    pub total_size: u64,
+    pub chunk_size: u32,
+    pub mime_type: String,
+    pub is_cas_media: bool,
+}
+
+/// Central shared state referenced by [`crate::LimesCore`], stream handlers, and background tasks.
+pub struct SharedCoreState {
+    pub config: CoreConfig,
+    pub storage: Storage,
+    pub identity: RwLock<CoreIdentity>,
+    pub profile: RwLock<LocalProfileState>,
+    pub network_id: RwLock<String>,
+    pub network_hash: RwLock<HashBytes>,
+    pub blocked_users: RwLock<HashSet<UserId>>,
+    pub revoked_devices: RwLock<HashSet<DeviceId>>,
+    pub device_to_user: RwLock<HashMap<DeviceId, UserId>>,
+    pub peer_user_pks: RwLock<HashMap<UserId, PublicKeyBytes>>,
+    pub group_meta_cache: RwLock<HashMap<String, GroupMetaSync>>,
+    pub active_pairing: Mutex<Option<ActivePairingSession>>,
+    pub nudge_sent_cooldown: Mutex<HashMap<UserId, Instant>>,
+    pub nudge_recv_cooldown: Mutex<HashMap<UserId, Instant>>,
+    pub auto_reply_cfg: RwLock<AutoReplyConfig>,
+    pub auto_reply_cooldown: Mutex<HashMap<UserId, Instant>>,
+    pub pending_transfers: Mutex<HashMap<String, PendingTransferEntry>>,
+    pub canceled_transfers: Mutex<HashSet<String>>,
+    pub app_locked: AtomicBool,
+    pub events_tx: broadcast::Sender<CoreEvent>,
+    pub outbox_wake_tx: mpsc::Sender<Option<UserId>>,
+    pub send_queue_tx: mpsc::Sender<QueuedSendJob>,
+    pub net: RwLock<Option<Arc<DirectNetNode>>>,
+}
+
+impl SharedCoreState {
+    pub fn net(&self) -> Result<Arc<DirectNetNode>, CoreError> {
+        self.net
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or(CoreError::ShuttingDown)
+    }
+
+    pub fn emit(&self, event: CoreEvent) {
+        let _ = self.events_tx.send(event);
+    }
+
+    pub fn local_user_id(&self) -> UserId {
+        self.identity
+            .read()
+            .map(|id| id.user_id())
+            .unwrap_or([0u8; 32])
+    }
+
+    pub fn local_device_id(&self) -> DeviceId {
+        self.identity
+            .read()
+            .map(|id| id.device_id())
+            .unwrap_or([0u8; 32])
+    }
+
+    pub fn local_device_cert(&self) -> DeviceCert {
+        self.identity
+            .read()
+            .expect("identity rwlock poisoned")
+            .device_cert()
+    }
+
+    pub fn local_presence(&self) -> PresenceStatus {
+        self.profile
+            .read()
+            .map(|p| p.presence)
+            .unwrap_or(PresenceStatus::Online)
+    }
+
+    pub fn local_profile_snapshot(&self) -> LocalProfileState {
+        self.profile
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or(LocalProfileState {
+                display_name: self.config.display_name.clone(),
+                department: self.config.department.clone(),
+                avatar_hash: None,
+                presence: PresenceStatus::Online,
+                status_text: String::new(),
+                offline_notice: String::new(),
+                profile_version: 1,
+            })
+    }
+
+    pub fn is_user_blocked(&self, user_id: &UserId) -> bool {
+        self.blocked_users
+            .read()
+            .map(|set| set.contains(user_id))
+            .unwrap_or(false)
+    }
+
+    pub fn is_device_revoked(&self, device_id: &DeviceId) -> bool {
+        self.revoked_devices
+            .read()
+            .map(|set| set.contains(device_id))
+            .unwrap_or(false)
+    }
+
+    pub fn register_device_user(&self, device_id: DeviceId, user_id: UserId) {
+        if let Ok(mut map) = self.device_to_user.write() {
+            map.insert(device_id, user_id);
+        }
+    }
+
+    pub fn user_for_device(&self, device_id: &DeviceId) -> Option<UserId> {
+        if let Ok(map) = self.device_to_user.read()
+            && let Some(uid) = map.get(device_id).copied()
+        {
+            return Some(uid);
+        }
+        if let Ok(net) = self.net()
+            && let Some(route) = net.resolve_route(device_id)
+        {
+            self.register_device_user(*device_id, route.user_id);
+            return Some(route.user_id);
+        }
+        None
+    }
+
+    pub fn register_user_pk(&self, user_id: UserId, user_pk: PublicKeyBytes) {
+        if let Ok(mut map) = self.peer_user_pks.write() {
+            map.insert(user_id, user_pk);
+        }
+    }
+
+    pub fn user_pk_for(&self, user_id: &UserId) -> Option<PublicKeyBytes> {
+        if *user_id == self.local_user_id() {
+            return self.identity.read().ok().map(|id| id.user_pk());
+        }
+        self.peer_user_pks
+            .read()
+            .ok()
+            .and_then(|map| map.get(user_id).copied())
+    }
+
+    /// Returns all currently reachable, non-revoked online `DeviceId`s belonging to `user_id`
+    /// (excluding our own local device).
+    pub fn online_devices_for_user(&self, user_id: &UserId) -> Vec<DeviceId> {
+        let Ok(net) = self.net() else {
+            return Vec::new();
+        };
+        let local_did = self.local_device_id();
+        let mut out = Vec::new();
+        for route in net.routes() {
+            if route.user_id == *user_id
+                && route.device_id != local_did
+                && !self.is_device_revoked(&route.device_id)
+            {
+                out.push(route.device_id);
+            }
+        }
+        out
+    }
+
+    /// Returns all currently reachable, non-revoked online own devices (same `UserID`, different `DeviceID`).
+    pub fn own_other_online_devices(&self) -> Vec<DeviceId> {
+        let uid = self.local_user_id();
+        self.online_devices_for_user(&uid)
+    }
+
+    /// Verifies that `peer_device_id` is a non-revoked device belonging to our exact own `UserID`
+    /// (enforcing the strict Stream `0x04` ClipboardSync trust boundary).
+    pub async fn is_verified_same_account_device(
+        &self,
+        peer_device_id: &DeviceId,
+        claimed_uid: &UserId,
+    ) -> bool {
+        let local_uid = self.local_user_id();
+        if *claimed_uid != local_uid || self.is_device_revoked(peer_device_id) {
+            return false;
+        }
+        let did_hex = id_to_hex(peer_device_id);
+        let local_uid_hex = id_to_hex(&local_uid);
+        if let Ok(Some(dev)) = self.storage.get_device(did_hex).await {
+            return !dev.is_revoked && dev.user_id == local_uid_hex;
+        }
+        // Fallback: check in-memory verified route/device map if DB record wasn't persisted yet.
+        self.user_for_device(peer_device_id) == Some(local_uid)
+    }
+
+    /// Computes the active receive auto-accept threshold in bytes based on device platform & config.
+    pub fn auto_accept_threshold_bytes(&self) -> u64 {
+        let fp = &self.config.file_policy;
+        if let Some(exact) = fp.auto_accept_max_bytes_override {
+            return exact;
+        }
+        match self.config.device_type {
+            DeviceType::Desktop => {
+                if fp.desktop_auto_accept_all {
+                    u64::MAX
+                } else {
+                    fp.desktop_auto_accept_max_mb.saturating_mul(1024 * 1024)
+                }
+            }
+            DeviceType::Android => fp.android_auto_accept_max_mb.saturating_mul(1024 * 1024),
+        }
+    }
+
+    /// Checks sender-side Nudge 15s cooldown. Returns `Err(retry_after_secs)` if still cooling down.
+    pub fn nudge_check_send_cooldown(&self, target_uid: &UserId) -> Result<(), u16> {
+        let cooldown = Duration::from_secs(self.config.nudge_cooldown_secs);
+        if cooldown.is_zero() {
+            return Ok(());
+        }
+        let guard = match self.nudge_sent_cooldown.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(last) = guard.get(target_uid) {
+            let elapsed = last.elapsed();
+            if elapsed < cooldown {
+                let rem = cooldown.saturating_sub(elapsed).as_secs().max(1);
+                return Err(u16::try_from(rem).unwrap_or(u16::MAX));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn nudge_record_sent(&self, target_uid: UserId) {
+        let mut guard = match self.nudge_sent_cooldown.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.insert(target_uid, Instant::now());
+    }
+
+    /// Atomically checks and updates receiver-side Nudge 15s cooldown.
+    pub fn nudge_check_and_record_recv(&self, sender_uid: UserId) -> Result<(), u16> {
+        let cooldown = Duration::from_secs(self.config.nudge_cooldown_secs);
+        let mut guard = match self.nudge_recv_cooldown.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if !cooldown.is_zero()
+            && let Some(last) = guard.get(&sender_uid)
+        {
+            let elapsed = last.elapsed();
+            if elapsed < cooldown {
+                let rem = cooldown.saturating_sub(elapsed).as_secs().max(1);
+                return Err(u16::try_from(rem).unwrap_or(u16::MAX));
+            }
+        }
+        guard.insert(sender_uid, Instant::now());
+        Ok(())
+    }
+
+    /// Checks whether an incoming DM from `sender_uid` should trigger an automatic reply,
+    /// enforcing BOTH anti-loop rules:
+    /// 1. `incoming_is_auto_reply == true` NEVER triggers an auto-reply.
+    /// 2. At most 1 auto-reply per colleague within `cooldown_secs` (default 600s).
+    pub fn check_and_consume_auto_reply(
+        &self,
+        sender_uid: UserId,
+        incoming_is_auto_reply: bool,
+    ) -> Option<String> {
+        if incoming_is_auto_reply {
+            return None;
+        }
+        let cfg = self.auto_reply_cfg.read().ok()?.clone();
+        if !cfg.enabled || cfg.message.trim().is_empty() {
+            return None;
+        }
+        let presence = self.local_presence();
+        if !cfg.trigger_presences.contains(&presence) {
+            return None;
+        }
+        let cooldown = Duration::from_secs(cfg.cooldown_secs);
+        let mut guard = match self.auto_reply_cooldown.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if !cooldown.is_zero()
+            && let Some(last) = guard.get(&sender_uid)
+            && last.elapsed() < cooldown
+        {
+            return None;
+        }
+        guard.insert(sender_uid, Instant::now());
+        Some(cfg.message)
+    }
+
+    pub async fn build_profile_sync(&self, include_avatar: bool) -> ProfileSync {
+        let local_uid = self.local_user_id();
+        let snap = self.local_profile_snapshot();
+        let avatar_bytes = if include_avatar && let Some(hash) = snap.avatar_hash {
+            let hex = id_to_hex(&hash);
+            self.storage
+                .get_cas_object(hex, now_unix_ms() as i64)
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, bytes)| bytes)
+        } else {
+            None
+        };
+
+        ProfileSync {
+            user_id: local_uid,
+            profile_version: snap.profile_version,
+            display_name: snap.display_name,
+            department: snap.department,
+            avatar_hash: snap.avatar_hash,
+            avatar_bytes,
+            presence: snap.presence,
+            status_text: snap.status_text,
+            offline_notice: snap.offline_notice,
+            updated_at_ms: now_unix_ms(),
+        }
+    }
+
+    /// Persists a cryptographically verified peer `DeviceCert` into `peers` & `devices` tables
+    /// and updates the in-memory `device_to_user` and `peer_user_pks` caches.
+    pub async fn record_verified_peer_cert(
+        &self,
+        cert: &DeviceCert,
+        display_name_hint: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(UserId, DeviceId), CoreError> {
+        let (uid, did) = verify_device_cert(cert)?;
+        self.register_device_user(did, uid);
+        self.register_user_pk(uid, cert.user_pk);
+
+        let uid_hex = id_to_hex(&uid);
+        let did_hex = id_to_hex(&did);
+        let is_self = uid == self.local_user_id();
+
+        if self.storage.get_peer(uid_hex.clone()).await?.is_none() {
+            let name = display_name_hint
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| cert.device_name.clone());
+            self.storage
+                .upsert_peer(PeerRecord {
+                    user_id: uid_hex.clone(),
+                    display_name: name,
+                    department: String::new(),
+                    avatar_hash: None,
+                    remark: String::new(),
+                    status_text: String::new(),
+                    offline_notice: String::new(),
+                    profile_version: 0,
+                    is_blocked: false,
+                    is_self,
+                    updated_at: now_ms,
+                })
+                .await?;
+        }
+
+        let is_revoked = self.is_device_revoked(&did);
+        self.storage
+            .upsert_device(DeviceRecord {
+                device_id: did_hex,
+                user_id: uid_hex,
+                device_name: cert.device_name.clone(),
+                device_type: device_type_to_kind(cert.device_type),
+                pub_key: cert.dev_pk.to_vec(),
+                dh_pub_key: cert.dev_dh_pk.to_vec(),
+                cert_sig: cert.signature.to_vec(),
+                issued_at: cert.issued_at as i64,
+                is_revoked,
+                last_seen_at: now_ms,
+            })
+            .await?;
+
+        Ok((uid, did))
+    }
+
+    pub async fn ensure_dm_conversation(
+        &self,
+        peer_uid: &UserId,
+        title_hint: Option<&str>,
+        now_ms: i64,
+    ) -> Result<String, CoreError> {
+        let conv_id = dm_conv_id(peer_uid);
+        if self
+            .storage
+            .get_conversation(conv_id.clone())
+            .await?
+            .is_none()
+        {
+            let uid_hex = id_to_hex(peer_uid);
+            let title = match title_hint.filter(|s| !s.is_empty()) {
+                Some(t) => t.to_string(),
+                None => self
+                    .storage
+                    .get_peer(uid_hex.clone())
+                    .await?
+                    .map(|p| p.display_name)
+                    .unwrap_or_else(|| uid_hex.chars().take(12).collect()),
+            };
+            self.storage
+                .upsert_conversation(ConversationRecord {
+                    conv_id: conv_id.clone(),
+                    conv_type: ConversationType::Dm,
+                    title,
+                    is_pinned: false,
+                    is_muted: false,
+                    unread_count: 0,
+                    last_msg_id: None,
+                    last_msg_at: now_ms,
+                })
+                .await?;
+        }
+        Ok(conv_id)
+    }
+
+    pub async fn ensure_self_conversation(&self, now_ms: i64) -> Result<String, CoreError> {
+        let conv_id = SELF_CONV_ID.to_string();
+        if self
+            .storage
+            .get_conversation(conv_id.clone())
+            .await?
+            .is_none()
+        {
+            self.storage
+                .upsert_conversation(ConversationRecord {
+                    conv_id: conv_id.clone(),
+                    conv_type: ConversationType::SelfChat,
+                    title: "文件传输助手".to_string(),
+                    is_pinned: true,
+                    is_muted: false,
+                    unread_count: 0,
+                    last_msg_id: None,
+                    last_msg_at: now_ms,
+                })
+                .await?;
+        }
+        Ok(conv_id)
+    }
+
+    pub async fn ensure_conversation_for_id(
+        &self,
+        conv_id: &str,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        if self
+            .storage
+            .get_conversation(conv_id.to_string())
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let (conv_type, title) = if conv_id == SELF_CONV_ID {
+            (ConversationType::SelfChat, "文件传输助手".to_string())
+        } else if let Some(rest) = conv_id.strip_prefix("dm:") {
+            let title = self
+                .storage
+                .get_peer(rest.to_string())
+                .await?
+                .map(|p| p.display_name)
+                .unwrap_or_else(|| rest.chars().take(12).collect());
+            (ConversationType::Dm, title)
+        } else if let Some(gid) = conv_id.strip_prefix("grp:") {
+            (
+                ConversationType::Group,
+                format!("Group {}", &gid[..gid.len().min(8)]),
+            )
+        } else {
+            (ConversationType::Dm, conv_id.to_string())
+        };
+        self.storage
+            .upsert_conversation(ConversationRecord {
+                conv_id: conv_id.to_string(),
+                conv_type,
+                title,
+                is_pinned: conv_type == ConversationType::SelfChat,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: now_ms,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Resolves the local SQLite `conv_id` for an incoming `ChatMessage`.
+    pub fn resolve_local_conv_id(&self, msg: &ChatMessage, peer_user_id: UserId) -> String {
+        if let Some(gid) = &msg.group_id {
+            return group_conv_id(gid);
+        }
+        if msg.conv_id.starts_with("grp:") {
+            return msg.conv_id.clone();
+        }
+        let local_uid = self.local_user_id();
+        if peer_user_id == local_uid {
+            // Same-account mirror/sync preserves the account-local conv_id ("self", "dm:<peer>", "grp:<gid>").
+            return msg.conv_id.clone();
+        }
+        if msg.conv_id == SELF_CONV_ID && msg.sender_uid == local_uid {
+            return SELF_CONV_ID.to_string();
+        }
+        // Standard DM from a colleague: local conv_id is always `dm:<sender_uid>`.
+        dm_conv_id(&msg.sender_uid)
+    }
+
+    /// Applies an incoming `SyncBatch` idempotently (messages via `INSERT OR IGNORE`, recalls,
+    /// read receipts, and monotonic `sync_cursors` advance).
+    pub async fn apply_sync_batch(
+        &self,
+        batch: SyncBatch,
+        cursor_scope_id: &str,
+        peer_device_id: DeviceId,
+    ) -> Result<(usize, usize, usize), CoreError> {
+        let now_ms = now_unix_ms() as i64;
+        let mut max_ts: i64 = 0;
+        let mut records = Vec::with_capacity(batch.messages.len());
+
+        for msg in &batch.messages {
+            let conv_id = match &batch.scope {
+                SyncScope::SelfAccount => msg.conv_id.clone(),
+                SyncScope::Group { group_id } => group_conv_id(group_id),
+            };
+            self.ensure_conversation_for_id(&conv_id, msg.created_at_ms as i64)
+                .await?;
+            let created_at = msg.created_at_ms as i64;
+            if created_at > max_ts {
+                max_ts = created_at;
+            }
+            records.push(MessageRecord {
+                msg_id: msg.msg_id.clone(),
+                conv_id,
+                sender_uid: id_to_hex(&msg.sender_uid),
+                sender_did: id_to_hex(&msg.sender_did),
+                msg_type: msg_kind_to_type(msg.msg_type),
+                content: msg.content.clone(),
+                reply_to_id: msg.reply_to_id.clone(),
+                status: MessageStatus::Delivered,
+                created_at,
+            });
+        }
+
+        let messages_inserted = if records.is_empty() {
+            0
+        } else {
+            self.storage.insert_messages_batch(records).await?
+        };
+
+        let mut recalls_applied = 0usize;
+        for recall in &batch.recalls {
+            if self.storage.recall_message(recall.msg_id.clone()).await? {
+                recalls_applied += 1;
+            }
+        }
+
+        let mut receipts_recorded = 0usize;
+        for receipt in &batch.read_receipts {
+            let reader_hex = id_to_hex(&receipt.reader_uid);
+            // Filter to msg_ids present locally to satisfy FK constraint cleanly.
+            let mut present = Vec::new();
+            for mid in &receipt.msg_ids {
+                if self.storage.get_message(mid.clone()).await?.is_some() {
+                    present.push(mid.clone());
+                }
+            }
+            if !present.is_empty() {
+                receipts_recorded += self
+                    .storage
+                    .record_read_receipts(present, reader_hex, receipt.read_at_ms as i64)
+                    .await?;
+            }
+        }
+
+        let cursor_ts = max_ts.max(batch.next_since_ts_ms as i64);
+        if cursor_ts > 0 {
+            self.storage
+                .upsert_sync_cursor(SyncCursorRecord {
+                    scope_id: cursor_scope_id.to_string(),
+                    last_msg_ts: cursor_ts,
+                    updated_at: now_ms,
+                })
+                .await?;
+        }
+
+        debug!(
+            scope = ?batch.scope,
+            messages_inserted,
+            receipts_recorded,
+            recalls_applied,
+            "applied SyncBatch"
+        );
+        self.emit(CoreEvent::SyncCompleted {
+            scope: batch.scope,
+            peer_device_id,
+            messages_inserted,
+            receipts_recorded,
+            recalls_applied,
+        });
+
+        Ok((messages_inserted, receipts_recorded, recalls_applied))
+    }
+
+    /// Converts stored `MessageRecord`s into wire `ChatMessage` frames for `SyncBatch` responses.
+    pub fn record_to_wire_message(rec: &MessageRecord) -> Option<ChatMessage> {
+        let sender_uid = hex_to_id(&rec.sender_uid).ok()?;
+        let sender_did = hex_to_id(&rec.sender_did).ok()?;
+        let group_id = rec.conv_id.strip_prefix("grp:").map(ToString::to_string);
+        Some(ChatMessage {
+            msg_id: rec.msg_id.clone(),
+            conv_id: rec.conv_id.clone(),
+            group_id,
+            sender_uid,
+            sender_did,
+            msg_type: msg_type_to_kind(rec.msg_type),
+            content: rec.content.clone(),
+            reply_to_id: rec.reply_to_id.clone(),
+            mentions: Vec::new(),
+            mention_all: false,
+            is_auto_reply: false,
+            created_at_ms: rec.created_at.max(0) as u64,
+        })
+    }
+
+    /// Groups raw `(conv_id, ReadReceiptRecord)` rows into wire `ReadReceipt` frames.
+    pub fn group_receipts_for_wire(
+        rows: Vec<(String, lm_storage::ReadReceiptRecord)>,
+    ) -> Vec<ReadReceipt> {
+        let mut grouped: HashMap<(String, String), (Vec<String>, i64)> = HashMap::new();
+        for (conv_id, rec) in rows {
+            let entry = grouped
+                .entry((conv_id, rec.user_id))
+                .or_insert_with(|| (Vec::new(), rec.read_at));
+            entry.0.push(rec.msg_id);
+            entry.1 = entry.1.max(rec.read_at);
+        }
+        let mut out = Vec::with_capacity(grouped.len());
+        for ((conv_id, uid_hex), (msg_ids, read_at)) in grouped {
+            if let Ok(reader_uid) = hex_to_id(&uid_hex) {
+                out.push(ReadReceipt {
+                    conv_id,
+                    msg_ids,
+                    reader_uid,
+                    read_at_ms: read_at.max(0) as u64,
+                });
+            }
+        }
+        out
+    }
+}
+
+pub fn device_type_to_kind(dt: DeviceType) -> DeviceKind {
+    match dt {
+        DeviceType::Desktop => DeviceKind::Desktop,
+        DeviceType::Android => DeviceKind::Android,
+    }
+}
+
+pub fn msg_kind_to_type(kind: MessageKind) -> MessageType {
+    match kind {
+        MessageKind::Text => MessageType::Text,
+        MessageKind::Image => MessageType::Image,
+        MessageKind::File => MessageType::File,
+        MessageKind::Folder => MessageType::Folder,
+        MessageKind::System => MessageType::System,
+    }
+}
+
+pub fn msg_type_to_kind(mt: MessageType) -> MessageKind {
+    match mt {
+        MessageType::Text => MessageKind::Text,
+        MessageType::Image => MessageKind::Image,
+        MessageType::File => MessageKind::File,
+        MessageType::Folder => MessageKind::Folder,
+        MessageType::System => MessageKind::System,
+    }
+}

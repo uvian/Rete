@@ -1,0 +1,1198 @@
+//! Implementations of `lm-net` stream and policy hooks wired to [`SharedCoreState`]:
+//! - [`CoreHandshakePolicy`] (blocklist + device revocation enforcement on Stream `0x01`)
+//! - [`CoreControlHandler`] (Stream `0x01` Control & Chat frames)
+//! - [`CoreEphemeralHandler`] (Stream `0x04` same-account ClipboardSync, Typing, Ping/Pong)
+//! - [`CorePairingHandler`] (Stream `0x05` one-time QR pairing issuing ONLY `DeviceCert`)
+//! - [`CoreFileOfferPolicy`] (Stream `0x02` blocklist + desktop/Android threshold `pending_manual`)
+
+use std::path::Path;
+use std::sync::Arc;
+
+use lm_crypto::{
+    E2eeSession, PairingServerHandshake, verify_device_revocation, verify_group_meta_sync,
+};
+use lm_net::{
+    ControlFuture, ControlHandshakeInfo, ControlStreamHandler, EphemeralFuture,
+    EphemeralStreamHandler, FileOfferDecision, FileOfferPolicy, FilePolicyFuture, HandshakePolicy,
+    PairingFuture, PairingHandler, PeerCertIdentity,
+};
+use lm_proto::{
+    ChatMessage, ControlFrame, DeliveryAck, DeviceId, EphemeralFrame, FileOffer, FileRejectReason,
+    HandshakeRejectReason, MessageKind, MessageRecall, NudgeAck, NudgeAckStatus,
+    PairingClientHello, PairingRequest, PairingResponse, PairingServerHello, PresenceStatus,
+    SyncBatch, SyncScope, UserId,
+};
+use lm_storage::{
+    ConversationRecord, ConversationType, DeviceRecord, FileTransferRecord, GroupMemberRecord,
+    GroupRecord, GroupRole, MessageRecord, MessageStatus, MessageType, TransferDirection,
+    TransferState,
+};
+use tokio::sync::oneshot;
+use tracing::{debug, info, warn};
+
+use crate::events::CoreEvent;
+use crate::identity::{dm_conv_id, group_conv_id, id_to_hex, now_unix_ms};
+use crate::state::{PendingTransferEntry, SharedCoreState, device_type_to_kind, msg_kind_to_type};
+
+// ---------------------------------------------------------------------------
+// 1. HandshakePolicy (Stream 0x01 Blocklist + Device Revocation)
+// ---------------------------------------------------------------------------
+
+pub struct CoreHandshakePolicy {
+    state: Arc<SharedCoreState>,
+}
+
+impl CoreHandshakePolicy {
+    pub fn new(state: Arc<SharedCoreState>) -> Self {
+        Self { state }
+    }
+}
+
+impl HandshakePolicy for CoreHandshakePolicy {
+    fn check_peer(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<(), HandshakeRejectReason> {
+        if self.state.is_device_revoked(device_id) {
+            return Err(HandshakeRejectReason::RevokedDevice);
+        }
+        if self.state.is_user_blocked(user_id) {
+            return Err(HandshakeRejectReason::Blocked);
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. ControlStreamHandler (Stream 0x01 Control & Chat)
+// ---------------------------------------------------------------------------
+
+pub struct CoreControlHandler {
+    state: Arc<SharedCoreState>,
+}
+
+impl CoreControlHandler {
+    pub fn new(state: Arc<SharedCoreState>) -> Self {
+        Self { state }
+    }
+}
+
+impl ControlStreamHandler for CoreControlHandler {
+    fn handle_frame<'a>(
+        &'a self,
+        peer: &'a ControlHandshakeInfo,
+        frame: ControlFrame,
+    ) -> ControlFuture<'a, Option<ControlFrame>> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move { handle_control_frame(&state, peer, frame).await })
+    }
+}
+
+async fn handle_control_frame(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    frame: ControlFrame,
+) -> Option<ControlFrame> {
+    let now_ms = now_unix_ms() as i64;
+    if let Err(err) = state
+        .record_verified_peer_cert(&peer.peer_cert, None, now_ms)
+        .await
+    {
+        warn!(%err, "failed persisting verified peer DeviceCert");
+    }
+
+    if state.is_user_blocked(&peer.peer_user_id) || state.is_device_revoked(&peer.peer_device_id) {
+        return None;
+    }
+
+    match frame {
+        ControlFrame::ChatMessage(msg) => handle_incoming_chat(state, peer, msg).await,
+        ControlFrame::Nudge(nudge) => Some(ControlFrame::NudgeAck(
+            handle_incoming_nudge(state, peer, nudge).await,
+        )),
+        ControlFrame::ReadReceipt(receipt) => {
+            handle_incoming_read_receipt(state, peer, receipt).await;
+            None
+        }
+        ControlFrame::MessageRecall(recall) => {
+            handle_incoming_recall(state, peer, recall).await;
+            None
+        }
+        ControlFrame::ProfileRequest(req) => {
+            let sync = state.build_profile_sync(req.need_avatar).await;
+            Some(ControlFrame::ProfileSync(sync))
+        }
+        ControlFrame::ProfileSync(profile) => {
+            handle_incoming_profile_sync(state, peer, profile).await;
+            None
+        }
+        ControlFrame::GroupMetaSync(meta) => {
+            handle_incoming_group_meta(state, peer, meta).await;
+            None
+        }
+        ControlFrame::GroupAnnouncement(ann) => {
+            handle_incoming_group_announcement(state, peer, ann).await;
+            None
+        }
+        ControlFrame::SyncRequest(req) => handle_incoming_sync_request(state, peer, req)
+            .await
+            .map(ControlFrame::SyncBatch),
+        ControlFrame::DeviceRevocation(rev) => {
+            handle_incoming_device_revocation(state, peer, rev).await;
+            None
+        }
+        ControlFrame::Hello(_)
+        | ControlFrame::HelloAck(_)
+        | ControlFrame::DeliveryAck(_)
+        | ControlFrame::NudgeAck(_)
+        | ControlFrame::SyncBatch(_) => None,
+    }
+}
+
+async fn handle_incoming_chat(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    msg: ChatMessage,
+) -> Option<ControlFrame> {
+    // Reject spoofed sender_uid when message is NOT coming from one of our own synced devices.
+    let local_uid = state.local_user_id();
+    if peer.peer_user_id != local_uid && msg.sender_uid != peer.peer_user_id {
+        warn!("rejected ChatMessage with spoofed sender_uid != authenticated peer_user_id");
+        return None;
+    }
+
+    let conv_id = state.resolve_local_conv_id(&msg, peer.peer_user_id);
+    let now_ms = now_unix_ms() as i64;
+    if let Err(err) = state.ensure_conversation_for_id(&conv_id, now_ms).await {
+        warn!(%err, %conv_id, "failed ensuring conversation for incoming ChatMessage");
+        return None;
+    }
+
+    let record = MessageRecord {
+        msg_id: msg.msg_id.clone(),
+        conv_id: conv_id.clone(),
+        sender_uid: id_to_hex(&msg.sender_uid),
+        sender_did: id_to_hex(&msg.sender_did),
+        msg_type: msg_kind_to_type(msg.msg_type),
+        content: msg.content.clone(),
+        reply_to_id: msg.reply_to_id.clone(),
+        status: MessageStatus::Delivered,
+        created_at: msg.created_at_ms as i64,
+    };
+
+    let inserted = match state.storage.insert_message(record.clone(), None).await {
+        Ok(b) => b,
+        Err(err) => {
+            warn!(%err, msg_id = %msg.msg_id, "failed persisting incoming ChatMessage");
+            return None;
+        }
+    };
+
+    if inserted {
+        if msg.sender_uid != local_uid {
+            let _ = state.storage.increment_unread(conv_id.clone(), 1).await;
+        }
+        state.emit(CoreEvent::MessageReceived {
+            message: record,
+            is_auto_reply: msg.is_auto_reply,
+        });
+
+        // Away/Busy/DND auto-reply for normal colleague DMs ONLY (strict anti-loop & 600s cooldown).
+        let is_colleague_dm =
+            msg.group_id.is_none() && !conv_id.starts_with("grp:") && msg.sender_uid != local_uid;
+        if is_colleague_dm
+            && let Some(reply_text) =
+                state.check_and_consume_auto_reply(msg.sender_uid, msg.is_auto_reply)
+        {
+            let state_bg = Arc::clone(state);
+            let target_uid = msg.sender_uid;
+            let target_did = peer.peer_device_id;
+            tokio::spawn(async move {
+                send_auto_reply_bg(state_bg, target_uid, target_did, reply_text).await;
+            });
+        }
+    }
+
+    Some(ControlFrame::DeliveryAck(DeliveryAck {
+        msg_id: msg.msg_id,
+        receiver_uid: local_uid,
+        receiver_did: state.local_device_id(),
+        delivered_at_ms: now_unix_ms(),
+    }))
+}
+
+async fn send_auto_reply_bg(
+    state: Arc<SharedCoreState>,
+    target_uid: UserId,
+    target_did: DeviceId,
+    reply_text: String,
+) {
+    let now_ms = now_unix_ms();
+    let local_uid = state.local_user_id();
+    let local_did = state.local_device_id();
+    let conv_id = match state
+        .ensure_dm_conversation(&target_uid, None, now_ms as i64)
+        .await
+    {
+        Ok(c) => c,
+        Err(err) => {
+            debug!(%err, "failed ensuring DM conv for auto-reply");
+            return;
+        }
+    };
+
+    let msg_id = ulid::Ulid::new().to_string();
+    let wire_msg = ChatMessage {
+        msg_id: msg_id.clone(),
+        conv_id: conv_id.clone(),
+        group_id: None,
+        sender_uid: local_uid,
+        sender_did: local_did,
+        msg_type: MessageKind::Text,
+        content: reply_text.clone(),
+        reply_to_id: None,
+        mentions: Vec::new(),
+        mention_all: false,
+        is_auto_reply: true,
+        created_at_ms: now_ms,
+    };
+
+    let rec = MessageRecord {
+        msg_id: msg_id.clone(),
+        conv_id: conv_id.clone(),
+        sender_uid: id_to_hex(&local_uid),
+        sender_did: id_to_hex(&local_did),
+        msg_type: MessageType::Text,
+        content: reply_text,
+        reply_to_id: None,
+        status: MessageStatus::Sent,
+        created_at: now_ms as i64,
+    };
+    let _ = state.storage.insert_message(rec, None).await;
+
+    let Ok(net) = state.net() else {
+        return;
+    };
+    match net.send_chat_to_peer(target_did, wire_msg).await {
+        Ok(_) => {
+            let _ = state
+                .storage
+                .update_message_status(msg_id.clone(), MessageStatus::Delivered)
+                .await;
+            state.emit(CoreEvent::MessageStatusUpdated {
+                msg_id,
+                conv_id,
+                status: MessageStatus::Delivered,
+            });
+        }
+        Err(err) => {
+            debug!(%err, "auto-reply delivery failed");
+        }
+    }
+}
+
+async fn handle_incoming_nudge(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    nudge: lm_proto::NudgeFrame,
+) -> NudgeAck {
+    let now_ms = now_unix_ms();
+    if nudge.validate().is_err() || nudge.sender_uid != peer.peer_user_id {
+        return NudgeAck {
+            nudge_id: nudge.nudge_id,
+            status: NudgeAckStatus::Blocked,
+            retry_after_secs: 0,
+            acked_at_ms: now_ms,
+        };
+    }
+
+    if state.is_user_blocked(&peer.peer_user_id) {
+        return NudgeAck {
+            nudge_id: nudge.nudge_id,
+            status: NudgeAckStatus::Blocked,
+            retry_after_secs: 0,
+            acked_at_ms: now_ms,
+        };
+    }
+
+    if !state.config.allow_nudge {
+        return NudgeAck {
+            nudge_id: nudge.nudge_id,
+            status: NudgeAckStatus::Disabled,
+            retry_after_secs: 0,
+            acked_at_ms: now_ms,
+        };
+    }
+
+    if let Err(retry_after_secs) = state.nudge_check_and_record_recv(peer.peer_user_id) {
+        return NudgeAck {
+            nudge_id: nudge.nudge_id,
+            status: NudgeAckStatus::RateLimited,
+            retry_after_secs,
+            acked_at_ms: now_ms,
+        };
+    }
+
+    let presence = state.local_presence();
+    let silenced = matches!(
+        presence,
+        PresenceStatus::Busy | PresenceStatus::DoNotDisturb
+    );
+    let status = if silenced {
+        NudgeAckStatus::SilencedByPresence
+    } else {
+        NudgeAckStatus::Delivered
+    };
+
+    let conv_id = if nudge.conv_id.starts_with("grp:") {
+        nudge.conv_id.clone()
+    } else {
+        dm_conv_id(&peer.peer_user_id)
+    };
+
+    state.emit(CoreEvent::NudgeReceived {
+        nudge_id: nudge.nudge_id.clone(),
+        conv_id,
+        sender_uid: peer.peer_user_id,
+        sender_did: peer.peer_device_id,
+        message: nudge.message,
+        silenced,
+        sent_at_ms: nudge.sent_at_ms,
+    });
+
+    NudgeAck {
+        nudge_id: nudge.nudge_id,
+        status,
+        retry_after_secs: 0,
+        acked_at_ms: now_ms,
+    }
+}
+
+async fn handle_incoming_read_receipt(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    receipt: lm_proto::ReadReceipt,
+) {
+    let local_uid = state.local_user_id();
+    if peer.peer_user_id != local_uid && receipt.reader_uid != peer.peer_user_id {
+        warn!("dropped ReadReceipt with spoofed reader_uid");
+        return;
+    }
+
+    let reader_hex = id_to_hex(&receipt.reader_uid);
+    let read_at = receipt.read_at_ms as i64;
+    let mut existing_ids = Vec::new();
+    let mut local_conv_id =
+        if receipt.conv_id.starts_with("grp:") || receipt.reader_uid == local_uid {
+            receipt.conv_id.clone()
+        } else {
+            dm_conv_id(&receipt.reader_uid)
+        };
+
+    for mid in &receipt.msg_ids {
+        if let Ok(Some(msg)) = state.storage.get_message(mid.clone()).await {
+            local_conv_id = msg.conv_id.clone();
+            existing_ids.push(mid.clone());
+            // For DM messages sent by us, upgrade status to `Read`.
+            if !msg.conv_id.starts_with("grp:")
+                && msg.sender_uid == id_to_hex(&local_uid)
+                && msg.status != MessageStatus::Recalled
+            {
+                let _ = state
+                    .storage
+                    .update_message_status(mid.clone(), MessageStatus::Read)
+                    .await;
+                state.emit(CoreEvent::MessageStatusUpdated {
+                    msg_id: mid.clone(),
+                    conv_id: msg.conv_id,
+                    status: MessageStatus::Read,
+                });
+            }
+        }
+    }
+
+    if !existing_ids.is_empty() {
+        let _ = state
+            .storage
+            .record_read_receipts(existing_ids.clone(), reader_hex, read_at)
+            .await;
+        state.emit(CoreEvent::ReadReceiptReceived {
+            conv_id: local_conv_id,
+            msg_ids: existing_ids,
+            reader_uid: receipt.reader_uid,
+            read_at_ms: read_at,
+        });
+    }
+}
+
+async fn handle_incoming_recall(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    recall: MessageRecall,
+) {
+    let local_uid = state.local_user_id();
+    if peer.peer_user_id != local_uid && recall.sender_uid != peer.peer_user_id {
+        warn!("dropped MessageRecall with spoofed sender_uid");
+        return;
+    }
+
+    if let Ok(Some(msg)) = state.storage.get_message(recall.msg_id.clone()).await {
+        if msg.sender_uid != id_to_hex(&recall.sender_uid) {
+            warn!("dropped MessageRecall from non-author");
+            return;
+        }
+        if let Ok(true) = state.storage.recall_message(recall.msg_id.clone()).await {
+            state.emit(CoreEvent::MessageRecalled {
+                msg_id: recall.msg_id,
+                conv_id: msg.conv_id,
+                sender_uid: recall.sender_uid,
+            });
+        }
+    }
+}
+
+async fn handle_incoming_profile_sync(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    profile: lm_proto::ProfileSync,
+) {
+    if profile.validate().is_err() || profile.user_id != peer.peer_user_id {
+        warn!("dropped invalid or mismatched ProfileSync");
+        return;
+    }
+    let now_ms = now_unix_ms() as i64;
+    let mut avatar_hash_hex = profile.avatar_hash.map(|h| id_to_hex(&h));
+    if let Some(bytes) = &profile.avatar_bytes
+        && !bytes.is_empty()
+        && let Ok((cas_rec, _)) = state
+            .storage
+            .put_cas_object(bytes.clone(), "image/png".to_string(), false, now_ms)
+            .await
+    {
+        avatar_hash_hex = Some(cas_rec.hash);
+    }
+
+    let uid_hex = id_to_hex(&profile.user_id);
+    if let Ok(updated) = state
+        .storage
+        .update_peer_profile(
+            uid_hex,
+            profile.display_name.clone(),
+            profile.department.clone(),
+            avatar_hash_hex,
+            profile.status_text.clone(),
+            profile.offline_notice.clone(),
+            profile.profile_version as i64,
+            now_ms,
+        )
+        .await
+        && updated
+    {
+        state.emit(CoreEvent::PeerProfileUpdated {
+            user_id: profile.user_id,
+            display_name: profile.display_name,
+            department: profile.department,
+            status_text: profile.status_text,
+            offline_notice: profile.offline_notice,
+            profile_version: profile.profile_version,
+        });
+    }
+}
+
+async fn handle_incoming_group_meta(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    meta: lm_proto::GroupMetaSync,
+) {
+    let owner_pk = if meta.owner_uid == peer.peer_user_id {
+        Some(peer.peer_cert.user_pk)
+    } else {
+        state.user_pk_for(&meta.owner_uid)
+    };
+
+    let Some(owner_pk) = owner_pk else {
+        warn!(group_id = %meta.group_id, "cannot verify GroupMetaSync: unknown owner user_pk");
+        return;
+    };
+    if let Err(err) = verify_group_meta_sync(&meta, &owner_pk) {
+        warn!(group_id = %meta.group_id, %err, "rejected GroupMetaSync with invalid owner signature");
+        return;
+    }
+
+    let existing_group = state
+        .storage
+        .get_group(meta.group_id.clone())
+        .await
+        .ok()
+        .flatten();
+    if let Some(existing) = &existing_group {
+        let incoming_ver = meta.member_version as i64;
+        let incoming_updated = meta.updated_at_ms as i64;
+        if incoming_ver < existing.member_version
+            || (incoming_ver == existing.member_version && incoming_updated <= existing.updated_at)
+        {
+            debug!(
+                group_id = %meta.group_id,
+                incoming_ver,
+                existing_ver = existing.member_version,
+                "ignoring stale GroupMetaSync snapshot"
+            );
+            return;
+        }
+    }
+
+    let (merged_announcement, merged_announcement_at) = match &existing_group {
+        Some(existing) if existing.announcement_at > meta.announcement_at_ms as i64 => {
+            (existing.announcement.clone(), existing.announcement_at)
+        }
+        _ => (meta.announcement.clone(), meta.announcement_at_ms as i64),
+    };
+
+    let conv_id = group_conv_id(&meta.group_id);
+    let now_ms = now_unix_ms() as i64;
+    let existing_conv = state
+        .storage
+        .get_conversation(conv_id.clone())
+        .await
+        .ok()
+        .flatten();
+    let _ = state
+        .storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: conv_id.clone(),
+            conv_type: ConversationType::Group,
+            title: meta.group_name.clone(),
+            is_pinned: existing_conv.as_ref().is_some_and(|c| c.is_pinned),
+            is_muted: existing_conv.as_ref().is_some_and(|c| c.is_muted),
+            unread_count: existing_conv.as_ref().map_or(0, |c| c.unread_count),
+            last_msg_id: existing_conv.as_ref().and_then(|c| c.last_msg_id.clone()),
+            last_msg_at: existing_conv.as_ref().map_or(now_ms, |c| c.last_msg_at),
+        })
+        .await;
+
+    let owner_hex = id_to_hex(&meta.owner_uid);
+    let group_rec = GroupRecord {
+        group_id: meta.group_id.clone(),
+        conv_id,
+        owner_uid: owner_hex.clone(),
+        member_version: meta.member_version as i64,
+        announcement: merged_announcement,
+        announcement_at: merged_announcement_at,
+        updated_at: meta.updated_at_ms as i64,
+    };
+
+    let member_records: Vec<GroupMemberRecord> = meta
+        .members
+        .iter()
+        .map(|uid| {
+            let uid_hex = id_to_hex(uid);
+            GroupMemberRecord {
+                group_id: meta.group_id.clone(),
+                role: if uid_hex == owner_hex {
+                    GroupRole::Owner
+                } else {
+                    GroupRole::Member
+                },
+                user_id: uid_hex,
+                joined_at: meta.updated_at_ms as i64,
+            }
+        })
+        .collect();
+
+    if state
+        .storage
+        .upsert_group_with_members(group_rec.clone(), member_records)
+        .await
+        .is_ok()
+    {
+        if let Ok(mut cache) = state.group_meta_cache.write() {
+            cache.insert(meta.group_id.clone(), meta.clone());
+        }
+        state.emit(CoreEvent::GroupUpdated {
+            group: group_rec,
+            members: meta.members,
+        });
+    }
+}
+
+async fn handle_incoming_group_announcement(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    ann: lm_proto::GroupAnnouncement,
+) {
+    if ann.validate().is_err() || ann.publisher_uid != peer.peer_user_id {
+        warn!("dropped invalid or spoofed GroupAnnouncement");
+        return;
+    }
+
+    let Ok(Some(group)) = state.storage.get_group(ann.group_id.clone()).await else {
+        debug!(group_id = %ann.group_id, "ignoring announcement for unknown group");
+        return;
+    };
+    let members = state
+        .storage
+        .list_group_members(ann.group_id.clone())
+        .await
+        .unwrap_or_default();
+    let pub_hex = id_to_hex(&ann.publisher_uid);
+    if !members.iter().any(|m| m.user_id == pub_hex) {
+        warn!(group_id = %ann.group_id, "rejected GroupAnnouncement from non-member");
+        return;
+    }
+
+    let now_ms = now_unix_ms() as i64;
+    let ann_at = ann.announcement_at_ms as i64;
+    if ann_at >= group.announcement_at {
+        let _ = state
+            .storage
+            .update_group_announcement(
+                ann.group_id.clone(),
+                ann.announcement.clone(),
+                ann_at,
+                now_ms,
+            )
+            .await;
+    }
+
+    // Persist linked announcement message so members can send ReadReceipts and track read/unread lists.
+    let conv_id = group_conv_id(&ann.group_id);
+    let _ = state.ensure_conversation_for_id(&conv_id, ann_at).await;
+    let linked_msg = MessageRecord {
+        msg_id: ann.msg_id.clone(),
+        conv_id: conv_id.clone(),
+        sender_uid: pub_hex,
+        sender_did: id_to_hex(&peer.peer_device_id),
+        msg_type: MessageType::System,
+        content: format!("[群公告] {}", ann.announcement),
+        reply_to_id: None,
+        status: MessageStatus::Delivered,
+        created_at: ann_at,
+    };
+    let _ = state.storage.insert_message(linked_msg, None).await;
+
+    state.emit(CoreEvent::GroupAnnouncementUpdated {
+        group_id: ann.group_id,
+        msg_id: ann.msg_id,
+        publisher_uid: ann.publisher_uid,
+        announcement: ann.announcement,
+        announcement_at_ms: ann_at,
+    });
+}
+
+async fn handle_incoming_sync_request(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    req: lm_proto::SyncRequest,
+) -> Option<SyncBatch> {
+    let limit = req.limit.clamp(1, 500) as usize;
+    let since_ts = req.since_ts_ms as i64;
+    let local_uid = state.local_user_id();
+
+    match &req.scope {
+        SyncScope::SelfAccount => {
+            // Strict same-account verification: reject cross-user SyncScope::SelfAccount requests.
+            if peer.peer_user_id != local_uid {
+                warn!("rejected SyncRequest(SelfAccount) from different UserID");
+                return None;
+            }
+            let rows = state
+                .storage
+                .list_all_messages_since(since_ts, limit + 1)
+                .await
+                .ok()?;
+            let has_more = rows.len() > limit;
+            let page: Vec<MessageRecord> = rows.into_iter().take(limit).collect();
+            let next_since = page
+                .last()
+                .map(|m| m.created_at.max(0) as u64)
+                .unwrap_or(req.since_ts_ms);
+
+            let mut messages = Vec::with_capacity(page.len());
+            let mut recalls = Vec::new();
+            for rec in &page {
+                if rec.status == MessageStatus::Recalled
+                    && let Ok(sender_uid) = crate::identity::hex_to_id(&rec.sender_uid)
+                {
+                    recalls.push(MessageRecall {
+                        msg_id: rec.msg_id.clone(),
+                        conv_id: rec.conv_id.clone(),
+                        sender_uid,
+                        recalled_at_ms: rec.created_at.max(0) as u64,
+                    });
+                }
+                if let Some(wire) = SharedCoreState::record_to_wire_message(rec) {
+                    messages.push(wire);
+                }
+            }
+
+            let receipt_rows = state
+                .storage
+                .list_read_receipts_since(None, since_ts, 500)
+                .await
+                .unwrap_or_default();
+            let read_receipts = SharedCoreState::group_receipts_for_wire(receipt_rows);
+
+            Some(SyncBatch {
+                scope: req.scope,
+                messages,
+                read_receipts,
+                recalls,
+                has_more,
+                next_since_ts_ms: next_since,
+            })
+        }
+        SyncScope::Group { group_id } => {
+            let members = state
+                .storage
+                .list_group_members(group_id.clone())
+                .await
+                .ok()?;
+            let peer_uid_hex = id_to_hex(&peer.peer_user_id);
+            if !members.iter().any(|m| m.user_id == peer_uid_hex) {
+                warn!(%group_id, "rejected SyncRequest(Group) from non-member");
+                return None;
+            }
+            let conv_id = group_conv_id(group_id);
+            let rows = state
+                .storage
+                .list_messages_since(conv_id.clone(), since_ts, limit + 1)
+                .await
+                .ok()?;
+            let has_more = rows.len() > limit;
+            let page: Vec<MessageRecord> = rows.into_iter().take(limit).collect();
+            let next_since = page
+                .last()
+                .map(|m| m.created_at.max(0) as u64)
+                .unwrap_or(req.since_ts_ms);
+
+            let mut messages = Vec::with_capacity(page.len());
+            let mut recalls = Vec::new();
+            for rec in &page {
+                if rec.status == MessageStatus::Recalled
+                    && let Ok(sender_uid) = crate::identity::hex_to_id(&rec.sender_uid)
+                {
+                    recalls.push(MessageRecall {
+                        msg_id: rec.msg_id.clone(),
+                        conv_id: rec.conv_id.clone(),
+                        sender_uid,
+                        recalled_at_ms: rec.created_at.max(0) as u64,
+                    });
+                }
+                if let Some(wire) = SharedCoreState::record_to_wire_message(rec) {
+                    messages.push(wire);
+                }
+            }
+
+            let receipt_rows = state
+                .storage
+                .list_read_receipts_since(Some(conv_id), since_ts, 500)
+                .await
+                .unwrap_or_default();
+            let read_receipts = SharedCoreState::group_receipts_for_wire(receipt_rows);
+
+            Some(SyncBatch {
+                scope: req.scope,
+                messages,
+                read_receipts,
+                recalls,
+                has_more,
+                next_since_ts_ms: next_since,
+            })
+        }
+    }
+}
+
+async fn handle_incoming_device_revocation(
+    state: &Arc<SharedCoreState>,
+    _peer: &ControlHandshakeInfo,
+    rev: lm_proto::DeviceRevocation,
+) {
+    let Ok(rev_uid) = verify_device_revocation(&rev) else {
+        warn!("rejected DeviceRevocation with invalid user master signature");
+        return;
+    };
+    let revoked_did_hex = id_to_hex(&rev.revoked_device_id);
+    if let Ok(mut set) = state.revoked_devices.write() {
+        set.insert(rev.revoked_device_id);
+    }
+    let _ = state.storage.revoke_device(revoked_did_hex).await;
+    state.emit(CoreEvent::DeviceRevoked {
+        user_id: rev_uid,
+        device_id: rev.revoked_device_id,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 3. EphemeralStreamHandler (Stream 0x04: Clipboard, Typing, Ping/Pong)
+// ---------------------------------------------------------------------------
+
+pub struct CoreEphemeralHandler {
+    state: Arc<SharedCoreState>,
+}
+
+impl CoreEphemeralHandler {
+    pub fn new(state: Arc<SharedCoreState>) -> Self {
+        Self { state }
+    }
+}
+
+impl EphemeralStreamHandler for CoreEphemeralHandler {
+    fn handle_frame<'a>(
+        &'a self,
+        peer: PeerCertIdentity,
+        frame: EphemeralFrame,
+    ) -> EphemeralFuture<'a, Option<EphemeralFrame>> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            if state.is_device_revoked(&peer.device_id) {
+                return None;
+            }
+            if let Some(uid) = state.user_for_device(&peer.device_id)
+                && state.is_user_blocked(&uid)
+            {
+                return None;
+            }
+
+            match frame {
+                EphemeralFrame::ClipboardSync(clip) => {
+                    // Hard security constraint: Stream 0x04 ClipboardSync is ONLY allowed between
+                    // verified devices of the exact same `UserID`.
+                    if clip.sender_did != peer.device_id
+                        || !state
+                            .is_verified_same_account_device(&peer.device_id, &clip.sender_uid)
+                            .await
+                    {
+                        warn!("rejected Stream 0x04 ClipboardSync from non-same-account device");
+                        return None;
+                    }
+                    state.emit(CoreEvent::ClipboardReceived {
+                        sender_uid: clip.sender_uid,
+                        sender_did: clip.sender_did,
+                        payload: clip.payload,
+                        sent_at_ms: clip.sent_at_ms,
+                    });
+                    None
+                }
+                EphemeralFrame::Typing(typing) => {
+                    if let Some(uid) = state.user_for_device(&peer.device_id)
+                        && uid != typing.sender_uid
+                    {
+                        return None;
+                    }
+                    state.emit(CoreEvent::TypingReceived {
+                        conv_id: typing.conv_id,
+                        sender_uid: typing.sender_uid,
+                        is_typing: typing.is_typing,
+                    });
+                    None
+                }
+                EphemeralFrame::Ping { nonce, .. } => Some(EphemeralFrame::Pong {
+                    nonce,
+                    timestamp_ms: now_unix_ms(),
+                }),
+                EphemeralFrame::Pong { .. } => None,
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. PairingHandler (Stream 0x05: One-Time QR Pairing, DeviceCert-Only)
+// ---------------------------------------------------------------------------
+
+pub struct CorePairingHandler {
+    state: Arc<SharedCoreState>,
+}
+
+impl CorePairingHandler {
+    pub fn new(state: Arc<SharedCoreState>) -> Self {
+        Self { state }
+    }
+}
+
+impl PairingHandler for CorePairingHandler {
+    fn accept_client_hello(
+        &self,
+        client_hello: &PairingClientHello,
+    ) -> Result<(PairingServerHello, E2eeSession), String> {
+        let mut guard = match self.state.active_pairing.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(session) = guard.as_ref() else {
+            return Err("no active pairing session".to_string());
+        };
+        let now_ms = now_unix_ms();
+        if now_ms > session.expires_at_ms {
+            *guard = None;
+            return Err("pairing QR code expired".to_string());
+        }
+
+        let res = PairingServerHandshake::accept(&session.pairing_secret, client_hello)
+            .map_err(|e| format!("pairing auth failed: {e}"))?;
+
+        // One-time consumption: immediately invalidate pairing_secret once authenticated!
+        *guard = None;
+        Ok(res)
+    }
+
+    fn handle_pairing_request<'a>(
+        &'a self,
+        request: PairingRequest,
+    ) -> PairingFuture<'a, Result<PairingResponse, String>> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            let now_ms = now_unix_ms();
+            let (device_cert, user_pk, user_id) = {
+                let id_guard = state
+                    .identity
+                    .read()
+                    .map_err(|_| "identity lock poisoned".to_string())?;
+                let user_kp = id_guard
+                    .user_keypair()
+                    .map_err(|_| "pairing host does not hold master user key".to_string())?;
+                // Least-privilege issuance: ONLY sign and issue `DeviceCert` — NEVER export `user_sk`.
+                let cert = user_kp
+                    .issue_device_cert(
+                        request.dev_pk,
+                        request.dev_dh_pk,
+                        request.device_name.clone(),
+                        request.device_type,
+                        now_ms,
+                    )
+                    .map_err(|e| format!("failed issuing DeviceCert: {e}"))?;
+                (cert, user_kp.public_key(), user_kp.user_id())
+            };
+
+            let new_device_id = lm_crypto::derive_device_id(&request.dev_pk);
+            state.register_device_user(new_device_id, user_id);
+
+            let uid_hex = id_to_hex(&user_id);
+            let did_hex = id_to_hex(&new_device_id);
+            let _ = state
+                .storage
+                .upsert_device(DeviceRecord {
+                    device_id: did_hex,
+                    user_id: uid_hex,
+                    device_name: request.device_name.clone(),
+                    device_type: device_type_to_kind(request.device_type),
+                    pub_key: request.dev_pk.to_vec(),
+                    dh_pub_key: request.dev_dh_pk.to_vec(),
+                    cert_sig: device_cert.signature.to_vec(),
+                    issued_at: now_ms as i64,
+                    is_revoked: false,
+                    last_seen_at: now_ms as i64,
+                })
+                .await;
+
+            let profile = state.local_profile_snapshot();
+            info!(
+                device_name = %request.device_name,
+                device_type = ?request.device_type,
+                "issued least-privilege DeviceCert via Stream 0x05 QR pairing"
+            );
+            state.emit(CoreEvent::DevicePaired {
+                user_id,
+                device_id: new_device_id,
+                device_name: request.device_name,
+                device_type: request.device_type,
+            });
+
+            Ok(PairingResponse {
+                device_cert,
+                user_pk,
+                display_name: profile.display_name,
+                department: profile.department,
+                avatar_hash: profile.avatar_hash,
+            })
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. FileOfferPolicy (Stream 0x02 Blocklist + Threshold pending_manual)
+// ---------------------------------------------------------------------------
+
+pub struct CoreFileOfferPolicy {
+    state: Arc<SharedCoreState>,
+}
+
+impl CoreFileOfferPolicy {
+    pub fn new(state: Arc<SharedCoreState>) -> Self {
+        Self { state }
+    }
+}
+
+impl FileOfferPolicy for CoreFileOfferPolicy {
+    fn check_peer_allowed(&self, peer_device_id: DeviceId) -> Result<(), FileRejectReason> {
+        if self.state.is_device_revoked(&peer_device_id) {
+            return Err(FileRejectReason::Blocked);
+        }
+        if let Some(uid) = self.state.user_for_device(&peer_device_id)
+            && self.state.is_user_blocked(&uid)
+        {
+            return Err(FileRejectReason::Blocked);
+        }
+        Ok(())
+    }
+
+    fn decide_offer<'a>(
+        &'a self,
+        peer_device_id: DeviceId,
+        offer: &'a FileOffer,
+        default_final_path: &'a Path,
+        is_resumed: bool,
+    ) -> FilePolicyFuture<'a, FileOfferDecision> {
+        let state = Arc::clone(&self.state);
+        let offer = offer.clone();
+        let default_path = default_final_path.to_path_buf();
+
+        Box::pin(async move {
+            if is_resumed {
+                return FileOfferDecision::Accept {
+                    custom_final_path: None,
+                };
+            }
+
+            let threshold = state.auto_accept_threshold_bytes();
+            if offer.size <= threshold {
+                return FileOfferDecision::Accept {
+                    custom_final_path: None,
+                };
+            }
+
+            // Exceeds desktop/Android auto-accept threshold: persist `pending_manual` metadata card
+            // and notify UI/CLI.
+            let now_ms = now_unix_ms() as i64;
+            let peer_uid = state.user_for_device(&peer_device_id);
+            let peer_did_hex = id_to_hex(&peer_device_id);
+            let blake3_hex = id_to_hex(&offer.blake3_file_hash);
+
+            let conv_id = match peer_uid {
+                Some(uid) => dm_conv_id(&uid),
+                None => format!("dm:{peer_did_hex}"),
+            };
+            let _ = state.ensure_conversation_for_id(&conv_id, now_ms).await;
+            if state
+                .storage
+                .get_message(offer.msg_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                let _ = state
+                    .storage
+                    .insert_message(
+                        MessageRecord {
+                            msg_id: offer.msg_id.clone(),
+                            conv_id,
+                            sender_uid: peer_uid
+                                .map(|u| id_to_hex(&u))
+                                .unwrap_or_else(|| peer_did_hex.clone()),
+                            sender_did: peer_did_hex.clone(),
+                            msg_type: if offer.rel_path.is_empty() {
+                                MessageType::File
+                            } else {
+                                MessageType::Folder
+                            },
+                            content: offer.file_name.clone(),
+                            reply_to_id: None,
+                            status: MessageStatus::Delivered,
+                            created_at: now_ms,
+                        },
+                        Some(offer.file_name.clone()),
+                    )
+                    .await;
+            }
+
+            let _ = state
+                .storage
+                .upsert_file_transfer(FileTransferRecord {
+                    transfer_id: offer.transfer_id.clone(),
+                    msg_id: offer.msg_id.clone(),
+                    direction: TransferDirection::Recv,
+                    peer_did: peer_did_hex,
+                    file_name: offer.file_name.clone(),
+                    rel_path: offer.rel_path.clone(),
+                    total_size: offer.size,
+                    chunk_size: offer.chunk_size,
+                    blake3_hash: Some(blake3_hex.clone()),
+                    local_path: default_path.to_string_lossy().into_owned(),
+                    chunk_bitmap: Vec::new(),
+                    transferred: 0,
+                    state: TransferState::PendingManual,
+                    updated_at: now_ms,
+                })
+                .await;
+
+            let wait_timeout = state.config.file_policy.manual_confirm_wait_timeout;
+            if wait_timeout.is_zero() {
+                state.emit(CoreEvent::FileOfferPending {
+                    transfer_id: offer.transfer_id.clone(),
+                    msg_id: offer.msg_id.clone(),
+                    peer_user_id: peer_uid,
+                    peer_device_id,
+                    file_name: offer.file_name.clone(),
+                    rel_path: offer.rel_path.clone(),
+                    total_size: offer.size,
+                    blake3_hash: blake3_hex,
+                });
+                return FileOfferDecision::Reject {
+                    reason: FileRejectReason::TooLargeForAutoAccept,
+                    detail: format!(
+                        "file size {}B exceeds auto-accept threshold {}B; saved as pending_manual",
+                        offer.size, threshold
+                    ),
+                };
+            }
+
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut guard = match state.pending_transfers.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                guard.insert(
+                    offer.transfer_id.clone(),
+                    PendingTransferEntry {
+                        decision_tx: tx,
+                        transfer_id: offer.transfer_id.clone(),
+                        msg_id: offer.msg_id.clone(),
+                        file_name: offer.file_name.clone(),
+                        total_size: offer.size,
+                        default_final_path: default_path,
+                    },
+                );
+            }
+
+            state.emit(CoreEvent::FileOfferPending {
+                transfer_id: offer.transfer_id.clone(),
+                msg_id: offer.msg_id.clone(),
+                peer_user_id: peer_uid,
+                peer_device_id,
+                file_name: offer.file_name.clone(),
+                rel_path: offer.rel_path.clone(),
+                total_size: offer.size,
+                blake3_hash: blake3_hex,
+            });
+
+            match tokio::time::timeout(wait_timeout, rx).await {
+                Ok(Ok(decision)) => decision,
+                Ok(Err(_)) | Err(_) => {
+                    if let Ok(mut guard) = state.pending_transfers.lock() {
+                        guard.remove(&offer.transfer_id);
+                    }
+                    FileOfferDecision::Reject {
+                        reason: FileRejectReason::TooLargeForAutoAccept,
+                        detail: format!(
+                            "manual confirmation timed out for '{}' ({}B); kept as pending_manual",
+                            offer.file_name, offer.size
+                        ),
+                    }
+                }
+            }
+        })
+    }
+}

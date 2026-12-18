@@ -9,8 +9,9 @@ use std::sync::{Arc, RwLock};
 
 use lm_crypto::DeviceKeypair;
 use lm_proto::{
-    CAP_ALLOW_RELAY, ChatMessage, ControlFrame, DEFAULT_QUIC_PORT, DeliveryAck, DeviceId,
-    PublicKeyBytes, RelayAck, RelayHeader, RelayRejectReason, StreamTag, UserId, has_capability,
+    CAP_ALLOW_RELAY, ChatMessage, ControlFrame, DEFAULT_QUIC_PORT, DeliveryAck, DeviceCert,
+    DeviceId, EphemeralFrame, HashBytes, PairingRequest, PairingResponse, PublicKeyBytes, RelayAck,
+    RelayHeader, RelayRejectReason, StreamTag, UserId, has_capability,
 };
 use quinn::Connection;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -19,8 +20,8 @@ use tracing::{debug, info, warn};
 
 use crate::NetError;
 use crate::discovery::{
-    DiscoveredPeer, DiscoveryConfig, DiscoveryEvent, DiscoveryService, NetworkHealReason,
-    now_unix_ms,
+    DiscoveredPeer, DiscoveryConfig, DiscoveryEvent, DiscoveryService, DynamicBeaconProfile,
+    NetworkHealReason, now_unix_ms,
 };
 use crate::framing::{read_frame, read_stream_tag, write_frame, write_stream_tag};
 use crate::nic::NicSnapshot;
@@ -31,13 +32,15 @@ use crate::relay::{
 };
 use crate::routing::{PeerRoute, Route};
 use crate::stream_control::{
-    AllowAllPolicy, HandshakePolicy, LocalControlProfile, accept_control_stream,
-    open_control_stream, open_control_stream_on,
+    AllowAllPolicy, ControlStreamHandler, HandshakePolicy, LocalControlProfile,
+    accept_control_stream, open_control_stream, open_control_stream_on,
 };
+use crate::stream_ephemeral::{EphemeralStreamHandler, accept_ephemeral_stream, send_ephemeral_on};
 use crate::stream_file::{
     FileReceiveConfig, FileReceiveResult, FileSendResult, SendFileRequest, TransferProgress,
-    accept_file_transfer, send_file, send_file_on,
+    accept_file_transfer_for_peer, send_file, send_file_on,
 };
+use crate::stream_pairing::{PairingHandler, accept_pairing_stream, run_pairing_stream_on};
 use crate::tls::{DeviceTlsIdentity, PeerCertIdentity, peer_identity_from_connection};
 
 type ConnPool = Arc<Mutex<HashMap<DeviceId, Connection>>>;
@@ -52,6 +55,9 @@ pub struct NetNodeConfig {
     pub local_profile: LocalControlProfile,
     pub file_receive: FileReceiveConfig,
     pub handshake_policy: Arc<dyn HandshakePolicy>,
+    pub control_handler: Option<Arc<dyn ControlStreamHandler>>,
+    pub ephemeral_handler: Option<Arc<dyn EphemeralStreamHandler>>,
+    pub pairing_handler: Option<Arc<dyn PairingHandler>>,
     pub relay: RelayConfig,
 }
 
@@ -69,6 +75,9 @@ impl NetNodeConfig {
             local_profile,
             file_receive,
             handshake_policy: Arc::new(AllowAllPolicy),
+            control_handler: None,
+            ephemeral_handler: None,
+            pairing_handler: None,
             relay: RelayConfig::default(),
         }
     }
@@ -100,7 +109,7 @@ pub enum NetEvent {
 }
 
 /// Running Limes networking node (Discovery + TTL=1 BridgeGossip + Smart Routing + QUIC mTLS
-/// + Streams `0x01`, `0x02`, and `0x03` Zero-Disk E2EE Relay).
+/// + Streams `0x01`, `0x02`, `0x03` Zero-Disk E2EE Relay, `0x04` Ephemeral, and `0x05` Pairing).
 pub struct DirectNetNode {
     device_keypair: Arc<DeviceKeypair>,
     discovery: Arc<DiscoveryService>,
@@ -108,8 +117,8 @@ pub struct DirectNetNode {
     relay_runtime: Arc<RelayRuntime>,
     conn_pool: ConnPool,
     rtt_cache: RttCache,
-    local_profile: Arc<LocalControlProfile>,
-    local_user_id: UserId,
+    local_profile: Arc<RwLock<LocalControlProfile>>,
+    local_user_id: Arc<RwLock<UserId>>,
     local_device_id: DeviceId,
     events_tx: broadcast::Sender<NetEvent>,
     shutdown_tx: watch::Sender<bool>,
@@ -143,7 +152,7 @@ impl DirectNetNode {
             config.local_profile.capability_flags &= !CAP_ALLOW_RELAY;
         }
 
-        let local_user_id = config.discovery.user_id;
+        let local_user_id = Arc::new(RwLock::new(config.discovery.user_id));
         let local_device_id = device_keypair.device_id();
         let relay_runtime = Arc::new(RelayRuntime::new(config.relay.clone()));
         let conn_pool: ConnPool = Arc::new(Mutex::new(HashMap::new()));
@@ -167,9 +176,12 @@ impl DirectNetNode {
 
         let discovery =
             Arc::new(DiscoveryService::start(Arc::clone(&device_keypair), config.discovery).await?);
-        let local_profile = Arc::new(config.local_profile);
+        let local_profile = Arc::new(RwLock::new(config.local_profile));
         let file_receive = Arc::new(config.file_receive);
         let handshake_policy = config.handshake_policy;
+        let control_handler = config.control_handler;
+        let ephemeral_handler = config.ephemeral_handler;
+        let pairing_handler = config.pairing_handler;
 
         let (events_tx, _) = broadcast::channel(256);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -213,9 +225,10 @@ impl DirectNetNode {
             }
         });
 
-        // Incoming QUIC connection accept & Stream 0x01 / 0x02 / 0x03 dispatch loop.
+        // Incoming QUIC connection accept & Stream 0x01 / 0x02 / 0x03 / 0x04 / 0x05 dispatch loop.
         let quic_accept = quic.clone();
         let kp_accept = Arc::clone(&device_keypair);
+        let uid_accept = Arc::clone(&local_user_id);
         let discovery_accept = Arc::clone(&discovery);
         let relay_accept = Arc::clone(&relay_runtime);
         let pool_accept = Arc::clone(&conn_pool);
@@ -223,6 +236,9 @@ impl DirectNetNode {
         let profile_accept = Arc::clone(&local_profile);
         let file_cfg_accept = Arc::clone(&file_receive);
         let policy_accept = Arc::clone(&handshake_policy);
+        let ctrl_handler_accept = control_handler.clone();
+        let eph_handler_accept = ephemeral_handler.clone();
+        let pair_handler_accept = pairing_handler.clone();
         let events_accept = events_tx.clone();
 
         let accept_task = tokio::spawn(async move {
@@ -240,6 +256,7 @@ impl DirectNetNode {
                         };
                         let quic_conn = quic_accept.clone();
                         let kp_conn = Arc::clone(&kp_accept);
+                        let uid_conn = Arc::clone(&uid_accept);
                         let discovery_conn = Arc::clone(&discovery_accept);
                         let relay_conn = Arc::clone(&relay_accept);
                         let pool_conn = Arc::clone(&pool_accept);
@@ -247,13 +264,16 @@ impl DirectNetNode {
                         let profile_conn = Arc::clone(&profile_accept);
                         let file_cfg_conn = Arc::clone(&file_cfg_accept);
                         let policy_conn = Arc::clone(&policy_accept);
+                        let ctrl_handler_conn = ctrl_handler_accept.clone();
+                        let eph_handler_conn = eph_handler_accept.clone();
+                        let pair_handler_conn = pair_handler_accept.clone();
                         let events_conn = events_accept.clone();
                         tokio::spawn(async move {
                             handle_incoming_connection(
                                 incoming,
                                 quic_conn,
                                 kp_conn,
-                                local_user_id,
+                                uid_conn,
                                 local_device_id,
                                 discovery_conn,
                                 relay_conn,
@@ -262,6 +282,9 @@ impl DirectNetNode {
                                 profile_conn,
                                 file_cfg_conn,
                                 policy_conn,
+                                ctrl_handler_conn,
+                                eph_handler_conn,
+                                pair_handler_conn,
                                 events_conn,
                             )
                             .await;
@@ -310,11 +333,56 @@ impl DirectNetNode {
     }
 
     pub fn local_user_id(&self) -> UserId {
-        self.local_user_id
+        self.local_user_id.read().map(|g| *g).unwrap_or([0u8; 32])
     }
 
     pub fn local_device_id(&self) -> DeviceId {
         self.local_device_id
+    }
+
+    pub fn local_profile(&self) -> LocalControlProfile {
+        snapshot_local_profile(&self.local_profile)
+    }
+
+    /// Updates the mutable `LocalControlProfile` used for Stream `0x01` handshakes and E2EE relay.
+    pub fn update_local_profile(&self, update: impl FnOnce(&mut LocalControlProfile)) {
+        if let Ok(mut guard) = self.local_profile.write() {
+            update(&mut guard);
+        }
+    }
+
+    /// Updates dynamic UDP discovery/gossip profile metadata and triggers an immediate burst.
+    pub fn update_discovery_profile(&self, update: impl FnOnce(&mut DynamicBeaconProfile)) {
+        self.discovery.update_profile(update);
+    }
+
+    /// Updates team passphrase `network_hash` across both UDP discovery and QUIC Stream `0x01`.
+    pub fn update_network_hash(&self, network_hash: HashBytes) {
+        self.update_local_profile(|p| p.network_hash = network_hash);
+        self.discovery
+            .update_profile(|p| p.network_hash = network_hash);
+    }
+
+    /// Adopts a newly paired account `user_id` + `DeviceCert` + profile metadata (after Stream `0x05`
+    /// QR pairing) without needing to recreate the underlying QUIC/UDP sockets.
+    pub fn adopt_paired_identity(
+        &self,
+        user_id: UserId,
+        device_cert: DeviceCert,
+        display_name: String,
+        department: String,
+    ) {
+        if let Ok(mut uid) = self.local_user_id.write() {
+            *uid = user_id;
+        }
+        self.update_local_profile(|p| {
+            p.device_cert = device_cert;
+        });
+        self.discovery.update_profile(|p| {
+            p.user_id = user_id;
+            p.display_name = display_name;
+            p.department = department;
+        });
     }
 
     pub fn nic_snapshot(&self) -> NicSnapshot {
@@ -390,10 +458,332 @@ impl DirectNetNode {
         msg: ChatMessage,
     ) -> Result<DeliveryAck, NetError> {
         let (conn, peer_mtls) = self.connect_peer(addr, expected_dev_pk).await?;
-        let mut ctrl = open_control_stream(&conn, peer_mtls, &self.local_profile).await?;
+        let profile = self.local_profile();
+        let mut ctrl = open_control_stream(&conn, peer_mtls, &profile).await?;
         let ack = ctrl.send_chat_and_wait_ack(msg).await?;
         let _ = ctrl.finish();
         Ok(ack)
+    }
+
+    /// Sends an arbitrary `ControlFrame` directly to `addr` over Stream `0x01` and optionally awaits
+    /// a single reply `ControlFrame` on the same stream.
+    pub async fn send_control_frame_to_addr(
+        &self,
+        addr: SocketAddr,
+        expected_dev_pk: Option<PublicKeyBytes>,
+        frame: ControlFrame,
+        expect_reply: bool,
+    ) -> Result<Option<ControlFrame>, NetError> {
+        let (conn, peer_mtls) = self.connect_peer(addr, expected_dev_pk).await?;
+        let profile = self.local_profile();
+        let mut ctrl = open_control_stream(&conn, peer_mtls, &profile).await?;
+        ctrl.send_frame(&frame).await?;
+        let _ = ctrl.finish();
+        if expect_reply {
+            ctrl.recv_frame().await
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Smart-routed delivery of any `ControlFrame` to `target_device_id` (Direct first, else
+    /// Stream `0x03` E2EE relay with bridge failover), optionally awaiting one reply frame.
+    pub async fn send_control_frame_to_peer(
+        &self,
+        target_device_id: DeviceId,
+        frame: ControlFrame,
+        expect_reply: bool,
+    ) -> Result<Option<ControlFrame>, NetError> {
+        let candidates = self.discovery.candidate_routes(&target_device_id);
+        if candidates.is_empty() {
+            return Err(NetError::PeerUnreachable {
+                device_id: short_did_hex(&target_device_id),
+            });
+        }
+
+        let target_dev_pk = self.discovery.peer_dev_pk(&target_device_id);
+        let mut last_err: Option<NetError> = None;
+
+        for route in candidates {
+            match route {
+                Route::Direct(addr) => {
+                    match self
+                        .send_control_via_direct(
+                            target_device_id,
+                            addr,
+                            target_dev_pk,
+                            frame.clone(),
+                            expect_reply,
+                        )
+                        .await
+                    {
+                        Ok(reply) => return Ok(reply),
+                        Err(err) => {
+                            if is_terminal_app_error(&err) {
+                                return Err(err);
+                            }
+                            debug!(%addr, %err, "direct control attempt failed; trying fallback route");
+                            last_err = Some(err);
+                        }
+                    }
+                }
+                Route::Relayed {
+                    bridge_id,
+                    bridge_dev_pk,
+                    bridge_addr,
+                    ..
+                } => {
+                    match self
+                        .send_control_via_bridge(
+                            bridge_id,
+                            bridge_dev_pk,
+                            bridge_addr,
+                            target_device_id,
+                            frame.clone(),
+                            expect_reply,
+                        )
+                        .await
+                    {
+                        Ok(reply) => return Ok(reply),
+                        Err(err) => {
+                            if is_terminal_app_error(&err) {
+                                return Err(err);
+                            }
+                            self.handle_bridge_attempt_error(&bridge_id, &target_device_id, &err);
+                            last_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| NetError::PeerUnreachable {
+            device_id: short_did_hex(&target_device_id),
+        }))
+    }
+
+    /// Smart-routed delivery of a Stream `0x04` `EphemeralFrame` to `target_device_id`.
+    pub async fn send_ephemeral_to_peer(
+        &self,
+        target_device_id: DeviceId,
+        frame: EphemeralFrame,
+        expect_reply: bool,
+    ) -> Result<Option<EphemeralFrame>, NetError> {
+        let candidates = self.discovery.candidate_routes(&target_device_id);
+        if candidates.is_empty() {
+            return Err(NetError::PeerUnreachable {
+                device_id: short_did_hex(&target_device_id),
+            });
+        }
+
+        let target_dev_pk = self.discovery.peer_dev_pk(&target_device_id);
+        let mut last_err: Option<NetError> = None;
+
+        for route in candidates {
+            match route {
+                Route::Direct(addr) => {
+                    let res = async {
+                        let (conn, _) = get_or_connect_pooled(
+                            &self.quic,
+                            &self.conn_pool,
+                            &self.rtt_cache,
+                            target_device_id,
+                            addr,
+                            target_dev_pk,
+                        )
+                        .await?;
+                        let (send, recv) = conn.open_bi().await?;
+                        send_ephemeral_on(send, recv, frame.clone(), expect_reply).await
+                    }
+                    .await;
+                    match res {
+                        Ok(reply) => return Ok(reply),
+                        Err(err) => {
+                            evict_pooled_connection(&self.conn_pool, &target_device_id).await;
+                            last_err = Some(err);
+                        }
+                    }
+                }
+                Route::Relayed {
+                    bridge_id,
+                    bridge_dev_pk,
+                    bridge_addr,
+                    ..
+                } => {
+                    let profile = self.local_profile();
+                    let res = async {
+                        let (bridge_conn, _) = get_or_connect_pooled(
+                            &self.quic,
+                            &self.conn_pool,
+                            &self.rtt_cache,
+                            bridge_id,
+                            bridge_addr,
+                            Some(bridge_dev_pk),
+                        )
+                        .await?;
+                        let (e2ee_send, e2ee_recv, _) = open_relayed_e2ee_stream(
+                            &bridge_conn,
+                            &self.device_keypair,
+                            profile.device_cert,
+                            target_device_id,
+                        )
+                        .await?;
+                        send_ephemeral_on(e2ee_send, e2ee_recv, frame.clone(), expect_reply).await
+                    }
+                    .await;
+                    match res {
+                        Ok(reply) => return Ok(reply),
+                        Err(err) => {
+                            self.handle_bridge_attempt_error(&bridge_id, &target_device_id, &err);
+                            last_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| NetError::PeerUnreachable {
+            device_id: short_did_hex(&target_device_id),
+        }))
+    }
+
+    /// Runs Stream `0x05` one-time QR pairing directly against `addr`.
+    pub async fn run_pairing_direct(
+        &self,
+        addr: SocketAddr,
+        expected_dev_pk: Option<PublicKeyBytes>,
+        pairing_secret: [u8; 32],
+        request: PairingRequest,
+    ) -> Result<PairingResponse, NetError> {
+        let (conn, _) = self.connect_peer(addr, expected_dev_pk).await?;
+        let (send, recv) = conn.open_bi().await?;
+        run_pairing_stream_on(send, recv, pairing_secret, request).await
+    }
+
+    /// Runs Stream `0x05` one-time QR pairing targeting `target_device_id`: tries `direct_addrs`
+    /// first, then local `RouteTable` routes (including `BridgeGossip` bridges via Stream `0x03`),
+    /// then explicit `bridge_addrs` embedded in the QR payload.
+    pub async fn run_pairing_to_peer(
+        &self,
+        target_device_id: DeviceId,
+        target_dev_pk: PublicKeyBytes,
+        direct_addrs: &[SocketAddr],
+        bridge_addrs: &[SocketAddr],
+        pairing_secret: [u8; 32],
+        request: PairingRequest,
+    ) -> Result<PairingResponse, NetError> {
+        let mut last_err: Option<NetError> = None;
+
+        // 1. Try direct addresses advertised in the QR payload.
+        for &addr in direct_addrs {
+            match self
+                .run_pairing_direct(addr, Some(target_dev_pk), pairing_secret, request.clone())
+                .await
+            {
+                Ok(resp) => return Ok(resp),
+                Err(err) => {
+                    if matches!(err, NetError::PairingRejected(_)) {
+                        return Err(err);
+                    }
+                    debug!(%addr, %err, "direct pairing attempt failed; trying next candidate");
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        // 2. Try local RouteTable candidates (Direct or TTL=1 BridgeGossip bridges).
+        let profile = self.local_profile();
+        for route in self.discovery.candidate_routes(&target_device_id) {
+            match route {
+                Route::Direct(addr) => {
+                    match self
+                        .run_pairing_direct(
+                            addr,
+                            Some(target_dev_pk),
+                            pairing_secret,
+                            request.clone(),
+                        )
+                        .await
+                    {
+                        Ok(resp) => return Ok(resp),
+                        Err(err) => {
+                            if matches!(err, NetError::PairingRejected(_)) {
+                                return Err(err);
+                            }
+                            last_err = Some(err);
+                        }
+                    }
+                }
+                Route::Relayed {
+                    bridge_id,
+                    bridge_dev_pk,
+                    bridge_addr,
+                    ..
+                } => {
+                    let res = async {
+                        let (bridge_conn, _) = get_or_connect_pooled(
+                            &self.quic,
+                            &self.conn_pool,
+                            &self.rtt_cache,
+                            bridge_id,
+                            bridge_addr,
+                            Some(bridge_dev_pk),
+                        )
+                        .await?;
+                        let (e2ee_send, e2ee_recv, _) = open_relayed_e2ee_stream(
+                            &bridge_conn,
+                            &self.device_keypair,
+                            profile.device_cert.clone(),
+                            target_device_id,
+                        )
+                        .await?;
+                        run_pairing_stream_on(e2ee_send, e2ee_recv, pairing_secret, request.clone())
+                            .await
+                    }
+                    .await;
+                    match res {
+                        Ok(resp) => return Ok(resp),
+                        Err(err) => {
+                            if matches!(err, NetError::PairingRejected(_)) {
+                                return Err(err);
+                            }
+                            self.handle_bridge_attempt_error(&bridge_id, &target_device_id, &err);
+                            last_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Try explicit bridge addresses embedded in the QR payload (via Stream 0x03 E2EE).
+        for &bridge_addr in bridge_addrs {
+            let res = async {
+                let (bridge_conn, _) = self.connect_peer(bridge_addr, None).await?;
+                let (e2ee_send, e2ee_recv, _) = open_relayed_e2ee_stream(
+                    &bridge_conn,
+                    &self.device_keypair,
+                    profile.device_cert.clone(),
+                    target_device_id,
+                )
+                .await?;
+                run_pairing_stream_on(e2ee_send, e2ee_recv, pairing_secret, request.clone()).await
+            }
+            .await;
+            match res {
+                Ok(resp) => return Ok(resp),
+                Err(err) => {
+                    if matches!(err, NetError::PairingRejected(_)) {
+                        return Err(err);
+                    }
+                    debug!(%bridge_addr, %err, "QR bridge pairing attempt failed");
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| NetError::PeerUnreachable {
+            device_id: short_did_hex(&target_device_id),
+        }))
     }
 
     /// Sends a file directly to `addr` over Stream `0x02` with full resumable `.part` and instant-match support.
@@ -556,6 +946,94 @@ impl DirectNetNode {
         }))
     }
 
+    async fn send_control_via_direct(
+        &self,
+        target_device_id: DeviceId,
+        addr: SocketAddr,
+        expected_dev_pk: Option<PublicKeyBytes>,
+        frame: ControlFrame,
+        expect_reply: bool,
+    ) -> Result<Option<ControlFrame>, NetError> {
+        let (conn, peer_mtls) = get_or_connect_pooled(
+            &self.quic,
+            &self.conn_pool,
+            &self.rtt_cache,
+            target_device_id,
+            addr,
+            expected_dev_pk,
+        )
+        .await?;
+        let profile = self.local_profile();
+        match open_control_stream(&conn, peer_mtls, &profile).await {
+            Ok(mut ctrl) => {
+                ctrl.send_frame(&frame).await?;
+                let _ = ctrl.finish();
+                if expect_reply {
+                    ctrl.recv_frame().await
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(err) => {
+                if !is_terminal_app_error(&err) {
+                    evict_pooled_connection(&self.conn_pool, &target_device_id).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn send_control_via_bridge(
+        &self,
+        bridge_id: DeviceId,
+        bridge_dev_pk: PublicKeyBytes,
+        bridge_addr: SocketAddr,
+        target_device_id: DeviceId,
+        frame: ControlFrame,
+        expect_reply: bool,
+    ) -> Result<Option<ControlFrame>, NetError> {
+        let (bridge_conn, _) = get_or_connect_pooled(
+            &self.quic,
+            &self.conn_pool,
+            &self.rtt_cache,
+            bridge_id,
+            bridge_addr,
+            Some(bridge_dev_pk),
+        )
+        .await?;
+
+        let profile = self.local_profile();
+        let (e2ee_send, e2ee_recv, verified_c) = match open_relayed_e2ee_stream(
+            &bridge_conn,
+            &self.device_keypair,
+            profile.device_cert.clone(),
+            target_device_id,
+        )
+        .await
+        {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                if !matches!(err, NetError::RelayRejected(_)) {
+                    evict_pooled_connection(&self.conn_pool, &bridge_id).await;
+                }
+                return Err(err);
+            }
+        };
+
+        let peer_id = PeerCertIdentity {
+            dev_pk: verified_c.dev_pk,
+            device_id: verified_c.device_id,
+        };
+        let mut ctrl = open_control_stream_on(e2ee_send, e2ee_recv, peer_id, &profile).await?;
+        ctrl.send_frame(&frame).await?;
+        let _ = ctrl.shutdown().await;
+        if expect_reply {
+            ctrl.recv_frame().await
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn send_chat_via_direct(
         &self,
         target_device_id: DeviceId,
@@ -572,7 +1050,8 @@ impl DirectNetNode {
             expected_dev_pk,
         )
         .await?;
-        match open_control_stream(&conn, peer_mtls, &self.local_profile).await {
+        let profile = self.local_profile();
+        match open_control_stream(&conn, peer_mtls, &profile).await {
             Ok(mut ctrl) => {
                 let ack = ctrl.send_chat_and_wait_ack(msg).await?;
                 let _ = ctrl.finish();
@@ -603,10 +1082,11 @@ impl DirectNetNode {
         )
         .await?;
 
+        let profile = self.local_profile();
         let (e2ee_send, e2ee_recv, verified_c) = match open_relayed_e2ee_stream(
             &bridge_conn,
             &self.device_keypair,
-            self.local_profile.device_cert.clone(),
+            profile.device_cert.clone(),
             target_device_id,
         )
         .await
@@ -624,8 +1104,7 @@ impl DirectNetNode {
             dev_pk: verified_c.dev_pk,
             device_id: verified_c.device_id,
         };
-        let mut ctrl =
-            open_control_stream_on(e2ee_send, e2ee_recv, peer_id, &self.local_profile).await?;
+        let mut ctrl = open_control_stream_on(e2ee_send, e2ee_recv, peer_id, &profile).await?;
         let ack = ctrl.send_chat_and_wait_ack(msg).await?;
         let _ = ctrl.shutdown().await;
         Ok(ack)
@@ -682,10 +1161,11 @@ impl DirectNetNode {
         )
         .await?;
 
+        let profile = self.local_profile();
         let (e2ee_send, e2ee_recv, _verified_c) = match open_relayed_e2ee_stream(
             &bridge_conn,
             &self.device_keypair,
-            self.local_profile.device_cert.clone(),
+            profile.device_cert,
             target_device_id,
         )
         .await
@@ -747,6 +1227,13 @@ impl DirectNetNode {
                 );
             }
         }
+    }
+
+    /// Non-consuming stop signal closing the QUIC endpoint and terminating background accept/discovery loops.
+    pub fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.quic.close();
+        self.discovery.stop();
     }
 
     /// Gracefully stops discovery and closes the QUIC endpoint.
@@ -813,20 +1300,37 @@ fn record_rtt(rtt_cache: &RttCache, peer_device_id: DeviceId, conn: &Connection)
     }
 }
 
+fn snapshot_local_profile(lock: &RwLock<LocalControlProfile>) -> LocalControlProfile {
+    match lock.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+fn snapshot_user_id(lock: &RwLock<UserId>) -> UserId {
+    match lock.read() {
+        Ok(guard) => *guard,
+        Err(poisoned) => *poisoned.into_inner(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_incoming_connection(
     incoming: quinn::Incoming,
     quic: QuicTransport,
     device_keypair: Arc<DeviceKeypair>,
-    local_user_id: UserId,
+    local_user_id: Arc<RwLock<UserId>>,
     local_device_id: DeviceId,
     discovery: Arc<DiscoveryService>,
     relay_runtime: Arc<RelayRuntime>,
     conn_pool: ConnPool,
     rtt_cache: RttCache,
-    local_profile: Arc<LocalControlProfile>,
+    local_profile: Arc<RwLock<LocalControlProfile>>,
     file_cfg: Arc<FileReceiveConfig>,
     policy: Arc<dyn HandshakePolicy>,
+    control_handler: Option<Arc<dyn ControlStreamHandler>>,
+    ephemeral_handler: Option<Arc<dyn EphemeralStreamHandler>>,
+    pairing_handler: Option<Arc<dyn PairingHandler>>,
     events_tx: broadcast::Sender<NetEvent>,
 ) {
     let conn = match incoming.await {
@@ -862,6 +1366,7 @@ async fn handle_incoming_connection(
 
         let quic_stream = quic.clone();
         let kp_stream = Arc::clone(&device_keypair);
+        let uid_stream = Arc::clone(&local_user_id);
         let discovery_stream = Arc::clone(&discovery);
         let relay_stream = Arc::clone(&relay_runtime);
         let pool_stream = Arc::clone(&conn_pool);
@@ -869,6 +1374,9 @@ async fn handle_incoming_connection(
         let profile_stream = Arc::clone(&local_profile);
         let file_cfg_stream = Arc::clone(&file_cfg);
         let policy_stream = Arc::clone(&policy);
+        let ctrl_handler_stream = control_handler.clone();
+        let eph_handler_stream = ephemeral_handler.clone();
+        let pair_handler_stream = pairing_handler.clone();
         let events_stream = events_tx.clone();
 
         tokio::spawn(async move {
@@ -880,16 +1388,20 @@ async fn handle_incoming_connection(
                 }
             };
 
+            let profile_snap = snapshot_local_profile(&profile_stream);
+            let uid_snap = snapshot_user_id(&uid_stream);
+
             match tag {
                 StreamTag::ControlChat => {
                     dispatch_control_stream(
                         send,
                         recv,
                         peer_mtls,
-                        local_user_id,
+                        uid_snap,
                         local_device_id,
-                        &profile_stream,
+                        &profile_snap,
                         policy_stream.as_ref(),
+                        ctrl_handler_stream.as_deref(),
                         &events_stream,
                     )
                     .await;
@@ -912,7 +1424,7 @@ async fn handle_incoming_connection(
                         peer_mtls,
                         quic_stream,
                         kp_stream,
-                        local_user_id,
+                        uid_stream,
                         local_device_id,
                         discovery_stream,
                         relay_stream,
@@ -921,15 +1433,36 @@ async fn handle_incoming_connection(
                         profile_stream,
                         file_cfg_stream,
                         policy_stream,
+                        ctrl_handler_stream,
+                        eph_handler_stream,
+                        pair_handler_stream,
                         events_stream,
                     )
                     .await;
                 }
-                other => {
-                    // Stream 0x04/0x05 are implemented in Session 5 (`lm-core`).
-                    warn!(?other, "rejecting unsupported StreamTag on transport");
-                    let _ = send.reset(quinn::VarInt::from_u32(404));
-                    let _ = recv.stop(quinn::VarInt::from_u32(404));
+                StreamTag::Ephemeral => {
+                    if let Some(handler) = eph_handler_stream.as_deref() {
+                        if let Err(err) =
+                            accept_ephemeral_stream(send, recv, peer_mtls, handler).await
+                        {
+                            debug!(%err, "Stream 0x04 ephemeral stream ended with error");
+                        }
+                    } else {
+                        warn!("rejecting Stream 0x04 Ephemeral: no handler configured");
+                        let _ = send.reset(quinn::VarInt::from_u32(404));
+                        let _ = recv.stop(quinn::VarInt::from_u32(404));
+                    }
+                }
+                StreamTag::Pairing => {
+                    if let Some(handler) = pair_handler_stream.as_deref() {
+                        if let Err(err) = accept_pairing_stream(send, recv, handler).await {
+                            debug!(%err, "Stream 0x05 pairing stream ended with error");
+                        }
+                    } else {
+                        warn!("rejecting Stream 0x05 Pairing: no handler configured");
+                        let _ = send.reset(quinn::VarInt::from_u32(404));
+                        let _ = recv.stop(quinn::VarInt::from_u32(404));
+                    }
                 }
             }
         });
@@ -945,6 +1478,7 @@ async fn dispatch_control_stream<S, R>(
     local_device_id: DeviceId,
     local_profile: &LocalControlProfile,
     policy: &dyn HandshakePolicy,
+    handler: Option<&dyn ControlStreamHandler>,
     events_tx: &broadcast::Sender<NetEvent>,
 ) where
     S: AsyncWrite + Unpin,
@@ -958,10 +1492,21 @@ async fn dispatch_control_stream<S, R>(
                 return;
             }
         };
-    let peer_user_id = ctrl.peer().peer_user_id;
-    let peer_device_id = ctrl.peer().peer_device_id;
+    let peer_info = ctrl.peer().clone();
+    let peer_user_id = peer_info.peer_user_id;
+    let peer_device_id = peer_info.peer_device_id;
 
     while let Ok(Some(frame)) = ctrl.recv_frame().await {
+        if let Some(app_handler) = handler {
+            if let Some(reply) = app_handler.handle_frame(&peer_info, frame).await
+                && let Err(err) = ctrl.send_frame(&reply).await
+            {
+                debug!(%err, "failed sending ControlFrame reply on Stream 0x01");
+                break;
+            }
+            continue;
+        }
+
         match frame {
             ControlFrame::ChatMessage(msg) => {
                 let ack = DeliveryAck {
@@ -989,6 +1534,7 @@ async fn dispatch_control_stream<S, R>(
             }
         }
     }
+    let _ = ctrl.shutdown().await;
 }
 
 async fn dispatch_file_stream<S, R>(
@@ -1009,9 +1555,10 @@ async fn dispatch_file_stream<S, R>(
         .or_else(|| discovery.get_peer(&peer_device_id).map(|p| p.display_name))
         .unwrap_or_else(|| peer_did_hex.chars().take(12).collect());
     let events_prog = events_tx.clone();
-    match accept_file_transfer(
+    match accept_file_transfer_for_peer(
         send,
         recv,
+        Some(peer_device_id),
         &sender_name,
         &peer_did_hex,
         file_cfg,
@@ -1044,15 +1591,18 @@ async fn handle_relay_tunnel_stream(
     peer_mtls: PeerCertIdentity,
     quic: QuicTransport,
     device_keypair: Arc<DeviceKeypair>,
-    local_user_id: UserId,
+    local_user_id: Arc<RwLock<UserId>>,
     local_device_id: DeviceId,
     discovery: Arc<DiscoveryService>,
     relay_runtime: Arc<RelayRuntime>,
     conn_pool: ConnPool,
     rtt_cache: RttCache,
-    local_profile: Arc<LocalControlProfile>,
+    local_profile: Arc<RwLock<LocalControlProfile>>,
     file_cfg: Arc<FileReceiveConfig>,
     policy: Arc<dyn HandshakePolicy>,
+    control_handler: Option<Arc<dyn ControlStreamHandler>>,
+    ephemeral_handler: Option<Arc<dyn EphemeralStreamHandler>>,
+    pairing_handler: Option<Arc<dyn PairingHandler>>,
     events_tx: broadcast::Sender<NetEvent>,
 ) {
     let header: RelayHeader = match read_frame(&mut a_recv, MAX_RELAY_HANDSHAKE_FRAME_BYTES).await {
@@ -1063,6 +1613,8 @@ async fn handle_relay_tunnel_stream(
             return;
         }
     };
+
+    let profile_snap = snapshot_local_profile(&local_profile);
 
     // Case 1: We are the final target node C! Complete 1-RTT E2EE handshake with A and dispatch inner stream.
     if header.target_device_id == local_device_id {
@@ -1085,7 +1637,7 @@ async fn handle_relay_tunnel_stream(
             a_send,
             a_recv,
             &device_keypair,
-            local_profile.device_cert.clone(),
+            profile_snap.device_cert.clone(),
             Some(header.src_device_id),
         )
         .await
@@ -1109,6 +1661,7 @@ async fn handle_relay_tunnel_stream(
             dev_pk: verified_a.dev_pk,
             device_id: verified_a.device_id,
         };
+        let uid_snap = snapshot_user_id(&local_user_id);
 
         match inner_tag {
             StreamTag::ControlChat => {
@@ -1116,10 +1669,11 @@ async fn handle_relay_tunnel_stream(
                     e2ee_send,
                     e2ee_recv,
                     peer_a,
-                    local_user_id,
+                    uid_snap,
                     local_device_id,
-                    &local_profile,
+                    &profile_snap,
                     policy.as_ref(),
+                    control_handler.as_deref(),
                     &events_tx,
                 )
                 .await;
@@ -1135,11 +1689,23 @@ async fn handle_relay_tunnel_stream(
                 )
                 .await;
             }
-            other => {
-                warn!(
-                    ?other,
-                    "unsupported inner StreamTag inside E2EE relay stream"
-                );
+            StreamTag::Ephemeral => {
+                if let Some(handler) = ephemeral_handler.as_deref()
+                    && let Err(err) =
+                        accept_ephemeral_stream(e2ee_send, e2ee_recv, peer_a, handler).await
+                {
+                    debug!(%err, "relayed Stream 0x04 ephemeral stream ended with error");
+                }
+            }
+            StreamTag::Pairing => {
+                if let Some(handler) = pairing_handler.as_deref()
+                    && let Err(err) = accept_pairing_stream(e2ee_send, e2ee_recv, handler).await
+                {
+                    debug!(%err, "relayed Stream 0x05 pairing stream ended with error");
+                }
+            }
+            StreamTag::RelayTunnel => {
+                warn!("rejected nested StreamTag::RelayTunnel inside E2EE relay stream (TTL=1)");
             }
         }
         return;
@@ -1147,7 +1713,7 @@ async fn handle_relay_tunnel_stream(
 
     // Case 2: We are Bridge B! Validate policy, mTLS src_device_id, concurrency, and direct target C.
     if !relay_runtime.config().enabled
-        || !has_capability(local_profile.capability_flags, CAP_ALLOW_RELAY)
+        || !has_capability(profile_snap.capability_flags, CAP_ALLOW_RELAY)
     {
         relay_runtime.record_rejection();
         let _ = send_relay_reject(&mut a_send, RelayRejectReason::RelayDisabled).await;

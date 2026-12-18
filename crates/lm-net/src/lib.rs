@@ -20,15 +20,17 @@ pub mod quic;
 pub mod relay;
 pub mod routing;
 pub mod stream_control;
+pub mod stream_ephemeral;
 pub mod stream_file;
+pub mod stream_pairing;
 pub mod tls;
 
 pub use discovery::{
     BridgeLoadProvider, DEFAULT_BEACON_INTERVAL, DEFAULT_BURST_DELAYS, DEFAULT_GOSSIP_INTERVAL,
     DEFAULT_GOSSIP_PEER_TIMEOUT, DEFAULT_MONITOR_INTERVAL, DEFAULT_PEER_OFFLINE_TIMEOUT,
     DEFAULT_SLEEP_JUMP_THRESHOLD, DatagramOutcome, DiscoveredPeer, DiscoveryConfig, DiscoveryEvent,
-    DiscoveryService, DiscoveryState, NetworkHealReason, PeerRttLookup, SimulatedSubnet,
-    build_signed_gossip_datagrams, default_multicast_ipv4, detect_sleep_wake_jump,
+    DiscoveryService, DiscoveryState, DynamicBeaconProfile, NetworkHealReason, PeerRttLookup,
+    SimulatedSubnet, build_signed_gossip_datagrams, default_multicast_ipv4, detect_sleep_wake_jump,
     nic_topology_changed,
 };
 pub use error::NetError;
@@ -52,13 +54,20 @@ pub use relay::{
 };
 pub use routing::{BridgeCandidate, PeerRoute, Route, RouteEvent, RouteTable};
 pub use stream_control::{
-    AllowAllPolicy, ControlHandshakeInfo, ControlStream, HandshakePolicy, LocalControlProfile,
-    accept_control_stream, open_control_stream, open_control_stream_on,
+    AllowAllPolicy, ControlFuture, ControlHandshakeInfo, ControlStream, ControlStreamHandler,
+    HandshakePolicy, LocalControlProfile, accept_control_stream, open_control_stream,
+    open_control_stream_on,
+};
+pub use stream_ephemeral::{
+    EphemeralFuture, EphemeralStreamHandler, accept_ephemeral_stream, send_ephemeral_on,
 };
 pub use stream_file::{
-    DEFAULT_CHECKPOINT_INTERVAL_CHUNKS, FileReceiveConfig, FileReceiveResult, FileSendResult,
-    MAX_FILE_FRAME_BYTES, SendFileRequest, TransferProgress, accept_file_transfer, send_file,
-    send_file_on,
+    DEFAULT_CHECKPOINT_INTERVAL_CHUNKS, FileOfferDecision, FileOfferPolicy, FilePolicyFuture,
+    FileReceiveConfig, FileReceiveResult, FileSendResult, MAX_FILE_FRAME_BYTES, SendFileRequest,
+    TransferProgress, accept_file_transfer, accept_file_transfer_for_peer, send_file, send_file_on,
+};
+pub use stream_pairing::{
+    PairingFuture, PairingHandler, accept_pairing_stream, run_pairing_stream_on,
 };
 pub use tls::{
     ALPN_LIMES_V1, DeviceTlsIdentity, LIMES_TLS_SERVER_NAME, PeerCertIdentity,

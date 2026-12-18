@@ -195,6 +195,38 @@ impl SimulatedSubnet {
     }
 }
 
+/// Dynamic mutable subset of beacon/gossip metadata that can change at runtime
+/// (e.g., presence status, status text, display name, profile version, team passphrase,
+/// or adopted `UserID` after Stream `0x05` QR pairing).
+#[derive(Debug, Clone)]
+pub struct DynamicBeaconProfile {
+    pub user_id: UserId,
+    pub network_hash: HashBytes,
+    pub display_name: String,
+    pub department: String,
+    pub device_name: String,
+    pub presence: PresenceStatus,
+    pub status_text: String,
+    pub profile_version: u64,
+    pub capability_flags: u32,
+}
+
+impl DynamicBeaconProfile {
+    fn from_config(config: &DiscoveryConfig) -> Self {
+        Self {
+            user_id: config.user_id,
+            network_hash: config.network_hash,
+            display_name: config.display_name.clone(),
+            department: config.department.clone(),
+            device_name: config.device_name.clone(),
+            presence: config.presence,
+            status_text: config.status_text.clone(),
+            profile_version: config.profile_version,
+            capability_flags: config.capability_flags,
+        }
+    }
+}
+
 /// Configuration for the multi-NIC UDP `DiscoveryBeacon` + `BridgeGossip` engine.
 #[derive(Clone)]
 pub struct DiscoveryConfig {
@@ -436,6 +468,16 @@ impl DiscoveryState {
 
     pub fn update_nic_snapshot(&mut self, nic_snapshot: NicSnapshot) {
         self.nic_snapshot = nic_snapshot;
+    }
+
+    pub fn update_network_hash(&mut self, network_hash: HashBytes) {
+        if self.network_hash != network_hash {
+            self.network_hash = network_hash;
+            self.peers.clear();
+            self.route_table = RouteTable::new();
+            self.replay_window.clear();
+            self.gossip_replay.clear();
+        }
     }
 
     pub fn peers(&self) -> Vec<DiscoveredPeer> {
@@ -904,6 +946,7 @@ struct InboundDatagram {
 /// Running multi-NIC UDP discovery, TTL=1 `BridgeGossip`, and self-healing monitor service.
 pub struct DiscoveryService {
     state: Arc<RwLock<DiscoveryState>>,
+    profile: Arc<RwLock<DynamicBeaconProfile>>,
     local_addr: SocketAddr,
     simulated_addrs: Vec<(String, (Ipv4Addr, Ipv4Addr), SocketAddr)>,
     events_tx: broadcast::Sender<DiscoveryEvent>,
@@ -1019,6 +1062,7 @@ impl DiscoveryService {
             config.peer_offline_timeout,
             config.gossip_peer_timeout,
         )));
+        let profile = Arc::new(RwLock::new(DynamicBeaconProfile::from_config(&config)));
 
         let (events_tx, _) = broadcast::channel(256);
         let (burst_tx, mut burst_rx) = mpsc::channel::<()>(8);
@@ -1032,6 +1076,7 @@ impl DiscoveryService {
         let auto_poll_nics = !is_simulated && config.override_nic_snapshot.is_none();
 
         let state_bg = Arc::clone(&state);
+        let profile_bg = Arc::clone(&profile);
         let events_bg = events_tx.clone();
         let kp_bg = Arc::clone(&device_keypair);
         let gossip_tx_bg = gossip_tx.clone();
@@ -1073,9 +1118,14 @@ impl DiscoveryService {
                     send_now = false;
                     let next_seq = seq.fetch_add(1, Ordering::Relaxed) + 1;
                     let bridge_load = current_bridge_load(&config);
+                    let dyn_profile = profile_bg
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| DynamicBeaconProfile::from_config(&config));
                     match build_signed_beacon(
                         &kp_bg,
                         &config,
+                        &dyn_profile,
                         boot_id,
                         next_seq,
                         current_snapshot.is_bridge,
@@ -1171,9 +1221,14 @@ impl DiscoveryService {
                         send_now = true;
                     }
                     Some(()) = gossip_rx.recv() => {
+                        let dyn_profile = profile_bg
+                            .read()
+                            .map(|g| g.clone())
+                            .unwrap_or_else(|_| DynamicBeaconProfile::from_config(&config));
                         send_bridge_gossip_round(
                             &kp_bg,
                             &config,
+                            &dyn_profile,
                             &state_bg,
                             &senders,
                             current_snapshot.is_bridge,
@@ -1184,9 +1239,14 @@ impl DiscoveryService {
                         .await;
                     }
                     _ = gossip_interval.tick() => {
+                        let dyn_profile = profile_bg
+                            .read()
+                            .map(|g| g.clone())
+                            .unwrap_or_else(|_| DynamicBeaconProfile::from_config(&config));
                         send_bridge_gossip_round(
                             &kp_bg,
                             &config,
+                            &dyn_profile,
                             &state_bg,
                             &senders,
                             current_snapshot.is_bridge,
@@ -1313,6 +1373,7 @@ impl DiscoveryService {
 
         Ok(Self {
             state,
+            profile,
             local_addr,
             simulated_addrs,
             events_tx,
@@ -1340,6 +1401,25 @@ impl DiscoveryService {
     /// Triggers an immediate `0s, 1s, 3s` burst broadcast (e.g., on wake or manual refresh).
     pub fn trigger_burst(&self) {
         let _ = self.burst_tx.try_send(());
+    }
+
+    /// Updates dynamic beacon metadata (presence, status text, display name, profile version,
+    /// team `network_hash`, or adopted `UserID`) and immediately triggers a discovery burst.
+    pub fn update_profile(&self, update: impl FnOnce(&mut DynamicBeaconProfile)) {
+        let mut new_network_hash = None;
+        if let Ok(mut guard) = self.profile.write() {
+            let old_hash = guard.network_hash;
+            update(&mut guard);
+            if guard.network_hash != old_hash {
+                new_network_hash = Some(guard.network_hash);
+            }
+        }
+        if let Some(hash) = new_network_hash
+            && let Ok(mut st) = self.state.write()
+        {
+            st.update_network_hash(hash);
+        }
+        self.trigger_burst();
     }
 
     /// Triggers an immediate TTL=1 `BridgeGossip` round (no-op if not a bridge).
@@ -1440,6 +1520,11 @@ impl DiscoveryService {
             })
     }
 
+    /// Signals the discovery background task to stop immediately (non-consuming).
+    pub fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
     /// Gracefully stops the discovery background task.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
@@ -1459,6 +1544,7 @@ impl Drop for DiscoveryService {
 async fn send_bridge_gossip_round(
     device_keypair: &DeviceKeypair,
     config: &DiscoveryConfig,
+    dyn_profile: &DynamicBeaconProfile,
     state: &Arc<RwLock<DiscoveryState>>,
     senders: &[NicSenderSocket],
     is_bridge: bool,
@@ -1466,7 +1552,7 @@ async fn send_bridge_gossip_round(
     gossip_epoch: &AtomicU64,
     subnet_had_gossip: &mut HashSet<(Ipv4Addr, Ipv4Addr)>,
 ) {
-    if !is_bridge || !has_capability(config.capability_flags, CAP_ALLOW_RELAY) {
+    if !is_bridge || !has_capability(dyn_profile.capability_flags, CAP_ALLOW_RELAY) {
         return;
     }
 
@@ -1497,7 +1583,7 @@ async fn send_bridge_gossip_round(
         let epoch = gossip_epoch.fetch_add(1, Ordering::Relaxed) + 1;
         match build_signed_gossip_datagrams(
             device_keypair,
-            config.network_hash,
+            dyn_profile.network_hash,
             boot_id,
             epoch,
             config.quic_port,
@@ -1825,6 +1911,7 @@ async fn broadcast_datagram_all(
 fn build_signed_beacon(
     device_keypair: &DeviceKeypair,
     config: &DiscoveryConfig,
+    dyn_profile: &DynamicBeaconProfile,
     boot_id: u64,
     seq: u64,
     is_bridge: bool,
@@ -1833,23 +1920,23 @@ fn build_signed_beacon(
     let mut beacon = DiscoveryBeacon {
         proto_version: PROTO_VERSION,
         app_version: config.app_version.clone(),
-        network_hash: config.network_hash,
+        network_hash: dyn_profile.network_hash,
         boot_id,
         seq,
-        user_id: config.user_id,
+        user_id: dyn_profile.user_id,
         device_id: device_keypair.device_id(),
         dev_pk: device_keypair.public_key(),
-        display_name: config.display_name.clone(),
-        department: config.department.clone(),
-        device_name: config.device_name.clone(),
+        display_name: dyn_profile.display_name.clone(),
+        department: dyn_profile.department.clone(),
+        device_name: dyn_profile.device_name.clone(),
         device_type: config.device_type,
-        presence: config.presence,
-        status_text: config.status_text.clone(),
-        profile_version: config.profile_version,
+        presence: dyn_profile.presence,
+        status_text: dyn_profile.status_text.clone(),
+        profile_version: dyn_profile.profile_version,
         quic_port: config.quic_port,
         is_bridge,
         bridge_load,
-        capability_flags: config.capability_flags,
+        capability_flags: dyn_profile.capability_flags,
         timestamp_ms: now_unix_ms(),
         signature: [0u8; 64],
     };

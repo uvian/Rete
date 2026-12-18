@@ -6,6 +6,9 @@
 //!   signature, and exact binding between `DeviceCert.dev_pk` and the QUIC mTLS certificate key.
 //! - Provides typed `ControlFrame` send/receive operations for `ChatMessage` and `DeliveryAck`.
 
+use std::future::Future;
+use std::pin::Pin;
+
 use lm_crypto::verify_device_cert;
 use lm_proto::{
     ChatMessage, ControlFrame, ControlHello, ControlHelloAck, DeliveryAck, DeviceCert, DeviceId,
@@ -47,6 +50,23 @@ pub trait HandshakePolicy: Send + Sync {
 pub struct AllowAllPolicy;
 
 impl HandshakePolicy for AllowAllPolicy {}
+
+/// Boxed `Send` future alias used by `ControlStreamHandler`.
+pub type ControlFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Optional application-level dispatcher for verified Stream `0x01` frames.
+///
+/// When installed on `NetNodeConfig`, every incoming `ControlFrame` after `ControlHello`
+/// handshake is routed here; returning `Some(reply)` writes the reply frame immediately on the
+/// same bidirectional stream (enabling `ChatMessage -> DeliveryAck`, `Nudge -> NudgeAck`,
+/// `SyncRequest -> SyncBatch`, and `ProfileRequest -> ProfileSync`).
+pub trait ControlStreamHandler: Send + Sync {
+    fn handle_frame<'a>(
+        &'a self,
+        peer: &'a ControlHandshakeInfo,
+        frame: ControlFrame,
+    ) -> ControlFuture<'a, Option<ControlFrame>>;
+}
 
 /// Verified peer metadata negotiated during the Stream `0x01` handshake.
 #[derive(Debug, Clone)]

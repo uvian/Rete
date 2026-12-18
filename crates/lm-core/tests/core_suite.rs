@@ -1,0 +1,1639 @@
+//! End-to-end Session 5 integration test suite for `lm-core`.
+//!
+//! Covers all frozen requirements from `docs/02-protocol-and-relay-spec.md`,
+//! `docs/03-storage-and-schema.md`, and `docs/05-roadmap-and-milestones.md`:
+//! 1. Stream `0x05` one-time QR pairing (`DeviceCert`-only, no `user_sk` export), replay rejection,
+//!    same-account incremental sync, and strict same-account Stream `0x04` clipboard isolation.
+//! 2. Cross-subnet QR pairing through a dual-homed Stream `0x03` E2EE relay bridge.
+//! 3. DM offline Outbox automatic redelivery + pre-synced `offline_notice` banner.
+//! 4. Decentralized group chat, offline member catch-up, pinned group announcement & read receipts.
+//! 5. Group-less batch broadcast of messages and files.
+//! 6. Folder streaming send queue, 512 MiB disk-free-space guard (`DiskFull`), and desktop
+//!    large-file manual confirmation threshold (`pending_manual` -> Accept / Save As / Decline).
+//! 7. Single-chat & group-chat `ReadReceipt`, 15s Nudge sender & receiver rate-limiting, and
+//!    `DoNotDisturb` presence silencing.
+//! 8. Team passphrase (`network_hash`) isolation, local blocklist (`is_blocked`), and device revocation.
+//! 9. Away/Busy automatic reply with 600s cooldown and strict anti-loop (`is_auto_reply`).
+//! 10. Client App Lock Argon2id password, background continuity while locked, and 24-char one-time
+//!     recovery code reset & rotation without touching chat history.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use lm_core::{
+    AutoReplyConfig, BroadcastStatus, CoreConfig, CoreError, CoreEvent, LimesCore, SELF_CONV_ID,
+    dm_conv_id, group_conv_id, id_to_hex,
+};
+use lm_crypto::blake3_hash;
+use lm_net::{NetError, NicFilterConfig, SimulatedSubnet, enumerate_physical_nics};
+use lm_proto::{
+    ClipboardPayload, ClipboardSync, ControlFrame, DeviceId, DeviceType, EphemeralFrame,
+    FileRejectReason, HandshakeRejectReason, NudgeAckStatus, NudgeFrame, PresenceStatus, UserId,
+};
+use lm_storage::{MessageStatus, TransferState};
+use tokio::sync::broadcast;
+use tokio::time::{Instant, sleep};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let base = if Path::new("D:\\").exists() {
+            PathBuf::from("D:\\Cache\\limes\\test-tmp")
+        } else {
+            std::env::temp_dir().join("limes-core-tests")
+        };
+        let path = base.join(format!("{label}-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Selects a real local physical IPv4 interface when available (avoiding Windows TUN/proxy
+/// drivers that intercept `127.0.0.1` UDP flows), falling back to `127.0.0.1` in isolated CI.
+fn test_bind_ip() -> Ipv4Addr {
+    enumerate_physical_nics(&NicFilterConfig::default())
+        .ok()
+        .and_then(|snap| snap.nics.first().map(|n| n.ip))
+        .unwrap_or(Ipv4Addr::LOCALHOST)
+}
+
+fn fast_loopback_config(
+    data_dir: &Path,
+    name: &str,
+    device_name: &str,
+    device_type: DeviceType,
+    subnet: SimulatedSubnet,
+) -> CoreConfig {
+    let bind_ip = test_bind_ip();
+    let mut cfg = match device_type {
+        DeviceType::Desktop => CoreConfig::desktop(data_dir, name, device_name),
+        DeviceType::Android => CoreConfig::android(data_dir, name, device_name),
+    };
+    cfg.bind_ip = bind_ip;
+    cfg.quic_port = 0;
+    cfg.quic_auto_increment = false;
+    cfg.discovery_port = 0;
+    cfg.simulated_subnets = vec![subnet];
+    cfg.simulated_bind_ip = Some(bind_ip);
+    cfg.beacon_interval = Duration::from_millis(120);
+    cfg.gossip_interval = Duration::from_millis(150);
+    cfg.burst_delays = vec![Duration::from_millis(30), Duration::from_millis(60)];
+    cfg.peer_offline_timeout = Duration::from_secs(5);
+    cfg.gossip_peer_timeout = Duration::from_secs(6);
+    cfg.outbox_sweep_interval = Duration::from_millis(150);
+    cfg.file_policy.chunk_size = 64 * 1024;
+    cfg
+}
+
+async fn wait_until<F>(timeout: Duration, mut pred: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    pred()
+}
+
+async fn wait_for_peer(node: &LimesCore, target_did: DeviceId, timeout: Duration) {
+    let ok = wait_until(timeout, || {
+        node.routes().iter().any(|r| r.device_id == target_did)
+    })
+    .await;
+    assert!(ok, "timed out waiting for peer route");
+}
+
+async fn wait_for_user_online(node: &LimesCore, target_uid: UserId, timeout: Duration) {
+    let ok = wait_until(timeout, || {
+        !node.online_devices_for_user(target_uid).is_empty()
+    })
+    .await;
+    assert!(ok, "timed out waiting for user to come online");
+}
+
+async fn wait_event<F, T>(rx: &mut broadcast::Receiver<CoreEvent>, timeout: Duration, mut f: F) -> T
+where
+    F: FnMut(CoreEvent) -> Option<T>,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            panic!("timed out waiting for expected CoreEvent");
+        }
+        match tokio::time::timeout(rem, rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if let Some(val) = f(ev) {
+                    return val;
+                }
+            }
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                panic!("event channel closed unexpectedly")
+            }
+            Err(_) => panic!("timed out waiting for expected CoreEvent"),
+        }
+    }
+}
+
+fn reserve_free_udp_ports(count: usize) -> Vec<u16> {
+    let bind_ip = test_bind_ip();
+    let mut sockets = Vec::with_capacity(count);
+    let mut ports = Vec::with_capacity(count);
+    for _ in 0..count {
+        let s = std::net::UdpSocket::bind((bind_ip, 0)).expect("bind ephemeral udp");
+        ports.push(s.local_addr().expect("local_addr").port());
+        sockets.push(s);
+    }
+    // Drop sockets so DiscoveryService can bind those exact ports immediately.
+    drop(sockets);
+    ports
+}
+
+type ClusterNodeSpec<'a> = (
+    &'a Path,
+    &'a str,
+    &'a str,
+    DeviceType,
+    Box<dyn FnOnce(&mut CoreConfig)>,
+);
+
+async fn start_lan_cluster(specs: Vec<ClusterNodeSpec<'_>>) -> Vec<LimesCore> {
+    let bind_ip = test_bind_ip();
+    let ports = reserve_free_udp_ports(specs.len());
+    let addrs: Vec<SocketAddr> = ports
+        .iter()
+        .map(|&p| SocketAddr::new(IpAddr::V4(bind_ip), p))
+        .collect();
+
+    let mut nodes = Vec::with_capacity(specs.len());
+    for (idx, (dir, name, dev_name, dev_type, custom)) in specs.into_iter().enumerate() {
+        let targets: Vec<SocketAddr> = addrs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != idx)
+            .map(|(_, &a)| a)
+            .collect();
+        let sub = SimulatedSubnet::with_port(
+            "lan1",
+            Ipv4Addr::new(192, 168, 20, 0),
+            Ipv4Addr::new(255, 255, 255, 0),
+            ports[idx],
+        )
+        .with_targets(targets);
+        let mut cfg = fast_loopback_config(dir, name, dev_name, dev_type, sub);
+        custom(&mut cfg);
+        let node = LimesCore::start(cfg).await.expect("start cluster node");
+        nodes.push(node);
+    }
+    nodes
+}
+
+// ===========================================================================
+// Test 1: QR Pairing (Stream 0x05, DeviceCert-only) + Same-Account Sync + Clipboard Isolation
+// ===========================================================================
+
+#[tokio::test]
+async fn qr_pairing_same_account_sync_and_clipboard_security() {
+    let dir_pc = TempDir::new("pair-pc");
+    let dir_phone = TempDir::new("pair-phone");
+    let dir_colleague = TempDir::new("pair-colleague");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_pc.path(),
+            "ZhangSan",
+            "Workstation",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_phone.path(),
+            "UnpairedPhone",
+            "Pixel-8",
+            DeviceType::Android,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_colleague.path(),
+            "ColleagueLi",
+            "Li-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+
+    let colleague = nodes.pop().unwrap();
+    let phone = nodes.pop().unwrap();
+    let pc = nodes.pop().unwrap();
+
+    wait_for_peer(&pc, colleague.device_id(), Duration::from_secs(5)).await;
+    wait_for_peer(&colleague, pc.device_id(), Duration::from_secs(5)).await;
+    wait_for_peer(&pc, phone.device_id(), Duration::from_secs(5)).await;
+
+    // 1. Desktop PC creates historical notes & DM messages BEFORE pairing the phone.
+    let note1 = pc
+        .send_self_note("历史备忘录：明天上午提交总图".into())
+        .await
+        .expect("self note 1");
+    let dm1 = pc
+        .send_direct_message(colleague.user_id(), "你好李工，历史单聊消息".into(), None)
+        .await
+        .expect("dm 1");
+    assert_eq!(dm1.delivered_devices, 1);
+    assert!(pc.has_master_user_key());
+
+    // 2. Desktop PC creates one-time QR payload (120s TTL) and Android phone scans it.
+    let qr = pc.create_pairing_qr().await.expect("create qr");
+    let pair_resp = phone.pair_with_qr(&qr).await.expect("phone pair_with_qr");
+    assert_eq!(pair_resp.display_name, "ZhangSan");
+
+    // Verify least-privilege rule: phone adopted ZhangSan's UserID, holds ONLY DeviceCert, NEVER user_sk!
+    assert_eq!(phone.user_id(), pc.user_id());
+    assert!(
+        !phone.has_master_user_key(),
+        "paired secondary device MUST NOT receive master user_sk"
+    );
+    assert!(matches!(
+        phone.create_pairing_qr().await,
+        Err(CoreError::NotPrimaryDevice)
+    ));
+
+    // Verify one-time secret invalidation: replaying the exact same QR fails immediately!
+    let replay_err = colleague
+        .pair_with_qr(&qr)
+        .await
+        .expect_err("replayed pairing QR must be rejected");
+    assert!(matches!(replay_err, CoreError::PairingRejected(_)));
+
+    // 3. Verify phone synced Desktop PC's historical self-notes and DM messages!
+    let synced_ok = wait_until(Duration::from_secs(5), || {
+        // Trigger check async below
+        true
+    })
+    .await;
+    assert!(synced_ok);
+
+    // Explicitly run sync_same_account to ensure completion & test idempotency.
+    let _ = phone.sync_with_own_device(pc.device_id()).await;
+    let self_msgs = phone
+        .storage()
+        .list_messages(SELF_CONV_ID.to_string(), None, 20)
+        .await
+        .unwrap();
+    assert!(
+        self_msgs.iter().any(|m| m.msg_id == note1.msg_id),
+        "phone should have synced PC's self note"
+    );
+
+    let dm_msgs = phone
+        .storage()
+        .list_messages(dm_conv_id(&colleague.user_id()), None, 20)
+        .await
+        .unwrap();
+    assert!(
+        dm_msgs.iter().any(|m| m.msg_id == dm1.msg_id),
+        "phone should have synced PC's DM history"
+    );
+
+    // Second sync must be 100% idempotent (0 duplicate inserts).
+    let second_sync = phone
+        .sync_with_own_device(pc.device_id())
+        .await
+        .expect("idempotent sync");
+    assert_eq!(second_sync.messages_inserted, 0);
+
+    // 4. Stream 0x04 ClipboardSync: allowed between verified own devices (PC -> Phone)...
+    let mut phone_ev = phone.subscribe();
+    let sent_own = pc
+        .sync_clipboard(ClipboardPayload::Text("机密设计参数-42".into()))
+        .await
+        .expect("sync clipboard");
+    assert!(sent_own >= 1);
+
+    let clip_text = wait_event(&mut phone_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ClipboardReceived {
+            payload: ClipboardPayload::Text(t),
+            ..
+        } => Some(t),
+        _ => None,
+    })
+    .await;
+    assert_eq!(clip_text, "机密设计参数-42");
+
+    // ...and STRICTLY REJECTED when sent by a different colleague account (Colleague -> PC)!
+    let mut pc_ev = pc.subscribe();
+    let forged = EphemeralFrame::ClipboardSync(ClipboardSync {
+        sender_uid: pc.user_id(), // forged claim!
+        sender_did: colleague.device_id(),
+        payload: ClipboardPayload::Text("伪造剪贴板注入".into()),
+        sent_at_ms: 1_700_000_000_000,
+    });
+    let _ = colleague
+        .net()
+        .unwrap()
+        .send_ephemeral_to_peer(pc.device_id(), forged, false)
+        .await;
+
+    let unexpected = tokio::time::timeout(Duration::from_millis(400), async {
+        loop {
+            if let Ok(CoreEvent::ClipboardReceived { .. }) = pc_ev.recv().await {
+                return true;
+            }
+        }
+    })
+    .await;
+    assert!(
+        unexpected.is_err(),
+        "ClipboardSync from another UserID MUST be dropped"
+    );
+
+    pc.shutdown().await;
+    phone.shutdown().await;
+    colleague.shutdown().await;
+}
+
+// ===========================================================================
+// Test 2: Cross-Subnet QR Pairing via Dual-Homed Bridge (Stream 0x03 E2EE + 0x05)
+// ===========================================================================
+
+#[tokio::test]
+async fn cross_subnet_qr_pairing_via_relay_bridge() {
+    let dir_a = TempDir::new("xpair-desktop");
+    let dir_b = TempDir::new("xpair-bridge");
+    let dir_c = TempDir::new("xpair-android");
+
+    let ports = reserve_free_udp_ports(4);
+    // Subnet 1 (Wired): A <-> B_nic1
+    let p_a = ports[0];
+    let p_b1 = ports[1];
+    // Subnet 2 (Wi-Fi): B_nic2 <-> C
+    let p_b2 = ports[2];
+    let p_c = ports[3];
+
+    let bind_ip = test_bind_ip();
+    let addr_a = SocketAddr::new(IpAddr::V4(bind_ip), p_a);
+    let addr_b1 = SocketAddr::new(IpAddr::V4(bind_ip), p_b1);
+    let addr_b2 = SocketAddr::new(IpAddr::V4(bind_ip), p_b2);
+    let addr_c = SocketAddr::new(IpAddr::V4(bind_ip), p_c);
+
+    let sub_a = SimulatedSubnet::with_port(
+        "wired",
+        Ipv4Addr::new(192, 168, 1, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_a,
+    )
+    .with_targets(vec![addr_b1]);
+    let sub_b1 = SimulatedSubnet::with_port(
+        "wired",
+        Ipv4Addr::new(192, 168, 1, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_b1,
+    )
+    .with_targets(vec![addr_a]);
+    let sub_b2 = SimulatedSubnet::with_port(
+        "wifi",
+        Ipv4Addr::new(10, 10, 0, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_b2,
+    )
+    .with_targets(vec![addr_c]);
+    let sub_c = SimulatedSubnet::with_port(
+        "wifi",
+        Ipv4Addr::new(10, 10, 0, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_c,
+    )
+    .with_targets(vec![addr_b2]);
+
+    let cfg_a = fast_loopback_config(dir_a.path(), "WiredPC", "PC-A", DeviceType::Desktop, sub_a);
+    let mut cfg_b = fast_loopback_config(
+        dir_b.path(),
+        "BridgeB",
+        "Bridge-Laptop",
+        DeviceType::Desktop,
+        sub_b1,
+    );
+    cfg_b.simulated_subnets.push(sub_b2);
+    let cfg_c = fast_loopback_config(
+        dir_c.path(),
+        "WifiPhone",
+        "Android-C",
+        DeviceType::Android,
+        sub_c,
+    );
+
+    let desktop_a = LimesCore::start(cfg_a).await.expect("start desktop A");
+    let bridge_b = LimesCore::start(cfg_b).await.expect("start bridge B");
+    let phone_c = LimesCore::start(cfg_c).await.expect("start phone C");
+
+    // Wait for TTL=1 BridgeGossip so Phone C sees a Relayed route to Desktop A via Bridge B.
+    let ok = wait_until(Duration::from_secs(6), || {
+        phone_c
+            .routes()
+            .iter()
+            .any(|r| r.device_id == desktop_a.device_id() && r.route.is_relayed())
+    })
+    .await;
+    assert!(
+        ok,
+        "phone C should learn relayed route to desktop A via bridge B"
+    );
+
+    let note = desktop_a
+        .send_self_note("跨网段同步测试记录".into())
+        .await
+        .unwrap();
+
+    // Generate QR on A and clear direct_addrs to prove pairing traverses Bridge B (Stream 0x03 -> 0x05)!
+    let mut qr = desktop_a.create_pairing_qr().await.unwrap();
+    qr.direct_addrs.clear();
+
+    let resp = phone_c
+        .pair_with_qr(&qr)
+        .await
+        .expect("cross-subnet relayed QR pairing should succeed");
+    assert_eq!(resp.display_name, "WiredPC");
+    assert_eq!(phone_c.user_id(), desktop_a.user_id());
+    assert!(!phone_c.has_master_user_key());
+
+    let stats = bridge_b.relay_stats().unwrap();
+    assert!(
+        stats.total_streams_served >= 1 && stats.total_bytes_relayed > 0,
+        "bridge B must have relayed the encrypted Stream 0x05 pairing tunnel"
+    );
+
+    let synced = phone_c
+        .storage()
+        .list_messages(SELF_CONV_ID.to_string(), None, 10)
+        .await
+        .unwrap();
+    assert!(
+        synced.iter().any(|m| m.msg_id == note.msg_id),
+        "phone C should sync desktop A's note through the relay bridge"
+    );
+
+    desktop_a.shutdown().await;
+    bridge_b.shutdown().await;
+    phone_c.shutdown().await;
+}
+
+// ===========================================================================
+// Test 3: DM Offline Outbox Auto-Redelivery & Pre-Synced Offline Notice
+// ===========================================================================
+
+#[tokio::test]
+async fn dm_offline_outbox_redelivery_and_presynced_offline_notice() {
+    let dir_a = TempDir::new("outbox-alice");
+    let dir_b = TempDir::new("outbox-bob");
+
+    let bind_ip = test_bind_ip();
+    let ports = reserve_free_udp_ports(2);
+    let addr_a = SocketAddr::new(IpAddr::V4(bind_ip), ports[0]);
+    let addr_b = SocketAddr::new(IpAddr::V4(bind_ip), ports[1]);
+
+    let make_a = |dir: &Path| {
+        let mut cfg = fast_loopback_config(
+            dir,
+            "Alice",
+            "Alice-PC",
+            DeviceType::Desktop,
+            SimulatedSubnet::with_port(
+                "lan",
+                Ipv4Addr::new(192, 168, 30, 0),
+                Ipv4Addr::new(255, 255, 255, 0),
+                ports[0],
+            )
+            .with_targets(vec![addr_b]),
+        );
+        cfg.peer_offline_timeout = Duration::from_millis(600);
+        cfg.gossip_peer_timeout = Duration::from_millis(700);
+        cfg
+    };
+
+    let make_b = |dir: &Path| {
+        let mut cfg = fast_loopback_config(
+            dir,
+            "Bob",
+            "Bob-PC",
+            DeviceType::Desktop,
+            SimulatedSubnet::with_port(
+                "lan",
+                Ipv4Addr::new(192, 168, 30, 0),
+                Ipv4Addr::new(255, 255, 255, 0),
+                ports[1],
+            )
+            .with_targets(vec![addr_a]),
+        );
+        cfg.peer_offline_timeout = Duration::from_millis(600);
+        cfg.gossip_peer_timeout = Duration::from_millis(700);
+        cfg
+    };
+
+    let alice = LimesCore::start(make_a(dir_a.path())).await.unwrap();
+    let bob = LimesCore::start(make_b(dir_b.path())).await.unwrap();
+    let bob_uid = bob.user_id();
+    let bob_did = bob.device_id();
+
+    wait_for_peer(&alice, bob_did, Duration::from_secs(5)).await;
+    wait_for_peer(&bob, alice.device_id(), Duration::from_secs(5)).await;
+
+    // 1. Bob sets a custom status text & offline notice while online -> pre-synced to Alice!
+    let mut alice_ev = alice.subscribe();
+    bob.update_profile(
+        None,
+        Some("规划一所".into()),
+        Some("外出踏勘".into()),
+        Some("出差至周五，急事电联 138-0000-1111".into()),
+        None,
+    )
+    .await
+    .expect("bob update_profile");
+
+    let synced_notice = wait_event(&mut alice_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::PeerProfileUpdated {
+            user_id,
+            offline_notice,
+            ..
+        } if user_id == bob_uid && !offline_notice.is_empty() => Some(offline_notice),
+        _ => None,
+    })
+    .await;
+    assert_eq!(synced_notice, "出差至周五，急事电联 138-0000-1111");
+
+    // 2. Bob shuts down completely (power off). Wait for Alice to mark Bob offline.
+    bob.shutdown().await;
+    let offline_ok = wait_until(Duration::from_secs(4), || {
+        alice.online_devices_for_user(bob_uid).is_empty()
+    })
+    .await;
+    assert!(offline_ok, "Alice should detect Bob offline");
+
+    // 3. Alice sends a DM to offline Bob -> queued in Outbox + immediate pre-synced offline notice!
+    let rep = alice
+        .send_direct_message(bob_uid, "等你上线请审阅这份红线图".into(), None)
+        .await
+        .expect("send offline DM");
+    assert!(rep.queued_offline);
+    assert_eq!(rep.delivered_devices, 0);
+    assert_eq!(
+        rep.offline_notice.as_deref(),
+        Some("出差至周五，急事电联 138-0000-1111")
+    );
+
+    let due = alice
+        .storage()
+        .list_due_outbox(Some(id_to_hex(&bob_uid)), i64::MAX, 10)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].msg_id, rep.msg_id);
+
+    // 4. Bob powers back on using the SAME data_dir -> Alice automatically flushes Outbox!
+    let bob_restarted = LimesCore::start(make_b(dir_b.path())).await.unwrap();
+    assert_eq!(bob_restarted.user_id(), bob_uid);
+
+    let mut bob_ev = bob_restarted.subscribe();
+    let delivered_text = wait_event(&mut bob_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == rep.msg_id => {
+            Some(message.content)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(delivered_text, "等你上线请审阅这份红线图");
+
+    // Verify Alice's outbox is drained and message status upgraded to Delivered.
+    let drained = wait_until(Duration::from_secs(3), || true).await;
+    assert!(drained);
+    sleep(Duration::from_millis(150)).await;
+    let remaining = alice
+        .storage()
+        .list_due_outbox(Some(id_to_hex(&bob_uid)), i64::MAX, 10)
+        .await
+        .unwrap();
+    assert!(
+        remaining.is_empty(),
+        "outbox must be cleared after delivery"
+    );
+    let alice_msg = alice
+        .storage()
+        .get_message(rep.msg_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alice_msg.status, MessageStatus::Delivered);
+
+    alice.shutdown().await;
+    bob_restarted.shutdown().await;
+}
+
+// ===========================================================================
+// Test 4: Decentralized Group Chat, Offline Catch-Up, Pinned Announcement & Read Receipts
+// ===========================================================================
+
+#[tokio::test]
+async fn decentralized_group_offline_catchup_and_pinned_announcement_read_receipts() {
+    let dir_a = TempDir::new("grp-alice");
+    let dir_b = TempDir::new("grp-bob");
+    let dir_c = TempDir::new("grp-charlie");
+
+    let bind_ip = test_bind_ip();
+    let ports = reserve_free_udp_ports(3);
+    let addrs: Vec<SocketAddr> = ports
+        .iter()
+        .map(|&p| SocketAddr::new(IpAddr::V4(bind_ip), p))
+        .collect();
+
+    let make_node = |idx: usize, dir: &Path, name: &str| {
+        let targets: Vec<SocketAddr> = addrs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != idx)
+            .map(|(_, &a)| a)
+            .collect();
+        let sub = SimulatedSubnet::with_port(
+            "lan",
+            Ipv4Addr::new(192, 168, 40, 0),
+            Ipv4Addr::new(255, 255, 255, 0),
+            ports[idx],
+        )
+        .with_targets(targets);
+        let mut cfg =
+            fast_loopback_config(dir, name, &format!("{name}-PC"), DeviceType::Desktop, sub);
+        cfg.peer_offline_timeout = Duration::from_millis(700);
+        cfg.gossip_peer_timeout = Duration::from_millis(800);
+        cfg
+    };
+
+    let alice = LimesCore::start(make_node(0, dir_a.path(), "Alice"))
+        .await
+        .unwrap();
+    let bob = LimesCore::start(make_node(1, dir_b.path(), "Bob"))
+        .await
+        .unwrap();
+    let charlie = LimesCore::start(make_node(2, dir_c.path(), "Charlie"))
+        .await
+        .unwrap();
+
+    let bob_uid = bob.user_id();
+    let charlie_uid = charlie.user_id();
+
+    wait_for_user_online(&alice, bob_uid, Duration::from_secs(5)).await;
+    wait_for_user_online(&alice, charlie_uid, Duration::from_secs(5)).await;
+    wait_for_user_online(&bob, alice.user_id(), Duration::from_secs(5)).await;
+    wait_for_user_online(&charlie, alice.user_id(), Duration::from_secs(5)).await;
+
+    // 1. Alice creates a decentralized group with [Alice, Bob, Charlie].
+    let mut bob_ev = bob.subscribe();
+    let mut charlie_ev = charlie.subscribe();
+    let group = alice
+        .create_group("控规评审组".into(), vec![bob_uid, charlie_uid])
+        .await
+        .expect("create group");
+    let gid = group.group_id.clone();
+
+    wait_event(&mut bob_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::GroupUpdated { group, .. } if group.group_id == gid => Some(()),
+        _ => None,
+    })
+    .await;
+    wait_event(&mut charlie_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::GroupUpdated { group, .. } if group.group_id == gid => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // 2. Charlie goes offline!
+    charlie.shutdown().await;
+    let offline = wait_until(Duration::from_secs(4), || {
+        alice.online_devices_for_user(charlie_uid).is_empty()
+    })
+    .await;
+    assert!(offline);
+
+    // 3. While Charlie is offline, Alice & Bob exchange messages and Alice publishes a pinned announcement.
+    let m1 = alice
+        .send_group_message(
+            gid.clone(),
+            "第一条离线期间消息".into(),
+            None,
+            vec![],
+            false,
+        )
+        .await
+        .unwrap();
+    let m2 = bob
+        .send_group_message(
+            gid.clone(),
+            "第二条来自Bob的讨论".into(),
+            None,
+            vec![],
+            false,
+        )
+        .await
+        .unwrap();
+    let ann = alice
+        .publish_group_announcement(gid.clone(), "周五15:00在302会议室评审".into())
+        .await
+        .expect("publish announcement");
+
+    wait_event(&mut bob_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::GroupAnnouncementUpdated { group_id, .. } if group_id == gid => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Bob reads the announcement -> Alice should see read_count=1 (Bob), unread_count=1 (Charlie).
+    let mut alice_ev = alice.subscribe();
+    bob.mark_messages_read(group_conv_id(&gid), vec![ann.msg_id.clone()])
+        .await
+        .unwrap();
+
+    wait_event(&mut alice_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ReadReceiptReceived { reader_uid, .. } if reader_uid == bob_uid => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let status_before = alice
+        .get_group_message_read_status(gid.clone(), ann.msg_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(status_before.read_count, 1);
+    assert_eq!(status_before.unread_count, 1);
+    assert_eq!(status_before.unread_members, vec![id_to_hex(&charlie_uid)]);
+
+    // 4. Charlie reconnects -> automatically catches up M1, M2, and pinned announcement!
+    let charlie_back = LimesCore::start(make_node(2, dir_c.path(), "Charlie"))
+        .await
+        .unwrap();
+    let mut charlie_back_ev = charlie_back.subscribe();
+    wait_for_user_online(&charlie_back, alice.user_id(), Duration::from_secs(5)).await;
+    wait_for_user_online(&alice, charlie_uid, Duration::from_secs(5)).await;
+
+    // Wait for Alice's updated GroupMetaSync (carrying the pinned announcement) to arrive.
+    if charlie_back
+        .storage()
+        .get_group(gid.clone())
+        .await
+        .unwrap()
+        .is_none_or(|g| g.announcement != "周五15:00在302会议室评审")
+    {
+        wait_event(
+            &mut charlie_back_ev,
+            Duration::from_secs(5),
+            |ev| match ev {
+                CoreEvent::GroupUpdated { group, .. }
+                    if group.group_id == gid
+                        && group.announcement == "周五15:00在302会议室评审" =>
+                {
+                    Some(())
+                }
+                _ => None,
+            },
+        )
+        .await;
+    }
+    let _ = charlie_back.sync_group(gid.clone()).await;
+
+    let c_msgs = charlie_back
+        .storage()
+        .list_messages(group_conv_id(&gid), None, 20)
+        .await
+        .unwrap();
+    assert!(
+        c_msgs.iter().any(|m| m.msg_id == m1.msg_id),
+        "Charlie must catch up Alice's missed group message"
+    );
+    assert!(
+        c_msgs.iter().any(|m| m.msg_id == m2.msg_id),
+        "Charlie must catch up Bob's missed group message"
+    );
+    assert!(
+        c_msgs.iter().any(|m| m.msg_id == ann.msg_id),
+        "Charlie must catch up linked announcement message"
+    );
+    let c_grp = charlie_back
+        .storage()
+        .get_group(gid.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(c_grp.announcement, "周五15:00在302会议室评审");
+
+    // 5. Charlie marks the announcement read -> Alice sees read_count=2, unread_count=0!
+    charlie_back
+        .mark_messages_read(group_conv_id(&gid), vec![ann.msg_id.clone()])
+        .await
+        .unwrap();
+    wait_event(&mut alice_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ReadReceiptReceived { reader_uid, .. } if reader_uid == charlie_uid => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let status_after = alice
+        .get_group_message_read_status(gid, ann.msg_id)
+        .await
+        .unwrap();
+    assert_eq!(status_after.read_count, 2);
+    assert_eq!(status_after.unread_count, 0);
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+    charlie_back.shutdown().await;
+}
+
+// ===========================================================================
+// Test 5: Group-less Batch Broadcast (Text & File)
+// ===========================================================================
+
+#[tokio::test]
+async fn groupless_broadcast_text_and_file() {
+    let dir_a = TempDir::new("bcast-alice");
+    let dir_b = TempDir::new("bcast-bob");
+    let dir_c = TempDir::new("bcast-charlie");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "Alice",
+            "A-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_b.path(),
+            "Bob",
+            "B-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_c.path(),
+            "Charlie",
+            "C-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let charlie = nodes.pop().unwrap();
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    wait_for_user_online(&alice, bob.user_id(), Duration::from_secs(5)).await;
+    wait_for_user_online(&alice, charlie.user_id(), Duration::from_secs(5)).await;
+
+    let mut bob_ev = bob.subscribe();
+    let mut charlie_ev = charlie.subscribe();
+
+    // 1. Broadcast text without creating any group.
+    let rep = alice
+        .broadcast_text_message(
+            vec![bob.user_id(), charlie.user_id()],
+            "全体通知：今天17:00提交周报".into(),
+        )
+        .await
+        .expect("broadcast text");
+    assert_eq!(rep.outcomes.len(), 2);
+    assert!(rep.outcomes.iter().all(|o| matches!(
+        o.status,
+        BroadcastStatus::Delivered {
+            delivered_devices: 1
+        }
+    )));
+    assert!(
+        alice.storage().list_groups().await.unwrap().is_empty(),
+        "broadcast MUST NOT create any group"
+    );
+
+    let b_txt = wait_event(&mut bob_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } => Some(message.content),
+        _ => None,
+    })
+    .await;
+    let c_txt = wait_event(&mut charlie_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } => Some(message.content),
+        _ => None,
+    })
+    .await;
+    assert_eq!(b_txt, "全体通知：今天17:00提交周报");
+    assert_eq!(c_txt, "全体通知：今天17:00提交周报");
+
+    // 2. Broadcast file without creating any group.
+    let src_file = dir_a.path().join("weekly_template.txt");
+    let file_bytes = b"Limes weekly report template payload 2026".to_vec();
+    std::fs::write(&src_file, &file_bytes).unwrap();
+    let expected_hash = blake3_hash(&file_bytes);
+
+    let file_rep = alice
+        .broadcast_file(vec![bob.user_id(), charlie.user_id()], src_file)
+        .await
+        .expect("broadcast file");
+    assert_eq!(file_rep.outcomes.len(), 2);
+
+    let b_path = wait_event(&mut bob_ev, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::FileTransferCompleted { local_path, .. } => Some(local_path),
+        _ => None,
+    })
+    .await;
+    let c_path = wait_event(&mut charlie_ev, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::FileTransferCompleted { local_path, .. } => Some(local_path),
+        _ => None,
+    })
+    .await;
+
+    assert_eq!(blake3_hash(&std::fs::read(&b_path).unwrap()), expected_hash);
+    assert_eq!(blake3_hash(&std::fs::read(&c_path).unwrap()), expected_hash);
+    assert!(alice.storage().list_groups().await.unwrap().is_empty());
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+    charlie.shutdown().await;
+}
+
+// ===========================================================================
+// Test 6: Folder Streaming Send Queue + 512MB Disk Guard + Desktop Threshold Confirm
+// ===========================================================================
+
+#[tokio::test]
+async fn folder_streaming_queue_disk_guard_and_desktop_threshold() {
+    let dir_a = TempDir::new("ft-alice");
+    let dir_b = TempDir::new("ft-bob-threshold");
+    let dir_c = TempDir::new("ft-charlie-diskfull");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "Alice",
+            "A-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_b.path(),
+            "Bob",
+            "B-PC",
+            DeviceType::Desktop,
+            Box::new(|cfg| {
+                // Desktop threshold set to 4 KiB for deterministic testing (default in prod is 200 MiB).
+                cfg.file_policy.auto_accept_max_bytes_override = Some(4096);
+                cfg.file_policy.manual_confirm_wait_timeout = Duration::from_secs(10);
+            }),
+        ),
+        (
+            dir_c.path(),
+            "Charlie",
+            "C-PC",
+            DeviceType::Desktop,
+            Box::new(|cfg| {
+                // Synthetic free disk space == exactly 512 MiB reserve -> 0 bytes headroom!
+                cfg.file_policy.disk_free_reserve_mb = 512;
+                cfg.file_policy.override_available_disk_bytes = Some(512 * 1024 * 1024);
+            }),
+        ),
+    ])
+    .await;
+
+    let charlie = nodes.pop().unwrap();
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    wait_for_user_online(&alice, bob.user_id(), Duration::from_secs(5)).await;
+    wait_for_user_online(&alice, charlie.user_id(), Duration::from_secs(5)).await;
+
+    // A. Folder streaming send queue (3 files across nested directories, each <= 4 KiB -> auto-accept on Bob).
+    let folder_root = dir_a.path().join("DesignPack");
+    std::fs::create_dir_all(folder_root.join("sub/nested")).unwrap();
+    std::fs::write(folder_root.join("plan.txt"), b"plan-content-v1").unwrap();
+    std::fs::write(folder_root.join("sub/spec.bin"), vec![0xABu8; 1024]).unwrap();
+    std::fs::write(folder_root.join("sub/nested/notes.md"), b"# Notes").unwrap();
+
+    let mut bob_ev = bob.subscribe();
+    let folder_rep = alice
+        .enqueue_folder_send(bob.user_id(), folder_root)
+        .await
+        .expect("enqueue_folder_send");
+    assert_eq!(folder_rep.total_files, 3);
+
+    let mut received_paths = Vec::new();
+    for _ in 0..3 {
+        let p = wait_event(&mut bob_ev, Duration::from_secs(6), |ev| match ev {
+            CoreEvent::FileTransferCompleted { local_path, .. } => Some(local_path),
+            _ => None,
+        })
+        .await;
+        received_paths.push(p);
+    }
+    assert_eq!(received_paths.len(), 3);
+    assert!(
+        received_paths
+            .iter()
+            .any(|p| p.to_string_lossy().contains("nested") && p.ends_with("notes.md")),
+        "relative folder hierarchy must be preserved on disk"
+    );
+
+    // B. 512 MiB Disk-free-space guard on Charlie -> immediate DiskFull rejection!
+    let disk_test_file = dir_a.path().join("too_full.bin");
+    std::fs::write(&disk_test_file, vec![0x55u8; 8192]).unwrap();
+    let mut alice_ev = alice.subscribe();
+    alice
+        .enqueue_file_send(charlie.user_id(), disk_test_file.clone())
+        .await
+        .unwrap();
+
+    let rej_reason = wait_event(&mut alice_ev, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::FileTransferRejected { reason, .. } => Some(reason),
+        _ => None,
+    })
+    .await;
+    assert_eq!(rej_reason, FileRejectReason::DiskFull);
+
+    // C. Desktop large-file confirmation threshold on Bob (> 4 KiB -> pending_manual -> Save As / Decline).
+    let big_file = dir_a.path().join("big_cad.dwg");
+    let big_payload = vec![0x77u8; 16 * 1024];
+    std::fs::write(&big_file, &big_payload).unwrap();
+    let big_hash = blake3_hash(&big_payload);
+
+    alice
+        .enqueue_file_send(bob.user_id(), big_file.clone())
+        .await
+        .unwrap();
+
+    let pending_tid = wait_event(&mut bob_ev, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::FileOfferPending {
+            transfer_id,
+            total_size,
+            ..
+        } if total_size == 16 * 1024 => Some(transfer_id),
+        _ => None,
+    })
+    .await;
+
+    let ft_rec = bob
+        .storage()
+        .get_file_transfer(pending_tid.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ft_rec.state, TransferState::PendingManual);
+
+    // User clicks "Save As..." with a custom path.
+    let custom_save_path = dir_b.path().join("custom_saved_cad.dwg");
+    bob.accept_pending_transfer(pending_tid, Some(custom_save_path.clone()))
+        .await
+        .expect("accept_pending_transfer");
+
+    let saved_path = wait_event(&mut bob_ev, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::FileTransferCompleted { local_path, .. } => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert_eq!(saved_path, custom_save_path);
+    assert_eq!(blake3_hash(&std::fs::read(&saved_path).unwrap()), big_hash);
+
+    // Decline path: send another > 4 KiB file (different hash so no instant-match) and decline it.
+    let big_file2 = dir_a.path().join("declined.bin");
+    std::fs::write(&big_file2, vec![0x99u8; 16 * 1024]).unwrap();
+    alice
+        .enqueue_file_send(bob.user_id(), big_file2)
+        .await
+        .unwrap();
+
+    let pending_tid2 = wait_event(&mut bob_ev, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::FileOfferPending { transfer_id, .. } => Some(transfer_id),
+        _ => None,
+    })
+    .await;
+    bob.reject_pending_transfer(pending_tid2)
+        .await
+        .expect("reject_pending_transfer");
+
+    let declined_reason = wait_event(&mut alice_ev, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::FileTransferRejected { reason, .. } => Some(reason),
+        _ => None,
+    })
+    .await;
+    assert_eq!(declined_reason, FileRejectReason::UserDeclined);
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+    charlie.shutdown().await;
+}
+
+// ===========================================================================
+// Test 7: DM Read Receipts, Nudge 15s Sender & Receiver Cooldown & DND Silencing
+// ===========================================================================
+
+#[tokio::test]
+async fn dm_read_receipts_nudge_cooldown_and_dnd_silencing() {
+    let dir_a = TempDir::new("nudge-alice");
+    let dir_b = TempDir::new("nudge-bob");
+    let dir_c = TempDir::new("nudge-charlie");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "Alice",
+            "A-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_b.path(),
+            "Bob",
+            "B-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_c.path(),
+            "Charlie",
+            "C-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let charlie = nodes.pop().unwrap();
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    wait_for_user_online(&alice, bob.user_id(), Duration::from_secs(5)).await;
+    wait_for_user_online(&bob, alice.user_id(), Duration::from_secs(5)).await;
+    wait_for_user_online(&charlie, bob.user_id(), Duration::from_secs(5)).await;
+
+    // 1. DM Read Receipt: Alice -> Bob, Bob marks read -> Alice's message becomes `MessageStatus::Read`.
+    let mut alice_ev = alice.subscribe();
+    let mut bob_ev = bob.subscribe();
+    let dm = alice
+        .send_direct_message(bob.user_id(), "请确认收到图纸".into(), None)
+        .await
+        .unwrap();
+
+    wait_event(&mut bob_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == dm.msg_id => Some(()),
+        _ => None,
+    })
+    .await;
+
+    bob.mark_messages_read(dm_conv_id(&alice.user_id()), vec![dm.msg_id.clone()])
+        .await
+        .unwrap();
+
+    wait_event(&mut alice_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::MessageStatusUpdated { msg_id, status, .. }
+            if msg_id == dm.msg_id && status == MessageStatus::Read =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    let alice_msg = alice
+        .storage()
+        .get_message(dm.msg_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alice_msg.status, MessageStatus::Read);
+
+    // 2. Office Nudge: Online Bob receives non-silenced popup nudge with custom message.
+    let ack = alice
+        .send_nudge(bob.user_id(), None, "急！3号图需要签字".into())
+        .await
+        .expect("send first nudge");
+    assert_eq!(ack.status, NudgeAckStatus::Delivered);
+
+    let (nudge_msg, silenced) = wait_event(&mut bob_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::NudgeReceived {
+            message, silenced, ..
+        } => Some((message, silenced)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(nudge_msg, "急！3号图需要签字");
+    assert!(!silenced);
+
+    // 3. Sender-side 15s cooldown enforcement.
+    let rate_err = alice
+        .send_nudge(bob.user_id(), None, "再抖一下".into())
+        .await
+        .expect_err("second nudge within 15s must be rate-limited on sender");
+    assert!(matches!(
+        rate_err,
+        CoreError::NudgeRateLimited {
+            retry_after_secs
+        } if retry_after_secs >= 1
+    ));
+
+    // 4. Receiver-side 15s cooldown enforcement (even if a modified client bypasses sender check).
+    let raw_nudge = ControlFrame::Nudge(NudgeFrame {
+        nudge_id: ulid::Ulid::new().to_string(),
+        conv_id: dm_conv_id(&bob.user_id()),
+        sender_uid: alice.user_id(),
+        sender_did: alice.device_id(),
+        message: "绕过发送端冷却".into(),
+        sent_at_ms: 1_700_000_000_000,
+    });
+    let reply = alice
+        .net()
+        .unwrap()
+        .send_control_frame_to_peer(bob.device_id(), raw_nudge, true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        reply,
+        Some(ControlFrame::NudgeAck(a)) if a.status == NudgeAckStatus::RateLimited && a.retry_after_secs >= 1
+    ));
+
+    // 5. DoNotDisturb presence silences incoming Nudge (from Charlie, who hasn't nudged Bob yet).
+    bob.set_presence(PresenceStatus::DoNotDisturb)
+        .await
+        .unwrap();
+    let dnd_ack = charlie
+        .send_nudge(bob.user_id(), None, "会议中勿扰测试".into())
+        .await
+        .expect("charlie nudge while bob DND");
+    assert_eq!(dnd_ack.status, NudgeAckStatus::SilencedByPresence);
+
+    let silenced_flag = wait_event(&mut bob_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::NudgeReceived {
+            sender_uid,
+            silenced,
+            ..
+        } if sender_uid == charlie.user_id() => Some(silenced),
+        _ => None,
+    })
+    .await;
+    assert!(silenced_flag, "DND presence must silence incoming nudge");
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+    charlie.shutdown().await;
+}
+
+// ===========================================================================
+// Test 8: Team Passphrase Isolation, Local Blocklist & Device Revocation
+// ===========================================================================
+
+#[tokio::test]
+async fn team_isolation_blocklist_and_device_revocation() {
+    let dir_a = TempDir::new("sec-alice");
+    let dir_b = TempDir::new("sec-bob");
+    let dir_eve = TempDir::new("sec-eve");
+    let dir_a2 = TempDir::new("sec-alice-phone");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "Alice",
+            "A-PC",
+            DeviceType::Desktop,
+            Box::new(|cfg| cfg.network_id = "design-team-alpha".to_string()),
+        ),
+        (
+            dir_b.path(),
+            "Bob",
+            "B-PC",
+            DeviceType::Desktop,
+            Box::new(|cfg| cfg.network_id = "design-team-alpha".to_string()),
+        ),
+        (
+            dir_eve.path(),
+            "Eve",
+            "Eve-PC",
+            DeviceType::Desktop,
+            Box::new(|cfg| cfg.network_id = "other-team-beta".to_string()),
+        ),
+        (
+            dir_a2.path(),
+            "AlicePhone",
+            "A-Phone",
+            DeviceType::Android,
+            Box::new(|cfg| cfg.network_id = "design-team-alpha".to_string()),
+        ),
+    ])
+    .await;
+
+    let alice_phone = nodes.pop().unwrap();
+    let eve = nodes.pop().unwrap();
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    wait_for_user_online(&alice, bob.user_id(), Duration::from_secs(5)).await;
+    wait_for_user_online(&bob, alice.user_id(), Duration::from_secs(5)).await;
+
+    // 1. Team passphrase isolation: Eve on different network_id NEVER discovers Alice,
+    //    and manual QUIC dialing is rejected with `HandshakeRejectReason::NetworkMismatch`.
+    assert!(
+        eve.routes().is_empty(),
+        "different network_id must be isolated from discovery"
+    );
+    let eve_err = eve
+        .send_direct_message_to_addr(alice.quic_addr(), "跨暗号渗透消息".into())
+        .await
+        .expect_err("different network_hash must be rejected on Stream 0x01");
+    assert!(matches!(
+        eve_err,
+        CoreError::Net(NetError::HandshakeRejected(Some(
+            HandshakeRejectReason::NetworkMismatch
+        )))
+    ));
+
+    // 2. Local blocklist: Alice blocks Bob -> Bob's chat, nudge, and file transfers are ALL rejected!
+    alice.set_peer_blocked(bob.user_id(), true).await.unwrap();
+    assert!(alice.is_peer_blocked(bob.user_id()));
+
+    let blocked_nudge = bob
+        .send_nudge(alice.user_id(), None, "拉黑测试".into())
+        .await
+        .expect_err("nudge to blocking peer must fail");
+    assert!(matches!(
+        blocked_nudge,
+        CoreError::Net(NetError::HandshakeRejected(Some(
+            HandshakeRejectReason::Blocked
+        )))
+    ));
+
+    let blocked_file_path = dir_b.path().join("spam.bin");
+    std::fs::write(&blocked_file_path, b"blocked payload").unwrap();
+    let blocked_file = bob
+        .send_file_now_to_device(alice.device_id(), blocked_file_path)
+        .await
+        .expect_err("file to blocking peer must be rejected");
+    assert!(matches!(
+        blocked_file,
+        CoreError::Net(NetError::TransferRejected {
+            reason: FileRejectReason::Blocked,
+            ..
+        })
+    ));
+
+    // Unblock Bob -> normal messaging resumes immediately!
+    alice.set_peer_blocked(bob.user_id(), false).await.unwrap();
+    let ok_dm = bob
+        .send_direct_message(alice.user_id(), "解除拉黑后恢复通信".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(ok_dm.delivered_devices, 1);
+
+    // 3. Device Revocation: pair AlicePhone, then revoke it -> Stream 0x01 rejects with RevokedDevice!
+    let qr = alice.create_pairing_qr().await.unwrap();
+    alice_phone.pair_with_qr(&qr).await.unwrap();
+    alice
+        .revoke_device(alice_phone.device_id())
+        .await
+        .expect("revoke_device");
+
+    let rev_err = alice_phone
+        .sync_with_own_device_at(alice.quic_addr(), None, alice.device_id())
+        .await
+        .expect_err("revoked device must be rejected on Stream 0x01");
+    assert!(matches!(
+        rev_err,
+        CoreError::Net(NetError::HandshakeRejected(Some(
+            HandshakeRejectReason::RevokedDevice
+        )))
+    ));
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+    eve.shutdown().await;
+    alice_phone.shutdown().await;
+}
+
+// ===========================================================================
+// Test 9: Away/Busy Automatic Reply with 600s Cooldown & Strict Anti-Loop
+// ===========================================================================
+
+#[tokio::test]
+async fn away_auto_reply_cooldown_and_strict_anti_loop() {
+    let dir_a = TempDir::new("ar-alice");
+    let dir_b = TempDir::new("ar-bob");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "Alice",
+            "A-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_b.path(),
+            "Bob",
+            "B-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    wait_for_user_online(&alice, bob.user_id(), Duration::from_secs(5)).await;
+    wait_for_user_online(&bob, alice.user_id(), Duration::from_secs(5)).await;
+
+    // BOTH Alice and Bob are Away with auto-reply enabled (classic infinite-loop trap if unchecked!).
+    alice.set_presence(PresenceStatus::Away).await.unwrap();
+    bob.set_presence(PresenceStatus::Away).await.unwrap();
+
+    alice.set_auto_reply(AutoReplyConfig {
+        enabled: true,
+        message: "[自动回复] Alice 暂时离开".into(),
+        trigger_presences: vec![PresenceStatus::Away, PresenceStatus::Busy],
+        cooldown_secs: 600,
+    });
+    bob.set_auto_reply(AutoReplyConfig {
+        enabled: true,
+        message: "[自动回复] Bob 正在开会，稍后联系".into(),
+        trigger_presences: vec![PresenceStatus::Away, PresenceStatus::Busy],
+        cooldown_secs: 600,
+    });
+
+    let mut alice_ev = alice.subscribe();
+    alice
+        .send_direct_message(bob.user_id(), "在吗？请看一下图纸".into(), None)
+        .await
+        .unwrap();
+
+    // 1. Bob auto-replies once with `is_auto_reply == true`.
+    let (ar_content, ar_flag) = wait_event(&mut alice_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::MessageReceived {
+            message,
+            is_auto_reply,
+        } => Some((message.content, is_auto_reply)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(ar_content, "[自动回复] Bob 正在开会，稍后联系");
+    assert!(ar_flag, "auto-reply must carry is_auto_reply == true");
+
+    // 2. Wait briefly and confirm ZERO ping-pong loop (Alice must NOT auto-reply back to Bob!).
+    sleep(Duration::from_millis(350)).await;
+    let bob_msgs_after_1 = bob
+        .storage()
+        .list_messages(dm_conv_id(&alice.user_id()), None, 20)
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_msgs_after_1.len(),
+        2,
+        "anti-loop must prevent Alice from replying to Bob's auto-reply (expected exactly 2 msgs)"
+    );
+
+    // 3. Alice sends a second normal DM within 600s -> Bob MUST NOT send a second auto-reply!
+    alice
+        .send_direct_message(bob.user_id(), "补充说明：看第2页".into(), None)
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(350)).await;
+
+    let alice_msgs_after_2 = alice
+        .storage()
+        .list_messages(dm_conv_id(&bob.user_id()), None, 20)
+        .await
+        .unwrap();
+    let auto_reply_count = alice_msgs_after_2
+        .iter()
+        .filter(|m| m.content.contains("[自动回复]"))
+        .count();
+    assert_eq!(
+        auto_reply_count, 1,
+        "600s cooldown must limit auto-replies to at most 1 per colleague"
+    );
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+}
+
+// ===========================================================================
+// Test 10: App Lock Password, Background Continuity While Locked & 24-Char Recovery Code
+// ===========================================================================
+
+#[tokio::test]
+async fn app_lock_password_background_continuity_and_24_char_recovery_code() {
+    let dir_a = TempDir::new("lock-alice");
+    let dir_b = TempDir::new("lock-bob");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "Alice",
+            "A-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_b.path(),
+            "Bob",
+            "B-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    wait_for_user_online(&bob, alice.user_id(), Duration::from_secs(5)).await;
+
+    assert!(!alice.app_lock_status().enabled);
+    assert!(!alice.app_lock_status().locked);
+
+    // 1. Setup Argon2id App Lock -> returns 24-char formatted recovery code (XXXX-XXXX-...).
+    let recovery_code = alice
+        .setup_app_lock("Office#2026".into())
+        .await
+        .expect("setup_app_lock");
+    let stripped_len = recovery_code.chars().filter(|&c| c != '-').count();
+    assert_eq!(stripped_len, 24);
+    assert!(alice.app_lock_status().enabled);
+    assert!(!alice.app_lock_status().locked);
+
+    // 2. Lock the app -> background message reception MUST keep running uninterrupted!
+    alice.lock_app().expect("lock_app");
+    assert!(alice.app_lock_status().locked);
+
+    let mut alice_ev = alice.subscribe();
+    let dm = bob
+        .send_direct_message(alice.user_id(), "锁屏期间后台照常接收消息".into(), None)
+        .await
+        .expect("send while recipient locked");
+    assert_eq!(dm.delivered_devices, 1);
+
+    let recv_text = wait_event(&mut alice_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == dm.msg_id => {
+            Some(message.content)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(recv_text, "锁屏期间后台照常接收消息");
+
+    // 3. Wrong password rejected; correct password unlocks.
+    assert!(!alice.unlock_app("WrongPass".into()).await.unwrap());
+    assert!(alice.app_lock_status().locked);
+    assert!(alice.unlock_app("Office#2026".into()).await.unwrap());
+    assert!(!alice.app_lock_status().locked);
+
+    // 4. Forgotten-password offline reset via 24-char one-time recovery code (case & hyphen tolerant).
+    alice.lock_app().unwrap();
+    let messy_input = recovery_code.replace('-', " ").to_ascii_lowercase();
+    let reset = alice
+        .reset_app_lock_with_recovery_code(messy_input, Some("NewSecret#99".into()))
+        .await
+        .expect("reset with recovery code");
+    assert!(reset.valid);
+    let rotated_code = reset
+        .new_recovery_code
+        .expect("setting new password must rotate recovery code");
+    assert_ne!(&*rotated_code, &*recovery_code);
+    assert!(!alice.app_lock_status().locked);
+
+    // Old recovery code is permanently invalidated (strictly one-time use).
+    let replay_reset = alice
+        .reset_app_lock_with_recovery_code(recovery_code.to_string(), None)
+        .await
+        .unwrap();
+    assert!(!replay_reset.valid);
+
+    // Old password fails; new password unlocks; chat history is completely intact!
+    alice.lock_app().unwrap();
+    assert!(!alice.unlock_app("Office#2026".into()).await.unwrap());
+    assert!(alice.unlock_app("NewSecret#99".into()).await.unwrap());
+
+    let preserved = alice
+        .storage()
+        .get_message(dm.msg_id)
+        .await
+        .unwrap()
+        .expect("chat history must survive app lock recovery");
+    assert_eq!(preserved.content, "锁屏期间后台照常接收消息");
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+}

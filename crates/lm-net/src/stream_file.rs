@@ -12,13 +12,15 @@
 //! - Full-file streaming BLAKE3 verification on `.part` followed by same-volume atomic rename.
 
 use std::fs::File;
+use std::future::Future;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use lm_crypto::{blake3_hash, ct_eq_hash, hash_reader_whole};
 use lm_proto::{
-    DEFAULT_CHUNK_SIZE, FileAccept, FileChunk, FileComplete, FileOffer, FileReject,
+    DEFAULT_CHUNK_SIZE, DeviceId, FileAccept, FileChunk, FileComplete, FileOffer, FileReject,
     FileRejectReason, FileTransferFrame, HashBytes, MAX_CHUNK_SIZE, StreamTag, bitmap_has_chunk,
     chunk_count,
 };
@@ -111,6 +113,46 @@ pub struct FileSendResult {
     pub blake3_file_hash: HashBytes,
 }
 
+/// Boxed `Send` future alias used by [`FileOfferPolicy`].
+pub type FilePolicyFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Receiver decision returned by [`FileOfferPolicy::decide_offer`].
+#[derive(Debug, Clone)]
+pub enum FileOfferDecision {
+    /// Proceed receiving the file (optionally overriding the target save path, e.g., "Save As...").
+    Accept { custom_final_path: Option<PathBuf> },
+    /// Reject the offer with a typed wire reason and human-readable detail.
+    Reject {
+        reason: FileRejectReason,
+        detail: String,
+    },
+}
+
+/// Optional receiver policy hook for blocked-peer enforcement and desktop/Android large-file
+/// manual confirmation thresholds (`pending_manual`).
+pub trait FileOfferPolicy: Send + Sync {
+    /// Fast pre-check invoked before path sanitization or disk probing (e.g. blocked peer filter).
+    fn check_peer_allowed(&self, _peer_device_id: DeviceId) -> Result<(), FileRejectReason> {
+        Ok(())
+    }
+
+    /// Invoked after path sanitization and disk-space pre-check pass. May auto-accept, wait for
+    /// desktop user `[Accept]/[Save As]/[Decline]`, or reject with `TooLargeForAutoAccept`.
+    fn decide_offer<'a>(
+        &'a self,
+        _peer_device_id: DeviceId,
+        _offer: &'a FileOffer,
+        _default_final_path: &'a Path,
+        _is_resumed: bool,
+    ) -> FilePolicyFuture<'a, FileOfferDecision> {
+        Box::pin(async {
+            FileOfferDecision::Accept {
+                custom_final_path: None,
+            }
+        })
+    }
+}
+
 /// Receiver policy and persistence hooks for [`accept_file_transfer`].
 #[derive(Clone)]
 pub struct FileReceiveConfig {
@@ -122,6 +164,8 @@ pub struct FileReceiveConfig {
     /// Optional synthetic free-space override used ONLY by tests to exercise `DiskFull` rejection
     /// without filling a real volume. Always `None` in production.
     pub override_available_disk_bytes: Option<u64>,
+    /// Optional application policy hook for blocklist checks & large-file threshold confirmation.
+    pub offer_policy: Option<Arc<dyn FileOfferPolicy>>,
 }
 
 impl FileReceiveConfig {
@@ -133,11 +177,17 @@ impl FileReceiveConfig {
             storage: None,
             checkpoint_interval_chunks: DEFAULT_CHECKPOINT_INTERVAL_CHUNKS,
             override_available_disk_bytes: None,
+            offer_policy: None,
         }
     }
 
     pub fn with_storage(mut self, storage: Storage) -> Self {
         self.storage = Some(storage);
+        self
+    }
+
+    pub fn with_offer_policy(mut self, policy: Arc<dyn FileOfferPolicy>) -> Self {
+        self.offer_policy = Some(policy);
         self
     }
 }
@@ -456,8 +506,36 @@ struct ChunkCommitted {
 /// instant-match deduplication, `.part` chunk resume via SQLite `chunk_bitmap`, and full-file
 /// BLAKE3 verification before atomic rename.
 pub async fn accept_file_transfer<S, R, F>(
+    send: S,
+    recv: R,
+    sender_display_name: &str,
+    peer_device_id_hex: &str,
+    cfg: &FileReceiveConfig,
+    on_progress: F,
+) -> Result<FileReceiveResult, NetError>
+where
+    S: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    accept_file_transfer_for_peer(
+        send,
+        recv,
+        None,
+        sender_display_name,
+        peer_device_id_hex,
+        cfg,
+        on_progress,
+    )
+    .await
+}
+
+/// Same as [`accept_file_transfer`] with the authenticated 32-byte `peer_device_id` passed to
+/// [`FileReceiveConfig::offer_policy`] for blocklist & threshold confirmation checks.
+pub async fn accept_file_transfer_for_peer<S, R, F>(
     mut send: S,
     mut recv: R,
+    peer_device_id: Option<DeviceId>,
     sender_display_name: &str,
     peer_device_id_hex: &str,
     cfg: &FileReceiveConfig,
@@ -478,6 +556,18 @@ where
         }
         None => return Err(NetError::UnexpectedEof),
     };
+
+    if let (Some(policy), Some(did)) = (&cfg.offer_policy, peer_device_id)
+        && let Err(reason) = policy.check_peer_allowed(did)
+    {
+        return send_reject(
+            &mut send,
+            &offer.file_id,
+            reason,
+            "peer rejected by local policy".to_string(),
+        )
+        .await;
+    }
 
     if offer.chunk_size == 0 || offer.chunk_size > MAX_CHUNK_SIZE {
         return send_reject(
@@ -544,8 +634,31 @@ where
             .await;
         }
 
+        let mut dst_path = fresh_target_path.clone();
+        if let (Some(policy), Some(did)) = (&cfg.offer_policy, peer_device_id) {
+            match policy.decide_offer(did, &offer, &dst_path, false).await {
+                FileOfferDecision::Accept { custom_final_path } => {
+                    if let Some(custom) = custom_final_path {
+                        let parent = custom.parent().unwrap_or(&cfg.recv_root);
+                        if let Err(err) = precheck_disk_space(cfg, parent, offer.size) {
+                            return send_reject(
+                                &mut send,
+                                &offer.file_id,
+                                FileRejectReason::DiskFull,
+                                err.to_string(),
+                            )
+                            .await;
+                        }
+                        dst_path = custom;
+                    }
+                }
+                FileOfferDecision::Reject { reason, detail } => {
+                    return send_reject(&mut send, &offer.file_id, reason, detail).await;
+                }
+            }
+        }
+
         let src_path = PathBuf::from(&existing.local_path);
-        let dst_path = fresh_target_path.clone();
         let expected_size = offer.size;
         let expected_hash = offer.blake3_file_hash;
         let copied_path = tokio::task::spawn_blocking(move || {
@@ -657,6 +770,34 @@ where
             err.to_string(),
         )
         .await;
+    }
+
+    // 4b. Consult application FileOfferPolicy (desktop/Android large-file threshold confirmation).
+    let mut active_final_path = active_final_path;
+    if let (Some(policy), Some(did)) = (&cfg.offer_policy, peer_device_id) {
+        match policy
+            .decide_offer(did, &offer, &active_final_path, resumed_record.is_some())
+            .await
+        {
+            FileOfferDecision::Accept { custom_final_path } => {
+                if let Some(custom) = custom_final_path {
+                    let parent = custom.parent().unwrap_or(&cfg.recv_root);
+                    if let Err(err) = precheck_disk_space(cfg, parent, remaining_bytes) {
+                        return send_reject(
+                            &mut send,
+                            &offer.file_id,
+                            FileRejectReason::DiskFull,
+                            err.to_string(),
+                        )
+                        .await;
+                    }
+                    active_final_path = custom;
+                }
+            }
+            FileOfferDecision::Reject { reason, detail } => {
+                return send_reject(&mut send, &offer.file_id, reason, detail).await;
+            }
+        }
     }
 
     // 5. Open or resume `<final_path>.part` via `lm_storage::PartTransferWriter`.

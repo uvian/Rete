@@ -1,4 +1,25 @@
-//! Limes headless core engine orchestrating identity, storage, networking, and sync state machines.
+//! Limes headless core engine (`lm-core`, Session 5):
+//! Orchestrates `lm-crypto`, `lm-storage`, and `lm-net` into a single unified async API +
+//! `CoreEvent` broadcast bus for Desktop UI, Android FFI, and `cli-node`.
+
+pub mod config;
+pub mod engine;
+pub mod error;
+pub mod events;
+pub mod handlers;
+pub mod identity;
+pub mod state;
+
+pub use config::{AutoReplyConfig, CoreConfig, FileTransferPolicyConfig};
+pub use engine::LimesCore;
+pub use error::CoreError;
+pub use events::{
+    AppLockResetResult, AppLockStatus, BroadcastRecipientOutcome, BroadcastReport, BroadcastStatus,
+    CoreEvent, FolderSendReport, QueuedTransferInfo, SendMessageReport, SyncReport,
+};
+pub use identity::{
+    CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, short_id_hex,
+};
 
 /// Returns the wire protocol version compiled into `lm-core`.
 pub fn protocol_version() -> u16 {

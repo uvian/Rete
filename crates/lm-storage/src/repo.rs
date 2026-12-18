@@ -332,6 +332,11 @@ pub fn search_peers(conn: &Connection, query: &str) -> Result<Vec<PeerRecord>, S
     collect_rows(stmt, params![pattern], map_peer)
 }
 
+pub fn list_blocked_peer_ids(conn: &Connection) -> Result<Vec<String>, StorageError> {
+    let stmt = conn.prepare("SELECT user_id FROM peers WHERE is_blocked = 1")?;
+    collect_rows(stmt, [], |row| Ok(row.get(0)?))
+}
+
 // ---------------------------------------------------------------------------
 // 2. Devices
 // ---------------------------------------------------------------------------
@@ -402,6 +407,11 @@ pub fn revoke_device(conn: &Connection, device_id: &str) -> Result<bool, Storage
         params![device_id],
     )?;
     Ok(changed > 0)
+}
+
+pub fn list_revoked_device_ids(conn: &Connection) -> Result<Vec<String>, StorageError> {
+    let stmt = conn.prepare("SELECT device_id FROM devices WHERE is_revoked = 1")?;
+    collect_rows(stmt, [], |row| Ok(row.get(0)?))
 }
 
 pub fn touch_device_last_seen(
@@ -610,6 +620,14 @@ pub fn get_group_by_conv(
         Some(row) => Ok(Some(map_group(row)?)),
         None => Ok(None),
     }
+}
+
+pub fn list_groups(conn: &Connection) -> Result<Vec<GroupRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at
+         FROM groups ORDER BY updated_at DESC",
+    )?;
+    collect_rows(stmt, [], map_group)
 }
 
 pub fn list_group_members(
@@ -845,6 +863,22 @@ pub fn list_messages_since(
          LIMIT ?3",
     )?;
     collect_rows(stmt, params![conv_id, since_ts, limit_i64], map_message)
+}
+
+pub fn list_all_messages_since(
+    conn: &Connection,
+    since_ts: i64,
+    limit: usize,
+) -> Result<Vec<MessageRecord>, StorageError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let stmt = conn.prepare(
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at
+         FROM messages
+         WHERE created_at >= ?1
+         ORDER BY created_at ASC, msg_id ASC
+         LIMIT ?2",
+    )?;
+    collect_rows(stmt, params![since_ts, limit_i64], map_message)
 }
 
 pub fn list_messages_in_range(
@@ -1565,6 +1599,57 @@ pub fn list_read_receipts(
          ORDER BY read_at ASC, user_id ASC",
     )?;
     collect_rows(stmt, params![msg_id], map_read_receipt)
+}
+
+pub fn list_read_receipts_since(
+    conn: &Connection,
+    conv_id: Option<&str>,
+    since_ts: i64,
+    limit: usize,
+) -> Result<Vec<(String, ReadReceiptRecord)>, StorageError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    match conv_id {
+        Some(cid) => {
+            let stmt = conn.prepare(
+                "SELECT m.conv_id, r.msg_id, r.user_id, r.read_at
+                 FROM message_read_receipts r
+                 INNER JOIN messages m ON m.msg_id = r.msg_id
+                 WHERE m.conv_id = ?1 AND r.read_at >= ?2
+                 ORDER BY r.read_at ASC, r.msg_id ASC
+                 LIMIT ?3",
+            )?;
+            collect_rows(stmt, params![cid, since_ts, limit_i64], |row| {
+                Ok((
+                    row.get(0)?,
+                    ReadReceiptRecord {
+                        msg_id: row.get(1)?,
+                        user_id: row.get(2)?,
+                        read_at: row.get(3)?,
+                    },
+                ))
+            })
+        }
+        None => {
+            let stmt = conn.prepare(
+                "SELECT m.conv_id, r.msg_id, r.user_id, r.read_at
+                 FROM message_read_receipts r
+                 INNER JOIN messages m ON m.msg_id = r.msg_id
+                 WHERE r.read_at >= ?1
+                 ORDER BY r.read_at ASC, r.msg_id ASC
+                 LIMIT ?2",
+            )?;
+            collect_rows(stmt, params![since_ts, limit_i64], |row| {
+                Ok((
+                    row.get(0)?,
+                    ReadReceiptRecord {
+                        msg_id: row.get(1)?,
+                        user_id: row.get(2)?,
+                        read_at: row.get(3)?,
+                    },
+                ))
+            })
+        }
+    }
 }
 
 /// Computes the exact read and unread member lists for a group message.

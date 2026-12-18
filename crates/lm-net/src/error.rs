@@ -81,6 +81,9 @@ pub enum NetError {
     #[error("file transfer canceled for file_id={file_id}")]
     TransferCanceled { file_id: String },
 
+    #[error("pairing rejected: {0}")]
+    PairingRejected(String),
+
     #[error("invalid network configuration: {0}")]
     InvalidConfig(&'static str),
 

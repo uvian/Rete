@@ -200,6 +200,10 @@ impl Storage {
             .await
     }
 
+    pub async fn list_blocked_peer_ids(&self) -> Result<Vec<String>, StorageError> {
+        self.db.with_reader_async(repo::list_blocked_peer_ids).await
+    }
+
     // -----------------------------------------------------------------------
     // Devices (async)
     // -----------------------------------------------------------------------
@@ -231,6 +235,12 @@ impl Storage {
     pub async fn revoke_device(&self, device_id: String) -> Result<bool, StorageError> {
         self.db
             .with_writer_async(move |conn| repo::revoke_device(conn, &device_id))
+            .await
+    }
+
+    pub async fn list_revoked_device_ids(&self) -> Result<Vec<String>, StorageError> {
+        self.db
+            .with_reader_async(repo::list_revoked_device_ids)
             .await
     }
 
@@ -328,6 +338,10 @@ impl Storage {
             .await
     }
 
+    pub async fn list_groups(&self) -> Result<Vec<GroupRecord>, StorageError> {
+        self.db.with_reader_async(repo::list_groups).await
+    }
+
     pub async fn list_group_members(
         &self,
         group_id: String,
@@ -409,6 +423,16 @@ impl Storage {
             .with_reader_async(move |conn| {
                 repo::list_messages_since(conn, &conv_id, since_ts, limit)
             })
+            .await
+    }
+
+    pub async fn list_all_messages_since(
+        &self,
+        since_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::list_all_messages_since(conn, since_ts, limit))
             .await
     }
 
@@ -502,6 +526,19 @@ impl Storage {
             .await
     }
 
+    pub async fn list_read_receipts_since(
+        &self,
+        conv_id: Option<String>,
+        since_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<(String, ReadReceiptRecord)>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::list_read_receipts_since(conn, conv_id.as_deref(), since_ts, limit)
+            })
+            .await
+    }
+
     pub async fn get_group_message_read_status(
         &self,
         group_id: String,
@@ -536,6 +573,24 @@ impl Storage {
     ) -> Result<Option<FileTransferRecord>, StorageError> {
         self.db
             .with_reader_async(move |conn| repo::get_file_transfer(conn, &transfer_id))
+            .await
+    }
+
+    pub async fn list_file_transfers_for_message(
+        &self,
+        msg_id: String,
+    ) -> Result<Vec<FileTransferRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::list_file_transfers_for_message(conn, &msg_id))
+            .await
+    }
+
+    pub async fn list_file_transfers_by_state(
+        &self,
+        states: Vec<TransferState>,
+    ) -> Result<Vec<FileTransferRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::list_file_transfers_by_state(conn, &states))
             .await
     }
 

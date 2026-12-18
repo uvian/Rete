@@ -719,7 +719,18 @@ dependencies = [
 name = "lm-core"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "lm-crypto",
+ "lm-net",
  "lm-proto",
+ "lm-storage",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "ulid",
+ "zeroize",
 ]
 
 [[package]]

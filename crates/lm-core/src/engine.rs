@@ -1,0 +1,3482 @@
+//! [`LimesCore`]: Headless application engine orchestrating `lm-crypto`, `lm-storage`, and `lm-net`.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use lm_crypto::{derive_network_hash, generate_pairing_secret, verify_device_cert};
+use lm_net::{
+    DirectNetNode, DiscoveryConfig, DiscoveryEvent, FileOfferDecision, FileReceiveConfig,
+    FileSendResult, LocalControlProfile, NetError, NetEvent, NetNodeConfig, NicSnapshot, PeerRoute,
+    RelayStats, Route, RouteEvent, SendFileRequest,
+};
+use lm_proto::{
+    CAP_ALLOW_RELAY, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP, CAP_NUDGE, ChatMessage,
+    ClipboardPayload, ClipboardSync, ControlFrame, DeliveryAck, DeviceCert, DeviceId,
+    DeviceRevocation, DeviceType, EphemeralFrame, FileRejectReason, GroupAnnouncement,
+    GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MessageKind, MessageRecall, NudgeAck, NudgeFrame,
+    PROTO_VERSION, PairingQrPayload, PairingRequest, PairingResponse, PresenceStatus,
+    ProfileRequest, ProfileSync, PublicKeyBytes, ReadReceipt, SYNC_OVERLAP_WINDOW_MS, SyncRequest,
+    SyncScope, TypingIndicator, UserId,
+};
+use lm_storage::{
+    ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceRecord, FileTransferRecord,
+    GroupMemberRecord, GroupReadStatus, GroupRecord, GroupRole, MessageRecord, MessageStatus,
+    MessageType, PeerRecord, ReadReceiptRecord, Storage, StorageError, TransferDirection,
+    TransferState, disable_app_lock as storage_disable_app_lock,
+    is_app_lock_enabled as storage_is_app_lock_enabled,
+    reset_app_lock_with_recovery_code as storage_reset_app_lock,
+    setup_app_lock as storage_setup_app_lock, verify_app_lock_password as storage_verify_app_lock,
+};
+use tokio::sync::{broadcast, mpsc, watch};
+use tracing::{debug, info};
+use zeroize::Zeroizing;
+
+use crate::config::{AutoReplyConfig, CoreConfig};
+use crate::error::CoreError;
+use crate::events::{
+    AppLockResetResult, AppLockStatus, BroadcastRecipientOutcome, BroadcastReport, BroadcastStatus,
+    CoreEvent, FolderSendReport, QueuedTransferInfo, SendMessageReport, SyncReport,
+};
+use crate::handlers::{
+    CoreControlHandler, CoreEphemeralHandler, CoreFileOfferPolicy, CoreHandshakePolicy,
+    CorePairingHandler,
+};
+use crate::identity::{
+    CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms,
+};
+use crate::state::{
+    ActivePairingSession, LocalProfileState, QueuedSendJob, SharedCoreState, device_type_to_kind,
+};
+
+const OUTBOX_MAX_BACKOFF_MS: i64 = 30_000;
+const SYNC_PAGE_LIMIT: u32 = 200;
+
+/// Unified headless core engine for Desktop, Android FFI, and `cli-node`.
+pub struct LimesCore {
+    state: Arc<SharedCoreState>,
+    shutdown_tx: watch::Sender<bool>,
+    net_event_task: Option<tokio::task::JoinHandle<()>>,
+    outbox_task: Option<tokio::task::JoinHandle<()>>,
+    send_queue_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl LimesCore {
+    /// Initializes storage, loads/creates dual-tier identity, starts `lm-net` (`DirectNetNode`),
+    /// and launches background event, outbox, and streaming folder-send queue workers.
+    pub async fn start(config: CoreConfig) -> Result<Self, CoreError> {
+        let storage = Storage::open(&config.data_dir)?;
+        let identity = CoreIdentity::load_or_create(
+            &storage.layout().identity_key_path(),
+            &config.display_name,
+            &config.department,
+            &config.device_name,
+            config.device_type,
+        )?;
+
+        let now_ms = now_unix_ms() as i64;
+        let local_uid = identity.user_id();
+        let local_did = identity.device_id();
+        let local_uid_hex = id_to_hex(&local_uid);
+        let local_did_hex = id_to_hex(&local_did);
+
+        // Load existing self profile from SQLite (preserving previous status_text / offline_notice / profile_version).
+        let existing_self = storage.get_peer(local_uid_hex.clone()).await?;
+        let profile_state = match existing_self {
+            Some(p) => LocalProfileState {
+                display_name: if p.display_name.is_empty() {
+                    identity.display_name().to_string()
+                } else {
+                    p.display_name
+                },
+                department: if p.department.is_empty() {
+                    identity.department().to_string()
+                } else {
+                    p.department
+                },
+                avatar_hash: p.avatar_hash.as_deref().and_then(|h| hex_to_id(h).ok()),
+                presence: PresenceStatus::Online,
+                status_text: p.status_text,
+                offline_notice: p.offline_notice,
+                profile_version: p.profile_version.max(1) as u64,
+            },
+            None => {
+                let initial = LocalProfileState {
+                    display_name: identity.display_name().to_string(),
+                    department: identity.department().to_string(),
+                    avatar_hash: None,
+                    presence: PresenceStatus::Online,
+                    status_text: String::new(),
+                    offline_notice: String::new(),
+                    profile_version: 1,
+                };
+                storage
+                    .upsert_peer(PeerRecord {
+                        user_id: local_uid_hex.clone(),
+                        display_name: initial.display_name.clone(),
+                        department: initial.department.clone(),
+                        avatar_hash: None,
+                        remark: String::new(),
+                        status_text: String::new(),
+                        offline_notice: String::new(),
+                        profile_version: 1,
+                        is_blocked: false,
+                        is_self: true,
+                        updated_at: now_ms,
+                    })
+                    .await?;
+                initial
+            }
+        };
+
+        // Ensure own device record is present in `devices`.
+        let cert = identity.device_cert();
+        storage
+            .upsert_device(DeviceRecord {
+                device_id: local_did_hex,
+                user_id: local_uid_hex,
+                device_name: identity.device_name().to_string(),
+                device_type: device_type_to_kind(identity.device_type()),
+                pub_key: cert.dev_pk.to_vec(),
+                dh_pub_key: cert.dev_dh_pk.to_vec(),
+                cert_sig: cert.signature.to_vec(),
+                issued_at: cert.issued_at as i64,
+                is_revoked: false,
+                last_seen_at: now_ms,
+            })
+            .await?;
+
+        // Warm in-memory blocklist & device revocation caches from SQLite.
+        let mut blocked_set = HashSet::new();
+        for uid_hex in storage.list_blocked_peer_ids().await? {
+            if let Ok(uid) = hex_to_id(&uid_hex) {
+                blocked_set.insert(uid);
+            }
+        }
+        let mut revoked_set = HashSet::new();
+        for did_hex in storage.list_revoked_device_ids().await? {
+            if let Ok(did) = hex_to_id(&did_hex) {
+                revoked_set.insert(did);
+            }
+        }
+
+        let network_hash = derive_network_hash(&config.network_id);
+        let app_lock_enabled = storage_is_app_lock_enabled(&storage.layout().app_lock_path());
+
+        let (events_tx, _) = broadcast::channel(512);
+        let (outbox_wake_tx, outbox_wake_rx) = mpsc::channel::<Option<UserId>>(64);
+        let (send_queue_tx, send_queue_rx) = mpsc::channel::<QueuedSendJob>(256);
+
+        let dev_kp = identity.device_keypair();
+        let initial_device_type = identity.device_type();
+        let initial_device_name = identity.device_name().to_string();
+
+        let state = Arc::new(SharedCoreState {
+            auto_reply_cfg: RwLock::new(config.auto_reply.clone()),
+            network_id: RwLock::new(config.network_id.clone()),
+            network_hash: RwLock::new(network_hash),
+            config: config.clone(),
+            storage: storage.clone(),
+            identity: RwLock::new(identity),
+            profile: RwLock::new(profile_state.clone()),
+            blocked_users: RwLock::new(blocked_set),
+            revoked_devices: RwLock::new(revoked_set),
+            device_to_user: RwLock::new(HashMap::new()),
+            peer_user_pks: RwLock::new(HashMap::new()),
+            group_meta_cache: RwLock::new(HashMap::new()),
+            active_pairing: Mutex::new(None),
+            nudge_sent_cooldown: Mutex::new(HashMap::new()),
+            nudge_recv_cooldown: Mutex::new(HashMap::new()),
+            auto_reply_cooldown: Mutex::new(HashMap::new()),
+            pending_transfers: Mutex::new(HashMap::new()),
+            canceled_transfers: Mutex::new(HashSet::new()),
+            app_locked: AtomicBool::new(app_lock_enabled),
+            events_tx,
+            outbox_wake_tx,
+            send_queue_tx,
+            net: RwLock::new(None),
+        });
+        state.register_device_user(local_did, local_uid);
+
+        // Compute capability flags.
+        let mut capability_flags = match initial_device_type {
+            DeviceType::Desktop => CAP_DEFAULT_DESKTOP,
+            DeviceType::Android => CAP_DEFAULT_ANDROID,
+        };
+        if !config.relay.enabled {
+            capability_flags &= !CAP_ALLOW_RELAY;
+        }
+        if !config.allow_nudge {
+            capability_flags &= !CAP_NUDGE;
+        }
+
+        // Build `lm-net` configuration wired to `lm-core` handlers & policies.
+        let mut discovery_cfg = DiscoveryConfig::new(
+            local_uid,
+            profile_state.display_name.clone(),
+            initial_device_name,
+            config.quic_port,
+            network_hash,
+        );
+        discovery_cfg.department = profile_state.department.clone();
+        discovery_cfg.device_type = initial_device_type;
+        discovery_cfg.presence = profile_state.presence;
+        discovery_cfg.status_text = profile_state.status_text.clone();
+        discovery_cfg.profile_version = profile_state.profile_version;
+        discovery_cfg.discovery_port = config.discovery_port;
+        discovery_cfg.capability_flags = capability_flags;
+        discovery_cfg.nic_filter = config.nic_filter.clone();
+        discovery_cfg.simulated_subnets = config.simulated_subnets.clone();
+        discovery_cfg.simulated_bind_ip = config.simulated_bind_ip;
+        discovery_cfg.extra_beacon_targets = config.extra_beacon_targets.clone();
+        discovery_cfg.static_peers = config.static_peers.clone();
+        discovery_cfg.beacon_interval = config.beacon_interval;
+        discovery_cfg.gossip_interval = config.gossip_interval;
+        discovery_cfg.burst_delays = config.burst_delays.clone();
+        discovery_cfg.peer_offline_timeout = config.peer_offline_timeout;
+        discovery_cfg.gossip_peer_timeout = config.gossip_peer_timeout;
+
+        let local_control_profile = LocalControlProfile {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            network_hash,
+            device_cert: cert,
+            capability_flags,
+            presence: profile_state.presence,
+            profile_version: profile_state.profile_version,
+        };
+
+        let limes_cfg = storage.load_config()?;
+        let recv_root = storage
+            .layout()
+            .recv_files_dir(limes_cfg.storage.recv_dir.as_deref());
+        let mut file_receive_cfg = FileReceiveConfig::new(recv_root)
+            .with_storage(storage)
+            .with_offer_policy(Arc::new(CoreFileOfferPolicy::new(Arc::clone(&state))));
+        file_receive_cfg.disk_free_reserve_mb = config.file_policy.disk_free_reserve_mb;
+        file_receive_cfg.tz_offset_minutes = config.tz_offset_minutes;
+        file_receive_cfg.override_available_disk_bytes =
+            config.file_policy.override_available_disk_bytes;
+
+        let mut net_cfg =
+            NetNodeConfig::new(discovery_cfg, local_control_profile, file_receive_cfg);
+        net_cfg.bind_ip = config.bind_ip;
+        net_cfg.quic_port = config.quic_port;
+        net_cfg.quic_auto_increment = config.quic_auto_increment;
+        net_cfg.relay = config.relay.clone();
+        net_cfg.handshake_policy = Arc::new(CoreHandshakePolicy::new(Arc::clone(&state)));
+        net_cfg.control_handler = Some(Arc::new(CoreControlHandler::new(Arc::clone(&state))));
+        net_cfg.ephemeral_handler = Some(Arc::new(CoreEphemeralHandler::new(Arc::clone(&state))));
+        net_cfg.pairing_handler = Some(Arc::new(CorePairingHandler::new(Arc::clone(&state))));
+
+        let net_node = Arc::new(DirectNetNode::start(dev_kp, net_cfg).await?);
+        if let Ok(mut guard) = state.net.write() {
+            *guard = Some(Arc::clone(&net_node));
+        }
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let net_event_task = spawn_net_event_bridge(
+            Arc::clone(&state),
+            Arc::clone(&net_node),
+            shutdown_rx.clone(),
+        );
+        let outbox_task = spawn_outbox_worker(
+            Arc::clone(&state),
+            outbox_wake_rx,
+            config.outbox_sweep_interval,
+            shutdown_rx.clone(),
+        );
+        let send_queue_task =
+            spawn_send_queue_worker(Arc::clone(&state), send_queue_rx, shutdown_rx);
+
+        info!(
+            quic = %net_node.quic_addr(),
+            discovery = %net_node.discovery_addr(),
+            app_lock_enabled,
+            "LimesCore started"
+        );
+
+        Ok(Self {
+            state,
+            shutdown_tx,
+            net_event_task: Some(net_event_task),
+            outbox_task: Some(outbox_task),
+            send_queue_task: Some(send_queue_task),
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Accessors & Runtime Status
+    // -----------------------------------------------------------------------
+
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+        self.state.events_tx.subscribe()
+    }
+
+    pub fn storage(&self) -> &Storage {
+        &self.state.storage
+    }
+
+    pub fn net(&self) -> Result<Arc<DirectNetNode>, CoreError> {
+        self.state.net()
+    }
+
+    pub fn user_id(&self) -> UserId {
+        self.state.local_user_id()
+    }
+
+    pub fn user_pk(&self) -> PublicKeyBytes {
+        self.state
+            .identity
+            .read()
+            .map(|id| id.user_pk())
+            .unwrap_or([0u8; 32])
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        self.state.local_device_id()
+    }
+
+    pub fn device_cert(&self) -> DeviceCert {
+        self.state.local_device_cert()
+    }
+
+    pub fn has_master_user_key(&self) -> bool {
+        self.state
+            .identity
+            .read()
+            .map(|id| id.has_master_user_key())
+            .unwrap_or(false)
+    }
+
+    pub fn quic_addr(&self) -> SocketAddr {
+        self.state
+            .net()
+            .map(|n| n.quic_addr())
+            .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+    }
+
+    pub fn discovery_addr(&self) -> SocketAddr {
+        self.state
+            .net()
+            .map(|n| n.discovery_addr())
+            .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+    }
+
+    pub fn simulated_subnet_addrs(&self) -> Vec<(String, (Ipv4Addr, Ipv4Addr), SocketAddr)> {
+        self.state
+            .net()
+            .map(|n| n.simulated_subnet_addrs().to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn nic_snapshot(&self) -> NicSnapshot {
+        self.state
+            .net()
+            .map(|n| n.nic_snapshot())
+            .unwrap_or(NicSnapshot {
+                nics: Vec::new(),
+                is_bridge: false,
+            })
+    }
+
+    pub fn relay_stats(&self) -> Result<RelayStats, CoreError> {
+        Ok(self.state.net()?.relay_stats())
+    }
+
+    pub fn routes(&self) -> Vec<PeerRoute> {
+        self.state.net().map(|n| n.routes()).unwrap_or_default()
+    }
+
+    pub fn online_devices_for_user(&self, user_id: UserId) -> Vec<DeviceId> {
+        self.state.online_devices_for_user(&user_id)
+    }
+
+    pub fn trigger_discovery_burst(&self) {
+        if let Ok(net) = self.state.net() {
+            net.trigger_discovery_burst();
+        }
+    }
+
+    pub fn trigger_gossip(&self) {
+        if let Ok(net) = self.state.net() {
+            net.trigger_gossip();
+        }
+    }
+
+    pub fn notify_network_change(&self) {
+        if let Ok(net) = self.state.net() {
+            net.notify_network_change();
+        }
+    }
+
+    pub fn notify_system_wake(&self) {
+        if let Ok(net) = self.state.net() {
+            net.notify_system_wake();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. One-Time QR Pairing (Stream 0x05, DeviceCert-only) & Device Revocation
+    // -----------------------------------------------------------------------
+
+    /// Generates a short-lived one-time `PairingQrPayload` (120s TTL) on the primary desktop device.
+    ///
+    /// Pairing issues ONLY a signed `DeviceCert` and basic profile metadata—never `user_sk`.
+    pub async fn create_pairing_qr(&self) -> Result<PairingQrPayload, CoreError> {
+        if !self.has_master_user_key() {
+            return Err(CoreError::NotPrimaryDevice);
+        }
+
+        let net = self.state.net()?;
+        let quic_addr = net.quic_addr();
+        let port = quic_addr.port();
+
+        let mut direct_addrs = Vec::new();
+        for nic in net.nic_snapshot().nics {
+            let addr = SocketAddr::new(IpAddr::V4(nic.ip), port).to_string();
+            if !direct_addrs.contains(&addr) {
+                direct_addrs.push(addr);
+            }
+        }
+        if direct_addrs.is_empty() {
+            let fallback_ip = match quic_addr.ip() {
+                IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                other => other,
+            };
+            direct_addrs.push(SocketAddr::new(fallback_ip, port).to_string());
+        }
+
+        // Attach currently known online dual-homed bridges so cross-subnet Android devices can
+        // immediately reach Stream 0x05 via Stream 0x03 E2EE relay even before gossip converges.
+        let mut bridge_addrs = Vec::new();
+        for peer in net.peers() {
+            if peer.is_bridge {
+                let s = peer.quic_addr.to_string();
+                if !bridge_addrs.contains(&s) {
+                    bridge_addrs.push(s);
+                }
+            }
+        }
+
+        let pairing_secret = generate_pairing_secret();
+        let expires_at_ms =
+            now_unix_ms().saturating_add(self.state.config.pairing_ttl_secs.saturating_mul(1000));
+
+        {
+            let mut guard = match self.state.active_pairing.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *guard = Some(ActivePairingSession {
+                pairing_secret: pairing_secret.clone(),
+                expires_at_ms,
+            });
+        }
+
+        let (user_id, device_id, dev_pk) = {
+            let id = self
+                .state
+                .identity
+                .read()
+                .map_err(|_| CoreError::ShuttingDown)?;
+            (id.user_id(), id.device_id(), id.device_cert().dev_pk)
+        };
+
+        Ok(PairingQrPayload {
+            proto_version: PROTO_VERSION,
+            user_id,
+            device_id,
+            dev_pk,
+            direct_addrs,
+            bridge_addrs,
+            pairing_secret: *pairing_secret,
+            expires_at_ms,
+        })
+    }
+
+    /// Cancels and zeroizes any active unconsumed pairing QR secret.
+    pub fn cancel_pairing_qr(&self) {
+        if let Ok(mut guard) = self.state.active_pairing.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Scans and executes Stream `0x05` one-time QR pairing from a joining device (Android/Secondary),
+    /// adopting ONLY the issued `DeviceCert` + `user_pk` (never holding `user_sk`), updating local
+    /// persistence and live network identity, and triggering an immediate same-account history sync.
+    pub async fn pair_with_qr(&self, qr: &PairingQrPayload) -> Result<PairingResponse, CoreError> {
+        if now_unix_ms() > qr.expires_at_ms {
+            return Err(CoreError::PairingExpired);
+        }
+
+        let request = {
+            let id = self
+                .state
+                .identity
+                .read()
+                .map_err(|_| CoreError::ShuttingDown)?;
+            PairingRequest {
+                dev_pk: id.device_keypair().public_key(),
+                dev_dh_pk: id.device_keypair().dh_public_key(),
+                device_name: id.device_name().to_string(),
+                device_type: id.device_type(),
+            }
+        };
+
+        let direct_addrs: Vec<SocketAddr> = qr
+            .direct_addrs
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        let bridge_addrs: Vec<SocketAddr> = qr
+            .bridge_addrs
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+
+        let net = self.state.net()?;
+        let response = net
+            .run_pairing_to_peer(
+                qr.device_id,
+                qr.dev_pk,
+                &direct_addrs,
+                &bridge_addrs,
+                qr.pairing_secret,
+                request,
+            )
+            .await
+            .map_err(|err| match err {
+                NetError::PairingRejected(reason) => CoreError::PairingRejected(reason),
+                other => CoreError::Net(other),
+            })?;
+
+        // Verify cryptographically that the desktop signed a DeviceCert belonging to `qr.user_id`.
+        let (cert_uid, _) = verify_device_cert(&response.device_cert)?;
+        if cert_uid != qr.user_id {
+            return Err(CoreError::PairingRejected(
+                "issued DeviceCert user_id did not match QR payload".to_string(),
+            ));
+        }
+
+        // Adopt paired identity (drops local user_sk -> least-privilege device!).
+        let identity_path = self.state.storage.layout().identity_key_path();
+        {
+            let mut id = self
+                .state
+                .identity
+                .write()
+                .map_err(|_| CoreError::ShuttingDown)?;
+            id.adopt_paired_cert(
+                response.user_pk,
+                response.device_cert.clone(),
+                response.display_name.clone(),
+                response.department.clone(),
+                &identity_path,
+            )?;
+        }
+
+        let new_uid = qr.user_id;
+        let local_did = self.device_id();
+        self.state.register_device_user(local_did, new_uid);
+        self.state.register_device_user(qr.device_id, new_uid);
+        self.state.register_user_pk(new_uid, response.user_pk);
+
+        if let Ok(mut prof) = self.state.profile.write() {
+            prof.display_name = response.display_name.clone();
+            prof.department = response.department.clone();
+            prof.avatar_hash = response.avatar_hash;
+        }
+
+        let now_ms = now_unix_ms() as i64;
+        let uid_hex = id_to_hex(&new_uid);
+        let did_hex = id_to_hex(&local_did);
+        self.state
+            .storage
+            .upsert_peer(PeerRecord {
+                user_id: uid_hex.clone(),
+                display_name: response.display_name.clone(),
+                department: response.department.clone(),
+                avatar_hash: response.avatar_hash.map(|h| id_to_hex(&h)),
+                remark: String::new(),
+                status_text: String::new(),
+                offline_notice: String::new(),
+                profile_version: 1,
+                is_blocked: false,
+                is_self: true,
+                updated_at: now_ms,
+            })
+            .await?;
+
+        self.state
+            .storage
+            .upsert_device(DeviceRecord {
+                device_id: did_hex,
+                user_id: uid_hex,
+                device_name: response.device_cert.device_name.clone(),
+                device_type: device_type_to_kind(response.device_cert.device_type),
+                pub_key: response.device_cert.dev_pk.to_vec(),
+                dh_pub_key: response.device_cert.dev_dh_pk.to_vec(),
+                cert_sig: response.device_cert.signature.to_vec(),
+                issued_at: response.device_cert.issued_at as i64,
+                is_revoked: false,
+                last_seen_at: now_ms,
+            })
+            .await?;
+
+        // Update live UDP beacons and Stream 0x01 control profile immediately.
+        net.adopt_paired_identity(
+            new_uid,
+            response.device_cert.clone(),
+            response.display_name.clone(),
+            response.department.clone(),
+        );
+
+        self.state.emit(CoreEvent::DevicePaired {
+            user_id: new_uid,
+            device_id: local_did,
+            device_name: response.device_cert.device_name.clone(),
+            device_type: response.device_cert.device_type,
+        });
+
+        // Immediately catch up history from the desktop we just paired with.
+        if let Err(err) = sync_with_own_device_inner(&self.state, qr.device_id).await {
+            debug!(%err, "route-based post-pairing sync unavailable yet; trying direct QR addr");
+            for addr in direct_addrs {
+                if sync_with_own_device_at_inner(&self.state, addr, Some(qr.dev_pk), qr.device_id)
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+
+        Ok(response)
+    }
+
+    /// Signs and broadcasts a `DeviceRevocation` notice invalidating a lost/compromised device.
+    pub async fn revoke_device(
+        &self,
+        revoked_device_id: DeviceId,
+    ) -> Result<DeviceRevocation, CoreError> {
+        let now_ms = now_unix_ms();
+        let rev = {
+            let id = self
+                .state
+                .identity
+                .read()
+                .map_err(|_| CoreError::ShuttingDown)?;
+            let user_kp = id.user_keypair()?;
+            user_kp.sign_device_revocation(revoked_device_id, now_ms)?
+        };
+
+        if let Ok(mut set) = self.state.revoked_devices.write() {
+            set.insert(revoked_device_id);
+        }
+        let _ = self
+            .state
+            .storage
+            .revoke_device(id_to_hex(&revoked_device_id))
+            .await?;
+
+        let local_uid = self.user_id();
+        self.state.emit(CoreEvent::DeviceRevoked {
+            user_id: local_uid,
+            device_id: revoked_device_id,
+        });
+
+        // Broadcast revocation to all currently reachable peers so they immediately refuse that device.
+        if let Ok(net) = self.state.net() {
+            for route in net.routes() {
+                if route.device_id != revoked_device_id {
+                    let _ = net
+                        .send_control_frame_to_peer(
+                            route.device_id,
+                            ControlFrame::DeviceRevocation(rev.clone()),
+                            false,
+                        )
+                        .await;
+                }
+            }
+        }
+
+        Ok(rev)
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Same-Account Incremental Sync & Stream 0x04 Ephemeral Clipboard/Typing
+    // -----------------------------------------------------------------------
+
+    /// Pulls incremental history (`SyncScope::SelfAccount` with 10-minute clock-skew overlap)
+    /// from another verified own device reachable via `RouteTable`.
+    pub async fn sync_with_own_device(
+        &self,
+        peer_device_id: DeviceId,
+    ) -> Result<SyncReport, CoreError> {
+        sync_with_own_device_inner(&self.state, peer_device_id).await
+    }
+
+    /// Pulls incremental same-account history from a specific socket address (direct fallback).
+    pub async fn sync_with_own_device_at(
+        &self,
+        addr: SocketAddr,
+        expected_dev_pk: Option<PublicKeyBytes>,
+        peer_device_id: DeviceId,
+    ) -> Result<SyncReport, CoreError> {
+        sync_with_own_device_at_inner(&self.state, addr, expected_dev_pk, peer_device_id).await
+    }
+
+    /// Pulls incremental history from all currently online own devices.
+    pub async fn sync_same_account(&self) -> Result<SyncReport, CoreError> {
+        let mut total = SyncReport {
+            messages_inserted: 0,
+            receipts_recorded: 0,
+            recalls_applied: 0,
+            batches: 0,
+        };
+        for did in self.state.own_other_online_devices() {
+            if let Ok(rep) = sync_with_own_device_inner(&self.state, did).await {
+                total.messages_inserted += rep.messages_inserted;
+                total.receipts_recorded += rep.receipts_recorded;
+                total.recalls_applied += rep.recalls_applied;
+                total.batches += rep.batches;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Saves a note/message in the `'self'` conversation ("文件传输助手") and pushes it to all
+    /// currently online own devices.
+    pub async fn send_self_note(&self, text: String) -> Result<SendMessageReport, CoreError> {
+        let now_ms = now_unix_ms();
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+        let conv_id = self.state.ensure_self_conversation(now_ms as i64).await?;
+        let msg_id = ulid::Ulid::new().to_string();
+
+        let rec = MessageRecord {
+            msg_id: msg_id.clone(),
+            conv_id: conv_id.clone(),
+            sender_uid: id_to_hex(&local_uid),
+            sender_did: id_to_hex(&local_did),
+            msg_type: MessageType::Text,
+            content: text.clone(),
+            reply_to_id: None,
+            status: MessageStatus::Sent,
+            created_at: now_ms as i64,
+        };
+        self.state.storage.insert_message(rec, None).await?;
+
+        let wire = ChatMessage {
+            msg_id: msg_id.clone(),
+            conv_id: conv_id.clone(),
+            group_id: None,
+            sender_uid: local_uid,
+            sender_did: local_did,
+            msg_type: MessageKind::Text,
+            content: text,
+            reply_to_id: None,
+            mentions: Vec::new(),
+            mention_all: false,
+            is_auto_reply: false,
+            created_at_ms: now_ms,
+        };
+
+        let mut delivered = 0usize;
+        if let Ok(net) = self.state.net() {
+            for own_did in self.state.own_other_online_devices() {
+                if net.send_chat_to_peer(own_did, wire.clone()).await.is_ok() {
+                    delivered += 1;
+                }
+            }
+        }
+        if delivered > 0 {
+            let _ = self
+                .state
+                .storage
+                .update_message_status(msg_id.clone(), MessageStatus::Delivered)
+                .await;
+        }
+
+        Ok(SendMessageReport {
+            msg_id,
+            conv_id,
+            delivered_devices: delivered,
+            queued_offline: false,
+            offline_notice: None,
+        })
+    }
+
+    /// Pushes a Stream `0x04` `ClipboardSync` frame ONLY to verified online devices of our own account.
+    pub async fn sync_clipboard(&self, payload: ClipboardPayload) -> Result<usize, CoreError> {
+        let net = self.state.net()?;
+        let frame = EphemeralFrame::ClipboardSync(ClipboardSync {
+            sender_uid: self.user_id(),
+            sender_did: self.device_id(),
+            payload,
+            sent_at_ms: now_unix_ms(),
+        });
+        let mut sent = 0usize;
+        for own_did in self.state.own_other_online_devices() {
+            if net
+                .send_ephemeral_to_peer(own_did, frame.clone(), false)
+                .await
+                .is_ok()
+            {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Sends a non-persisted Stream `0x04` typing indicator to `target_user_id`'s online devices.
+    pub async fn send_typing(
+        &self,
+        conv_id: String,
+        target_user_id: UserId,
+        is_typing: bool,
+    ) -> Result<(), CoreError> {
+        if self.state.is_user_blocked(&target_user_id) {
+            return Ok(());
+        }
+        let net = self.state.net()?;
+        let frame = EphemeralFrame::Typing(TypingIndicator {
+            conv_id,
+            sender_uid: self.user_id(),
+            is_typing,
+        });
+        for did in self.state.online_devices_for_user(&target_user_id) {
+            let _ = net.send_ephemeral_to_peer(did, frame.clone(), false).await;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Direct Messaging, Offline Outbox Auto-Retry, Recall & Broadcast
+    // -----------------------------------------------------------------------
+
+    /// Sends a DM to `target_user_id`, persisting locally, delivering to all online devices,
+    /// mirroring to own online devices, and queueing into `delivery_outbox` + surfacing any
+    /// pre-synced `offline_notice` when the colleague is completely offline.
+    pub async fn send_direct_message(
+        &self,
+        target_user_id: UserId,
+        text: String,
+        reply_to_id: Option<String>,
+    ) -> Result<SendMessageReport, CoreError> {
+        if self.state.is_user_blocked(&target_user_id) {
+            return Err(CoreError::PeerBlocked);
+        }
+
+        let now_ms = now_unix_ms();
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+        let conv_id = if target_user_id == local_uid {
+            self.state.ensure_self_conversation(now_ms as i64).await?
+        } else {
+            self.state
+                .ensure_dm_conversation(&target_user_id, None, now_ms as i64)
+                .await?
+        };
+
+        let msg_id = ulid::Ulid::new().to_string();
+        let rec = MessageRecord {
+            msg_id: msg_id.clone(),
+            conv_id: conv_id.clone(),
+            sender_uid: id_to_hex(&local_uid),
+            sender_did: id_to_hex(&local_did),
+            msg_type: MessageType::Text,
+            content: text.clone(),
+            reply_to_id: reply_to_id.clone(),
+            status: MessageStatus::Sending,
+            created_at: now_ms as i64,
+        };
+        self.state.storage.insert_message(rec, None).await?;
+
+        let wire = ChatMessage {
+            msg_id: msg_id.clone(),
+            conv_id: conv_id.clone(),
+            group_id: None,
+            sender_uid: local_uid,
+            sender_did: local_did,
+            msg_type: MessageKind::Text,
+            content: text,
+            reply_to_id,
+            mentions: Vec::new(),
+            mention_all: false,
+            is_auto_reply: false,
+            created_at_ms: now_ms,
+        };
+
+        let net = self.state.net()?;
+        let target_devices = self.state.online_devices_for_user(&target_user_id);
+        let mut delivered_devices = 0usize;
+
+        for did in &target_devices {
+            match net.send_chat_to_peer(*did, wire.clone()).await {
+                Ok(_) => {
+                    delivered_devices += 1;
+                }
+                Err(err) => {
+                    debug!(%err, "DM send to online device failed");
+                }
+            }
+        }
+
+        // Mirror to our own other online devices so multi-device history stays real-time.
+        if target_user_id != local_uid {
+            for own_did in self.state.own_other_online_devices() {
+                let _ = net.send_chat_to_peer(own_did, wire.clone()).await;
+            }
+        }
+
+        let mut queued_offline = false;
+        let mut offline_notice = None;
+
+        if delivered_devices > 0 {
+            let _ = self
+                .state
+                .storage
+                .update_message_status(msg_id.clone(), MessageStatus::Delivered)
+                .await;
+            self.state.emit(CoreEvent::MessageStatusUpdated {
+                msg_id: msg_id.clone(),
+                conv_id: conv_id.clone(),
+                status: MessageStatus::Delivered,
+            });
+        } else if target_user_id != local_uid {
+            queued_offline = true;
+            let _ = self
+                .state
+                .storage
+                .update_message_status(msg_id.clone(), MessageStatus::Sent)
+                .await;
+            self.state
+                .storage
+                .enqueue_outbox(DeliveryOutboxRecord {
+                    msg_id: msg_id.clone(),
+                    target_user_id: id_to_hex(&target_user_id),
+                    attempts: 0,
+                    next_retry_at: now_ms as i64,
+                    created_at: now_ms as i64,
+                })
+                .await?;
+
+            // Surface pre-synced `offline_notice` banner immediately when peer is offline.
+            if let Ok(Some(peer_rec)) = self
+                .state
+                .storage
+                .get_peer(id_to_hex(&target_user_id))
+                .await
+                && !peer_rec.offline_notice.trim().is_empty()
+            {
+                let notice = peer_rec.offline_notice;
+                self.state.emit(CoreEvent::OfflineNoticeShown {
+                    user_id: target_user_id,
+                    notice: notice.clone(),
+                });
+                offline_notice = Some(notice);
+            }
+        }
+
+        Ok(SendMessageReport {
+            msg_id,
+            conv_id,
+            delivered_devices,
+            queued_offline,
+            offline_notice,
+        })
+    }
+
+    /// Manual-IP direct chat fallback (for L3 VLANs without broadcast or `cli-node --msg`).
+    pub async fn send_direct_message_to_addr(
+        &self,
+        addr: SocketAddr,
+        text: String,
+    ) -> Result<DeliveryAck, CoreError> {
+        let net = self.state.net()?;
+        let now_ms = now_unix_ms();
+        let msg = ChatMessage {
+            msg_id: ulid::Ulid::new().to_string(),
+            conv_id: format!("dm:{addr}"),
+            group_id: None,
+            sender_uid: self.user_id(),
+            sender_did: self.device_id(),
+            msg_type: MessageKind::Text,
+            content: text,
+            reply_to_id: None,
+            mentions: Vec::new(),
+            mention_all: false,
+            is_auto_reply: false,
+            created_at_ms: now_ms,
+        };
+        Ok(net.send_chat_message(addr, None, msg).await?)
+    }
+
+    /// Immediately flushes due `delivery_outbox` entries (optionally filtered to `target_user_id`).
+    pub async fn flush_outbox_for_user(
+        &self,
+        target_user_id: Option<UserId>,
+    ) -> Result<usize, CoreError> {
+        drain_outbox_once(&self.state, target_user_id).await
+    }
+
+    /// Recalls a message previously sent by our account and notifies relevant online peers.
+    pub async fn recall_message(&self, msg_id: String) -> Result<bool, CoreError> {
+        let Some(msg) = self.state.storage.get_message(msg_id.clone()).await? else {
+            return Ok(false);
+        };
+        let local_uid = self.user_id();
+        if msg.sender_uid != id_to_hex(&local_uid) {
+            return Err(CoreError::InvalidArgument(
+                "cannot recall a message sent by another user".into(),
+            ));
+        }
+        let changed = self.state.storage.recall_message(msg_id.clone()).await?;
+        if !changed {
+            return Ok(false);
+        }
+
+        let recall = MessageRecall {
+            msg_id: msg_id.clone(),
+            conv_id: msg.conv_id.clone(),
+            sender_uid: local_uid,
+            recalled_at_ms: now_unix_ms(),
+        };
+        self.state.emit(CoreEvent::MessageRecalled {
+            msg_id,
+            conv_id: msg.conv_id.clone(),
+            sender_uid: local_uid,
+        });
+
+        let mut target_users = Vec::new();
+        if let Some(uid_hex) = msg.conv_id.strip_prefix("dm:") {
+            if let Ok(uid) = hex_to_id(uid_hex) {
+                target_users.push(uid);
+            }
+        } else if let Some(gid) = msg.conv_id.strip_prefix("grp:") {
+            for m in self
+                .state
+                .storage
+                .list_group_members(gid.to_string())
+                .await?
+            {
+                if let Ok(uid) = hex_to_id(&m.user_id)
+                    && uid != local_uid
+                {
+                    target_users.push(uid);
+                }
+            }
+        }
+
+        if let Ok(net) = self.state.net() {
+            for uid in target_users {
+                for did in self.state.online_devices_for_user(&uid) {
+                    let _ = net
+                        .send_control_frame_to_peer(
+                            did,
+                            ControlFrame::MessageRecall(recall.clone()),
+                            false,
+                        )
+                        .await;
+                }
+            }
+            for own_did in self.state.own_other_online_devices() {
+                let _ = net
+                    .send_control_frame_to_peer(
+                        own_did,
+                        ControlFrame::MessageRecall(recall.clone()),
+                        false,
+                    )
+                    .await;
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// Group-less batch broadcast of a text message: sends an independent DM to each recipient
+    /// WITHOUT creating any group conversation (preserving offline Outbox & notice semantics).
+    pub async fn broadcast_text_message(
+        &self,
+        target_user_ids: Vec<UserId>,
+        text: String,
+    ) -> Result<BroadcastReport, CoreError> {
+        let mut seen = HashSet::new();
+        let mut outcomes = Vec::new();
+
+        for uid in target_user_ids {
+            if !seen.insert(uid) {
+                continue;
+            }
+            match self.send_direct_message(uid, text.clone(), None).await {
+                Ok(rep) => {
+                    let status = if rep.queued_offline {
+                        BroadcastStatus::QueuedOffline {
+                            offline_notice: rep.offline_notice,
+                        }
+                    } else {
+                        BroadcastStatus::Delivered {
+                            delivered_devices: rep.delivered_devices,
+                        }
+                    };
+                    outcomes.push(BroadcastRecipientOutcome {
+                        user_id: uid,
+                        msg_id: Some(rep.msg_id),
+                        status,
+                    });
+                }
+                Err(err) => {
+                    outcomes.push(BroadcastRecipientOutcome {
+                        user_id: uid,
+                        msg_id: None,
+                        status: BroadcastStatus::Failed(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        Ok(BroadcastReport { outcomes })
+    }
+
+    /// Group-less batch broadcast of a file: enqueues an independent DM file transfer to each
+    /// recipient WITHOUT creating any group conversation.
+    pub async fn broadcast_file(
+        &self,
+        target_user_ids: Vec<UserId>,
+        file_path: PathBuf,
+    ) -> Result<BroadcastReport, CoreError> {
+        let mut seen = HashSet::new();
+        let mut outcomes = Vec::new();
+
+        for uid in target_user_ids {
+            if !seen.insert(uid) {
+                continue;
+            }
+            match self.enqueue_file_send(uid, file_path.clone()).await {
+                Ok(info) => {
+                    outcomes.push(BroadcastRecipientOutcome {
+                        user_id: uid,
+                        msg_id: Some(info.msg_id),
+                        status: BroadcastStatus::QueuedTransfer {
+                            transfer_id: info.transfer_id,
+                        },
+                    });
+                }
+                Err(err) => {
+                    outcomes.push(BroadcastRecipientOutcome {
+                        user_id: uid,
+                        msg_id: None,
+                        status: BroadcastStatus::Failed(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        Ok(BroadcastReport { outcomes })
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Decentralized Group Chat, Offline Catch-Up & Pinned Announcements
+    // -----------------------------------------------------------------------
+
+    /// Creates a new decentralized group (`group_id = ULID`), signs `GroupMetaSync` with `user_sk`,
+    /// persists metadata & members, and broadcasts `GroupMetaSync` to online members.
+    pub async fn create_group(
+        &self,
+        name: String,
+        mut member_user_ids: Vec<UserId>,
+    ) -> Result<GroupRecord, CoreError> {
+        if name.trim().is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "group name must not be empty".into(),
+            ));
+        }
+        let owner_uid = self.user_id();
+        if !member_user_ids.contains(&owner_uid) {
+            member_user_ids.push(owner_uid);
+        }
+        let mut dedup = Vec::new();
+        let mut seen = HashSet::new();
+        for uid in member_user_ids {
+            if seen.insert(uid) {
+                dedup.push(uid);
+            }
+        }
+
+        let group_id = ulid::Ulid::new().to_string();
+        let conv_id = group_conv_id(&group_id);
+        let now_ms = now_unix_ms();
+
+        let mut meta = GroupMetaSync {
+            group_id: group_id.clone(),
+            group_name: name.clone(),
+            owner_uid,
+            member_version: 1,
+            members: dedup.clone(),
+            announcement: String::new(),
+            announcement_at_ms: 0,
+            updated_at_ms: now_ms,
+            owner_signature: [0u8; 64],
+        };
+        {
+            let id = self
+                .state
+                .identity
+                .read()
+                .map_err(|_| CoreError::ShuttingDown)?;
+            id.user_keypair()?.sign_group_meta(&mut meta)?;
+        }
+
+        self.state
+            .storage
+            .upsert_conversation(ConversationRecord {
+                conv_id: conv_id.clone(),
+                conv_type: ConversationType::Group,
+                title: name,
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: now_ms as i64,
+            })
+            .await?;
+
+        let owner_hex = id_to_hex(&owner_uid);
+        let group_rec = GroupRecord {
+            group_id: group_id.clone(),
+            conv_id,
+            owner_uid: owner_hex.clone(),
+            member_version: 1,
+            announcement: String::new(),
+            announcement_at: 0,
+            updated_at: now_ms as i64,
+        };
+        let member_records: Vec<GroupMemberRecord> = dedup
+            .iter()
+            .map(|uid| {
+                let uid_hex = id_to_hex(uid);
+                GroupMemberRecord {
+                    group_id: group_id.clone(),
+                    role: if uid_hex == owner_hex {
+                        GroupRole::Owner
+                    } else {
+                        GroupRole::Member
+                    },
+                    user_id: uid_hex,
+                    joined_at: now_ms as i64,
+                }
+            })
+            .collect();
+
+        self.state
+            .storage
+            .upsert_group_with_members(group_rec.clone(), member_records)
+            .await?;
+
+        if let Ok(mut cache) = self.state.group_meta_cache.write() {
+            cache.insert(group_id.clone(), meta.clone());
+        }
+
+        self.state.emit(CoreEvent::GroupUpdated {
+            group: group_rec.clone(),
+            members: dedup.clone(),
+        });
+
+        broadcast_group_meta(&self.state, &meta, &dedup).await;
+        Ok(group_rec)
+    }
+
+    /// Updates group membership (owner-only), increments `member_version`, re-signs `GroupMetaSync`,
+    /// and broadcasts the new snapshot to members.
+    pub async fn update_group_members(
+        &self,
+        group_id: String,
+        mut new_member_uids: Vec<UserId>,
+    ) -> Result<GroupRecord, CoreError> {
+        let Some(existing) = self.state.storage.get_group(group_id.clone()).await? else {
+            return Err(CoreError::GroupNotFound(group_id));
+        };
+        let local_uid = self.user_id();
+        if existing.owner_uid != id_to_hex(&local_uid) {
+            return Err(CoreError::NotGroupOwner);
+        }
+
+        if !new_member_uids.contains(&local_uid) {
+            new_member_uids.push(local_uid);
+        }
+        let mut dedup = Vec::new();
+        let mut seen = HashSet::new();
+        for uid in new_member_uids {
+            if seen.insert(uid) {
+                dedup.push(uid);
+            }
+        }
+
+        let conv = self
+            .state
+            .storage
+            .get_conversation(existing.conv_id.clone())
+            .await?;
+        let group_name = conv
+            .map(|c| c.title)
+            .unwrap_or_else(|| format!("Group {}", &group_id[..group_id.len().min(8)]));
+        let now_ms = now_unix_ms();
+        let next_ver = (existing.member_version + 1).max(1) as u64;
+
+        let mut meta = GroupMetaSync {
+            group_id: group_id.clone(),
+            group_name,
+            owner_uid: local_uid,
+            member_version: next_ver,
+            members: dedup.clone(),
+            announcement: existing.announcement.clone(),
+            announcement_at_ms: existing.announcement_at.max(0) as u64,
+            updated_at_ms: now_ms,
+            owner_signature: [0u8; 64],
+        };
+        {
+            let id = self
+                .state
+                .identity
+                .read()
+                .map_err(|_| CoreError::ShuttingDown)?;
+            id.user_keypair()?.sign_group_meta(&mut meta)?;
+        }
+
+        let owner_hex = id_to_hex(&local_uid);
+        let updated_group = GroupRecord {
+            group_id: group_id.clone(),
+            conv_id: existing.conv_id,
+            owner_uid: owner_hex.clone(),
+            member_version: next_ver as i64,
+            announcement: existing.announcement,
+            announcement_at: existing.announcement_at,
+            updated_at: now_ms as i64,
+        };
+        let member_records: Vec<GroupMemberRecord> = dedup
+            .iter()
+            .map(|uid| {
+                let uid_hex = id_to_hex(uid);
+                GroupMemberRecord {
+                    group_id: group_id.clone(),
+                    role: if uid_hex == owner_hex {
+                        GroupRole::Owner
+                    } else {
+                        GroupRole::Member
+                    },
+                    user_id: uid_hex,
+                    joined_at: now_ms as i64,
+                }
+            })
+            .collect();
+
+        self.state
+            .storage
+            .upsert_group_with_members(updated_group.clone(), member_records)
+            .await?;
+        if let Ok(mut cache) = self.state.group_meta_cache.write() {
+            cache.insert(group_id, meta.clone());
+        }
+        self.state.emit(CoreEvent::GroupUpdated {
+            group: updated_group.clone(),
+            members: dedup.clone(),
+        });
+
+        broadcast_group_meta(&self.state, &meta, &dedup).await;
+        Ok(updated_group)
+    }
+
+    /// Sends a message to a decentralized group, persisting locally and fanning out to all
+    /// currently online members' devices (offline members catch up via `SyncScope::Group`).
+    pub async fn send_group_message(
+        &self,
+        group_id: String,
+        text: String,
+        reply_to_id: Option<String>,
+        mentions: Vec<UserId>,
+        mention_all: bool,
+    ) -> Result<SendMessageReport, CoreError> {
+        let Some(group) = self.state.storage.get_group(group_id.clone()).await? else {
+            return Err(CoreError::GroupNotFound(group_id));
+        };
+        let members = self
+            .state
+            .storage
+            .list_group_members(group_id.clone())
+            .await?;
+
+        let now_ms = now_unix_ms();
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+        let msg_id = ulid::Ulid::new().to_string();
+
+        let rec = MessageRecord {
+            msg_id: msg_id.clone(),
+            conv_id: group.conv_id.clone(),
+            sender_uid: id_to_hex(&local_uid),
+            sender_did: id_to_hex(&local_did),
+            msg_type: MessageType::Text,
+            content: text.clone(),
+            reply_to_id: reply_to_id.clone(),
+            status: MessageStatus::Sent,
+            created_at: now_ms as i64,
+        };
+        self.state.storage.insert_message(rec, None).await?;
+
+        let wire = ChatMessage {
+            msg_id: msg_id.clone(),
+            conv_id: group.conv_id.clone(),
+            group_id: Some(group_id),
+            sender_uid: local_uid,
+            sender_did: local_did,
+            msg_type: MessageKind::Text,
+            content: text,
+            reply_to_id,
+            mentions,
+            mention_all,
+            is_auto_reply: false,
+            created_at_ms: now_ms,
+        };
+
+        let net = self.state.net()?;
+        let mut delivered_devices = 0usize;
+        for m in members {
+            let Ok(member_uid) = hex_to_id(&m.user_id) else {
+                continue;
+            };
+            if member_uid == local_uid || self.state.is_user_blocked(&member_uid) {
+                continue;
+            }
+            for did in self.state.online_devices_for_user(&member_uid) {
+                if net.send_chat_to_peer(did, wire.clone()).await.is_ok() {
+                    delivered_devices += 1;
+                }
+            }
+        }
+        // Mirror to own other devices.
+        for own_did in self.state.own_other_online_devices() {
+            let _ = net.send_chat_to_peer(own_did, wire.clone()).await;
+        }
+
+        if delivered_devices > 0 {
+            let _ = self
+                .state
+                .storage
+                .update_message_status(msg_id.clone(), MessageStatus::Delivered)
+                .await;
+        }
+
+        Ok(SendMessageReport {
+            msg_id,
+            conv_id: group.conv_id,
+            delivered_devices,
+            queued_offline: false,
+            offline_notice: None,
+        })
+    }
+
+    /// Publishes a pinned group announcement linked with a new `msg_id` so member read receipts
+    /// can track exactly who read the announcement.
+    pub async fn publish_group_announcement(
+        &self,
+        group_id: String,
+        announcement: String,
+    ) -> Result<GroupAnnouncement, CoreError> {
+        let Some(group) = self.state.storage.get_group(group_id.clone()).await? else {
+            return Err(CoreError::GroupNotFound(group_id));
+        };
+        let now_ms = now_unix_ms();
+        let msg_id = ulid::Ulid::new().to_string();
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+
+        let ann = GroupAnnouncement {
+            group_id: group_id.clone(),
+            msg_id: msg_id.clone(),
+            publisher_uid: local_uid,
+            announcement: announcement.clone(),
+            announcement_at_ms: now_ms,
+        };
+        ann.validate()?;
+
+        self.state
+            .storage
+            .update_group_announcement(
+                group_id.clone(),
+                announcement.clone(),
+                now_ms as i64,
+                now_ms as i64,
+            )
+            .await?;
+
+        // Insert linked announcement message locally so `get_group_message_read_status(group_id, msg_id)` works!
+        self.state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: msg_id.clone(),
+                    conv_id: group.conv_id.clone(),
+                    sender_uid: id_to_hex(&local_uid),
+                    sender_did: id_to_hex(&local_did),
+                    msg_type: MessageType::System,
+                    content: format!("[群公告] {announcement}"),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: now_ms as i64,
+                },
+                None,
+            )
+            .await?;
+
+        // Update cached signed GroupMetaSync if we are the group owner so offline rejoining
+        // members receive the latest pinned announcement automatically.
+        if group.owner_uid == id_to_hex(&local_uid)
+            && let Ok(mut cache) = self.state.group_meta_cache.write()
+            && let Some(meta) = cache.get_mut(&group_id)
+        {
+            let next_updated_ms = now_ms.max(meta.updated_at_ms.saturating_add(1));
+            meta.announcement = announcement.clone();
+            meta.announcement_at_ms = now_ms;
+            meta.updated_at_ms = next_updated_ms;
+            if let Ok(id) = self.state.identity.read()
+                && let Ok(ukp) = id.user_keypair()
+            {
+                let _ = ukp.sign_group_meta(meta);
+            }
+        }
+
+        self.state.emit(CoreEvent::GroupAnnouncementUpdated {
+            group_id: group_id.clone(),
+            msg_id,
+            publisher_uid: local_uid,
+            announcement,
+            announcement_at_ms: now_ms as i64,
+        });
+
+        let members = self.state.storage.list_group_members(group_id).await?;
+        let net = self.state.net()?;
+        for m in members {
+            let Ok(uid) = hex_to_id(&m.user_id) else {
+                continue;
+            };
+            if uid == local_uid || self.state.is_user_blocked(&uid) {
+                continue;
+            }
+            for did in self.state.online_devices_for_user(&uid) {
+                let _ = net
+                    .send_control_frame_to_peer(
+                        did,
+                        ControlFrame::GroupAnnouncement(ann.clone()),
+                        false,
+                    )
+                    .await;
+            }
+        }
+        for own_did in self.state.own_other_online_devices() {
+            let _ = net
+                .send_control_frame_to_peer(
+                    own_did,
+                    ControlFrame::GroupAnnouncement(ann.clone()),
+                    false,
+                )
+                .await;
+        }
+
+        Ok(ann)
+    }
+
+    /// Catches up missed messages, recalls, and read receipts for `group_id` from any online member
+    /// using the clock-skew-tolerant 10-minute overlap window (`SYNC_OVERLAP_WINDOW_MS`).
+    pub async fn sync_group(&self, group_id: String) -> Result<SyncReport, CoreError> {
+        let members = self
+            .state
+            .storage
+            .list_group_members(group_id.clone())
+            .await?;
+        let local_uid = self.user_id();
+        for m in members {
+            let Ok(uid) = hex_to_id(&m.user_id) else {
+                continue;
+            };
+            if uid == local_uid || self.state.is_user_blocked(&uid) {
+                continue;
+            }
+            for did in self.state.online_devices_for_user(&uid) {
+                if let Ok(rep) = sync_group_from_device_inner(&self.state, &group_id, did).await {
+                    return Ok(rep);
+                }
+            }
+        }
+        Ok(SyncReport {
+            messages_inserted: 0,
+            receipts_recorded: 0,
+            recalls_applied: 0,
+            batches: 0,
+        })
+    }
+
+    /// Runs decentralized catch-up sync across all local groups.
+    pub async fn sync_all_groups(&self) -> Result<SyncReport, CoreError> {
+        let mut total = SyncReport {
+            messages_inserted: 0,
+            receipts_recorded: 0,
+            recalls_applied: 0,
+            batches: 0,
+        };
+        for group in self.state.storage.list_groups().await? {
+            if let Ok(rep) = self.sync_group(group.group_id).await {
+                total.messages_inserted += rep.messages_inserted;
+                total.receipts_recorded += rep.receipts_recorded;
+                total.recalls_applied += rep.recalls_applied;
+                total.batches += rep.batches;
+            }
+        }
+        Ok(total)
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. File & Folder Streaming Send Queue + Threshold Manual Confirmation
+    // -----------------------------------------------------------------------
+
+    /// Enqueues a single file transfer to `target_user_id`'s first reachable online device.
+    pub async fn enqueue_file_send(
+        &self,
+        target_user_id: UserId,
+        file_path: PathBuf,
+    ) -> Result<QueuedTransferInfo, CoreError> {
+        if self.state.is_user_blocked(&target_user_id) {
+            return Err(CoreError::PeerBlocked);
+        }
+        let devices = self.state.online_devices_for_user(&target_user_id);
+        let target_did = devices.first().copied().ok_or(CoreError::PeerOffline)?;
+        let conv_id = if target_user_id == self.user_id() {
+            SELF_CONV_ID.to_string()
+        } else {
+            dm_conv_id(&target_user_id)
+        };
+        self.enqueue_file_send_to_device(target_did, file_path, Some(conv_id))
+            .await
+    }
+
+    /// Enqueues a single file transfer to a specific `target_device_id` on the streaming send queue.
+    pub async fn enqueue_file_send_to_device(
+        &self,
+        target_device_id: DeviceId,
+        file_path: PathBuf,
+        conv_id: Option<String>,
+    ) -> Result<QueuedTransferInfo, CoreError> {
+        let meta = tokio::fs::metadata(&file_path).await?;
+        if !meta.is_file() {
+            return Err(CoreError::InvalidArgument(format!(
+                "path is not a regular file: {}",
+                file_path.display()
+            )));
+        }
+        let file_name = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::InvalidArgument("invalid UTF-8 file name".into()))?
+            .to_string();
+
+        let now_ms = now_unix_ms() as i64;
+        let conv_id = conv_id.unwrap_or_else(|| {
+            self.state
+                .user_for_device(&target_device_id)
+                .map(|u| dm_conv_id(&u))
+                .unwrap_or_else(|| format!("dm:{}", id_to_hex(&target_device_id)))
+        });
+        self.state
+            .ensure_conversation_for_id(&conv_id, now_ms)
+            .await?;
+
+        let msg_id = ulid::Ulid::new().to_string();
+        let transfer_id = ulid::Ulid::new().to_string();
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+
+        self.state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: msg_id.clone(),
+                    conv_id,
+                    sender_uid: id_to_hex(&local_uid),
+                    sender_did: id_to_hex(&local_did),
+                    msg_type: MessageType::File,
+                    content: file_name.clone(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sending,
+                    created_at: now_ms,
+                },
+                Some(file_name.clone()),
+            )
+            .await?;
+
+        self.state
+            .storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: transfer_id.clone(),
+                msg_id: msg_id.clone(),
+                direction: TransferDirection::Send,
+                peer_did: id_to_hex(&target_device_id),
+                file_name: file_name.clone(),
+                rel_path: String::new(),
+                total_size: meta.len(),
+                chunk_size: self.state.config.file_policy.chunk_size,
+                blake3_hash: None,
+                local_path: file_path.to_string_lossy().into_owned(),
+                chunk_bitmap: Vec::new(),
+                transferred: 0,
+                state: TransferState::Queued,
+                updated_at: now_ms,
+            })
+            .await?;
+
+        let job = QueuedSendJob {
+            transfer_id: transfer_id.clone(),
+            msg_id: msg_id.clone(),
+            target_device_id,
+            source_path: file_path,
+            file_name: file_name.clone(),
+            rel_path: String::new(),
+            total_size: meta.len(),
+            chunk_size: self.state.config.file_policy.chunk_size,
+            mime_type: "application/octet-stream".to_string(),
+            is_cas_media: false,
+        };
+        self.state
+            .send_queue_tx
+            .send(job)
+            .await
+            .map_err(|_| CoreError::ShuttingDown)?;
+
+        Ok(QueuedTransferInfo {
+            transfer_id,
+            msg_id,
+            file_name,
+            rel_path: String::new(),
+            total_size: meta.len(),
+        })
+    }
+
+    /// Recursively walks `folder_path` off the async executor and enqueues every regular file with
+    /// its preserved relative path (`<FolderName>/sub/file`) onto the streaming send queue under
+    /// one shared `folder` message `msg_id`.
+    pub async fn enqueue_folder_send(
+        &self,
+        target_user_id: UserId,
+        folder_path: PathBuf,
+    ) -> Result<FolderSendReport, CoreError> {
+        if self.state.is_user_blocked(&target_user_id) {
+            return Err(CoreError::PeerBlocked);
+        }
+        let devices = self.state.online_devices_for_user(&target_user_id);
+        let target_did = devices.first().copied().ok_or(CoreError::PeerOffline)?;
+        let conv_id = if target_user_id == self.user_id() {
+            SELF_CONV_ID.to_string()
+        } else {
+            dm_conv_id(&target_user_id)
+        };
+        self.enqueue_folder_send_to_device(target_did, folder_path, Some(conv_id))
+            .await
+    }
+
+    /// Enqueues a recursive folder streaming send targeting a specific `target_device_id`.
+    pub async fn enqueue_folder_send_to_device(
+        &self,
+        target_device_id: DeviceId,
+        folder_path: PathBuf,
+        conv_id: Option<String>,
+    ) -> Result<FolderSendReport, CoreError> {
+        let folder_path_bg = folder_path.clone();
+        let (folder_name, entries) =
+            tokio::task::spawn_blocking(move || collect_folder_entries(&folder_path_bg))
+                .await
+                .map_err(|e| CoreError::TaskJoin(e.to_string()))??;
+
+        if entries.is_empty() {
+            return Err(CoreError::InvalidArgument(format!(
+                "folder contains no regular files: {}",
+                folder_path.display()
+            )));
+        }
+
+        let now_ms = now_unix_ms() as i64;
+        let conv_id = conv_id.unwrap_or_else(|| {
+            self.state
+                .user_for_device(&target_device_id)
+                .map(|u| dm_conv_id(&u))
+                .unwrap_or_else(|| format!("dm:{}", id_to_hex(&target_device_id)))
+        });
+        self.state
+            .ensure_conversation_for_id(&conv_id, now_ms)
+            .await?;
+
+        let msg_id = ulid::Ulid::new().to_string();
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+        let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+
+        let summary_json = serde_json::json!({
+            "folder_name": folder_name,
+            "total_files": entries.len(),
+            "total_bytes": total_bytes,
+        })
+        .to_string();
+
+        self.state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: msg_id.clone(),
+                    conv_id: conv_id.clone(),
+                    sender_uid: id_to_hex(&local_uid),
+                    sender_did: id_to_hex(&local_did),
+                    msg_type: MessageType::Folder,
+                    content: summary_json,
+                    reply_to_id: None,
+                    status: MessageStatus::Sending,
+                    created_at: now_ms,
+                },
+                Some(folder_name.clone()),
+            )
+            .await?;
+
+        let mut transfers = Vec::with_capacity(entries.len());
+        let peer_did_hex = id_to_hex(&target_device_id);
+        let chunk_size = self.state.config.file_policy.chunk_size;
+
+        for entry in entries {
+            let transfer_id = ulid::Ulid::new().to_string();
+            self.state
+                .storage
+                .upsert_file_transfer(FileTransferRecord {
+                    transfer_id: transfer_id.clone(),
+                    msg_id: msg_id.clone(),
+                    direction: TransferDirection::Send,
+                    peer_did: peer_did_hex.clone(),
+                    file_name: entry.file_name.clone(),
+                    rel_path: entry.rel_path.clone(),
+                    total_size: entry.size,
+                    chunk_size,
+                    blake3_hash: None,
+                    local_path: entry.abs_path.to_string_lossy().into_owned(),
+                    chunk_bitmap: Vec::new(),
+                    transferred: 0,
+                    state: TransferState::Queued,
+                    updated_at: now_ms,
+                })
+                .await?;
+
+            self.state
+                .send_queue_tx
+                .send(QueuedSendJob {
+                    transfer_id: transfer_id.clone(),
+                    msg_id: msg_id.clone(),
+                    target_device_id,
+                    source_path: entry.abs_path,
+                    file_name: entry.file_name.clone(),
+                    rel_path: entry.rel_path.clone(),
+                    total_size: entry.size,
+                    chunk_size,
+                    mime_type: "application/octet-stream".to_string(),
+                    is_cas_media: false,
+                })
+                .await
+                .map_err(|_| CoreError::ShuttingDown)?;
+
+            transfers.push(QueuedTransferInfo {
+                transfer_id,
+                msg_id: msg_id.clone(),
+                file_name: entry.file_name,
+                rel_path: entry.rel_path,
+                total_size: entry.size,
+            });
+        }
+
+        Ok(FolderSendReport {
+            msg_id,
+            conv_id,
+            folder_name,
+            total_files: transfers.len(),
+            total_bytes,
+            transfers,
+        })
+    }
+
+    /// Direct synchronous-await file send to a peer device (useful for CLI oneshot & deterministic tests).
+    pub async fn send_file_now_to_device(
+        &self,
+        target_device_id: DeviceId,
+        file_path: PathBuf,
+    ) -> Result<FileSendResult, CoreError> {
+        let net = self.state.net()?;
+        let mut req = SendFileRequest::from_path(file_path)?;
+        req.chunk_size = self.state.config.file_policy.chunk_size;
+        let state = Arc::clone(&self.state);
+        let res = net
+            .send_file_to_peer(target_device_id, req, move |prog| {
+                state.emit(CoreEvent::FileTransferProgress(prog));
+            })
+            .await?;
+        Ok(res)
+    }
+
+    /// Direct synchronous-await file send to an explicit `SocketAddr` (manual IP / CLI oneshot).
+    pub async fn send_file_now_to_addr(
+        &self,
+        addr: SocketAddr,
+        file_path: PathBuf,
+    ) -> Result<FileSendResult, CoreError> {
+        let net = self.state.net()?;
+        let mut req = SendFileRequest::from_path(file_path)?;
+        req.chunk_size = self.state.config.file_policy.chunk_size;
+        let state = Arc::clone(&self.state);
+        let res = net
+            .send_file(addr, None, req, move |prog| {
+                state.emit(CoreEvent::FileTransferProgress(prog));
+            })
+            .await?;
+        Ok(res)
+    }
+
+    /// Cancels a queued outbound transfer.
+    pub async fn cancel_transfer(&self, transfer_id: String) -> Result<bool, CoreError> {
+        if let Ok(mut set) = self.state.canceled_transfers.lock() {
+            set.insert(transfer_id.clone());
+        }
+        let updated = self
+            .state
+            .storage
+            .update_transfer_state(
+                transfer_id,
+                TransferState::Canceled,
+                None,
+                now_unix_ms() as i64,
+            )
+            .await?;
+        Ok(updated)
+    }
+
+    /// Approves an incoming large file waiting in `pending_manual` (desktop `[Accept]` or `[Save As...]`).
+    pub async fn accept_pending_transfer(
+        &self,
+        transfer_id: String,
+        custom_save_path: Option<PathBuf>,
+    ) -> Result<(), CoreError> {
+        let entry = {
+            let mut guard = match self.state.pending_transfers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.remove(&transfer_id)
+        };
+        let Some(entry) = entry else {
+            return Err(CoreError::TransferNotFound(transfer_id));
+        };
+        let _ = entry.decision_tx.send(FileOfferDecision::Accept {
+            custom_final_path: custom_save_path,
+        });
+        Ok(())
+    }
+
+    /// Declines an incoming large file waiting in `pending_manual` (desktop `[Decline]`).
+    pub async fn reject_pending_transfer(&self, transfer_id: String) -> Result<(), CoreError> {
+        let entry = {
+            let mut guard = match self.state.pending_transfers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.remove(&transfer_id)
+        };
+        let Some(entry) = entry else {
+            return Err(CoreError::TransferNotFound(transfer_id));
+        };
+        let _ = self
+            .state
+            .storage
+            .update_transfer_state(
+                transfer_id,
+                TransferState::Canceled,
+                None,
+                now_unix_ms() as i64,
+            )
+            .await;
+        let _ = entry.decision_tx.send(FileOfferDecision::Reject {
+            reason: FileRejectReason::UserDeclined,
+            detail: "declined by user".to_string(),
+        });
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Single-Chat & Group-Chat Read Receipts
+    // -----------------------------------------------------------------------
+
+    /// Marks `msg_ids` in `conv_id` as read locally, clears conversation unread count, and pushes
+    /// `ControlFrame::ReadReceipt` to the sender(s) / group members and own devices.
+    pub async fn mark_messages_read(
+        &self,
+        conv_id: String,
+        msg_ids: Vec<String>,
+    ) -> Result<usize, CoreError> {
+        let _ = self.state.storage.clear_unread(conv_id.clone()).await?;
+        if msg_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let now_ms = now_unix_ms();
+        let local_uid = self.user_id();
+        let recorded = self
+            .state
+            .storage
+            .record_read_receipts(msg_ids.clone(), id_to_hex(&local_uid), now_ms as i64)
+            .await?;
+
+        let receipt = ReadReceipt {
+            conv_id: conv_id.clone(),
+            msg_ids,
+            reader_uid: local_uid,
+            read_at_ms: now_ms,
+        };
+
+        let mut target_users = Vec::new();
+        if let Some(uid_hex) = conv_id.strip_prefix("dm:") {
+            if let Ok(uid) = hex_to_id(uid_hex)
+                && uid != local_uid
+            {
+                target_users.push(uid);
+            }
+        } else if let Some(gid) = conv_id.strip_prefix("grp:") {
+            for m in self
+                .state
+                .storage
+                .list_group_members(gid.to_string())
+                .await?
+            {
+                if let Ok(uid) = hex_to_id(&m.user_id)
+                    && uid != local_uid
+                {
+                    target_users.push(uid);
+                }
+            }
+        }
+
+        if let Ok(net) = self.state.net() {
+            for uid in target_users {
+                if self.state.is_user_blocked(&uid) {
+                    continue;
+                }
+                for did in self.state.online_devices_for_user(&uid) {
+                    let _ = net
+                        .send_control_frame_to_peer(
+                            did,
+                            ControlFrame::ReadReceipt(receipt.clone()),
+                            false,
+                        )
+                        .await;
+                }
+            }
+            for own_did in self.state.own_other_online_devices() {
+                let _ = net
+                    .send_control_frame_to_peer(
+                        own_did,
+                        ControlFrame::ReadReceipt(receipt.clone()),
+                        false,
+                    )
+                    .await;
+            }
+        }
+
+        Ok(recorded)
+    }
+
+    pub async fn get_message_read_receipts(
+        &self,
+        msg_id: String,
+    ) -> Result<Vec<ReadReceiptRecord>, CoreError> {
+        Ok(self.state.storage.list_read_receipts(msg_id).await?)
+    }
+
+    pub async fn get_group_message_read_status(
+        &self,
+        group_id: String,
+        msg_id: String,
+    ) -> Result<GroupReadStatus, CoreError> {
+        Ok(self
+            .state
+            .storage
+            .get_group_message_read_status(group_id, msg_id, None)
+            .await?)
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Office Nudge (15s Sender & Receiver Cooldown + Presence Downgrade)
+    // -----------------------------------------------------------------------
+
+    /// Sends a high-priority `NudgeFrame` (with optional custom message `<= 200` chars) to
+    /// `target_user_id`, enforcing the 15-second sender cooldown and returning the peer's `NudgeAck`.
+    pub async fn send_nudge(
+        &self,
+        target_user_id: UserId,
+        conv_id: Option<String>,
+        message: String,
+    ) -> Result<NudgeAck, CoreError> {
+        if self.state.is_user_blocked(&target_user_id) {
+            return Err(CoreError::PeerBlocked);
+        }
+        if message.chars().count() > MAX_NUDGE_MESSAGE_CHARS {
+            return Err(CoreError::InvalidArgument(format!(
+                "nudge message exceeds {MAX_NUDGE_MESSAGE_CHARS} characters"
+            )));
+        }
+        if let Err(retry_after_secs) = self.state.nudge_check_send_cooldown(&target_user_id) {
+            return Err(CoreError::NudgeRateLimited { retry_after_secs });
+        }
+
+        let devices = self.state.online_devices_for_user(&target_user_id);
+        let target_did = devices.first().copied().ok_or(CoreError::PeerOffline)?;
+
+        let nudge_id = ulid::Ulid::new().to_string();
+        let frame = NudgeFrame {
+            nudge_id: nudge_id.clone(),
+            conv_id: conv_id.unwrap_or_else(|| dm_conv_id(&target_user_id)),
+            sender_uid: self.user_id(),
+            sender_did: self.device_id(),
+            message,
+            sent_at_ms: now_unix_ms(),
+        };
+        frame.validate()?;
+
+        let net = self.state.net()?;
+        let reply = net
+            .send_control_frame_to_peer(target_did, ControlFrame::Nudge(frame), true)
+            .await?;
+
+        match reply {
+            Some(ControlFrame::NudgeAck(ack)) => {
+                if matches!(
+                    ack.status,
+                    lm_proto::NudgeAckStatus::Delivered
+                        | lm_proto::NudgeAckStatus::SilencedByPresence
+                ) {
+                    self.state.nudge_record_sent(target_user_id);
+                }
+                self.state.emit(CoreEvent::NudgeAcked {
+                    nudge_id,
+                    target_uid: target_user_id,
+                    status: ack.status,
+                    retry_after_secs: ack.retry_after_secs,
+                });
+                Ok(ack)
+            }
+            other => Err(CoreError::UnexpectedReply {
+                expected: "NudgeAck",
+                actual: format!("{other:?}"),
+            }),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. Team Isolation (`network_id`) & Local Blocklist (`is_blocked`)
+    // -----------------------------------------------------------------------
+
+    /// Updates the team isolation passphrase (`network_id`), immediately applying
+    /// `BLAKE3("limes-net:" || network_id)` across UDP discovery & QUIC Stream `0x01`.
+    pub fn set_network_id(&self, network_id: String) {
+        let hash = derive_network_hash(&network_id);
+        if let Ok(mut id_guard) = self.state.network_id.write() {
+            *id_guard = network_id;
+        }
+        if let Ok(mut h_guard) = self.state.network_hash.write() {
+            *h_guard = hash;
+        }
+        if let Ok(net) = self.state.net() {
+            net.update_network_hash(hash);
+        }
+    }
+
+    pub fn network_id(&self) -> String {
+        self.state
+            .network_id
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Blocks or unblocks a colleague locally (`peers.is_blocked`), immediately enforcing rejection
+    /// on Stream `0x01` handshakes, Stream `0x02` file offers, Stream `0x04` frames, and Nudges.
+    pub async fn set_peer_blocked(&self, user_id: UserId, blocked: bool) -> Result<(), CoreError> {
+        let now_ms = now_unix_ms() as i64;
+        let uid_hex = id_to_hex(&user_id);
+        if self
+            .state
+            .storage
+            .get_peer(uid_hex.clone())
+            .await?
+            .is_none()
+        {
+            self.state
+                .storage
+                .upsert_peer(PeerRecord {
+                    user_id: uid_hex.clone(),
+                    display_name: uid_hex.chars().take(12).collect(),
+                    department: String::new(),
+                    avatar_hash: None,
+                    remark: String::new(),
+                    status_text: String::new(),
+                    offline_notice: String::new(),
+                    profile_version: 0,
+                    is_blocked: blocked,
+                    is_self: false,
+                    updated_at: now_ms,
+                })
+                .await?;
+        } else {
+            self.state
+                .storage
+                .set_peer_blocked(uid_hex, blocked, now_ms)
+                .await?;
+        }
+
+        if let Ok(mut set) = self.state.blocked_users.write() {
+            if blocked {
+                set.insert(user_id);
+            } else {
+                set.remove(&user_id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_peer_blocked(&self, user_id: UserId) -> bool {
+        self.state.is_user_blocked(&user_id)
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. Presence, Profile / Status Text / Offline Notice Pre-Sync & Auto-Reply
+    // -----------------------------------------------------------------------
+
+    pub fn presence(&self) -> PresenceStatus {
+        self.state.local_presence()
+    }
+
+    /// Updates local presence (`Online` / `Busy` / `Away` / `DoNotDisturb`), updates UDP beacons
+    /// & Stream `0x01` profile, and pushes `ProfileSync` to online peers.
+    pub async fn set_presence(&self, presence: PresenceStatus) -> Result<(), CoreError> {
+        if let Ok(mut prof) = self.state.profile.write() {
+            prof.presence = presence;
+            prof.profile_version = prof.profile_version.saturating_add(1);
+        }
+        let ver = self.state.local_profile_snapshot().profile_version;
+        if let Ok(net) = self.state.net() {
+            net.update_local_profile(|p| {
+                p.presence = presence;
+                p.profile_version = ver;
+            });
+            net.update_discovery_profile(|p| {
+                p.presence = presence;
+                p.profile_version = ver;
+            });
+        }
+        self.state.emit(CoreEvent::PresenceChanged { presence });
+        push_profile_to_online_peers(&self.state, false).await;
+        Ok(())
+    }
+
+    /// Updates local profile metadata (`display_name`, `department`, `status_text`,
+    /// `offline_notice`, optional avatar), persists to SQLite/CAS, increments `profile_version`,
+    /// refreshes UDP beacons, and pre-syncs `ProfileSync` to all currently online peers.
+    pub async fn update_profile(
+        &self,
+        display_name: Option<String>,
+        department: Option<String>,
+        status_text: Option<String>,
+        offline_notice: Option<String>,
+        avatar_bytes: Option<Vec<u8>>,
+    ) -> Result<ProfileSync, CoreError> {
+        let now_ms = now_unix_ms() as i64;
+        let new_avatar_hash = if let Some(bytes) = avatar_bytes {
+            let (cas_rec, _) = self
+                .state
+                .storage
+                .put_cas_object(bytes, "image/png".to_string(), true, now_ms)
+                .await?;
+            Some(hex_to_id(&cas_rec.hash)?)
+        } else {
+            None
+        };
+
+        let updated_snap = {
+            let mut prof = self
+                .state
+                .profile
+                .write()
+                .map_err(|_| CoreError::ShuttingDown)?;
+            if let Some(dn) = display_name {
+                prof.display_name = dn;
+            }
+            if let Some(dept) = department {
+                prof.department = dept;
+            }
+            if let Some(st) = status_text {
+                prof.status_text = st;
+            }
+            if let Some(notice) = offline_notice {
+                prof.offline_notice = notice;
+            }
+            if let Some(h) = new_avatar_hash {
+                prof.avatar_hash = Some(h);
+            }
+            prof.profile_version = prof.profile_version.saturating_add(1);
+            prof.clone()
+        };
+
+        // Validate wire bounds before persisting/broadcasting.
+        let sync_frame = self.state.build_profile_sync(false).await;
+        sync_frame.validate()?;
+
+        let uid_hex = id_to_hex(&self.user_id());
+        self.state
+            .storage
+            .update_peer_profile(
+                uid_hex,
+                updated_snap.display_name.clone(),
+                updated_snap.department.clone(),
+                updated_snap.avatar_hash.map(|h| id_to_hex(&h)),
+                updated_snap.status_text.clone(),
+                updated_snap.offline_notice.clone(),
+                updated_snap.profile_version as i64,
+                now_ms,
+            )
+            .await?;
+
+        if let Ok(mut id) = self.state.identity.write() {
+            id.update_profile_names(
+                updated_snap.display_name.clone(),
+                updated_snap.department.clone(),
+            );
+            let _ = id.save_atomic(&self.state.storage.layout().identity_key_path());
+        }
+
+        if let Ok(net) = self.state.net() {
+            net.update_local_profile(|p| {
+                p.profile_version = updated_snap.profile_version;
+            });
+            net.update_discovery_profile(|p| {
+                p.display_name = updated_snap.display_name.clone();
+                p.department = updated_snap.department.clone();
+                p.status_text = updated_snap.status_text.clone();
+                p.profile_version = updated_snap.profile_version;
+            });
+        }
+
+        push_profile_to_online_peers(&self.state, new_avatar_hash.is_some()).await;
+        Ok(sync_frame)
+    }
+
+    /// Explicitly pulls `ProfileSync` from `peer_device_id` via `ProfileRequest`.
+    pub async fn pull_peer_profile(
+        &self,
+        peer_device_id: DeviceId,
+        need_avatar: bool,
+    ) -> Result<ProfileSync, CoreError> {
+        pull_peer_profile_inner(&self.state, peer_device_id, need_avatar).await
+    }
+
+    /// Updates away/busy/DND automatic reply settings (600s default cooldown, strict anti-loop).
+    pub fn set_auto_reply(&self, config: AutoReplyConfig) {
+        if let Ok(mut guard) = self.state.auto_reply_cfg.write() {
+            *guard = config;
+        }
+    }
+
+    pub fn auto_reply_config(&self) -> AutoReplyConfig {
+        self.state
+            .auto_reply_cfg
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    // -----------------------------------------------------------------------
+    // 10. Client Access Password (App Lock) + 24-Char One-Time Recovery Code
+    // -----------------------------------------------------------------------
+
+    pub fn app_lock_status(&self) -> AppLockStatus {
+        let enabled = storage_is_app_lock_enabled(&self.state.storage.layout().app_lock_path());
+        let locked = enabled && self.state.app_locked.load(Ordering::Acquire);
+        AppLockStatus { enabled, locked }
+    }
+
+    /// Enables or updates the client App Lock password (Argon2id salted hash), returning the
+    /// one-time 24-character recovery code (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`).
+    pub async fn setup_app_lock(&self, password: String) -> Result<Zeroizing<String>, CoreError> {
+        let path = self.state.storage.layout().app_lock_path();
+        let code = tokio::task::spawn_blocking(move || storage_setup_app_lock(&path, &password))
+            .await
+            .map_err(|e| CoreError::TaskJoin(e.to_string()))??;
+
+        // Freshly configured lock starts unlocked until the user locks or idle timeout fires.
+        self.state.app_locked.store(false, Ordering::Release);
+        self.state.emit(CoreEvent::AppLockChanged {
+            enabled: true,
+            locked: false,
+        });
+        Ok(code)
+    }
+
+    /// Locks the client UI while keeping `LimesCore` background discovery, message reception,
+    /// file transfer, and dual-homed relay running uninterrupted.
+    pub fn lock_app(&self) -> Result<(), CoreError> {
+        if !storage_is_app_lock_enabled(&self.state.storage.layout().app_lock_path()) {
+            return Err(CoreError::AppLockNotConfigured);
+        }
+        self.state.app_locked.store(true, Ordering::Release);
+        self.state.emit(CoreEvent::AppLockChanged {
+            enabled: true,
+            locked: true,
+        });
+        Ok(())
+    }
+
+    /// Verifies `password` against the Argon2id hash and unlocks the UI if valid.
+    pub async fn unlock_app(&self, password: String) -> Result<bool, CoreError> {
+        let path = self.state.storage.layout().app_lock_path();
+        let ok = tokio::task::spawn_blocking(move || storage_verify_app_lock(&path, &password))
+            .await
+            .map_err(|e| CoreError::TaskJoin(e.to_string()))?
+            .map_err(map_app_lock_err)?;
+
+        if ok {
+            self.state.app_locked.store(false, Ordering::Release);
+            self.state.emit(CoreEvent::AppLockChanged {
+                enabled: true,
+                locked: false,
+            });
+        }
+        Ok(ok)
+    }
+
+    /// Disables App Lock after verifying `current_password`.
+    pub async fn disable_app_lock(&self, current_password: String) -> Result<bool, CoreError> {
+        let path = self.state.storage.layout().app_lock_path();
+        let ok =
+            tokio::task::spawn_blocking(move || storage_disable_app_lock(&path, &current_password))
+                .await
+                .map_err(|e| CoreError::TaskJoin(e.to_string()))?
+                .map_err(map_app_lock_err)?;
+
+        if ok {
+            self.state.app_locked.store(false, Ordering::Release);
+            self.state.emit(CoreEvent::AppLockChanged {
+                enabled: false,
+                locked: false,
+            });
+        }
+        Ok(ok)
+    }
+
+    /// Resets App Lock offline using the one-time 24-character recovery code without touching
+    /// any chat history. If `new_password` is `Some`, rotates to a fresh one-time recovery code.
+    pub async fn reset_app_lock_with_recovery_code(
+        &self,
+        recovery_code: String,
+        new_password: Option<String>,
+    ) -> Result<AppLockResetResult, CoreError> {
+        let path = self.state.storage.layout().app_lock_path();
+        let res = tokio::task::spawn_blocking(move || {
+            storage_reset_app_lock(&path, &recovery_code, new_password.as_deref())
+        })
+        .await
+        .map_err(|e| CoreError::TaskJoin(e.to_string()))?
+        .map_err(map_app_lock_err)?;
+
+        match res {
+            None => Ok(AppLockResetResult {
+                valid: false,
+                new_recovery_code: None,
+            }),
+            Some(new_code) => {
+                let enabled = new_code.is_some();
+                self.state.app_locked.store(false, Ordering::Release);
+                self.state.emit(CoreEvent::AppLockChanged {
+                    enabled,
+                    locked: false,
+                });
+                Ok(AppLockResetResult {
+                    valid: true,
+                    new_recovery_code: new_code,
+                })
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Graceful Shutdown
+    // -----------------------------------------------------------------------
+
+    /// Gracefully stops background tasks and shuts down `lm-net` (`DirectNetNode`).
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(h) = self.net_event_task.take() {
+            let _ = h.await;
+        }
+        if let Some(h) = self.outbox_task.take() {
+            let _ = h.await;
+        }
+        if let Some(h) = self.send_queue_task.take() {
+            let _ = h.await;
+        }
+        if let Ok(mut pending) = self.state.pending_transfers.lock() {
+            pending.clear();
+        }
+        // Break the Arc<SharedCoreState> <-> Arc<DirectNetNode> reference cycle and stop all sockets.
+        let net_arc = self.state.net.write().ok().and_then(|mut g| g.take());
+        if let Some(net) = net_arc {
+            net.stop();
+            if let Ok(owned) = Arc::try_unwrap(net) {
+                owned.shutdown().await;
+            }
+        }
+    }
+}
+
+fn map_app_lock_err(err: StorageError) -> CoreError {
+    match err {
+        StorageError::AppLockNotConfigured => CoreError::AppLockNotConfigured,
+        other => CoreError::Storage(other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background Workers: NetEvent Bridge, Outbox Retry, Folder Send Queue
+// ---------------------------------------------------------------------------
+
+fn spawn_net_event_bridge(
+    state: Arc<SharedCoreState>,
+    net: Arc<DirectNetNode>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let mut net_rx = net.subscribe();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                res = net_rx.recv() => {
+                    match res {
+                        Ok(ev) => handle_net_event(&state, ev).await,
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            debug!(skipped = n, "lm-core NetEvent bridge lagged");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent) {
+    match ev {
+        NetEvent::Discovery(DiscoveryEvent::PeerDiscovered(peer)) => {
+            state.register_device_user(peer.device_id, peer.user_id);
+            if state.is_user_blocked(&peer.user_id) || state.is_device_revoked(&peer.device_id) {
+                return;
+            }
+            let now_ms = now_unix_ms() as i64;
+            let uid_hex = id_to_hex(&peer.user_id);
+            let existing = state.storage.get_peer(uid_hex.clone()).await.ok().flatten();
+            let need_profile_pull = match &existing {
+                None => {
+                    let _ = state
+                        .storage
+                        .upsert_peer(PeerRecord {
+                            user_id: uid_hex,
+                            display_name: peer.display_name.clone(),
+                            department: peer.department.clone(),
+                            avatar_hash: None,
+                            remark: String::new(),
+                            status_text: peer.status_text.clone(),
+                            offline_notice: String::new(),
+                            profile_version: 0,
+                            is_blocked: false,
+                            is_self: peer.user_id == state.local_user_id(),
+                            updated_at: now_ms,
+                        })
+                        .await;
+                    true
+                }
+                Some(rec) => (peer.profile_version as i64) > rec.profile_version,
+            };
+
+            state.emit(CoreEvent::PeerDiscovered {
+                user_id: peer.user_id,
+                device_id: peer.device_id,
+                display_name: peer.display_name,
+                device_name: peer.device_name,
+                device_type: peer.device_type,
+                presence: peer.presence,
+                route: Route::Direct(peer.quic_addr),
+            });
+
+            on_peer_device_online(state, peer.user_id, peer.device_id, need_profile_pull);
+        }
+        NetEvent::Discovery(DiscoveryEvent::PeerUpdated(peer)) => {
+            state.register_device_user(peer.device_id, peer.user_id);
+            if state.is_user_blocked(&peer.user_id) || state.is_device_revoked(&peer.device_id) {
+                return;
+            }
+            let uid_hex = id_to_hex(&peer.user_id);
+            let need_pull = state
+                .storage
+                .get_peer(uid_hex)
+                .await
+                .ok()
+                .flatten()
+                .is_none_or(|rec| (peer.profile_version as i64) > rec.profile_version);
+
+            state.emit(CoreEvent::PeerUpdated {
+                user_id: peer.user_id,
+                device_id: peer.device_id,
+                display_name: peer.display_name,
+                presence: peer.presence,
+                status_text: peer.status_text,
+                route: Route::Direct(peer.quic_addr),
+            });
+
+            if need_pull {
+                let st = Arc::clone(state);
+                tokio::spawn(async move {
+                    let _ = pull_peer_profile_inner(&st, peer.device_id, false).await;
+                });
+            }
+        }
+        NetEvent::Discovery(DiscoveryEvent::PeerOffline {
+            device_id,
+            user_id,
+            display_name,
+        }) => {
+            state.emit(CoreEvent::PeerOffline {
+                user_id,
+                device_id,
+                display_name,
+            });
+        }
+        NetEvent::Discovery(DiscoveryEvent::RouteChanged(route_ev)) => match route_ev {
+            RouteEvent::PeerAvailable(pr) => {
+                state.register_device_user(pr.device_id, pr.user_id);
+                if state.is_user_blocked(&pr.user_id) || state.is_device_revoked(&pr.device_id) {
+                    return;
+                }
+                if pr.route.is_relayed() {
+                    let now_ms = now_unix_ms() as i64;
+                    let uid_hex = id_to_hex(&pr.user_id);
+                    if state
+                        .storage
+                        .get_peer(uid_hex.clone())
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        let _ = state
+                            .storage
+                            .upsert_peer(PeerRecord {
+                                user_id: uid_hex,
+                                display_name: pr.display_name.clone(),
+                                department: String::new(),
+                                avatar_hash: None,
+                                remark: String::new(),
+                                status_text: String::new(),
+                                offline_notice: String::new(),
+                                profile_version: 0,
+                                is_blocked: false,
+                                is_self: pr.user_id == state.local_user_id(),
+                                updated_at: now_ms,
+                            })
+                            .await;
+                    }
+                    state.emit(CoreEvent::PeerDiscovered {
+                        user_id: pr.user_id,
+                        device_id: pr.device_id,
+                        display_name: pr.display_name,
+                        device_name: pr.device_name,
+                        device_type: pr.device_type,
+                        presence: pr.presence,
+                        route: pr.route,
+                    });
+                    on_peer_device_online(state, pr.user_id, pr.device_id, true);
+                }
+            }
+            RouteEvent::RouteUpdated(pr) => {
+                state.register_device_user(pr.device_id, pr.user_id);
+                if state.is_user_blocked(&pr.user_id) || state.is_device_revoked(&pr.device_id) {
+                    return;
+                }
+                state.emit(CoreEvent::PeerUpdated {
+                    user_id: pr.user_id,
+                    device_id: pr.device_id,
+                    display_name: pr.display_name,
+                    presence: pr.presence,
+                    status_text: String::new(),
+                    route: pr.route,
+                });
+            }
+            RouteEvent::PeerLost {
+                device_id,
+                user_id,
+                display_name,
+            } => {
+                state.emit(CoreEvent::PeerOffline {
+                    user_id,
+                    device_id,
+                    display_name,
+                });
+            }
+        },
+        NetEvent::Discovery(DiscoveryEvent::NetworkTopologyChanged { nic_snapshot, .. }) => {
+            state.emit(CoreEvent::NetworkHealed {
+                is_bridge: nic_snapshot.is_bridge,
+                nic_count: nic_snapshot.nics.len(),
+            });
+        }
+        NetEvent::FileProgress(prog) => {
+            state.emit(CoreEvent::FileTransferProgress(prog));
+        }
+        NetEvent::FileReceived { result, .. } => {
+            state.emit(CoreEvent::FileTransferCompleted {
+                transfer_id: result.transfer_id,
+                direction: TransferDirection::Recv,
+                file_name: result.file_name,
+                rel_path: String::new(),
+                total_size: result.total_size,
+                local_path: result.final_path,
+                instant_matched: result.instant_matched,
+            });
+        }
+        NetEvent::FileFailed {
+            peer_device_id,
+            reason,
+        } => {
+            state.emit(CoreEvent::FileTransferFailed {
+                transfer_id: None,
+                peer_device_id,
+                reason,
+            });
+        }
+        NetEvent::ChatReceived { .. } | NetEvent::ControlFrameReceived { .. } => {
+            // Handled directly by `CoreControlHandler` on the active Stream 0x01.
+        }
+    }
+}
+
+fn on_peer_device_online(
+    state: &Arc<SharedCoreState>,
+    peer_uid: UserId,
+    peer_did: DeviceId,
+    pull_profile: bool,
+) {
+    // 1. Immediately wake Outbox worker for this colleague.
+    let _ = state.outbox_wake_tx.try_send(Some(peer_uid));
+
+    // 2. Pull updated profile (status_text + offline_notice) if newer.
+    if pull_profile && peer_uid != state.local_user_id() {
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            let _ = pull_peer_profile_inner(&st, peer_did, false).await;
+        });
+    }
+
+    // 3. Same-account device came online -> trigger automatic incremental sync!
+    if peer_uid == state.local_user_id() && peer_did != state.local_device_id() {
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            let _ = sync_with_own_device_inner(&st, peer_did).await;
+        });
+        return;
+    }
+
+    // 4. Colleague came online -> push any cached group meta & catch up shared groups!
+    let st = Arc::clone(state);
+    tokio::spawn(async move {
+        let peer_uid_hex = id_to_hex(&peer_uid);
+        let Ok(groups) = st.storage.list_groups().await else {
+            return;
+        };
+        let Ok(net) = st.net() else {
+            return;
+        };
+        for group in groups {
+            let Ok(members) = st.storage.list_group_members(group.group_id.clone()).await else {
+                continue;
+            };
+            if !members.iter().any(|m| m.user_id == peer_uid_hex) {
+                continue;
+            }
+            // If we hold signed GroupMetaSync, push it so rejoining peers stay consistent.
+            let cached_meta = st
+                .group_meta_cache
+                .read()
+                .ok()
+                .and_then(|c| c.get(&group.group_id).cloned());
+            if let Some(meta) = cached_meta {
+                let _ = net
+                    .send_control_frame_to_peer(peer_did, ControlFrame::GroupMetaSync(meta), false)
+                    .await;
+            }
+            // Catch up any messages we missed while offline!
+            let _ = sync_group_from_device_inner(&st, &group.group_id, peer_did).await;
+        }
+    });
+}
+
+fn spawn_outbox_worker(
+    state: Arc<SharedCoreState>,
+    mut wake_rx: mpsc::Receiver<Option<UserId>>,
+    sweep_interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(sweep_interval.max(Duration::from_millis(100)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                Some(target_uid) = wake_rx.recv() => {
+                    let _ = drain_outbox_once(&state, target_uid).await;
+                }
+                _ = ticker.tick() => {
+                    let _ = drain_outbox_once(&state, None).await;
+                }
+            }
+        }
+    })
+}
+
+async fn drain_outbox_once(
+    state: &Arc<SharedCoreState>,
+    target_uid_filter: Option<UserId>,
+) -> Result<usize, CoreError> {
+    let now_ms = now_unix_ms() as i64;
+    // When explicitly woken for a peer that just came online, look ahead past backoff timers!
+    let query_now = if target_uid_filter.is_some() {
+        i64::MAX
+    } else {
+        now_ms
+    };
+    let entries = state
+        .storage
+        .list_due_outbox(target_uid_filter.map(|u| id_to_hex(&u)), query_now, 64)
+        .await?;
+    if entries.is_empty() {
+        return Ok(0);
+    }
+
+    let net = state.net()?;
+    let mut delivered_count = 0usize;
+
+    for entry in entries {
+        let Ok(target_uid) = hex_to_id(&entry.target_user_id) else {
+            let _ = state
+                .storage
+                .remove_outbox_entry(entry.msg_id, entry.target_user_id)
+                .await;
+            continue;
+        };
+        if state.is_user_blocked(&target_uid) {
+            let _ = state
+                .storage
+                .remove_outbox_entry(entry.msg_id, entry.target_user_id)
+                .await;
+            continue;
+        }
+
+        let online_dids = state.online_devices_for_user(&target_uid);
+        if online_dids.is_empty() {
+            continue;
+        }
+
+        let Some(msg_rec) = state.storage.get_message(entry.msg_id.clone()).await? else {
+            let _ = state
+                .storage
+                .remove_outbox_entry(entry.msg_id, entry.target_user_id)
+                .await;
+            continue;
+        };
+        let Some(wire) = SharedCoreState::record_to_wire_message(&msg_rec) else {
+            let _ = state
+                .storage
+                .remove_outbox_entry(entry.msg_id, entry.target_user_id)
+                .await;
+            continue;
+        };
+
+        let mut delivered = false;
+        for did in online_dids {
+            if net.send_chat_to_peer(did, wire.clone()).await.is_ok() {
+                delivered = true;
+            }
+        }
+
+        if delivered {
+            delivered_count += 1;
+            let _ = state
+                .storage
+                .remove_outbox_entry(entry.msg_id.clone(), entry.target_user_id)
+                .await;
+            let _ = state
+                .storage
+                .update_message_status(entry.msg_id.clone(), MessageStatus::Delivered)
+                .await;
+            state.emit(CoreEvent::MessageStatusUpdated {
+                msg_id: entry.msg_id,
+                conv_id: msg_rec.conv_id,
+                status: MessageStatus::Delivered,
+            });
+        } else {
+            let shift = (entry.attempts.clamp(0, 6)) as u32;
+            let backoff_ms = (1000i64 << shift).min(OUTBOX_MAX_BACKOFF_MS);
+            let _ = state
+                .storage
+                .mark_outbox_attempt(entry.msg_id, entry.target_user_id, now_ms + backoff_ms)
+                .await;
+        }
+    }
+
+    Ok(delivered_count)
+}
+
+fn spawn_send_queue_worker(
+    state: Arc<SharedCoreState>,
+    mut rx: mpsc::Receiver<QueuedSendJob>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                maybe_job = rx.recv() => {
+                    let Some(job) = maybe_job else {
+                        break;
+                    };
+                    process_queued_send_job(&state, job).await;
+                }
+            }
+        }
+    })
+}
+
+async fn process_queued_send_job(state: &Arc<SharedCoreState>, job: QueuedSendJob) {
+    let is_canceled = state
+        .canceled_transfers
+        .lock()
+        .map(|mut set| set.remove(&job.transfer_id))
+        .unwrap_or(false);
+    if is_canceled {
+        return;
+    }
+
+    let now_ms = now_unix_ms() as i64;
+    let _ = state
+        .storage
+        .update_transfer_state(
+            job.transfer_id.clone(),
+            TransferState::Transferring,
+            None,
+            now_ms,
+        )
+        .await;
+
+    let Ok(net) = state.net() else {
+        return;
+    };
+
+    let req = SendFileRequest {
+        source_path: job.source_path.clone(),
+        transfer_id: job.transfer_id.clone(),
+        msg_id: job.msg_id.clone(),
+        file_id: job.transfer_id.clone(),
+        file_name: job.file_name.clone(),
+        rel_path: job.rel_path.clone(),
+        chunk_size: job.chunk_size,
+        is_cas_media: job.is_cas_media,
+        mime_type: job.mime_type.clone(),
+    };
+
+    let st_prog = Arc::clone(state);
+    match net
+        .send_file_to_peer(job.target_device_id, req, move |prog| {
+            st_prog.emit(CoreEvent::FileTransferProgress(prog));
+        })
+        .await
+    {
+        Ok(res) => {
+            let _ = state
+                .storage
+                .update_transfer_state(
+                    job.transfer_id.clone(),
+                    TransferState::Done,
+                    None,
+                    now_unix_ms() as i64,
+                )
+                .await;
+            let _ = state
+                .storage
+                .update_message_status(job.msg_id.clone(), MessageStatus::Delivered)
+                .await;
+            state.emit(CoreEvent::FileTransferCompleted {
+                transfer_id: job.transfer_id,
+                direction: TransferDirection::Send,
+                file_name: res.file_name,
+                rel_path: job.rel_path,
+                total_size: res.total_size,
+                local_path: job.source_path,
+                instant_matched: res.instant_matched,
+            });
+        }
+        Err(NetError::TransferRejected { reason, detail }) => {
+            let _ = state
+                .storage
+                .update_transfer_state(
+                    job.transfer_id.clone(),
+                    TransferState::Failed,
+                    None,
+                    now_unix_ms() as i64,
+                )
+                .await;
+            state.emit(CoreEvent::FileTransferRejected {
+                transfer_id: Some(job.transfer_id),
+                peer_device_id: job.target_device_id,
+                file_name: job.file_name,
+                reason,
+                detail,
+            });
+        }
+        Err(err) => {
+            let _ = state
+                .storage
+                .update_transfer_state(
+                    job.transfer_id.clone(),
+                    TransferState::Failed,
+                    None,
+                    now_unix_ms() as i64,
+                )
+                .await;
+            state.emit(CoreEvent::FileTransferFailed {
+                transfer_id: Some(job.transfer_id),
+                peer_device_id: job.target_device_id,
+                reason: err.to_string(),
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sync & Profile Internal Helpers
+// ---------------------------------------------------------------------------
+
+async fn sync_with_own_device_inner(
+    state: &Arc<SharedCoreState>,
+    peer_device_id: DeviceId,
+) -> Result<SyncReport, CoreError> {
+    let cursor_scope = format!("self:{}", id_to_hex(&peer_device_id));
+    let saved_ts = state
+        .storage
+        .get_sync_cursor(cursor_scope.clone())
+        .await?
+        .map(|c| c.last_msg_ts.max(0) as u64)
+        .unwrap_or(0);
+    // Clock-skew-tolerant 10-minute overlap window.
+    let mut since_ts = saved_ts.saturating_sub(SYNC_OVERLAP_WINDOW_MS);
+
+    let net = state.net()?;
+    let mut report = SyncReport {
+        messages_inserted: 0,
+        receipts_recorded: 0,
+        recalls_applied: 0,
+        batches: 0,
+    };
+
+    for _ in 0..32 {
+        let req = SyncRequest {
+            scope: SyncScope::SelfAccount,
+            since_ts_ms: since_ts,
+            limit: SYNC_PAGE_LIMIT,
+        };
+        let reply = net
+            .send_control_frame_to_peer(peer_device_id, ControlFrame::SyncRequest(req), true)
+            .await?;
+        let batch = match reply {
+            Some(ControlFrame::SyncBatch(b)) => b,
+            None => break,
+            other => {
+                return Err(CoreError::UnexpectedReply {
+                    expected: "SyncBatch",
+                    actual: format!("{other:?}"),
+                });
+            }
+        };
+        let has_more = batch.has_more;
+        let next_since = batch.next_since_ts_ms;
+        let (ins, rcpt, rec) = state
+            .apply_sync_batch(batch, &cursor_scope, peer_device_id)
+            .await?;
+        report.messages_inserted += ins;
+        report.receipts_recorded += rcpt;
+        report.recalls_applied += rec;
+        report.batches += 1;
+
+        if !has_more || next_since <= since_ts {
+            break;
+        }
+        since_ts = next_since;
+    }
+
+    Ok(report)
+}
+
+async fn sync_with_own_device_at_inner(
+    state: &Arc<SharedCoreState>,
+    addr: SocketAddr,
+    expected_dev_pk: Option<PublicKeyBytes>,
+    peer_device_id: DeviceId,
+) -> Result<SyncReport, CoreError> {
+    let cursor_scope = format!("self:{}", id_to_hex(&peer_device_id));
+    let saved_ts = state
+        .storage
+        .get_sync_cursor(cursor_scope.clone())
+        .await?
+        .map(|c| c.last_msg_ts.max(0) as u64)
+        .unwrap_or(0);
+    let mut since_ts = saved_ts.saturating_sub(SYNC_OVERLAP_WINDOW_MS);
+
+    let net = state.net()?;
+    let mut report = SyncReport {
+        messages_inserted: 0,
+        receipts_recorded: 0,
+        recalls_applied: 0,
+        batches: 0,
+    };
+
+    for _ in 0..32 {
+        let req = SyncRequest {
+            scope: SyncScope::SelfAccount,
+            since_ts_ms: since_ts,
+            limit: SYNC_PAGE_LIMIT,
+        };
+        let reply = net
+            .send_control_frame_to_addr(addr, expected_dev_pk, ControlFrame::SyncRequest(req), true)
+            .await?;
+        let batch = match reply {
+            Some(ControlFrame::SyncBatch(b)) => b,
+            None => break,
+            other => {
+                return Err(CoreError::UnexpectedReply {
+                    expected: "SyncBatch",
+                    actual: format!("{other:?}"),
+                });
+            }
+        };
+        let has_more = batch.has_more;
+        let next_since = batch.next_since_ts_ms;
+        let (ins, rcpt, rec) = state
+            .apply_sync_batch(batch, &cursor_scope, peer_device_id)
+            .await?;
+        report.messages_inserted += ins;
+        report.receipts_recorded += rcpt;
+        report.recalls_applied += rec;
+        report.batches += 1;
+
+        if !has_more || next_since <= since_ts {
+            break;
+        }
+        since_ts = next_since;
+    }
+
+    Ok(report)
+}
+
+async fn sync_group_from_device_inner(
+    state: &Arc<SharedCoreState>,
+    group_id: &str,
+    peer_device_id: DeviceId,
+) -> Result<SyncReport, CoreError> {
+    let cursor_scope = format!("grp:{group_id}");
+    let saved_ts = state
+        .storage
+        .get_sync_cursor(cursor_scope.clone())
+        .await?
+        .map(|c| c.last_msg_ts.max(0) as u64)
+        .unwrap_or(0);
+    let mut since_ts = saved_ts.saturating_sub(SYNC_OVERLAP_WINDOW_MS);
+
+    let net = state.net()?;
+    let mut report = SyncReport {
+        messages_inserted: 0,
+        receipts_recorded: 0,
+        recalls_applied: 0,
+        batches: 0,
+    };
+
+    for _ in 0..32 {
+        let req = SyncRequest {
+            scope: SyncScope::Group {
+                group_id: group_id.to_string(),
+            },
+            since_ts_ms: since_ts,
+            limit: SYNC_PAGE_LIMIT,
+        };
+        let reply = net
+            .send_control_frame_to_peer(peer_device_id, ControlFrame::SyncRequest(req), true)
+            .await?;
+        let batch = match reply {
+            Some(ControlFrame::SyncBatch(b)) => b,
+            None => break,
+            other => {
+                return Err(CoreError::UnexpectedReply {
+                    expected: "SyncBatch",
+                    actual: format!("{other:?}"),
+                });
+            }
+        };
+        let has_more = batch.has_more;
+        let next_since = batch.next_since_ts_ms;
+        let (ins, rcpt, rec) = state
+            .apply_sync_batch(batch, &cursor_scope, peer_device_id)
+            .await?;
+        report.messages_inserted += ins;
+        report.receipts_recorded += rcpt;
+        report.recalls_applied += rec;
+        report.batches += 1;
+
+        if !has_more || next_since <= since_ts {
+            break;
+        }
+        since_ts = next_since;
+    }
+
+    Ok(report)
+}
+
+async fn pull_peer_profile_inner(
+    state: &Arc<SharedCoreState>,
+    peer_device_id: DeviceId,
+    need_avatar: bool,
+) -> Result<ProfileSync, CoreError> {
+    let net = state.net()?;
+    let reply = net
+        .send_control_frame_to_peer(
+            peer_device_id,
+            ControlFrame::ProfileRequest(ProfileRequest { need_avatar }),
+            true,
+        )
+        .await?;
+    let profile = match reply {
+        Some(ControlFrame::ProfileSync(p)) => p,
+        other => {
+            return Err(CoreError::UnexpectedReply {
+                expected: "ProfileSync",
+                actual: format!("{other:?}"),
+            });
+        }
+    };
+    profile.validate()?;
+
+    let now_ms = now_unix_ms() as i64;
+    let mut avatar_hash_hex = profile.avatar_hash.map(|h| id_to_hex(&h));
+    if let Some(bytes) = &profile.avatar_bytes
+        && !bytes.is_empty()
+        && let Ok((cas_rec, _)) = state
+            .storage
+            .put_cas_object(bytes.clone(), "image/png".to_string(), false, now_ms)
+            .await
+    {
+        avatar_hash_hex = Some(cas_rec.hash);
+    }
+
+    let uid_hex = id_to_hex(&profile.user_id);
+    if state.storage.get_peer(uid_hex.clone()).await?.is_none() {
+        state
+            .storage
+            .upsert_peer(PeerRecord {
+                user_id: uid_hex,
+                display_name: profile.display_name.clone(),
+                department: profile.department.clone(),
+                avatar_hash: avatar_hash_hex,
+                remark: String::new(),
+                status_text: profile.status_text.clone(),
+                offline_notice: profile.offline_notice.clone(),
+                profile_version: profile.profile_version as i64,
+                is_blocked: state.is_user_blocked(&profile.user_id),
+                is_self: profile.user_id == state.local_user_id(),
+                updated_at: now_ms,
+            })
+            .await?;
+    } else {
+        let _ = state
+            .storage
+            .update_peer_profile(
+                uid_hex,
+                profile.display_name.clone(),
+                profile.department.clone(),
+                avatar_hash_hex,
+                profile.status_text.clone(),
+                profile.offline_notice.clone(),
+                profile.profile_version as i64,
+                now_ms,
+            )
+            .await?;
+    }
+
+    state.emit(CoreEvent::PeerProfileUpdated {
+        user_id: profile.user_id,
+        display_name: profile.display_name.clone(),
+        department: profile.department.clone(),
+        status_text: profile.status_text.clone(),
+        offline_notice: profile.offline_notice.clone(),
+        profile_version: profile.profile_version,
+    });
+
+    Ok(profile)
+}
+
+async fn push_profile_to_online_peers(state: &Arc<SharedCoreState>, include_avatar: bool) {
+    let Ok(net) = state.net() else {
+        return;
+    };
+    let profile = state.build_profile_sync(include_avatar).await;
+    let local_did = state.local_device_id();
+    for route in net.routes() {
+        if route.device_id == local_did
+            || state.is_user_blocked(&route.user_id)
+            || state.is_device_revoked(&route.device_id)
+        {
+            continue;
+        }
+        let _ = net
+            .send_control_frame_to_peer(
+                route.device_id,
+                ControlFrame::ProfileSync(profile.clone()),
+                false,
+            )
+            .await;
+    }
+}
+
+async fn broadcast_group_meta(
+    state: &Arc<SharedCoreState>,
+    meta: &GroupMetaSync,
+    members: &[UserId],
+) {
+    let Ok(net) = state.net() else {
+        return;
+    };
+    let local_uid = state.local_user_id();
+    for &uid in members {
+        if uid == local_uid || state.is_user_blocked(&uid) {
+            continue;
+        }
+        for did in state.online_devices_for_user(&uid) {
+            let _ = net
+                .send_control_frame_to_peer(did, ControlFrame::GroupMetaSync(meta.clone()), false)
+                .await;
+        }
+    }
+    for own_did in state.own_other_online_devices() {
+        let _ = net
+            .send_control_frame_to_peer(own_did, ControlFrame::GroupMetaSync(meta.clone()), false)
+            .await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recursive Folder Collector
+// ---------------------------------------------------------------------------
+
+struct CollectedFolderEntry {
+    abs_path: PathBuf,
+    file_name: String,
+    rel_path: String,
+    size: u64,
+}
+
+fn collect_folder_entries(
+    folder_path: &Path,
+) -> Result<(String, Vec<CollectedFolderEntry>), CoreError> {
+    let meta = std::fs::metadata(folder_path)?;
+    if !meta.is_dir() {
+        return Err(CoreError::InvalidArgument(format!(
+            "path is not a directory: {}",
+            folder_path.display()
+        )));
+    }
+    let root_name = folder_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Folder")
+        .to_string();
+
+    let mut out = Vec::new();
+    walk_dir_recursive(folder_path, &root_name, &mut out)?;
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok((root_name, out))
+}
+
+fn walk_dir_recursive(
+    dir: &Path,
+    rel_prefix: &str,
+    out: &mut Vec<CollectedFolderEntry>,
+) -> Result<(), CoreError> {
+    let mut entries: Vec<std::fs::DirEntry> =
+        std::fs::read_dir(dir)?.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            // Never follow symlinks outside the user's selected folder.
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(ToString::to_string) else {
+            continue;
+        };
+        if file_type.is_dir() {
+            let next_prefix = format!("{rel_prefix}/{name}");
+            walk_dir_recursive(&path, &next_prefix, out)?;
+        } else if file_type.is_file() {
+            let size = entry.metadata()?.len();
+            let rel_path = format!("{rel_prefix}/{name}");
+            out.push(CollectedFolderEntry {
+                abs_path: path,
+                file_name: name,
+                rel_path,
+                size,
+            });
+        }
+    }
+    Ok(())
+}
