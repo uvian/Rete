@@ -252,9 +252,26 @@ async fn qr_pairing_same_account_sync_and_clipboard_security() {
 
     // 1. Desktop PC creates historical notes & DM messages BEFORE pairing the phone.
     let note1 = pc
-        .send_self_note("历史备忘录：明天上午提交总图".into())
+        .send_self_note("历史备忘录：明天上午提交总图".into(), None)
         .await
         .expect("self note 1");
+    let note1_reply = pc
+        .send_self_note(
+            "补充：附带结构专业校审意见".into(),
+            Some(note1.msg_id.clone()),
+        )
+        .await
+        .expect("self note 1 reply");
+    let stored_reply = pc
+        .storage()
+        .get_message(note1_reply.msg_id.clone())
+        .await
+        .expect("get self note reply")
+        .expect("self note reply exists");
+    assert_eq!(
+        stored_reply.reply_to_id.as_deref(),
+        Some(note1.msg_id.as_str())
+    );
     let dm1 = pc
         .send_direct_message(colleague.user_id(), "你好李工，历史单聊消息".into(), None)
         .await
@@ -303,6 +320,11 @@ async fn qr_pairing_same_account_sync_and_clipboard_security() {
     assert!(
         self_msgs.iter().any(|m| m.msg_id == note1.msg_id),
         "phone should have synced PC's self note"
+    );
+    assert!(
+        self_msgs.iter().any(|m| m.msg_id == note1_reply.msg_id
+            && m.reply_to_id.as_deref() == Some(note1.msg_id.as_str())),
+        "phone should have synced PC's self note reply_to_id"
     );
 
     let dm_msgs = phone
@@ -460,7 +482,7 @@ async fn cross_subnet_qr_pairing_via_relay_bridge() {
     );
 
     let note = desktop_a
-        .send_self_note("跨网段同步测试记录".into())
+        .send_self_note("跨网段同步测试记录".into(), None)
         .await
         .unwrap();
 

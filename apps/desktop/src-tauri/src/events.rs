@@ -1,12 +1,13 @@
-use lm_core::{CoreEvent, id_to_hex};
+use lm_core::{CoreEvent, SELF_CONV_ID, id_to_hex};
 use lm_net::Route;
-use lm_storage::{MessageRecord, MessageStatus, TransferDirection};
+use lm_storage::{ConversationType, MessageRecord, MessageStatus, MessageType, TransferDirection};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::broadcast;
 use tracing::debug;
 
-use crate::dto::{UiConnectionKind, UiDeviceType, UiPresence};
+use crate::dto::{UiConnectionKind, UiDeviceType, UiPresence, is_image_file_name};
+use crate::notify::{NotificationDispatchInput, dispatch_desktop_notification};
 use crate::nudge::{ActiveNudgeDto, show_nudge_popup};
 use crate::state::DesktopAppState;
 
@@ -534,20 +535,210 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
         }
         CoreEvent::MessageReceived { message, .. } => {
             let local_uid_hex = id_to_hex(&state.core.user_id());
-            if message.sender_uid != local_uid_hex && cfg.notifications.notify_sound {
-                let muted = state
-                    .core
-                    .storage()
-                    .get_conversation(message.conv_id.clone())
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|c| c.is_muted);
-                if !muted {
-                    crate::system_win::play_message_sound();
-                }
+            if message.sender_uid == local_uid_hex {
+                return;
             }
+
+            let conv = state
+                .core
+                .storage()
+                .get_conversation(message.conv_id.clone())
+                .await
+                .ok()
+                .flatten();
+            let is_muted = conv.as_ref().is_some_and(|c| c.is_muted);
+            let conv_type = conv
+                .as_ref()
+                .map(|c| match c.conv_type {
+                    ConversationType::SelfChat => "self_chat",
+                    ConversationType::Dm => "dm",
+                    ConversationType::Group => "group",
+                })
+                .unwrap_or_else(|| {
+                    if message.conv_id.starts_with("grp:") {
+                        "group"
+                    } else if message.conv_id == SELF_CONV_ID {
+                        "self_chat"
+                    } else {
+                        "dm"
+                    }
+                })
+                .to_string();
+
+            let sender_name = resolve_peer_name(&state, &message.sender_uid).await;
+            let title = if conv_type == "group" {
+                conv.as_ref()
+                    .map(|c| c.title.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| sender_name.clone())
+            } else {
+                sender_name.clone()
+            };
+
+            let raw_preview = format_notification_message_preview(message);
+            let preview = if conv_type == "group" {
+                format!("{sender_name}: {raw_preview}")
+            } else {
+                raw_preview
+            };
+
+            dispatch_desktop_notification(
+                app,
+                NotificationDispatchInput {
+                    id: message.msg_id.clone(),
+                    conv_id: message.conv_id.clone(),
+                    conv_type,
+                    title,
+                    sender_name,
+                    preview,
+                    is_file_offer: false,
+                    is_muted,
+                    timestamp_ms: message.created_at,
+                },
+            );
+        }
+        CoreEvent::FileOfferPending {
+            transfer_id,
+            msg_id,
+            peer_user_id,
+            file_name,
+            ..
+        } => {
+            let local_uid_hex = id_to_hex(&state.core.user_id());
+            let linked_msg = state
+                .core
+                .storage()
+                .get_message(msg_id.clone())
+                .await
+                .ok()
+                .flatten();
+
+            let sender_uid_hex = linked_msg
+                .as_ref()
+                .map(|m| m.sender_uid.clone())
+                .or_else(|| peer_user_id.map(|u| id_to_hex(&u)))
+                .unwrap_or_default();
+            if sender_uid_hex == local_uid_hex {
+                return;
+            }
+
+            let conv_id = linked_msg
+                .as_ref()
+                .map(|m| m.conv_id.clone())
+                .unwrap_or_else(|| {
+                    if !sender_uid_hex.is_empty() {
+                        format!("dm:{sender_uid_hex}")
+                    } else {
+                        SELF_CONV_ID.to_string()
+                    }
+                });
+
+            let conv = state
+                .core
+                .storage()
+                .get_conversation(conv_id.clone())
+                .await
+                .ok()
+                .flatten();
+            let is_muted = conv.as_ref().is_some_and(|c| c.is_muted);
+            let conv_type = if conv_id.starts_with("grp:") {
+                "group".to_string()
+            } else if conv_id == SELF_CONV_ID {
+                "self_chat".to_string()
+            } else {
+                "dm".to_string()
+            };
+
+            let sender_name = if sender_uid_hex.is_empty() {
+                "同事".to_string()
+            } else {
+                resolve_peer_name(&state, &sender_uid_hex).await
+            };
+            let title = if conv_type == "group" {
+                conv.as_ref()
+                    .map(|c| c.title.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| sender_name.clone())
+            } else {
+                sender_name.clone()
+            };
+
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+
+            dispatch_desktop_notification(
+                app,
+                NotificationDispatchInput {
+                    id: transfer_id.clone(),
+                    conv_id,
+                    conv_type,
+                    title,
+                    sender_name,
+                    preview: format!("[文件] {file_name}（待确认接收）"),
+                    is_file_offer: true,
+                    is_muted,
+                    timestamp_ms: now_ms,
+                },
+            );
         }
         _ => {}
+    }
+}
+
+async fn resolve_peer_name(state: &DesktopAppState, user_id_hex: &str) -> String {
+    state
+        .core
+        .storage()
+        .get_peer(user_id_hex.to_string())
+        .await
+        .ok()
+        .flatten()
+        .map(|p| {
+            if !p.remark.trim().is_empty() {
+                p.remark
+            } else if !p.display_name.trim().is_empty() {
+                p.display_name
+            } else {
+                user_id_hex.chars().take(10).collect()
+            }
+        })
+        .unwrap_or_else(|| user_id_hex.chars().take(10).collect())
+}
+
+fn truncate_single_line(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn format_notification_message_preview(msg: &MessageRecord) -> String {
+    if msg.status == MessageStatus::Recalled {
+        return "[消息已撤回]".to_string();
+    }
+    match msg.msg_type {
+        MessageType::Text | MessageType::System => truncate_single_line(&msg.content, 44),
+        MessageType::Image => "[图片]".to_string(),
+        MessageType::File => {
+            if is_image_file_name(&msg.content) {
+                "[图片]".to_string()
+            } else {
+                format!("[文件] {}", truncate_single_line(&msg.content, 36))
+            }
+        }
+        MessageType::Folder => {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg.content)
+                && let Some(name) = val.get("folder_name").and_then(|v| v.as_str())
+            {
+                return format!("[文件夹] {}", truncate_single_line(name, 34));
+            }
+            format!("[文件夹] {}", truncate_single_line(&msg.content, 34))
+        }
     }
 }

@@ -2,13 +2,16 @@ import { useEffect, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
+  AppWindow,
   Bell,
+  BellOff,
   BellRing,
   Check,
   CheckCircle2,
   FileDown,
   Info,
   Keyboard,
+  MessageSquare,
   Monitor,
   Moon,
   Network,
@@ -35,6 +38,7 @@ import type {
   ConversationDto,
   NetworkDiagnosticReportDto,
   NetworkStatusDto,
+  NotifyStyle,
   SelfProfileDto,
   ShortcutStatusDto,
   ThemeMode,
@@ -1579,7 +1583,47 @@ export function SettingsPane({
           </div>
         );
 
-      case "notifications":
+      case "notifications": {
+        const effectiveStyle: NotifyStyle = !appSettings.desktop_notify
+          ? "silent"
+          : appSettings.notify_style;
+
+        const styleOptions: Array<{
+          id: NotifyStyle;
+          label: string;
+          badge?: string;
+          desc: string;
+          icon: typeof Bell;
+        }> = [
+          {
+            id: "popup",
+            label: "桌面通知卡片",
+            badge: "默认",
+            desc: "右下角弹出紧凑消息卡片，支持点击直达会话与自动淡出",
+            icon: MessageSquare,
+          },
+          {
+            id: "taskbar_only",
+            label: "仅任务栏闪烁",
+            badge: "隐私推荐",
+            desc: "不弹桌面浮窗，仅高亮闪烁任务栏图标，点击窗口自动停止",
+            icon: AppWindow,
+          },
+          {
+            id: "tray_only",
+            label: "仅托盘图标闪烁",
+            badge: "极简隐私",
+            desc: "不弹窗、不闪任务栏，仅在系统托盘轻微闪烁提示未读",
+            icon: Bell,
+          },
+          {
+            id: "silent",
+            label: "静默模式",
+            desc: "关闭桌面视觉提醒，仅保留应用内未读红点",
+            icon: BellOff,
+          },
+        ];
+
         return (
           <div className="space-y-8">
             <section>
@@ -1587,22 +1631,95 @@ export function SettingsPane({
                 消息提醒与防窥屏
               </h2>
               <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)]">
-                <div className="flex items-center justify-between gap-4 py-4">
-                  <div className="min-w-0">
-                    <div className="text-[13.5px] text-[var(--lm-text-primary)]">
-                      桌面消息通知
+                <div className="space-y-3 py-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-[13.5px] text-[var(--lm-text-primary)]">
+                        新消息提醒方式
+                      </div>
+                      <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                        当前停留在对应会话时不重复打扰；忙碌或勿扰状态下自动降级提醒
+                      </p>
                     </div>
-                    <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      收到新消息或大文件传输请求时在工作台提示
-                    </p>
+                    <button
+                      type="button"
+                      disabled={effectiveStyle === "silent"}
+                      onClick={() => {
+                        if (isTauriRuntime()) {
+                          void limesApi
+                            .previewDesktopNotification(effectiveStyle)
+                            .catch((e) => onNotify(String(e), "error"));
+                        } else {
+                          onNotify("桌面通知预览需在客户端中运行");
+                        }
+                      }}
+                      className={`${actionButtonClass} gap-1.5`}
+                    >
+                      <Bell size={13} strokeWidth={1.75} />
+                      测试提醒
+                    </button>
                   </div>
-                  <Switch
-                    checked={appSettings.desktop_notify}
-                    onChange={(next) =>
-                      void onUpdateSettings({ desktop_notify: next })
-                    }
-                    ariaLabel="桌面消息通知"
-                  />
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {styleOptions.map((opt) => {
+                      const Icon = opt.icon;
+                      const active = effectiveStyle === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            void onUpdateSettings({
+                              notify_style: opt.id,
+                              desktop_notify: opt.id !== "silent",
+                            })
+                          }
+                          className={`flex items-start gap-2.5 rounded-lg border p-3 text-left transition ${
+                            active
+                              ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)]"
+                              : "border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] hover:bg-[var(--lm-surface)]"
+                          }`}
+                        >
+                          <span
+                            className={`mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md ${
+                              active
+                                ? "bg-[var(--lm-brand)] text-white"
+                                : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)]"
+                            }`}
+                          >
+                            <Icon size={15} strokeWidth={1.75} />
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`text-xs font-medium ${
+                                  active
+                                    ? "text-[var(--lm-brand)]"
+                                    : "text-[var(--lm-text-primary)]"
+                                }`}
+                              >
+                                {opt.label}
+                              </span>
+                              {opt.badge ? (
+                                <span
+                                  className={`rounded px-1.5 py-0 text-[10px] leading-4 font-medium ${
+                                    active
+                                      ? "bg-[var(--lm-brand)]/15 text-[var(--lm-brand)]"
+                                      : "bg-[var(--lm-surface)] text-[var(--lm-text-muted)]"
+                                  }`}
+                                >
+                                  {opt.badge}
+                                </span>
+                              ) : null}
+                            </div>
+                            <p className="mt-1 text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
+                              {opt.desc}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 <div className="flex items-center justify-between gap-4 py-4">
@@ -1611,7 +1728,7 @@ export function SettingsPane({
                       新消息与提醒提示音
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      未开启免打扰的会话收到消息或紧急震动时播放系统提示音
+                      未开启免打扰的会话收到消息或紧急提醒时播放提示音
                     </p>
                   </div>
                   <Switch
@@ -1629,7 +1746,7 @@ export function SettingsPane({
                       防窥屏：隐藏弹窗消息正文
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      锁屏或开启防窥屏时，提醒弹窗仅提示来源而不展示敏感正文
+                      锁屏或开启防窥屏时，通知卡片仅提示发件人与新消息，不展示正文内容
                     </p>
                   </div>
                   <Switch
@@ -1654,7 +1771,7 @@ export function SettingsPane({
                       允许接收震动强提醒弹窗
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      主窗口退至系统托盘时也能即时弹出轻量置顶提醒卡片
+                      主窗口收起至系统托盘时也能弹出置顶提醒卡片
                     </p>
                   </div>
                   <Switch
@@ -1748,6 +1865,7 @@ export function SettingsPane({
             </section>
           </div>
         );
+      }
 
       case "shortcuts": {
         const statusById = new Map(shortcutStatuses.map((s) => [s.id, s]));

@@ -37,6 +37,10 @@ use crate::dto::{
     UiConnectionKind, UiDeviceType, UiPresence, is_image_file_name, mime_for_image_name,
 };
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
+use crate::notify::{
+    DesktopNotificationDto, SETTINGS_UPDATED_EVENT, dismiss_notify_popup_inner,
+    execute_notification_style, normalize_notify_style, open_conversation_from_notify,
+};
 use crate::nudge::{
     ActiveNudgeDto, dismiss_nudge_popup_inner, open_conversation_from_nudge, show_nudge_popup,
 };
@@ -115,6 +119,7 @@ pub(crate) fn settings_dto_from_config(
         auto_away_minutes: cfg.general.auto_away_minutes,
         tz_offset_minutes: cfg.general.tz_offset_minutes,
         desktop_notify: cfg.notifications.desktop_notify,
+        notify_style: normalize_notify_style(&cfg.notifications.notify_style).to_string(),
         notify_sound: cfg.notifications.notify_sound,
         hide_preview: cfg.notifications.hide_preview,
         allow_nudge: cfg.notifications.allow_nudge,
@@ -471,6 +476,88 @@ pub fn take_pending_navigation(state: State<'_, DesktopAppState>) -> Option<Stri
 }
 
 #[tauri::command]
+pub fn set_active_conversation(state: State<'_, DesktopAppState>, conv_id: Option<String>) {
+    state.set_active_conv_id(conv_id);
+}
+
+#[tauri::command]
+pub fn get_active_notification(
+    state: State<'_, DesktopAppState>,
+) -> Option<DesktopNotificationDto> {
+    state.get_active_notification()
+}
+
+#[tauri::command]
+pub fn notify_open_conversation(app: AppHandle, conv_id: String) -> Result<(), String> {
+    open_conversation_from_notify(&app, conv_id)
+}
+
+#[tauri::command]
+pub fn dismiss_notify_popup(app: AppHandle) -> Result<(), String> {
+    dismiss_notify_popup_inner(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_notify_hover(state: State<'_, DesktopAppState>, hovered: bool) {
+    state.notify_hovered.store(hovered, Ordering::Release);
+}
+
+#[tauri::command]
+pub fn preview_desktop_notification(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    style_override: Option<String>,
+) -> Result<(), String> {
+    let cfg = state.config_snapshot();
+    let style = style_override
+        .as_deref()
+        .map(normalize_notify_style)
+        .unwrap_or_else(|| {
+            if !cfg.notifications.desktop_notify {
+                "silent"
+            } else {
+                normalize_notify_style(&cfg.notifications.notify_style)
+            }
+        });
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let lock = state.core.app_lock_status();
+    let masked = lock.locked || cfg.notifications.hide_preview;
+    let preview = if masked {
+        "发来一条新消息".to_string()
+    } else {
+        "地下室配筋校审意见已整理好，请查收。".to_string()
+    };
+
+    if cfg.notifications.notify_sound && style != "silent" {
+        crate::system_win::play_message_sound();
+    }
+
+    execute_notification_style(
+        &app,
+        style,
+        DesktopNotificationDto {
+            id: format!("preview-{now_ms}"),
+            conv_id: SELF_CONV_ID.to_string(),
+            conv_type: "dm".to_string(),
+            title: "张建国".to_string(),
+            sender_name: "张建国".to_string(),
+            preview,
+            masked,
+            is_file_offer: false,
+            merged_count: 1,
+            timestamp_ms: now_ms,
+            auto_dismiss_ms: 5_000,
+        },
+    );
+    Ok(())
+}
+
+#[tauri::command]
 pub fn preview_nudge_popup(
     app: AppHandle,
     state: State<'_, DesktopAppState>,
@@ -752,6 +839,7 @@ pub struct UpdateAppSettingsPatch {
     pub auto_away_minutes: Option<u32>,
     pub tz_offset_minutes: Option<i32>,
     pub desktop_notify: Option<bool>,
+    pub notify_style: Option<String>,
     pub notify_sound: Option<bool>,
     pub hide_preview: Option<bool>,
     pub allow_nudge: Option<bool>,
@@ -842,6 +930,7 @@ pub fn update_app_settings(
 ) -> Result<AppSettingsDto, String> {
     let mut cfg = state.config_snapshot();
     let mut theme_changed = false;
+    let mut appearance_changed = false;
     let mut autostart_changed = false;
     let mut shortcuts_changed = false;
     let mut file_policy_changed = false;
@@ -884,6 +973,17 @@ pub fn update_app_settings(
     }
     if let Some(v) = patch.desktop_notify {
         cfg.notifications.desktop_notify = v;
+    }
+    if let Some(style) = patch.notify_style
+        && matches!(
+            style.as_str(),
+            "popup" | "taskbar_only" | "tray_only" | "silent"
+        )
+    {
+        cfg.notifications.notify_style = style.clone();
+        if patch.desktop_notify.is_none() {
+            cfg.notifications.desktop_notify = style != "silent";
+        }
     }
     if let Some(v) = patch.notify_sound {
         cfg.notifications.notify_sound = v;
@@ -969,12 +1069,14 @@ pub fn update_app_settings(
         let trimmed = color.trim();
         if is_valid_hex_color(trimmed) {
             cfg.appearance.accent_color = trimmed.to_ascii_lowercase();
+            appearance_changed = true;
         }
     }
     if let Some(font) = patch.font_family {
         let cleaned: String = font.trim().chars().take(80).collect();
         if !cleaned.is_empty() {
             cfg.appearance.font_family = cleaned;
+            appearance_changed = true;
         }
     }
     if let Some(size) = patch.font_size
@@ -984,6 +1086,7 @@ pub fn update_app_settings(
         )
     {
         cfg.appearance.font_size = size;
+        appearance_changed = true;
     }
     if let Some(wp) = patch.chat_wallpaper
         && let Some(valid) = sanitize_wallpaper_ref(&wp)
@@ -1019,6 +1122,10 @@ pub fn update_app_settings(
 
     if theme_changed {
         crate::tray::sync_all_windows_theme(&app, &cfg.general.theme_mode);
+    }
+    if theme_changed || appearance_changed {
+        let dto = settings_dto_from_config(&state.data_dir, &cfg, &state.core);
+        let _ = app.emit(SETTINGS_UPDATED_EVENT, dto);
     }
 
     // Live sync into `LimesCore` & OS services

@@ -303,6 +303,7 @@ function buildBrowserPreviewData(): {
         content:
           "昨天的归档哈希先发你备查：https://intranet.design-institute.local/projects/2026/b2-basement/rebar-review/sha256_9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
         reply_to_id: null,
+        reply_preview: null,
         status: "read",
         created_at: now - 86_400_000,
         read_count: 1,
@@ -317,6 +318,7 @@ function buildBrowserPreviewData(): {
         msg_type: "text",
         content: "张工，今天下午会审的地下室配筋校审意见整理好了吗？方便的话直接发一下。",
         reply_to_id: null,
+        reply_preview: null,
         status: "read",
         created_at: now - 300_000,
         read_count: 1,
@@ -331,6 +333,7 @@ function buildBrowserPreviewData(): {
         msg_type: "text",
         content: "顺便把图纸核对清单也带一下，我一起归档。",
         reply_to_id: null,
+        reply_preview: null,
         status: "read",
         created_at: now - 260_000,
         read_count: 1,
@@ -345,6 +348,7 @@ function buildBrowserPreviewData(): {
         msg_type: "file",
         content: "B2地下室配筋校审意见_20261218.pdf",
         reply_to_id: null,
+        reply_preview: null,
         status: "delivered",
         created_at: now - 180_000,
         read_count: 1,
@@ -359,6 +363,17 @@ function buildBrowserPreviewData(): {
         msg_type: "text",
         content: "收到，我这边核对完地下室配筋图马上发你。",
         reply_to_id: "preview-m2",
+        reply_preview: {
+          msg_id: "preview-m2",
+          sender_uid: peer1Uid,
+          sender_name: "张建国",
+          msg_type: "file",
+          summary: "[文件] B2地下室配筋校审意见_20261218.pdf",
+          image_path: null,
+          file_name: "B2地下室配筋校审意见_20261218.pdf",
+          is_recalled: false,
+          is_deleted: false,
+        },
         status: "delivered",
         created_at: now - 120_000,
         read_count: 0,
@@ -375,6 +390,7 @@ function buildBrowserPreviewData(): {
         msg_type: "system",
         content: "[群公告] 请各专业于今日 17:30 前将终版 DWG 图纸与核对清单发至本群，大文件请直接拖拽发送。",
         reply_to_id: null,
+        reply_preview: null,
         status: "delivered",
         created_at: now - 3600_000,
         read_count: 2,
@@ -389,6 +405,7 @@ function buildBrowserPreviewData(): {
         msg_type: "text",
         content: "结构专业图纸已整理完毕，下午三点前通过内网直传发给大家。",
         reply_to_id: null,
+        reply_preview: null,
         status: "delivered",
         created_at: now - 600_000,
         read_count: 1,
@@ -424,6 +441,7 @@ function buildDefaultSettings(dataDir = "D:\\LimesData"): AppSettingsDto {
     auto_away_minutes: 10,
     tz_offset_minutes: 480,
     desktop_notify: true,
+    notify_style: "popup",
     notify_sound: true,
     hide_preview: false,
     allow_nudge: true,
@@ -816,6 +834,17 @@ export function App() {
     }
   }, [activeConvId, historyWindowConvId, loadConversationMessages]);
 
+  // Keep Rust backend informed about which conversation is actively viewed so foreground
+  // desktop notifications do not interrupt the active chat window.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const viewedConv = activeTab === "messages" ? activeConvId : null;
+    void limesApi.setActiveConversation(viewedConv).catch(() => {});
+    return () => {
+      void limesApi.setActiveConversation(null).catch(() => {});
+    };
+  }, [activeTab, activeConvId]);
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const timer = window.setInterval(() => {
@@ -1140,6 +1169,9 @@ export function App() {
     replyToId: string | null,
   ) => {
     if (!isTauriRuntime()) {
+      const quotedTarget = replyToId
+        ? (messagesByConv[convId] ?? []).find((m) => m.msg_id === replyToId)
+        : undefined;
       const msg: MessageDto = {
         msg_id: `preview-${Date.now()}`,
         conv_id: convId,
@@ -1149,6 +1181,24 @@ export function App() {
         msg_type: "text",
         content: text,
         reply_to_id: replyToId,
+        reply_preview: quotedTarget
+          ? {
+              msg_id: quotedTarget.msg_id,
+              sender_uid: quotedTarget.sender_uid,
+              sender_name: quotedTarget.sender_name,
+              msg_type: quotedTarget.msg_type,
+              summary:
+                quotedTarget.status === "recalled"
+                  ? "原消息已撤回"
+                  : quotedTarget.msg_type === "file"
+                    ? `[文件] ${quotedTarget.content}`
+                    : quotedTarget.content,
+              image_path: null,
+              file_name: null,
+              is_recalled: quotedTarget.status === "recalled",
+              is_deleted: false,
+            }
+          : null,
         status: "delivered",
         created_at: Date.now(),
         read_count: 0,
@@ -1174,7 +1224,7 @@ export function App() {
     }
     try {
       if (convId === "self") {
-        await limesApi.sendSelfNote(text);
+        await limesApi.sendSelfNote(text, replyToId);
       } else if (convId.startsWith("dm:")) {
         const uid = convId.slice(3);
         const rep = await limesApi.sendDmMessage(uid, text, replyToId);
@@ -1449,6 +1499,39 @@ export function App() {
                 .setConversationMuted(cid, muted)
                 .then(() => refreshSnapshot())
                 .catch((err) => notify(String(err), "error"));
+            }}
+            onMarkAsRead={(cid) => {
+              if (!isTauriRuntime()) {
+                setSnapshot((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        conversations: prev.conversations.map((c) =>
+                          c.conv_id === cid ? { ...c, unread_count: 0 } : c,
+                        ),
+                      }
+                    : prev,
+                );
+                return;
+              }
+              void (async () => {
+                try {
+                  const selfUid = snapshot.self_profile.user_id;
+                  const recent = await limesApi.listMessages(cid, null, 50);
+                  const unreadIncoming = recent
+                    .filter(
+                      (m) =>
+                        m.sender_uid !== selfUid &&
+                        m.status !== "recalled" &&
+                        m.msg_type !== "system",
+                    )
+                    .map((m) => m.msg_id);
+                  await limesApi.markConversationRead(cid, unreadIncoming);
+                  await refreshSnapshot();
+                } catch (err) {
+                  notify(`标为已读失败：${String(err)}`, "error");
+                }
+              })();
             }}
             onDeleteConversation={(cid) => {
               if (!isTauriRuntime()) {

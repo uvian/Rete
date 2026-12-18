@@ -19,8 +19,8 @@ use tracing::{info, warn};
 use crate::dto::{
     AppLockStatusDto, BroadcastOutcomeDto, BroadcastResultDto, ConversationDto, DraftDto,
     DroppedItemInfoDto, GroupDto, GroupReadStatusDto, MessageDto, NetworkStatusDto, PeerDto,
-    SelfProfileDto, TransferDto, UiConnectionKind, UiPresence, WorkbenchSnapshotDto,
-    is_image_file_name, mime_for_image_name,
+    ReplyPreviewDto, SelfProfileDto, TransferDto, UiConnectionKind, UiPresence,
+    WorkbenchSnapshotDto, is_image_file_name, mime_for_image_name,
 };
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::state::DesktopAppState;
@@ -367,6 +367,140 @@ pub async fn get_network_status(
 // 2. Conversations & Messages
 // ---------------------------------------------------------------------------
 
+pub(crate) fn format_reply_summary(msg: &MessageRecord) -> (String, Option<String>) {
+    if msg.status == MessageStatus::Recalled {
+        return ("原消息已撤回".to_string(), None);
+    }
+    match msg.msg_type {
+        MessageType::Text | MessageType::System => {
+            let collapsed = msg.content.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut chars = collapsed.chars();
+            let head: String = chars.by_ref().take(120).collect();
+            let summary = if chars.next().is_some() {
+                format!("{head}…")
+            } else {
+                head
+            };
+            (summary, None)
+        }
+        MessageType::Image => {
+            let name = msg.content.trim().to_string();
+            let label = if name.is_empty() {
+                "[图片]".to_string()
+            } else {
+                format!("[图片] {name}")
+            };
+            (label, if name.is_empty() { None } else { Some(name) })
+        }
+        MessageType::File => {
+            let name = msg.content.trim().to_string();
+            if is_image_file_name(&name) {
+                (format!("[图片] {name}"), Some(name))
+            } else {
+                (format!("[文件] {name}"), Some(name))
+            }
+        }
+        MessageType::Folder => {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg.content)
+                && let Some(name) = val.get("folder_name").and_then(|v| v.as_str())
+            {
+                let count = val.get("total_files").and_then(|v| v.as_u64()).unwrap_or(0);
+                let summary = if count > 0 {
+                    format!("[文件夹] {name} ({count} 项)")
+                } else {
+                    format!("[文件夹] {name}")
+                };
+                return (summary, Some(name.to_string()));
+            }
+            let name = msg.content.trim().to_string();
+            (format!("[文件夹] {name}"), Some(name))
+        }
+    }
+}
+
+async fn resolve_reply_preview(
+    core: &LimesCore,
+    reply_id: &str,
+    batch_map: &HashMap<String, &MessageRecord>,
+    peer_names: &HashMap<String, String>,
+) -> ReplyPreviewDto {
+    let owned_record;
+    let quoted_opt: Option<&MessageRecord> = if let Some(rec) = batch_map.get(reply_id) {
+        Some(*rec)
+    } else {
+        owned_record = core
+            .storage()
+            .get_message(reply_id.to_string())
+            .await
+            .ok()
+            .flatten();
+        owned_record.as_ref()
+    };
+
+    let Some(quoted) = quoted_opt else {
+        return ReplyPreviewDto {
+            msg_id: reply_id.to_string(),
+            sender_uid: String::new(),
+            sender_name: "原消息".to_string(),
+            msg_type: MessageType::Text,
+            summary: "该消息已被删除".to_string(),
+            image_path: None,
+            file_name: None,
+            is_recalled: false,
+            is_deleted: true,
+        };
+    };
+
+    let sender_name = peer_names
+        .get(&quoted.sender_uid)
+        .cloned()
+        .unwrap_or_else(|| quoted.sender_uid.chars().take(10).collect());
+    let is_recalled = quoted.status == MessageStatus::Recalled;
+    let (summary, mut file_name) = format_reply_summary(quoted);
+
+    let mut image_path = None;
+    let mut resolved_msg_type = quoted.msg_type;
+    if !is_recalled
+        && matches!(
+            quoted.msg_type,
+            MessageType::Image | MessageType::File | MessageType::Folder
+        )
+    {
+        let transfers = core
+            .storage()
+            .list_file_transfers_for_message(quoted.msg_id.clone())
+            .await
+            .unwrap_or_default();
+        if let Some(first_img) = transfers.iter().find(|ft| {
+            !ft.local_path.is_empty()
+                && (quoted.msg_type == MessageType::Image || is_image_file_name(&ft.file_name))
+                && (ft.state == TransferState::Done || ft.direction == TransferDirection::Send)
+        }) {
+            image_path = Some(first_img.local_path.clone());
+            resolved_msg_type = MessageType::Image;
+            if file_name.is_none() {
+                file_name = Some(first_img.file_name.clone());
+            }
+        } else if file_name.is_none()
+            && let Some(first_ft) = transfers.first()
+        {
+            file_name = Some(first_ft.file_name.clone());
+        }
+    }
+
+    ReplyPreviewDto {
+        msg_id: quoted.msg_id.clone(),
+        sender_uid: quoted.sender_uid.clone(),
+        sender_name,
+        msg_type: resolved_msg_type,
+        summary,
+        image_path,
+        file_name,
+        is_recalled,
+        is_deleted: false,
+    }
+}
+
 pub(crate) async fn hydrate_messages(
     core: &LimesCore,
     mut records: Vec<MessageRecord>,
@@ -380,6 +514,20 @@ pub(crate) async fn hydrate_messages(
     let peer_names = build_peer_name_map(core).await;
     let routes = core.routes();
     let (conn_map, dev_name_map) = build_device_route_maps(&routes);
+
+    // Pre-resolve every referenced `reply_to_id` once per batch (directly from SQLite when
+    // the original message lies outside the current page window).
+    let batch_map: HashMap<String, &MessageRecord> =
+        records.iter().map(|r| (r.msg_id.clone(), r)).collect();
+    let mut reply_cache: HashMap<String, ReplyPreviewDto> = HashMap::new();
+    for rec in &records {
+        if let Some(ref rid) = rec.reply_to_id
+            && !reply_cache.contains_key(rid)
+        {
+            let preview = resolve_reply_preview(core, rid, &batch_map, &peer_names).await;
+            reply_cache.insert(rid.clone(), preview);
+        }
+    }
 
     let mut out = Vec::with_capacity(records.len());
     for rec in records {
@@ -417,11 +565,17 @@ pub(crate) async fn hydrate_messages(
             })
             .collect();
 
+        let reply_preview = rec
+            .reply_to_id
+            .as_ref()
+            .and_then(|rid| reply_cache.get(rid).cloned());
+
         out.push(MessageDto::from_record(
             rec,
             sender_name,
             read_count,
             transfers,
+            reply_preview,
         ));
     }
 
@@ -515,8 +669,13 @@ pub async fn send_dm_message(
 pub async fn send_self_note(
     state: State<'_, DesktopAppState>,
     text: String,
+    reply_to_id: Option<String>,
 ) -> Result<SendMessageReport, String> {
-    let report = state.core.send_self_note(text).await.map_err(err_str)?;
+    let report = state
+        .core
+        .send_self_note(text, reply_to_id)
+        .await
+        .map_err(err_str)?;
     let _ = state
         .core
         .storage()
@@ -597,7 +756,9 @@ pub async fn retry_message(
             .map_err(err_str);
     }
 
-    core.send_self_note(msg.content).await.map_err(err_str)
+    core.send_self_note(msg.content, msg.reply_to_id)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -655,7 +816,7 @@ pub async fn forward_message(
                 sent += 1;
             }
         } else if target == SELF_CONV_ID {
-            if core.send_self_note(msg.content.clone()).await.is_ok() {
+            if core.send_self_note(msg.content.clone(), None).await.is_ok() {
                 sent += 1;
             }
         } else if let Some(uid_hex) = target.strip_prefix("dm:") {
@@ -1553,4 +1714,50 @@ pub async fn send_nudge(
             err.to_string()
         })?;
     Ok(format!("{:?}", ack.status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_msg(msg_type: MessageType, content: &str, status: MessageStatus) -> MessageRecord {
+        MessageRecord {
+            msg_id: "m1".to_string(),
+            conv_id: "self".to_string(),
+            sender_uid: "u1".to_string(),
+            sender_did: "d1".to_string(),
+            msg_type,
+            content: content.to_string(),
+            reply_to_id: None,
+            status,
+            created_at: 1000,
+        }
+    }
+
+    #[test]
+    fn reply_summary_formats_folder_json_cleanly() {
+        let msg = sample_msg(
+            MessageType::Folder,
+            r#"{"folder_name":"结构终版图纸","total_files":14,"total_bytes":42000}"#,
+            MessageStatus::Delivered,
+        );
+        let (summary, file_name) = format_reply_summary(&msg);
+        assert_eq!(summary, "[文件夹] 结构终版图纸 (14 项)");
+        assert_eq!(file_name.as_deref(), Some("结构终版图纸"));
+    }
+
+    #[test]
+    fn reply_summary_handles_recalled_and_image_files() {
+        let recalled = sample_msg(MessageType::Text, "秘密文本", MessageStatus::Recalled);
+        assert_eq!(format_reply_summary(&recalled).0, "原消息已撤回");
+
+        let img_file = sample_msg(MessageType::File, "screenshot_01.png", MessageStatus::Sent);
+        assert_eq!(
+            format_reply_summary(&img_file).0,
+            "[图片] screenshot_01.png"
+        );
+
+        let pdf_file = sample_msg(MessageType::File, "会审纪要.pdf", MessageStatus::Sent);
+        assert_eq!(format_reply_summary(&pdf_file).0, "[文件] 会审纪要.pdf");
+    }
 }

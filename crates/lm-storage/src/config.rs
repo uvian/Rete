@@ -208,6 +208,7 @@ impl Default for GeneralConfig {
 #[serde(default)]
 pub struct NotificationsConfig {
     pub desktop_notify: bool,
+    pub notify_style: String,
     pub notify_sound: bool,
     pub hide_preview: bool,
     pub allow_nudge: bool,
@@ -220,6 +221,7 @@ impl Default for NotificationsConfig {
     fn default() -> Self {
         Self {
             desktop_notify: true,
+            notify_style: "popup".to_string(),
             notify_sound: true,
             hide_preview: false,
             allow_nudge: true,
@@ -485,6 +487,22 @@ relay_enabled = false
         assert_eq!(parsed.general.send_mode, "ctrl_enter");
         assert!(!parsed.network.relay_enabled);
         assert_eq!(parsed.appearance, AppearanceConfig::default());
+        assert_eq!(parsed.notifications.notify_style, "popup");
+    }
+
+    #[test]
+    fn legacy_notifications_without_notify_style_defaults_to_popup() {
+        let legacy_toml = r#"
+[notifications]
+desktop_notify = true
+notify_sound = false
+hide_preview = true
+"#;
+        let parsed: LimesConfig = toml::from_str(legacy_toml).expect("parse legacy notifications");
+        assert!(parsed.notifications.desktop_notify);
+        assert_eq!(parsed.notifications.notify_style, "popup");
+        assert!(!parsed.notifications.notify_sound);
+        assert!(parsed.notifications.hide_preview);
     }
 
     #[test]

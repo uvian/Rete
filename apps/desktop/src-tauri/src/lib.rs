@@ -3,6 +3,7 @@ mod commands_6b;
 mod diag_zip;
 mod dto;
 mod events;
+mod notify;
 mod nudge;
 mod qr;
 mod state;
@@ -211,6 +212,12 @@ pub fn run() {
             commands_6b::nudge_open_conversation,
             commands_6b::dismiss_nudge_popup,
             commands_6b::take_pending_navigation,
+            commands_6b::set_active_conversation,
+            commands_6b::get_active_notification,
+            commands_6b::notify_open_conversation,
+            commands_6b::dismiss_notify_popup,
+            commands_6b::set_notify_hover,
+            commands_6b::preview_desktop_notification,
             commands_6b::preview_nudge_popup,
             commands_6b::get_app_lock_status,
             commands_6b::setup_app_lock,

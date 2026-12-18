@@ -46,6 +46,7 @@ export function NudgePopupView() {
 
     let active = true;
     let unlisten: (() => void) | null = null;
+    let unlistenSettings: (() => void) | null = null;
 
     void limesApi
       .getAppSettings()
@@ -58,6 +59,22 @@ export function NudgePopupView() {
             s.font_size,
           );
         }
+      })
+      .catch(() => {});
+
+    void limesApi
+      .subscribeSettingsUpdated((s) => {
+        if (active) {
+          applyPopupAppearance(
+            s.theme_mode,
+            s.accent_color,
+            s.font_family,
+            s.font_size,
+          );
+        }
+      })
+      .then((fn) => {
+        unlistenSettings = fn;
       })
       .catch(() => {});
 
@@ -85,6 +102,7 @@ export function NudgePopupView() {
     return () => {
       active = false;
       unlisten?.();
+      unlistenSettings?.();
     };
   }, []);
 

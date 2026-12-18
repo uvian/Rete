@@ -7,6 +7,7 @@ import {
   useState,
   type ClipboardEvent,
   type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -71,12 +72,14 @@ import type {
   LiveTransferProgress,
   MessageDto,
   PeerDto,
+  ReplyPreviewDto,
   TransferDto,
 } from "../types/limes";
 import { ChatDrawer, type ChatDrawerTab } from "./ChatDrawer";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox";
 import { DropConfirmModal, PasteImageModal } from "./Modals";
 import { Avatar } from "./ui/Avatar";
+import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
 import { Tooltip } from "./ui/Tooltip";
 
 const COMPOSER_HEIGHT_STORAGE_KEY = "limes.desktop.composer_height";
@@ -203,6 +206,70 @@ function parseFolderSummary(content: string): {
   return { folderName: content };
 }
 
+function buildReplyPreviewFromMessage(msg: MessageDto): ReplyPreviewDto {
+  const isRecalled = msg.status === "recalled";
+  if (isRecalled) {
+    return {
+      msg_id: msg.msg_id,
+      sender_uid: msg.sender_uid,
+      sender_name: msg.sender_name,
+      msg_type: msg.msg_type,
+      summary: "原消息已撤回",
+      image_path: null,
+      file_name: null,
+      is_recalled: true,
+      is_deleted: false,
+    };
+  }
+
+  let summary = msg.content;
+  let fileName: string | null = null;
+  let imagePath: string | null = null;
+  let resolvedType = msg.msg_type;
+
+  if (msg.msg_type === "folder") {
+    const info = parseFolderSummary(msg.content);
+    fileName = info.folderName;
+    summary =
+      info.totalFiles !== undefined && info.totalFiles > 0
+        ? `[文件夹] ${info.folderName} (${info.totalFiles} 项)`
+        : `[文件夹] ${info.folderName}`;
+  } else if (msg.msg_type === "image" || (msg.msg_type === "file" && isImageName(msg.content))) {
+    resolvedType = "image";
+    fileName = msg.content || null;
+    summary = msg.content ? `[图片] ${msg.content}` : "[图片]";
+  } else if (msg.msg_type === "file") {
+    fileName = msg.content || null;
+    summary = `[文件] ${msg.content}`;
+  } else {
+    summary = msg.content.replace(/\s+/g, " ").trim();
+  }
+
+  const imgTransfer = msg.transfers.find(
+    (ft) =>
+      ft.local_path &&
+      (ft.is_image || msg.msg_type === "image" || isImageName(ft.file_name)) &&
+      (ft.state === "done" || ft.direction === "send"),
+  );
+  if (imgTransfer) {
+    imagePath = imgTransfer.local_path;
+    resolvedType = "image";
+    fileName = fileName ?? imgTransfer.file_name;
+  }
+
+  return {
+    msg_id: msg.msg_id,
+    sender_uid: msg.sender_uid,
+    sender_name: msg.sender_name,
+    msg_type: resolvedType,
+    summary,
+    image_path: imagePath,
+    file_name: fileName,
+    is_recalled: false,
+    is_deleted: false,
+  };
+}
+
 export function ChatPane({
   conversation,
   peer,
@@ -275,6 +342,12 @@ export function ChatPane({
 
   const [unreadBelowCount, setUnreadBelowCount] = useState(0);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
+  const [msgContextMenu, setMsgContextMenu] = useState<{
+    msgId: string;
+    x: number;
+    y: number;
+    selectedText: string;
+  } | null>(null);
 
   const [isDragging, setIsDragging] = useState(false);
   const [pendingDropItems, setPendingDropItems] = useState<
@@ -415,6 +488,7 @@ export function ChatPane({
       setHighlightedMsgId(null);
       setNudgePopoverOpen(false);
       setWallpaperPopoverOpen(false);
+      setMsgContextMenu(null);
       setUnreadBelowCount(0);
       setShowScrollBottomBtn(false);
       isNearBottomRef.current = true;
@@ -480,22 +554,29 @@ export function ChatPane({
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    const queueImage = (localPath: string) => {
+      if (!localPath || requestedImagesRef.current.has(localPath)) return;
+      requestedImagesRef.current.add(localPath);
+      void limesApi
+        .readImagePreview(localPath)
+        .then((dataUrl) => {
+          setImageCache((prev) => ({ ...prev, [localPath]: dataUrl }));
+        })
+        .catch(() => {});
+    };
+
     for (const m of messages) {
       if (m.status === "recalled") continue;
+      if (m.reply_preview?.image_path && !m.reply_preview.is_recalled) {
+        queueImage(m.reply_preview.image_path);
+      }
       for (const ft of m.transfers) {
         if (
           ft.local_path &&
           (ft.is_image || m.msg_type === "image" || isImageName(ft.file_name)) &&
-          (ft.state === "done" || ft.direction === "send") &&
-          !requestedImagesRef.current.has(ft.local_path)
+          (ft.state === "done" || ft.direction === "send")
         ) {
-          requestedImagesRef.current.add(ft.local_path);
-          void limesApi
-            .readImagePreview(ft.local_path)
-            .then((dataUrl) => {
-              setImageCache((prev) => ({ ...prev, [ft.local_path]: dataUrl }));
-            })
-            .catch(() => {});
+          queueImage(ft.local_path);
         }
       }
     }
@@ -562,12 +643,21 @@ export function ChatPane({
 
   const remeasureVisibleRows = useCallback(() => {
     virtualizer.measure();
-    const container = scrollParentRef.current;
-    if (!container) return;
-    const nodes = container.querySelectorAll<HTMLElement>("[data-index]");
-    nodes.forEach((node) => {
-      virtualizer.measureElement(node);
-    });
+    const syncMounted = () => {
+      const container = scrollParentRef.current;
+      if (!container) return;
+      const nodes = container.querySelectorAll<HTMLElement>("[data-index]");
+      nodes.forEach((node) => {
+        const idx = Number(node.getAttribute("data-index"));
+        if (!Number.isInteger(idx) || idx < 0) return;
+        const h = Math.ceil(node.getBoundingClientRect().height);
+        if (h > 0) {
+          virtualizer.resizeItem(idx, h);
+        }
+      });
+    };
+    syncMounted();
+    requestAnimationFrame(syncMounted);
   }, [virtualizer]);
 
   // Automatically re-measure virtualized row heights when container width changes
@@ -965,6 +1055,157 @@ export function ChatPane({
     window.addEventListener("keydown", onGlobalKey);
     return () => window.removeEventListener("keydown", onGlobalKey);
   }, [conversation, handlePickFiles]);
+
+  const handleOpenMessageContextMenu = useCallback(
+    (e: ReactMouseEvent<HTMLElement>, msg: MessageDto) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const selectedText = window.getSelection()?.toString().trim() ?? "";
+      setMsgContextMenu({
+        msgId: msg.msg_id,
+        x: e.clientX,
+        y: e.clientY,
+        selectedText,
+      });
+    },
+    [],
+  );
+
+  const contextMenuMsg = useMemo(
+    () =>
+      msgContextMenu ? messagesById.get(msgContextMenu.msgId) ?? null : null,
+    [msgContextMenu, messagesById],
+  );
+
+  const msgContextMenuGroups = useMemo<ContextMenuGroup[]>(() => {
+    if (!conversation || !contextMenuMsg || !msgContextMenu) return [];
+    const msg = contextMenuMsg;
+    const isSelf = msg.sender_uid === selfUserId;
+    const hasSelection = msgContextMenu.selectedText.length > 0;
+    const doneLocalTransfer = msg.transfers.find(
+      (ft) => ft.local_path && (ft.state === "done" || ft.direction === "send"),
+    );
+
+    const primaryItems: ContextMenuGroup["items"] = [];
+    if (msg.status !== "recalled" && msg.msg_type !== "system") {
+      primaryItems.push({
+        id: "reply",
+        label: "引用回复",
+        icon: CornerUpLeft,
+        onSelect: () => {
+          setReplyTo(msg);
+          persistDraftDebounced(conversation.conv_id, inputText, msg.msg_id);
+        },
+      });
+    }
+
+    if (hasSelection) {
+      const textToCopy = msgContextMenu.selectedText;
+      primaryItems.push({
+        id: "copy-selection",
+        label: "复制选中文字",
+        icon: Copy,
+        onSelect: () => {
+          void navigator.clipboard.writeText(textToCopy);
+          onNotify("已复制选中内容");
+        },
+      });
+    }
+
+    if (
+      (msg.msg_type === "text" || msg.msg_type === "system") &&
+      msg.status !== "recalled"
+    ) {
+      primaryItems.push({
+        id: "copy-full",
+        label: hasSelection ? "复制整条消息" : "复制",
+        icon: Copy,
+        onSelect: () => {
+          void navigator.clipboard.writeText(msg.content);
+          onNotify("已复制");
+        },
+      });
+    }
+
+    if (msg.status !== "recalled" && msg.msg_type !== "system") {
+      primaryItems.push({
+        id: "forward",
+        label: "转发",
+        icon: Forward,
+        onSelect: () => onOpenForward(msg),
+      });
+    }
+
+    if (doneLocalTransfer) {
+      primaryItems.push(
+        {
+          id: "open-file",
+          label: "打开文件",
+          icon: ExternalLink,
+          onSelect: () => void onOpenFile(doneLocalTransfer.local_path),
+        },
+        {
+          id: "reveal-file",
+          label: "在文件夹中显示",
+          icon: FolderSearch,
+          onSelect: () => void onRevealFile(doneLocalTransfer.local_path),
+        },
+      );
+    }
+
+    const lifecycleItems: ContextMenuGroup["items"] = [];
+    if (isSelf && (msg.status === "failed" || msg.status === "sent")) {
+      lifecycleItems.push({
+        id: "retry",
+        label: "重新发送",
+        icon: RotateCw,
+        onSelect: () => void onRetryMessage(msg.msg_id),
+      });
+    }
+    if (isSelf && msg.status !== "recalled" && msg.msg_type !== "system") {
+      lifecycleItems.push({
+        id: "recall",
+        label: "撤回",
+        icon: Undo2,
+        onSelect: () => void onRecallMessage(msg.msg_id),
+      });
+    }
+
+    const groups: ContextMenuGroup[] = [];
+    if (primaryItems.length > 0) {
+      groups.push({ id: "msg-primary", items: primaryItems });
+    }
+    if (lifecycleItems.length > 0) {
+      groups.push({ id: "msg-lifecycle", items: lifecycleItems });
+    }
+    groups.push({
+      id: "msg-danger",
+      items: [
+        {
+          id: "delete",
+          label: "删除",
+          icon: Trash2,
+          danger: true,
+          onSelect: () => void onDeleteMessage(msg.msg_id),
+        },
+      ],
+    });
+    return groups;
+  }, [
+    conversation,
+    contextMenuMsg,
+    msgContextMenu,
+    selfUserId,
+    inputText,
+    persistDraftDebounced,
+    onNotify,
+    onOpenForward,
+    onOpenFile,
+    onRevealFile,
+    onRetryMessage,
+    onRecallMessage,
+    onDeleteMessage,
+  ]);
 
   if (!conversation) {
     return (
@@ -1479,10 +1720,16 @@ export function ChatPane({
 
                     const { msg, groupedWithPrev } = item;
                     const isSelf = msg.sender_uid === selfUserId;
-                    const quoted = msg.reply_to_id
+                    const quotedMsg = msg.reply_to_id
                       ? messagesById.get(msg.reply_to_id)
                       : undefined;
+                    const replyPreview: ReplyPreviewDto | null = msg.reply_to_id
+                      ? msg.reply_preview ??
+                        (quotedMsg ? buildReplyPreviewFromMessage(quotedMsg) : null)
+                      : null;
                     const isHighlighted = highlightedMsgId === msg.msg_id;
+                    const isContextSelected =
+                      msgContextMenu?.msgId === msg.msg_id;
 
                     return (
                       <div
@@ -1535,9 +1782,18 @@ export function ChatPane({
                           </div>
                         ) : (
                           <div
-                            className={`group/msg relative flex min-w-0 max-w-full items-start gap-2.5 rounded-lg px-1.5 py-0.5 transition-colors ${
+                            onContextMenu={(e) =>
+                              handleOpenMessageContextMenu(e, msg)
+                            }
+                            className={`relative flex min-w-0 max-w-full items-start gap-2.5 rounded-lg px-1.5 py-0.5 transition-colors ${
                               isSelf ? "flex-row-reverse" : "flex-row"
-                            } ${isHighlighted ? "bg-[var(--lm-brand-soft)]" : ""}`}
+                            } ${
+                              isHighlighted
+                                ? "bg-[var(--lm-brand-soft)]"
+                                : isContextSelected
+                                  ? "bg-[var(--lm-brand-soft)]/55"
+                                  : ""
+                            }`}
                           >
                             {groupedWithPrev ? (
                               <div className="w-8 shrink-0" aria-hidden="true" />
@@ -1597,24 +1853,22 @@ export function ChatPane({
                                       }`}
                                     >
                                       {msg.reply_to_id ? (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            jumpToMessage(msg.reply_to_id!)
+                                        <ReplyQuoteCard
+                                          replyToId={msg.reply_to_id}
+                                          preview={replyPreview}
+                                          thumbSrc={
+                                            replyPreview?.image_path
+                                              ? imageCache[replyPreview.image_path]
+                                              : undefined
                                           }
-                                          className="mb-2 block w-full min-w-0 max-w-full overflow-hidden rounded border-l-2 border-[var(--lm-brand)] bg-black/[0.04] px-2.5 py-1 text-left text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-black/[0.07] dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
-                                        >
-                                          <div className="truncate font-medium text-[var(--lm-text-primary)]">
-                                            {quoted?.sender_name ?? "历史消息"}
-                                          </div>
-                                          <div className="line-clamp-1 [overflow-wrap:anywhere]">
-                                            {quoted
-                                              ? quoted.status === "recalled"
-                                                ? "[消息已撤回]"
-                                                : quoted.content
-                                              : "点击定位原消息"}
-                                          </div>
-                                        </button>
+                                          onJump={() => {
+                                            if (replyPreview?.is_deleted) {
+                                              onNotify("原消息已被删除");
+                                              return;
+                                            }
+                                            jumpToMessage(msg.reply_to_id!);
+                                          }}
+                                        />
                                       ) : null}
 
                                       <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
@@ -1942,105 +2196,6 @@ export function ChatPane({
                                 </div>
                               ) : null}
                             </div>
-
-                            {/* Non-reflowing floating hover actions (never squeezes or clips narrow bubbles) */}
-                            <div
-                              className={`absolute -top-2.5 z-20 hidden items-center gap-0.5 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-0.5 shadow-sm group-hover/msg:flex ${
-                                isSelf ? "left-2" : "right-2"
-                              }`}
-                            >
-                              <Tooltip label="引用" side="top">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setReplyTo(msg);
-                                    persistDraftDebounced(
-                                      conversation.conv_id,
-                                      inputText,
-                                      msg.msg_id,
-                                    );
-                                  }}
-                                  className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                                  aria-label="引用"
-                                >
-                                  <CornerUpLeft size={13} strokeWidth={1.75} />
-                                </button>
-                              </Tooltip>
-
-                              {msg.msg_type === "text" ? (
-                                <Tooltip label="复制" side="top">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      void navigator.clipboard.writeText(
-                                        msg.content,
-                                      );
-                                      onNotify("已复制");
-                                    }}
-                                    className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                                    aria-label="复制"
-                                  >
-                                    <Copy size={13} strokeWidth={1.75} />
-                                  </button>
-                                </Tooltip>
-                              ) : null}
-
-                              <Tooltip label="转发" side="top">
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenForward(msg)}
-                                  className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                                  aria-label="转发"
-                                >
-                                  <Forward size={13} strokeWidth={1.75} />
-                                </button>
-                              </Tooltip>
-
-                              {isSelf ? (
-                                <Tooltip label="撤回" side="top">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void onRecallMessage(msg.msg_id)
-                                    }
-                                    className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                                    aria-label="撤回"
-                                  >
-                                    <Undo2 size={13} strokeWidth={1.75} />
-                                  </button>
-                                </Tooltip>
-                              ) : null}
-
-                              {isSelf &&
-                              (msg.status === "failed" ||
-                                msg.status === "sent") ? (
-                                <Tooltip label="重发" side="top">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void onRetryMessage(msg.msg_id)
-                                    }
-                                    className="inline-flex h-6 w-6 items-center justify-center rounded text-[#C86600] hover:bg-[#FFF3E5] dark:text-[#FFB156] dark:hover:bg-[#3F2E1A]"
-                                    aria-label="重发"
-                                  >
-                                    <RotateCw size={13} strokeWidth={1.75} />
-                                  </button>
-                                </Tooltip>
-                              ) : null}
-
-                              <Tooltip label="删除" side="top">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void onDeleteMessage(msg.msg_id)
-                                  }
-                                  className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--lm-text-secondary)] hover:bg-[#FEECEB] hover:text-[#D83931] dark:hover:bg-[#422325] dark:hover:text-[#FF827D]"
-                                  aria-label="删除"
-                                >
-                                  <Trash2 size={13} strokeWidth={1.75} />
-                                </button>
-                              </Tooltip>
-                            </div>
                           </div>
                         )}
                       </div>
@@ -2110,27 +2265,57 @@ export function ChatPane({
             />
           </div>
 
-          {replyTo ? (
-            <div className="flex items-center justify-between gap-2 border-b border-[var(--lm-border-subtle)] bg-[var(--lm-canvas-subtle)] px-4 py-1.5 text-xs">
-              <div className="min-w-0 truncate text-[var(--lm-text-secondary)]">
-                <span className="mr-1.5 font-medium text-[var(--lm-text-primary)]">
-                  回复 {replyTo.sender_name}：
-                </span>
-                {replyTo.content}
+          {replyTo ? (() => {
+            const composerReply = buildReplyPreviewFromMessage(replyTo);
+            const composerThumb = composerReply.image_path
+              ? imageCache[composerReply.image_path]
+              : undefined;
+            return (
+              <div className="flex items-center justify-between gap-2.5 border-b border-[var(--lm-border-subtle)] bg-[var(--lm-canvas-subtle)] px-4 py-2 text-xs">
+                <div className="flex min-w-0 flex-1 items-center gap-2 border-l-2 border-[var(--lm-brand)] pl-2.5">
+                  {composerThumb ? (
+                    <img
+                      src={composerThumb}
+                      alt={composerReply.file_name ?? "图片"}
+                      className="h-7 w-7 shrink-0 rounded object-cover"
+                    />
+                  ) : composerReply.msg_type === "image" ? (
+                    <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+                      <ImageIcon size={13} strokeWidth={1.75} />
+                    </span>
+                  ) : composerReply.msg_type === "folder" ? (
+                    <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[#FFF3E5] text-[#E37318] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+                      <Folder size={13} strokeWidth={1.75} />
+                    </span>
+                  ) : composerReply.msg_type === "file" ? (
+                    <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+                      <FileText size={13} strokeWidth={1.75} />
+                    </span>
+                  ) : null}
+
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[11px] font-medium text-[var(--lm-brand)]">
+                      回复 {composerReply.sender_name}
+                    </div>
+                    <div className="truncate text-[11px] text-[var(--lm-text-secondary)]">
+                      {composerReply.summary}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReplyTo(null);
+                    persistDraftDebounced(conversation.conv_id, inputText, null);
+                  }}
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--lm-text-muted)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                  aria-label="取消引用"
+                >
+                  <X size={14} strokeWidth={1.75} />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setReplyTo(null);
-                  persistDraftDebounced(conversation.conv_id, inputText, null);
-                }}
-                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--lm-text-muted)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                aria-label="取消引用"
-              >
-                <X size={13} strokeWidth={1.75} />
-              </button>
-            </div>
-          ) : null}
+            );
+          })() : null}
 
           {/* Composer icon strip */}
           <div className="flex h-9 items-center justify-between px-3">
@@ -2359,7 +2544,76 @@ export function ChatPane({
           onRevealFile={onRevealFile}
         />
       ) : null}
+
+      <ContextMenu
+        open={msgContextMenu !== null && contextMenuMsg !== null}
+        x={msgContextMenu?.x ?? 0}
+        y={msgContextMenu?.y ?? 0}
+        groups={msgContextMenuGroups}
+        onClose={() => setMsgContextMenu(null)}
+      />
     </div>
+  );
+}
+
+function ReplyQuoteCard({
+  replyToId,
+  preview,
+  thumbSrc,
+  onJump,
+}: {
+  replyToId: string;
+  preview: ReplyPreviewDto | null;
+  thumbSrc?: string;
+  onJump: () => void;
+}) {
+  const isMutedState = Boolean(preview?.is_recalled || preview?.is_deleted);
+  const senderLabel = preview?.sender_name || "历史消息";
+  const summaryText = preview?.summary || "点击定位原消息";
+  const msgType = preview?.msg_type ?? "text";
+
+  return (
+    <button
+      key={replyToId}
+      type="button"
+      onClick={onJump}
+      className="mb-2 flex w-full min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-md border-l-2 border-[var(--lm-brand)] bg-black/[0.045] px-2.5 py-1.5 text-left transition hover:bg-black/[0.08] dark:bg-white/[0.07] dark:hover:bg-white/[0.12]"
+    >
+      {!isMutedState && thumbSrc ? (
+        <img
+          src={thumbSrc}
+          alt={preview?.file_name ?? "引用图片"}
+          className="h-8 w-8 shrink-0 rounded object-cover"
+        />
+      ) : !isMutedState && msgType === "image" ? (
+        <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+          <ImageIcon size={14} strokeWidth={1.75} />
+        </span>
+      ) : !isMutedState && msgType === "folder" ? (
+        <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-[#FFF3E5] text-[#E37318] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+          <Folder size={14} strokeWidth={1.75} />
+        </span>
+      ) : !isMutedState && msgType === "file" ? (
+        <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+          <FileText size={14} strokeWidth={1.75} />
+        </span>
+      ) : null}
+
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-[11px] font-medium text-[var(--lm-brand)]">
+          {senderLabel}
+        </div>
+        <div
+          className={`line-clamp-1 text-[11px] [overflow-wrap:anywhere] ${
+            isMutedState
+              ? "italic text-[var(--lm-text-muted)]"
+              : "text-[var(--lm-text-secondary)]"
+          }`}
+        >
+          {summaryText}
+        </div>
+      </div>
+    </button>
   );
 }
 

@@ -248,6 +248,42 @@ pub fn play_message_sound() {
 pub fn play_message_sound() {}
 
 // ---------------------------------------------------------------------------
+// Taskbar Flash (Win32 FlashWindowEx)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "windows")]
+pub fn flash_window_taskbar(window: &tauri::WebviewWindow, flash: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd: hwnd.0 as _,
+        dwFlags: if flash {
+            FLASHW_TRAY | FLASHW_TIMERNOFG
+        } else {
+            FLASHW_STOP
+        },
+        uCount: if flash { 5 } else { 0 },
+        dwTimeout: 0,
+    };
+
+    // SAFETY: `info.cbSize` is initialized to the exact struct size and `hwnd` is a valid
+    // live window handle obtained from Tauri's `WebviewWindow::hwnd()`.
+    unsafe {
+        FlashWindowEx(&info);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn flash_window_taskbar(_window: &tauri::WebviewWindow, _flash: bool) {}
+
+// ---------------------------------------------------------------------------
 // HKCU Autostart (Zero Admin Privileges Required)
 // ---------------------------------------------------------------------------
 

@@ -1,8 +1,11 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
+  Bell,
   BellOff,
+  CheckCheck,
   Monitor,
   Pin,
+  PinOff,
   Plus,
   Search,
   Send,
@@ -17,6 +20,7 @@ import type {
 } from "../types/limes";
 import { NetworkCapsule } from "./NetworkCapsule";
 import { Avatar } from "./ui/Avatar";
+import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
 import { Tooltip } from "./ui/Tooltip";
 
 interface ConversationSidebarProps {
@@ -26,6 +30,7 @@ interface ConversationSidebarProps {
   onSelectConversation: (convId: string) => void;
   onTogglePin: (convId: string, pinned: boolean) => void;
   onToggleMute: (convId: string, muted: boolean) => void;
+  onMarkAsRead: (convId: string) => void;
   onDeleteConversation: (convId: string) => void;
   onOpenCreateGroup: () => void;
   onOpenBroadcast: () => void;
@@ -43,6 +48,7 @@ export function ConversationSidebar({
   onSelectConversation,
   onTogglePin,
   onToggleMute,
+  onMarkAsRead,
   onDeleteConversation,
   onOpenCreateGroup,
   onOpenBroadcast,
@@ -53,6 +59,11 @@ export function ConversationSidebar({
   fullWidth = false,
 }: ConversationSidebarProps) {
   const [query, setQuery] = useState("");
+  const [contextMenu, setContextMenu] = useState<{
+    convId: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -70,6 +81,69 @@ export function ConversationSidebar({
       return b.last_msg_at - a.last_msg_at;
     });
   }, [conversations, query]);
+
+  const contextConv = useMemo(
+    () =>
+      contextMenu
+        ? conversations.find((c) => c.conv_id === contextMenu.convId) ?? null
+        : null,
+    [contextMenu, conversations],
+  );
+
+  const contextMenuGroups = useMemo<ContextMenuGroup[]>(() => {
+    if (!contextConv) return [];
+    const primaryItems: ContextMenuGroup["items"] = [
+      {
+        id: "pin",
+        label: contextConv.is_pinned ? "取消置顶" : "置顶会话",
+        icon: contextConv.is_pinned ? PinOff : Pin,
+        onSelect: () => onTogglePin(contextConv.conv_id, !contextConv.is_pinned),
+      },
+      {
+        id: "mute",
+        label: contextConv.is_muted ? "取消免打扰" : "消息免打扰",
+        icon: contextConv.is_muted ? Bell : BellOff,
+        onSelect: () => onToggleMute(contextConv.conv_id, !contextConv.is_muted),
+      },
+    ];
+    if (contextConv.unread_count > 0) {
+      primaryItems.push({
+        id: "mark-read",
+        label: "标为已读",
+        icon: CheckCheck,
+        onSelect: () => onMarkAsRead(contextConv.conv_id),
+      });
+    }
+
+    const groups: ContextMenuGroup[] = [
+      { id: "conv-actions", items: primaryItems },
+    ];
+
+    if (contextConv.conv_type !== "self_chat") {
+      groups.push({
+        id: "conv-danger",
+        items: [
+          {
+            id: "delete",
+            label: "删除会话",
+            icon: Trash2,
+            danger: true,
+            onSelect: () => onDeleteConversation(contextConv.conv_id),
+          },
+        ],
+      });
+    }
+    return groups;
+  }, [contextConv, onDeleteConversation, onMarkAsRead, onToggleMute, onTogglePin]);
+
+  const handleRowContextMenu = (
+    e: ReactMouseEvent<HTMLDivElement>,
+    convId: string,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu({ convId, x: e.clientX, y: e.clientY });
+  };
 
   return (
     <section
@@ -136,6 +210,7 @@ export function ConversationSidebar({
           <div className="space-y-0.5">
             {filtered.map((conv) => {
               const isActive = conv.conv_id === activeConvId;
+              const isContextTarget = contextMenu?.convId === conv.conv_id;
               const peer = conv.peer_user_id
                 ? peersById.get(conv.peer_user_id)
                 : undefined;
@@ -160,6 +235,7 @@ export function ConversationSidebar({
                 <div
                   key={conv.conv_id}
                   onClick={() => onSelectConversation(conv.conv_id)}
+                  onContextMenu={(e) => handleRowContextMenu(e, conv.conv_id)}
                   role="button"
                   tabIndex={0}
                   onKeyDown={(e) => {
@@ -168,10 +244,12 @@ export function ConversationSidebar({
                       onSelectConversation(conv.conv_id);
                     }
                   }}
-                  className={`group relative flex h-15 items-center gap-2.5 rounded-lg px-2.5 transition select-none ${
+                  className={`relative flex h-15 items-center gap-2.5 rounded-lg px-2.5 transition select-none ${
                     isActive
                       ? "bg-[var(--lm-active-row)]"
-                      : "hover:bg-[var(--lm-surface)]"
+                      : isContextTarget
+                        ? "bg-[var(--lm-surface)] ring-1 ring-[var(--lm-brand)]/35"
+                        : "hover:bg-[var(--lm-surface)]"
                   }`}
                 >
                   <Avatar
@@ -222,51 +300,9 @@ export function ConversationSidebar({
                         ) : null}
                       </div>
 
-                      {/* Timestamp swaps cleanly to hover actions */}
-                      <span className="shrink-0 text-[11px] text-[var(--lm-text-muted)] tabular-nums group-hover:hidden">
+                      <span className="shrink-0 text-[11px] text-[var(--lm-text-muted)] tabular-nums">
                         {formatTimestamp(conv.last_msg_at)}
                       </span>
-                      <div
-                        className="hidden shrink-0 items-center gap-0.5 group-hover:flex"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <Tooltip label={conv.is_pinned ? "取消置顶" : "置顶"} side="top">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onTogglePin(conv.conv_id, !conv.is_pinned)
-                            }
-                            className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                            aria-label={conv.is_pinned ? "取消置顶" : "置顶"}
-                          >
-                            <Pin size={12} strokeWidth={1.75} />
-                          </button>
-                        </Tooltip>
-                        <Tooltip label={conv.is_muted ? "取消免打扰" : "免打扰"} side="top">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onToggleMute(conv.conv_id, !conv.is_muted)
-                            }
-                            className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                            aria-label={conv.is_muted ? "取消免打扰" : "免打扰"}
-                          >
-                            <BellOff size={12} strokeWidth={1.75} />
-                          </button>
-                        </Tooltip>
-                        {conv.conv_type !== "self_chat" ? (
-                          <Tooltip label="删除会话" side="top">
-                            <button
-                              type="button"
-                              onClick={() => onDeleteConversation(conv.conv_id)}
-                              className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--lm-text-secondary)] hover:bg-[#FEECEB] hover:text-[#D83931] dark:hover:bg-[#422325] dark:hover:text-[#FF827D]"
-                              aria-label="删除会话"
-                            >
-                              <Trash2 size={12} strokeWidth={1.75} />
-                            </button>
-                          </Tooltip>
-                        ) : null}
-                      </div>
                     </div>
 
                     <div className="flex items-center justify-between gap-2">
@@ -320,6 +356,14 @@ export function ConversationSidebar({
         status={networkStatus}
         onToggleRelay={onToggleRelay}
         onRefreshDiscovery={onRefreshDiscovery}
+      />
+
+      <ContextMenu
+        open={contextMenu !== null && contextConv !== null}
+        x={contextMenu?.x ?? 0}
+        y={contextMenu?.y ?? 0}
+        groups={contextMenuGroups}
+        onClose={() => setContextMenu(null)}
       />
     </section>
   );

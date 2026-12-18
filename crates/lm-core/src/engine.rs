@@ -793,7 +793,11 @@ impl LimesCore {
 
     /// Saves a note/message in the `'self'` conversation ("文件传输助手") and pushes it to all
     /// currently online own devices.
-    pub async fn send_self_note(&self, text: String) -> Result<SendMessageReport, CoreError> {
+    pub async fn send_self_note(
+        &self,
+        text: String,
+        reply_to_id: Option<String>,
+    ) -> Result<SendMessageReport, CoreError> {
         let now_ms = now_unix_ms();
         let local_uid = self.user_id();
         let local_did = self.device_id();
@@ -807,7 +811,7 @@ impl LimesCore {
             sender_did: id_to_hex(&local_did),
             msg_type: MessageType::Text,
             content: text.clone(),
-            reply_to_id: None,
+            reply_to_id: reply_to_id.clone(),
             status: MessageStatus::Sent,
             created_at: now_ms as i64,
         };
@@ -821,7 +825,7 @@ impl LimesCore {
             sender_did: local_did,
             msg_type: MessageKind::Text,
             content: text,
-            reply_to_id: None,
+            reply_to_id,
             mentions: Vec::new(),
             mention_all: false,
             is_auto_reply: false,

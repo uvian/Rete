@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 
 use lm_core::LimesCore;
@@ -7,11 +7,12 @@ use lm_storage::LimesConfig;
 use tauri::Wry;
 use tauri::menu::MenuItem;
 
+use crate::notify::DesktopNotificationDto;
 use crate::nudge::ActiveNudgeDto;
 use crate::system_win::GlobalHotkeyManager;
 
 /// Managed Tauri state encapsulating the headless `LimesCore` engine, persisted `LimesConfig`,
-/// tray lifecycle flags, active nudge popup state, and Win32 global hotkey manager.
+/// tray lifecycle flags, active nudge/notification popup state, and Win32 global hotkey manager.
 ///
 /// The frontend WebView never touches sockets, crypto keys, or SQLite directly — all interactions
 /// flow exclusively through thin Tauri IPC commands and `limes://core-event` notifications.
@@ -22,6 +23,12 @@ pub struct DesktopAppState {
     pub allow_exit: Arc<AtomicBool>,
     pub relay_menu_item: Mutex<Option<MenuItem<Wry>>>,
     pub active_nudge: Mutex<Option<ActiveNudgeDto>>,
+    pub active_notification: Mutex<Option<DesktopNotificationDto>>,
+    pub notify_generation: Arc<AtomicU64>,
+    pub notify_hovered: Arc<AtomicBool>,
+    pub active_conv_id: Mutex<Option<String>>,
+    pub tray_blinking: Arc<AtomicBool>,
+    pub tray_blink_running: Arc<AtomicBool>,
     pub pending_nav_conv: Mutex<Option<String>>,
     pub hotkeys: Mutex<Option<GlobalHotkeyManager>>,
 }
@@ -35,6 +42,12 @@ impl DesktopAppState {
             allow_exit: Arc::new(AtomicBool::new(false)),
             relay_menu_item: Mutex::new(None),
             active_nudge: Mutex::new(None),
+            active_notification: Mutex::new(None),
+            notify_generation: Arc::new(AtomicU64::new(0)),
+            notify_hovered: Arc::new(AtomicBool::new(false)),
+            active_conv_id: Mutex::new(None),
+            tray_blinking: Arc::new(AtomicBool::new(false)),
+            tray_blink_running: Arc::new(AtomicBool::new(false)),
             pending_nav_conv: Mutex::new(None),
             hotkeys: Mutex::new(None),
         }
@@ -78,6 +91,26 @@ impl DesktopAppState {
 
     pub fn get_active_nudge(&self) -> Option<ActiveNudgeDto> {
         self.active_nudge.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_active_notification(&self, item: Option<DesktopNotificationDto>) {
+        if let Ok(mut guard) = self.active_notification.lock() {
+            *guard = item;
+        }
+    }
+
+    pub fn get_active_notification(&self) -> Option<DesktopNotificationDto> {
+        self.active_notification.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_active_conv_id(&self, conv_id: Option<String>) {
+        if let Ok(mut guard) = self.active_conv_id.lock() {
+            *guard = conv_id;
+        }
+    }
+
+    pub fn get_active_conv_id(&self) -> Option<String> {
+        self.active_conv_id.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn set_pending_navigation(&self, conv_id: Option<String>) {

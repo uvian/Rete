@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default desktop workbench capabilities for Limes main window",
-  "windows": ["main", "nudge"],
+  "windows": ["main", "nudge", "notify"],
   "permissions": [
     "core:default",
     "core:event:default",

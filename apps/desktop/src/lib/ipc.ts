@@ -13,6 +13,7 @@ import type {
   ConversationMediaItemDto,
   DataDirMigrationDto,
   DateJumpResultDto,
+  DesktopNotificationDto,
   DiagnosticExportDto,
   DroppedItemInfoDto,
   GlobalSearchResultDto,
@@ -78,8 +79,11 @@ export const limesApi = {
     });
   },
 
-  sendSelfNote(text: string): Promise<SendMessageReport> {
-    return invoke<SendMessageReport>("send_self_note", { text });
+  sendSelfNote(
+    text: string,
+    replyToId: string | null = null,
+  ): Promise<SendMessageReport> {
+    return invoke<SendMessageReport>("send_self_note", { text, replyToId });
   },
 
   sendGroupMessage(
@@ -375,6 +379,32 @@ export const limesApi = {
     return invoke<string | null>("take_pending_navigation");
   },
 
+  setActiveConversation(convId: string | null): Promise<void> {
+    return invoke<void>("set_active_conversation", { convId });
+  },
+
+  getActiveNotification(): Promise<DesktopNotificationDto | null> {
+    return invoke<DesktopNotificationDto | null>("get_active_notification");
+  },
+
+  notifyOpenConversation(convId: string): Promise<void> {
+    return invoke<void>("notify_open_conversation", { convId });
+  },
+
+  dismissNotifyPopup(): Promise<void> {
+    return invoke<void>("dismiss_notify_popup");
+  },
+
+  setNotifyHover(hovered: boolean): Promise<void> {
+    return invoke<void>("set_notify_hover", { hovered });
+  },
+
+  previewDesktopNotification(styleOverride?: string | null): Promise<void> {
+    return invoke<void>("preview_desktop_notification", {
+      styleOverride: styleOverride ?? null,
+    });
+  },
+
   previewNudgePopup(message?: string | null): Promise<void> {
     return invoke<void>("preview_nudge_popup", { message: message ?? null });
   },
@@ -575,6 +605,22 @@ export const limesApi = {
     handler: (nudge: ActiveNudgeDto) => void,
   ): Promise<UnlistenFn> {
     return listen<ActiveNudgeDto>("limes://nudge-updated", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  subscribeNotifyUpdated(
+    handler: (item: DesktopNotificationDto) => void,
+  ): Promise<UnlistenFn> {
+    return listen<DesktopNotificationDto>("limes://notify-updated", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  subscribeSettingsUpdated(
+    handler: (settings: AppSettingsDto) => void,
+  ): Promise<UnlistenFn> {
+    return listen<AppSettingsDto>("limes://settings-updated", (event) => {
       handler(event.payload);
     });
   },

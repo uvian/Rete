@@ -14,7 +14,7 @@
 | 阶段 | 主题 | 涉及模块 | 数据库变更 | 当前状态 | 完成 Commit |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Fix-1** | 核心 UI 止血、主题深度自定义、聊天流体验与全站去 AI 味 | `apps/desktop`、`lm-storage` (`limes.toml`) | 无 | ✅ 已完成 | `fix(desktop): sync dark titlebar, fix narrow wrap/tooltips, add theme & wallpaper customization, and refine copy` |
-| **Fix-2** | Telegram 风格右键交互、引用全链路修复与隐私分层通知 | `apps/desktop`、`lm-core` (`send_self_note`) | 无 | ⬜ 待开始 | - |
+| **Fix-2** | Telegram 风格右键交互、引用全链路修复与隐私分层通知 | `apps/desktop`、`lm-core` (`send_self_note`)、`lm-storage` (`limes.toml`) | 无 | ✅ 已完成 | `feat(desktop): add telegram-style context menus, fix reply previews end-to-end, and add privacy-aware notifications` |
 | **Fix-3** | 自定义头像全链路、微信级一体化搜索与单会话文件墙 | `apps/desktop`、`lm-core`、`lm-storage` (查询) | 无 | ⬜ 待开始 | - |
 | **Fix-4** | Schema v2 无损升级地基、离线表情生态与 Telegram 表情评论 | `lm-storage` (`0002`)、`lm-proto`、`lm-core`、`apps/desktop` | **v1 → v2（自动备份+增量无损）** | ⬜ 待开始 | - |
 | **Fix-5** | 重构「工作台」（剪贴板历史 / 常用短语 / 抓阄）与强回执/投票卡片 | `lm-storage`、`lm-proto`、`lm-core`、`apps/desktop` | 复用 v2 表与 `extra_json` | ⬜ 待开始 | - |

@@ -12,6 +12,121 @@ use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::state::DesktopAppState;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
+pub const TRAY_ID: &str = "limes-tray";
+
+/// Builds a subtle blinking variant of the default tray icon (dimmed base + crisp unread dot
+/// in the upper-right corner) purely in memory with zero external asset files.
+fn build_tray_blink_icon(base: &tauri::image::Image<'_>) -> tauri::image::Image<'static> {
+    let width = base.width();
+    let height = base.height();
+    let mut rgba = base.rgba().to_vec();
+
+    // Gently reduce base opacity so the icon visibly pulses without looking harsh.
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = ((u16::from(px[3]) * 115) / 255) as u8;
+    }
+
+    // Paint a crisp anti-aliased coral-red unread badge dot in the top-right corner.
+    let w = width as f32;
+    let h = height as f32;
+    let r = (w.min(h) * 0.22).max(2.5);
+    let cx = w - r - 1.0;
+    let cy = r + 1.0;
+    let ring_r = r + 1.1;
+
+    for y in 0..height {
+        for x in 0..width {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= ring_r {
+                let idx = ((y * width + x) * 4) as usize;
+                if idx + 3 < rgba.len() {
+                    if dist <= r {
+                        rgba[idx] = 245;
+                        rgba[idx + 1] = 74;
+                        rgba[idx + 2] = 69;
+                        rgba[idx + 3] = 255;
+                    } else {
+                        rgba[idx] = 255;
+                        rgba[idx + 1] = 255;
+                        rgba[idx + 2] = 255;
+                        rgba[idx + 3] = 235;
+                    }
+                }
+            }
+        }
+    }
+
+    tauri::image::Image::new_owned(rgba, width, height)
+}
+
+/// Starts periodic gentle system tray icon blinking until `stop_tray_blink` is called
+/// (when the user clicks the tray icon or opens/focuses the main window).
+pub fn start_tray_blink(app: &AppHandle) {
+    let state = app.state::<DesktopAppState>();
+    state.tray_blinking.store(true, Ordering::Release);
+
+    if state
+        .tray_blink_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let app_handle = app.clone();
+    let blinking = std::sync::Arc::clone(&state.tray_blinking);
+    let running = std::sync::Arc::clone(&state.tray_blink_running);
+
+    tauri::async_runtime::spawn(async move {
+        let normal_icon = app_handle.default_window_icon().map(|i| i.to_owned());
+        let alt_icon = normal_icon.as_ref().map(build_tray_blink_icon);
+
+        let mut show_alt = true;
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(650));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        while blinking.load(Ordering::Acquire) {
+            ticker.tick().await;
+            if !blinking.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
+                let target = if show_alt {
+                    alt_icon.clone()
+                } else {
+                    normal_icon.clone()
+                };
+                let _ = tray.set_icon(target);
+            }
+            show_alt = !show_alt;
+        }
+
+        if let Some(tray) = app_handle.tray_by_id(TRAY_ID)
+            && let Some(icon) = normal_icon
+        {
+            let _ = tray.set_icon(Some(icon));
+        }
+        running.store(false, Ordering::Release);
+    });
+}
+
+/// Stops tray icon blinking and restores the normal icon + clears any taskbar flash.
+pub fn stop_tray_blink(app: &AppHandle) {
+    let state = app.state::<DesktopAppState>();
+    state.tray_blinking.store(false, Ordering::Release);
+
+    if let Some(tray) = app.tray_by_id(TRAY_ID)
+        && let Some(icon) = app.default_window_icon().cloned()
+    {
+        let _ = tray.set_icon(Some(icon));
+    }
+
+    if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        crate::system_win::flash_window_taskbar(&main_win, false);
+    }
+}
 
 /// Maps Limes `theme_mode` (`"light" | "dark" | "system"`) to Tauri's native window theme.
 /// On Windows, `Some(Theme::Dark)` triggers `DWMWA_USE_IMMERSIVE_DARK_MODE` on the native titlebar,
@@ -52,14 +167,19 @@ const MENU_QUIT: &str = "tray_quit";
 /// in the tray via `RunEvent::ExitRequested { api.prevent_exit() }`.
 pub fn attach_close_to_tray_handler(window: &WebviewWindow) {
     let win_clone = window.clone();
-    window.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             info!("Main window close requested: destroying WebView2 to release RAM while keeping lm-core in tray");
             if let Err(err) = win_clone.destroy() {
                 warn!(%err, "failed to destroy main WebView2 window on close");
             }
         }
+        WindowEvent::Focused(true) => {
+            crate::system_win::flash_window_taskbar(&win_clone, false);
+            stop_tray_blink(win_clone.app_handle());
+        }
+        _ => {}
     });
 }
 
@@ -68,6 +188,8 @@ pub fn attach_close_to_tray_handler(window: &WebviewWindow) {
 /// Once rebuilt, the React frontend hydrates its complete workbench snapshot via
 /// `get_workbench_snapshot` and resumes listening to `limes://core-event`.
 pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    stop_tray_blink(app);
+
     let theme_mode = app
         .state::<DesktopAppState>()
         .config_snapshot()
@@ -131,7 +253,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
         ])
         .build()?;
 
-    let mut tray_builder = TrayIconBuilder::with_id("limes-tray")
+    let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .tooltip("Limes — 局域网办公即时通讯")
         .show_menu_on_left_click(false)

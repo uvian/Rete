@@ -343,6 +343,19 @@ impl TransferDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplyPreviewDto {
+    pub msg_id: String,
+    pub sender_uid: String,
+    pub sender_name: String,
+    pub msg_type: MessageType,
+    pub summary: String,
+    pub image_path: Option<String>,
+    pub file_name: Option<String>,
+    pub is_recalled: bool,
+    pub is_deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageDto {
     pub msg_id: String,
     pub conv_id: String,
@@ -352,6 +365,7 @@ pub struct MessageDto {
     pub msg_type: MessageType,
     pub content: String,
     pub reply_to_id: Option<String>,
+    pub reply_preview: Option<ReplyPreviewDto>,
     pub status: MessageStatus,
     pub created_at: i64,
     pub read_count: usize,
@@ -364,6 +378,7 @@ impl MessageDto {
         sender_name: String,
         read_count: usize,
         transfers: Vec<TransferDto>,
+        reply_preview: Option<ReplyPreviewDto>,
     ) -> Self {
         Self {
             msg_id: rec.msg_id,
@@ -374,6 +389,7 @@ impl MessageDto {
             msg_type: rec.msg_type,
             content: rec.content,
             reply_to_id: rec.reply_to_id,
+            reply_preview,
             status: rec.status,
             created_at: rec.created_at,
             read_count,
@@ -692,6 +708,7 @@ pub struct AppSettingsDto {
     pub auto_away_minutes: u32,
     pub tz_offset_minutes: i32,
     pub desktop_notify: bool,
+    pub notify_style: String,
     pub notify_sound: bool,
     pub hide_preview: bool,
     pub allow_nudge: bool,

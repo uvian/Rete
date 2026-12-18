@@ -35,6 +35,8 @@ export type ThemeMode = "light" | "dark" | "system";
 
 export type FontSizePreset = "compact" | "standard" | "comfortable" | "large";
 
+export type NotifyStyle = "popup" | "taskbar_only" | "tray_only" | "silent";
+
 export interface OnlineDeviceDto {
   device_id: string;
   device_name: string;
@@ -139,6 +141,18 @@ export interface TransferDto {
   updated_at: number;
 }
 
+export interface ReplyPreviewDto {
+  msg_id: string;
+  sender_uid: string;
+  sender_name: string;
+  msg_type: MessageType;
+  summary: string;
+  image_path: string | null;
+  file_name: string | null;
+  is_recalled: boolean;
+  is_deleted: boolean;
+}
+
 export interface MessageDto {
   msg_id: string;
   conv_id: string;
@@ -148,6 +162,7 @@ export interface MessageDto {
   msg_type: MessageType;
   content: string;
   reply_to_id: string | null;
+  reply_preview: ReplyPreviewDto | null;
   status: MessageStatus;
   created_at: number;
   read_count: number;
@@ -523,6 +538,20 @@ export interface ActiveNudgeDto {
   sound: boolean;
 }
 
+export interface DesktopNotificationDto {
+  id: string;
+  conv_id: string;
+  conv_type: string;
+  title: string;
+  sender_name: string;
+  preview: string;
+  masked: boolean;
+  is_file_offer: boolean;
+  merged_count: number;
+  timestamp_ms: number;
+  auto_dismiss_ms: number;
+}
+
 export interface AppLockResetDto {
   valid: boolean;
   new_recovery_code: string | null;
@@ -564,6 +593,7 @@ export interface AppSettingsDto {
   auto_away_minutes: number;
   tz_offset_minutes: number;
   desktop_notify: boolean;
+  notify_style: NotifyStyle;
   notify_sound: boolean;
   hide_preview: boolean;
   allow_nudge: boolean;

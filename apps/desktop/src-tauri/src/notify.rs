@@ -1,0 +1,352 @@
+//! Privacy-tiered desktop message notification dispatcher and coordinated compact popup window.
+//!
+//! Supports four user-configurable styles (`limes.toml` `[notifications].notify_style`):
+//! - `popup` (default): Compact bottom-right theme-synced card (`label = "notify"`), never steals
+//!   keyboard focus, coalesces burst messages, respects anti-peep/AppLock masking, and calls
+//!   `window.destroy()` on dismiss so zero WebView2 RAM remains resident.
+//! - `taskbar_only`: Win32 `FlashWindowEx` taskbar highlight (falls back to subtle tray icon blink
+//!   if the main window has been torn down to the system tray).
+//! - `tray_only`: Periodic gentle system tray icon blink until restored.
+//! - `silent`: In-app unread badges only.
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use lm_proto::PresenceStatus;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tracing::{debug, warn};
+
+use crate::nudge::{NAVIGATE_CONV_EVENT, NUDGE_WINDOW_LABEL};
+use crate::state::DesktopAppState;
+use crate::tray::{
+    MAIN_WINDOW_LABEL, apply_theme_to_window, ensure_main_window, resolve_tauri_theme,
+    start_tray_blink, stop_tray_blink,
+};
+
+pub const NOTIFY_WINDOW_LABEL: &str = "notify";
+pub const NOTIFY_UPDATED_EVENT: &str = "limes://notify-updated";
+pub const SETTINGS_UPDATED_EVENT: &str = "limes://settings-updated";
+
+const COALESCE_WINDOW_MS: i64 = 6_000;
+const DEFAULT_AUTO_DISMISS_MS: u64 = 5_000;
+const SAFETY_WATCHDOG_MS: u64 = 25_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopNotificationDto {
+    pub id: String,
+    pub conv_id: String,
+    pub conv_type: String,
+    pub title: String,
+    pub sender_name: String,
+    pub preview: String,
+    pub masked: bool,
+    pub is_file_offer: bool,
+    pub merged_count: usize,
+    pub timestamp_ms: i64,
+    pub auto_dismiss_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NotificationDispatchInput {
+    pub id: String,
+    pub conv_id: String,
+    pub conv_type: String,
+    pub title: String,
+    pub sender_name: String,
+    pub preview: String,
+    pub is_file_offer: bool,
+    pub is_muted: bool,
+    pub timestamp_ms: i64,
+}
+
+/// Normalizes a configured `notify_style` string to one of the four canonical modes.
+pub fn normalize_notify_style(raw: &str) -> &'static str {
+    match raw.trim() {
+        "popup" => "popup",
+        "taskbar_only" => "taskbar_only",
+        "tray_only" => "tray_only",
+        "silent" => "silent",
+        _ => "popup",
+    }
+}
+
+/// Resolves effective `(visual_style, play_sound)` taking `desktop_notify`, `notify_style`,
+/// `notify_sound`, and current `PresenceStatus` (Busy / DoNotDisturb) into account.
+pub fn resolve_effective_notification_policy(
+    desktop_notify: bool,
+    notify_style: &str,
+    notify_sound: bool,
+    presence: PresenceStatus,
+) -> (&'static str, bool) {
+    let base_style = if !desktop_notify {
+        "silent"
+    } else {
+        normalize_notify_style(notify_style)
+    };
+
+    match presence {
+        PresenceStatus::DoNotDisturb => ("silent", false),
+        PresenceStatus::Busy => {
+            let downgraded = match base_style {
+                "popup" => "taskbar_only",
+                other => other,
+            };
+            (downgraded, false)
+        }
+        PresenceStatus::Online | PresenceStatus::Away => (base_style, notify_sound),
+    }
+}
+
+/// Returns `true` when the main window is currently visible, focused, unlocked, and displaying
+/// the exact target conversation — so we avoid redundant interruption.
+pub fn is_actively_viewing_conversation(app: &AppHandle, conv_id: &str) -> bool {
+    let state = app.state::<DesktopAppState>();
+    if state.core.app_lock_status().locked {
+        return false;
+    }
+    let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return false;
+    };
+    let visible = main_win.is_visible().unwrap_or(false);
+    let minimized = main_win.is_minimized().unwrap_or(false);
+    let focused = main_win.is_focused().unwrap_or(false);
+    if !visible || minimized || !focused {
+        return false;
+    }
+    state.get_active_conv_id().as_deref() == Some(conv_id)
+}
+
+/// Routes an incoming message or file offer through foreground suppression, mute checks,
+/// busy/DND downgrade, sound playback, and the active visual notification mode.
+pub fn dispatch_desktop_notification(app: &AppHandle, input: NotificationDispatchInput) {
+    if input.is_muted {
+        return;
+    }
+    if is_actively_viewing_conversation(app, &input.conv_id) {
+        return;
+    }
+
+    let state = app.state::<DesktopAppState>();
+    let cfg = state.config_snapshot();
+    let presence = state.core.presence();
+
+    let (effective_style, should_play_sound) = resolve_effective_notification_policy(
+        cfg.notifications.desktop_notify,
+        &cfg.notifications.notify_style,
+        cfg.notifications.notify_sound,
+        presence,
+    );
+
+    if should_play_sound {
+        crate::system_win::play_message_sound();
+    }
+
+    let lock_status = state.core.app_lock_status();
+    let masked = lock_status.locked || cfg.notifications.hide_preview;
+    let preview = if masked {
+        if input.is_file_offer {
+            "发来一个文件传输请求".to_string()
+        } else {
+            "发来一条新消息".to_string()
+        }
+    } else {
+        input.preview
+    };
+
+    let dto = DesktopNotificationDto {
+        id: input.id,
+        conv_id: input.conv_id,
+        conv_type: input.conv_type,
+        title: input.title,
+        sender_name: input.sender_name,
+        preview,
+        masked,
+        is_file_offer: input.is_file_offer,
+        merged_count: 1,
+        timestamp_ms: input.timestamp_ms,
+        auto_dismiss_ms: DEFAULT_AUTO_DISMISS_MS,
+    };
+
+    execute_notification_style(app, effective_style, dto);
+}
+
+/// Executes a specific visual notification style (`popup` / `taskbar_only` / `tray_only` / `silent`).
+pub fn execute_notification_style(app: &AppHandle, style: &str, payload: DesktopNotificationDto) {
+    match normalize_notify_style(style) {
+        "popup" => show_desktop_notification_popup(app, payload),
+        "taskbar_only" => {
+            if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                crate::system_win::flash_window_taskbar(&main_win, true);
+            } else {
+                // Main window is destroyed to tray, so no taskbar button exists —
+                // fall back gracefully to gentle tray icon blink.
+                start_tray_blink(app);
+            }
+        }
+        "tray_only" => {
+            start_tray_blink(app);
+        }
+        "silent" => {}
+        _ => {}
+    }
+}
+
+/// Spawns or coalesces the compact bottom-right notification popup (`label = "notify"`).
+///
+/// The window never steals keyboard focus (`focused(false)`), syncs theme immediately, and
+/// destroys its WebView2 completely on dismiss.
+pub fn show_desktop_notification_popup(app: &AppHandle, mut payload: DesktopNotificationDto) {
+    let state = app.state::<DesktopAppState>();
+    let theme_mode = state.config_snapshot().general.theme_mode;
+    let existing_window = app.get_webview_window(NOTIFY_WINDOW_LABEL);
+
+    // Coalesce rapid-fire messages into one calm card instead of stacking popups.
+    if existing_window.is_some()
+        && let Some(prev) = state.get_active_notification()
+        && payload.timestamp_ms.saturating_sub(prev.timestamp_ms) <= COALESCE_WINDOW_MS
+    {
+        payload.merged_count = prev.merged_count.saturating_add(1);
+    }
+
+    state.set_active_notification(Some(payload.clone()));
+    state.notify_hovered.store(false, Ordering::Release);
+    let generation = state
+        .notify_generation
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+
+    if let Some(existing) = existing_window {
+        apply_theme_to_window(&existing, &theme_mode);
+        let _ = existing.emit(NOTIFY_UPDATED_EVENT, payload);
+        let _ = existing.show();
+    } else {
+        let width = 340.0;
+        let height = 92.0;
+
+        let mut builder = WebviewWindowBuilder::new(
+            app,
+            NOTIFY_WINDOW_LABEL,
+            WebviewUrl::App("index.html?view=notify".into()),
+        )
+        .title("Limes 新消息")
+        .inner_size(width, height)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focused(false)
+        .theme(resolve_tauri_theme(&theme_mode));
+
+        if let Ok(Some(monitor)) = app.primary_monitor() {
+            let scale = monitor.scale_factor();
+            let phys_size = monitor.size();
+            let phys_pos = monitor.position();
+            let log_w = (phys_size.width as f64) / scale;
+            let log_h = (phys_size.height as f64) / scale;
+            let origin_x = (phys_pos.x as f64) / scale;
+            let origin_y = (phys_pos.y as f64) / scale;
+            let margin_x = 18.0;
+            // Clear taskbar; if urgent nudge card is open, stack cleanly above it.
+            let nudge_offset = if app.get_webview_window(NUDGE_WINDOW_LABEL).is_some() {
+                216.0
+            } else {
+                0.0
+            };
+            let margin_y = 58.0 + nudge_offset;
+            let x = (origin_x + log_w - width - margin_x).max(origin_x + 12.0);
+            let y = (origin_y + log_h - height - margin_y).max(origin_y + 12.0);
+            builder = builder.position(x, y);
+        }
+
+        match builder.build() {
+            Ok(win) => {
+                debug!(conv_id = %payload.conv_id, "Spawned desktop notification popup");
+                let _ = win.show();
+            }
+            Err(err) => {
+                warn!(%err, "failed to build desktop notification popup window");
+            }
+        }
+    }
+
+    // Orphan safety watchdog: guarantees the WebView2 is torn down even if the frontend
+    // timer fails to fire, while respecting user hover.
+    let app_clone = app.clone();
+    let gen_ref = std::sync::Arc::clone(&state.notify_generation);
+    let hover_ref = std::sync::Arc::clone(&state.notify_hovered);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(SAFETY_WATCHDOG_MS)).await;
+        if gen_ref.load(Ordering::Acquire) == generation && !hover_ref.load(Ordering::Acquire) {
+            dismiss_notify_popup_inner(&app_clone);
+        }
+    });
+}
+
+/// Destroys the notification popup window completely so zero WebView2 RAM remains resident.
+pub fn dismiss_notify_popup_inner(app: &AppHandle) {
+    let state = app.state::<DesktopAppState>();
+    state.set_active_notification(None);
+    state.notify_hovered.store(false, Ordering::Release);
+    if let Some(win) = app.get_webview_window(NOTIFY_WINDOW_LABEL) {
+        let _ = win.destroy();
+    }
+}
+
+/// Dismisses the notification card, restores/focuses `main`, and jumps straight to `conv_id`.
+pub fn open_conversation_from_notify(app: &AppHandle, conv_id: String) -> Result<(), String> {
+    dismiss_notify_popup_inner(app);
+    stop_tray_blink(app);
+
+    let state = app.state::<DesktopAppState>();
+    state.set_pending_navigation(Some(conv_id.clone()));
+
+    let main_already_open = app.get_webview_window(MAIN_WINDOW_LABEL).is_some();
+    let main_win = ensure_main_window(app)?;
+    if main_already_open {
+        let _ = main_win.emit(NAVIGATE_CONV_EVENT, conv_id);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_respects_busy_and_dnd_downgrade() {
+        assert_eq!(
+            resolve_effective_notification_policy(true, "popup", true, PresenceStatus::Online),
+            ("popup", true)
+        );
+        assert_eq!(
+            resolve_effective_notification_policy(true, "popup", true, PresenceStatus::Busy),
+            ("taskbar_only", false)
+        );
+        assert_eq!(
+            resolve_effective_notification_policy(true, "tray_only", true, PresenceStatus::Busy),
+            ("tray_only", false)
+        );
+        assert_eq!(
+            resolve_effective_notification_policy(
+                true,
+                "popup",
+                true,
+                PresenceStatus::DoNotDisturb
+            ),
+            ("silent", false)
+        );
+        assert_eq!(
+            resolve_effective_notification_policy(false, "popup", true, PresenceStatus::Online),
+            ("silent", true)
+        );
+    }
+
+    #[test]
+    fn unknown_notify_style_normalizes_to_popup() {
+        assert_eq!(normalize_notify_style("unknown"), "popup");
+        assert_eq!(normalize_notify_style("taskbar_only"), "taskbar_only");
+        assert_eq!(normalize_notify_style("tray_only"), "tray_only");
+        assert_eq!(normalize_notify_style("silent"), "silent");
+    }
+}
