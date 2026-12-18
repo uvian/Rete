@@ -36,11 +36,12 @@ pub use calendar::{
 };
 pub use cas::{CasEvictionReport, cas_object_path, validate_blake3_hex};
 pub use config::{
-    AppLockRecord, AutoReplySettings, BootstrapConfig, DEFAULT_ANDROID_AUTO_ACCEPT_MAX_MB,
-    DEFAULT_CAS_MAX_BYTES, DEFAULT_CAS_RETENTION_DAYS, DEFAULT_DESKTOP_AUTO_ACCEPT_MAX_MB,
-    DataDirLayout, GeneralConfig, LimesConfig, NetworkSettingsConfig, NotificationsConfig,
-    PrivacyConfig, ShortcutsConfig, StorageConfig, disable_app_lock, is_app_lock_enabled,
-    reset_app_lock_with_recovery_code, setup_app_lock, verify_app_lock_password,
+    AppLockRecord, AppearanceConfig, AutoReplySettings, BootstrapConfig,
+    DEFAULT_ANDROID_AUTO_ACCEPT_MAX_MB, DEFAULT_CAS_MAX_BYTES, DEFAULT_CAS_RETENTION_DAYS,
+    DEFAULT_DESKTOP_AUTO_ACCEPT_MAX_MB, DataDirLayout, GeneralConfig, LimesConfig,
+    NetworkSettingsConfig, NotificationsConfig, PrivacyConfig, ShortcutsConfig, StorageConfig,
+    disable_app_lock, is_app_lock_enabled, reset_app_lock_with_recovery_code, setup_app_lock,
+    verify_app_lock_password,
 };
 pub use db::DbHandle;
 pub use disk::{

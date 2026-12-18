@@ -3,7 +3,8 @@ use std::sync::atomic::Ordering;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Manager, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
 };
 use tracing::{info, warn};
 
@@ -11,6 +12,31 @@ use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::state::DesktopAppState;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
+
+/// Maps Limes `theme_mode` (`"light" | "dark" | "system"`) to Tauri's native window theme.
+/// On Windows, `Some(Theme::Dark)` triggers `DWMWA_USE_IMMERSIVE_DARK_MODE` on the native titlebar,
+/// and `None` delegates to the OS theme preference.
+pub fn resolve_tauri_theme(mode: &str) -> Option<Theme> {
+    match mode {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        _ => None,
+    }
+}
+
+/// Applies the configured native window theme to a single WebviewWindow.
+pub fn apply_theme_to_window(window: &WebviewWindow, mode: &str) {
+    if let Err(err) = window.set_theme(resolve_tauri_theme(mode)) {
+        warn!(%err, label = %window.label(), mode, "failed to sync native window theme");
+    }
+}
+
+/// Synchronizes native window theme across all currently open WebviewWindows.
+pub fn sync_all_windows_theme(app: &AppHandle, mode: &str) {
+    for win in app.webview_windows().values() {
+        apply_theme_to_window(win, mode);
+    }
+}
 
 const MENU_SHOW: &str = "tray_show";
 const MENU_LOCK: &str = "tray_lock";
@@ -42,7 +68,14 @@ pub fn attach_close_to_tray_handler(window: &WebviewWindow) {
 /// Once rebuilt, the React frontend hydrates its complete workbench snapshot via
 /// `get_workbench_snapshot` and resumes listening to `limes://core-event`.
 pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    let theme_mode = app
+        .state::<DesktopAppState>()
+        .config_snapshot()
+        .general
+        .theme_mode;
+
     if let Some(existing) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        apply_theme_to_window(&existing, &theme_mode);
         let _ = existing.unminimize();
         let _ = existing.show();
         let _ = existing.set_focus();
@@ -57,9 +90,11 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
             .min_inner_size(420.0, 540.0)
             .center()
             .resizable(true)
+            .theme(resolve_tauri_theme(&theme_mode))
             .build()
             .map_err(|err| format!("failed to rebuild main window: {err}"))?;
 
+    apply_theme_to_window(&window, &theme_mode);
     attach_close_to_tray_handler(&window);
     let _ = window.show();
     let _ = window.set_focus();

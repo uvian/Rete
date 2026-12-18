@@ -10,6 +10,7 @@ import {
   Unlock,
 } from "lucide-react";
 import { limesApi } from "../lib/ipc";
+import { BrandLogo } from "./ui/BrandLogo";
 
 interface AppLockScreenProps {
   displayName: string;
@@ -111,15 +112,18 @@ export function AppLockScreen({
       <div className="w-full max-w-sm rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-6 shadow-xl">
         {/* Header */}
         <div className="flex flex-col items-center text-center">
-          <div className="inline-flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
-            {mode === "password" ? (
-              <Lock size={22} strokeWidth={1.75} />
-            ) : (
-              <KeyRound size={22} strokeWidth={1.75} />
-            )}
+          <div className="relative">
+            <BrandLogo size="lg" />
+            <span className="absolute -right-1 -bottom-1 inline-flex h-5 w-5 items-center justify-center rounded-full border-2 border-[var(--lm-surface-elevated)] bg-[var(--lm-surface)] text-[var(--lm-brand)]">
+              {mode === "password" ? (
+                <Lock size={11} strokeWidth={2} />
+              ) : (
+                <KeyRound size={11} strokeWidth={2} />
+              )}
+            </span>
           </div>
           <h1 className="mt-3 text-base font-semibold text-[var(--lm-text-primary)]">
-            Limes 已安全锁定
+            Limes 已锁定
           </h1>
           <p className="mt-1 text-xs text-[var(--lm-text-muted)]">
             {displayName} · {deviceName}
@@ -131,7 +135,7 @@ export function AppLockScreen({
             <div className="rounded-lg border border-[#F5D0A9] bg-[#FFF7EB] p-3.5 text-xs text-[#9A4D00] dark:border-[#6B4A23] dark:bg-[#3A2B18] dark:text-[#FFBE73]">
               <div className="font-semibold">新的一次性 24 位恢复码（仅展示一次）</div>
               <p className="mt-1 leading-relaxed opacity-90">
-                旧恢复码已失效。请立即抄录或保存到安全位置，纯离线环境下忘记密码只能凭此码重置。
+                旧恢复码已失效。请及时妥善保存，忘记密码时需使用此码重置。
               </p>
               <div className="mt-2.5 flex items-center justify-between gap-2 rounded-md bg-white/80 px-2.5 py-2 font-mono text-[12px] font-semibold tracking-wider text-[#1F2329] select-all dark:bg-black/30 dark:text-[#F3F4F6]">
                 <span className="break-all">{rotatedCode}</span>

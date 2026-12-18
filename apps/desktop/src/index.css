@@ -3,6 +3,7 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  color-scheme: light;
   --lm-rail-bg: #f2f3f5;
   --lm-sidebar-bg: #ffffff;
   --lm-canvas-bg: #ffffff;
@@ -21,9 +22,14 @@
   --lm-brand-soft: #ebf1ff;
   --lm-bubble-out: #e1eaff;
   --lm-bubble-in: #f2f3f5;
+  --lm-font-family:
+    "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI",
+    -apple-system, BlinkMacSystemFont, sans-serif;
+  --lm-chat-font-size: 13.5px;
 }
 
 .dark {
+  color-scheme: dark;
   --lm-rail-bg: #18191c;
   --lm-sidebar-bg: #1f2024;
   --lm-canvas-bg: #191a1d;
@@ -55,15 +61,14 @@
     overflow: hidden;
     background-color: var(--lm-canvas-bg);
     color: var(--lm-text-primary);
-    font-family:
-      "PingFang SC",
-      "Microsoft YaHei UI",
-      "Segoe UI Variable",
-      "Segoe UI",
-      -apple-system,
-      BlinkMacSystemFont,
-      sans-serif;
+    font-family: var(--lm-font-family);
     -webkit-font-smoothing: antialiased;
+  }
+
+  select,
+  option {
+    background-color: var(--lm-surface-elevated);
+    color: var(--lm-text-primary);
   }
 
   button {

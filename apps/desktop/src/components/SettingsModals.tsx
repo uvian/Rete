@@ -194,7 +194,7 @@ export function DevicesAndPairingModal({
               ) : null}
             </div>
             <p className="mt-1 text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
-              新设备仅获取最小权限设备证书（DeviceCert），永不传输主账号私钥，配对后自动同步聊天记录。
+              使用新设备扫描二维码即可完成授权并自动同步聊天记录。
             </p>
 
             <div className="my-4 flex flex-1 flex-col items-center justify-center">
@@ -549,7 +549,7 @@ export function AppLockManageModal({
                 一次性 24 位恢复码（仅展示这一次，请立即保存）
               </div>
               <p className="mt-1 leading-relaxed opacity-90">
-                Limes 为 100% 离线软件，无云端找回密码渠道。若忘记密码，可使用此恢复码安全重置锁屏且不丢失任何聊天记录。
+                请妥善保存此恢复码；忘记密码时可使用它重置锁屏，不会影响现有聊天记录。
               </p>
               <div className="mt-2.5 flex items-center justify-between gap-2 rounded-md bg-white/85 px-3 py-2 font-mono text-[12px] font-semibold tracking-wider text-[#1F2329] select-all dark:bg-black/30 dark:text-[#F3F4F6]">
                 <span className="break-all">{generatedCode}</span>
@@ -582,7 +582,7 @@ export function AppLockManageModal({
                   无操作自动锁屏
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--lm-text-muted)]">
-                  通过 Windows 键鼠活动监测，闲置超时后自动锁屏（后台传输与中继照常运行）
+                  长时间无操作后自动锁定界面，后台收发照常运行
                 </div>
               </div>
               <select
@@ -675,7 +675,7 @@ export function AppLockManageModal({
             <div className="space-y-3">
               <label className="block">
                 <span className="mb-1 block text-xs text-[var(--lm-text-secondary)]">
-                  设置访问密码 / PIN（至少 4 位，本地 Argon2id 哈希存储）
+                  设置访问密码（至少 4 位）
                 </span>
                 <input
                   type="password"
@@ -1094,7 +1094,7 @@ export function StorageAndBackupModal({
                 <div className="grid grid-cols-2 gap-2.5 text-xs">
                   <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-3">
                     <div className="text-[11px] text-[var(--lm-text-muted)]">
-                      数据库 (SQLite WAL + FTS5)
+                      聊天记录与索引
                     </div>
                     <div className="mt-1 text-sm font-semibold text-[var(--lm-text-primary)] tabular-nums">
                       {formatBytes(stats.db_bytes)}
@@ -1102,7 +1102,7 @@ export function StorageAndBackupModal({
                   </div>
                   <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-3">
                     <div className="text-[11px] text-[var(--lm-text-muted)]">
-                      小媒体缓存 (CAS)
+                      图片与媒体缓存
                     </div>
                     <div className="mt-1 text-sm font-semibold text-[var(--lm-text-primary)] tabular-nums">
                       {formatBytes(stats.cas_bytes)}
@@ -1135,7 +1135,7 @@ export function StorageAndBackupModal({
 
                 <div className="space-y-2.5 rounded-lg border border-[var(--lm-border)] p-3.5 text-xs">
                   <div className="font-medium text-[var(--lm-text-primary)]">
-                    一键空间清理（绝不删除您的正式接收文件与收藏媒体）
+                    清理缓存空间（不影响已接收文件与收藏内容）
                   </div>
                   <label className="flex items-center gap-2 text-[var(--lm-text-secondary)]">
                     <input
@@ -1144,7 +1144,7 @@ export function StorageAndBackupModal({
                       onChange={(e) => setClearCas(e.target.checked)}
                       className="accent-[var(--lm-brand)]"
                     />
-                    清理未收藏的 CAS 图片/小媒体缓存 ({formatBytes(stats.cas_unpinned_bytes)})
+                    清理图片与小媒体缓存 ({formatBytes(stats.cas_unpinned_bytes)})
                   </label>
                   <label className="flex items-center gap-2 text-[var(--lm-text-secondary)]">
                     <input
@@ -1162,7 +1162,7 @@ export function StorageAndBackupModal({
                       onChange={(e) => setVacuumDb(e.target.checked)}
                       className="accent-[var(--lm-brand)]"
                     />
-                    执行 SQLite 数据库 VACUUM 压缩瘦身
+                    整理并压缩本地数据文件
                   </label>
                   <div className="flex justify-end pt-1">
                     <button
@@ -1187,7 +1187,7 @@ export function StorageAndBackupModal({
                   导出完整备份包 (.limes-backup)
                 </div>
                 <p className="text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
-                  通过 SQLite 在线快照导出完整数据库与 CAS 媒体；设置口令后使用 Argon2id + ChaCha20-Poly1305 加密。
+                  打包导出当前聊天记录与媒体文件；设置口令后将加密保存。
                 </p>
                 <label className="flex items-center gap-2 text-[var(--lm-text-secondary)]">
                   <input
@@ -1196,7 +1196,7 @@ export function StorageAndBackupModal({
                     onChange={(e) => setIncludeIdentity(e.target.checked)}
                     className="accent-[var(--lm-brand)]"
                   />
-                  同时包含本机身份密钥 (identity.key，用于换机完整迁移，必须设置加密口令)
+                  包含账号凭证（换机迁移时勾选，需设置加密口令）
                 </label>
                 <input
                   type="password"
@@ -1226,7 +1226,7 @@ export function StorageAndBackupModal({
               <div className="space-y-3 rounded-lg border border-[var(--lm-border)] p-4">
                 <div className="flex items-center gap-1.5 font-semibold text-[var(--lm-text-primary)]">
                   <Upload size={14} strokeWidth={1.75} className="text-[var(--lm-brand)]" />
-                  恢复或幂等合并备份包
+                  从备份恢复或合并记录
                 </div>
                 <input
                   type="password"
@@ -1430,7 +1430,7 @@ export function StorageLocationModal({
           {/* 1. Change recv_dir */}
           <section className="space-y-3 rounded-lg border border-[var(--lm-border)] p-4">
             <div className="font-semibold text-[var(--lm-text-primary)]">
-              默认文件接收目录 (recv_dir)
+              默认文件接收目录
             </div>
             <div className="flex gap-2">
               <input
@@ -1471,16 +1471,15 @@ export function StorageLocationModal({
           <section className="space-y-3 rounded-lg border border-[var(--lm-border)] p-4">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-[var(--lm-text-primary)]">
-                数据根目录一键搬家 (&lt;DataDir&gt;)
+                更改数据存储目录
               </span>
               <span className="rounded bg-[var(--lm-surface)] px-1.5 py-0.5 text-[10px] text-[var(--lm-text-muted)]">
-                自动 WAL 落盘 + 字节校验
+                自动校验迁移
               </span>
             </div>
             <p className="text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
-              当前根目录：<code className="font-mono text-[var(--lm-text-primary)]">{settings.data_dir}</code>。
-              迁移会先执行数据库 WAL checkpoint，完整校验拷贝至新盘后原子更新{" "}
-              <code className="font-mono">%APPDATA%\Limes\bootstrap.toml</code>，中途失败自动回退原目录。
+              当前目录：<code className="font-mono text-[var(--lm-text-primary)]">{settings.data_dir}</code>。
+              会将现有聊天记录与缓存完整复制并校验至新目录，若中途失败则保持原目录不变。
             </p>
             <div className="flex gap-2">
               <input
@@ -1530,7 +1529,7 @@ export function StorageLocationModal({
                   onClick={() => void handleMigrateDataDir()}
                   className={primaryBtnClass}
                 >
-                  {busy ? "迁移校验中..." : "开始一键搬家"}
+                  {busy ? "迁移中..." : "开始迁移"}
                 </button>
               </div>
             )}

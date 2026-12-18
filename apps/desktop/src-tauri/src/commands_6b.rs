@@ -7,10 +7,12 @@
 //! - Storage analytics, cleanup, `recv_dir` / `<DataDir>` migration, encrypted backup/merge/restore,
 //!   readable Markdown/TXT export, Windows network/firewall diagnostics & sanitized diagnostic bundle
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+
+use base64::Engine as _;
 
 use lm_core::{AutoReplyConfig, LimesCore, SELF_CONV_ID, hex_to_id, id_to_hex};
 use lm_net::Route;
@@ -32,7 +34,7 @@ use crate::dto::{
     CleanupResultDto, ConversationMediaItemDto, DataDirMigrationDto, DateJumpResultDto,
     DiagnosticExportDto, GlobalSearchResultDto, MyDeviceDto, PairingQrDto, RecvDirMigrationDto,
     SearchFileHitDto, SearchGroupHitDto, SearchMessageHitDto, SearchPeerHitDto, StorageStatsDto,
-    UiConnectionKind, UiDeviceType, UiPresence, is_image_file_name,
+    UiConnectionKind, UiDeviceType, UiPresence, is_image_file_name, mime_for_image_name,
 };
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::nudge::{
@@ -134,6 +136,14 @@ pub(crate) fn settings_dto_from_config(
         shortcut_show_main: cfg.shortcuts.show_main_window.clone(),
         shortcut_screenshot: cfg.shortcuts.screenshot.clone(),
         shortcut_hide_screenshot: cfg.shortcuts.hide_screenshot.clone(),
+        accent_color: cfg.appearance.accent_color.clone(),
+        font_family: cfg.appearance.font_family.clone(),
+        font_size: cfg.appearance.font_size.clone(),
+        chat_wallpaper: cfg.appearance.chat_wallpaper.clone(),
+        conv_wallpapers: cfg.appearance.conv_wallpapers.clone(),
+        wallpaper_opacity: cfg.appearance.wallpaper_opacity,
+        wallpaper_blur: cfg.appearance.wallpaper_blur,
+        wallpaper_dark_dim: cfg.appearance.wallpaper_dark_dim,
     }
 }
 
@@ -763,6 +773,59 @@ pub struct UpdateAppSettingsPatch {
     pub shortcut_show_main: Option<String>,
     pub shortcut_screenshot: Option<String>,
     pub shortcut_hide_screenshot: Option<String>,
+    pub accent_color: Option<String>,
+    pub font_family: Option<String>,
+    pub font_size: Option<String>,
+    pub chat_wallpaper: Option<String>,
+    pub conv_wallpapers: Option<BTreeMap<String, String>>,
+    pub wallpaper_opacity: Option<u8>,
+    pub wallpaper_blur: Option<u8>,
+    pub wallpaper_dark_dim: Option<bool>,
+}
+
+const MAX_WALLPAPER_BYTES: u64 = 20 * 1024 * 1024;
+
+pub(crate) fn is_valid_hex_color(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn validate_wallpaper_filename(name: &str) -> Result<&str, String> {
+    if name.is_empty()
+        || name.len() > 128
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('\0')
+        || !is_image_file_name(name)
+    {
+        return Err("无效的壁纸文件名".to_string());
+    }
+    Ok(name)
+}
+
+fn sanitize_wallpaper_ref(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed == "none" {
+        return Some("none".to_string());
+    }
+    if let Some(preset) = trimmed.strip_prefix("preset:") {
+        if !preset.is_empty()
+            && preset.len() <= 32
+            && preset
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Some(format!("preset:{preset}"));
+        }
+        return None;
+    }
+    if let Some(fname) = trimmed.strip_prefix("image:")
+        && validate_wallpaper_filename(fname).is_ok()
+    {
+        return Some(format!("image:{fname}"));
+    }
+    None
 }
 
 #[tauri::command]
@@ -778,6 +841,7 @@ pub fn update_app_settings(
     patch: UpdateAppSettingsPatch,
 ) -> Result<AppSettingsDto, String> {
     let mut cfg = state.config_snapshot();
+    let mut theme_changed = false;
     let mut autostart_changed = false;
     let mut shortcuts_changed = false;
     let mut file_policy_changed = false;
@@ -797,6 +861,7 @@ pub fn update_app_settings(
         && matches!(theme.as_str(), "light" | "dark" | "system")
     {
         cfg.general.theme_mode = theme;
+        theme_changed = true;
     }
     if let Some(mode) = patch.send_mode
         && matches!(mode.as_str(), "enter" | "ctrl_enter")
@@ -900,10 +965,61 @@ pub fn update_app_settings(
         cfg.shortcuts.hide_screenshot = s.trim().to_string();
         shortcuts_changed = true;
     }
+    if let Some(color) = patch.accent_color {
+        let trimmed = color.trim();
+        if is_valid_hex_color(trimmed) {
+            cfg.appearance.accent_color = trimmed.to_ascii_lowercase();
+        }
+    }
+    if let Some(font) = patch.font_family {
+        let cleaned: String = font.trim().chars().take(80).collect();
+        if !cleaned.is_empty() {
+            cfg.appearance.font_family = cleaned;
+        }
+    }
+    if let Some(size) = patch.font_size
+        && matches!(
+            size.as_str(),
+            "compact" | "standard" | "comfortable" | "large"
+        )
+    {
+        cfg.appearance.font_size = size;
+    }
+    if let Some(wp) = patch.chat_wallpaper
+        && let Some(valid) = sanitize_wallpaper_ref(&wp)
+    {
+        cfg.appearance.chat_wallpaper = valid;
+    }
+    if let Some(map) = patch.conv_wallpapers {
+        let mut next_map = BTreeMap::new();
+        for (conv_id, wp) in map {
+            let cid = conv_id.trim();
+            if cid.is_empty() || cid.len() > 128 {
+                continue;
+            }
+            if let Some(valid) = sanitize_wallpaper_ref(&wp) {
+                next_map.insert(cid.to_string(), valid);
+            }
+        }
+        cfg.appearance.conv_wallpapers = next_map;
+    }
+    if let Some(opacity) = patch.wallpaper_opacity {
+        cfg.appearance.wallpaper_opacity = opacity.min(100);
+    }
+    if let Some(blur) = patch.wallpaper_blur {
+        cfg.appearance.wallpaper_blur = blur.min(24);
+    }
+    if let Some(dim) = patch.wallpaper_dark_dim {
+        cfg.appearance.wallpaper_dark_dim = dim;
+    }
 
     // Persist atomically to `<DataDir>/limes.toml`
     state.core.storage().save_config(&cfg).map_err(err_str)?;
     state.replace_config(cfg.clone());
+
+    if theme_changed {
+        crate::tray::sync_all_windows_theme(&app, &cfg.general.theme_mode);
+    }
 
     // Live sync into `LimesCore` & OS services
     if file_policy_changed {
@@ -940,6 +1056,73 @@ pub fn update_app_settings(
     }
 
     Ok(settings_dto_from_config(&state.data_dir, &cfg, &state.core))
+}
+
+#[tauri::command]
+pub async fn import_chat_wallpaper(
+    state: State<'_, DesktopAppState>,
+    source_path: String,
+) -> Result<String, String> {
+    let src = PathBuf::from(source_path.trim());
+    if !src.is_file() {
+        return Err("所选背景图片不存在".to_string());
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"))
+        .ok_or_else(|| "仅支持 PNG、JPG、WebP、GIF 或 BMP 格式的图片".to_string())?;
+
+    let meta = std::fs::metadata(&src).map_err(err_str)?;
+    if meta.len() == 0 || meta.len() > MAX_WALLPAPER_BYTES {
+        return Err("背景图片大小需在 20 MB 以内".to_string());
+    }
+
+    let wallpapers_dir = state.core.storage().layout().wallpapers_dir();
+    let file_name = format!("wp-{}.{ext}", ulid::Ulid::new());
+    let dest = wallpapers_dir.join(&file_name);
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        std::fs::create_dir_all(&wallpapers_dir).map_err(err_str)?;
+        std::fs::copy(&src, &dest).map_err(err_str)?;
+        Ok(())
+    })
+    .await
+    .map_err(err_str)??;
+
+    Ok(format!("image:{file_name}"))
+}
+
+#[tauri::command]
+pub async fn read_chat_wallpaper(
+    state: State<'_, DesktopAppState>,
+    wallpaper_ref: String,
+) -> Result<String, String> {
+    let fname = wallpaper_ref
+        .trim()
+        .strip_prefix("image:")
+        .ok_or_else(|| "无效的图片背景标识".to_string())?;
+    let valid_name = validate_wallpaper_filename(fname)?.to_string();
+    let path = state
+        .core
+        .storage()
+        .layout()
+        .wallpapers_dir()
+        .join(&valid_name);
+
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let meta = std::fs::metadata(&path).map_err(|_| "背景图片文件不存在".to_string())?;
+        if meta.len() > MAX_WALLPAPER_BYTES {
+            return Err("背景图片文件过大".to_string());
+        }
+        let bytes = std::fs::read(&path).map_err(err_str)?;
+        let mime = mime_for_image_name(&valid_name);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(format!("data:{mime};base64,{b64}"))
+    })
+    .await
+    .map_err(err_str)?
 }
 
 #[tauri::command]
@@ -1461,5 +1644,27 @@ mod tests {
         let redacted = redact_sensitive_text(raw, "SecretTeam#2026");
         assert!(!redacted.contains("SecretTeam#2026"));
         assert!(redacted.contains("<REDACTED_NETWORK_ID>"));
+    }
+
+    #[test]
+    fn validates_hex_color_and_wallpaper_refs() {
+        assert!(is_valid_hex_color("#3370ff"));
+        assert!(is_valid_hex_color("#0E9F6E"));
+        assert!(!is_valid_hex_color("#337"));
+        assert!(!is_valid_hex_color("3370ff"));
+        assert!(!is_valid_hex_color("#gggggg"));
+
+        assert_eq!(sanitize_wallpaper_ref("none").as_deref(), Some("none"));
+        assert_eq!(
+            sanitize_wallpaper_ref("preset:grid").as_deref(),
+            Some("preset:grid")
+        );
+        assert_eq!(
+            sanitize_wallpaper_ref("image:wp-01.png").as_deref(),
+            Some("image:wp-01.png")
+        );
+        assert!(sanitize_wallpaper_ref("image:../secret.png").is_none());
+        assert!(sanitize_wallpaper_ref("image:sub/a.png").is_none());
+        assert!(sanitize_wallpaper_ref("image:readme.txt").is_none());
     }
 }

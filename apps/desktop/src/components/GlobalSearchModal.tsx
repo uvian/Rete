@@ -322,7 +322,7 @@ export function GlobalSearchModal({
             </div>
           ) : loading ? (
             <div className="py-12 text-center text-xs text-[var(--lm-text-muted)]">
-              正在检索本地全文索引...
+              正在搜索...
             </div>
           ) : !result || counts.all === 0 ? (
             <div className="py-12 text-center text-xs text-[var(--lm-text-muted)]">
@@ -500,7 +500,7 @@ export function GlobalSearchModal({
 
         {/* Footer */}
         <div className="flex h-9 shrink-0 items-center justify-between border-t border-[var(--lm-border-subtle)] bg-[var(--lm-canvas-subtle)] px-4 text-[11px] text-[var(--lm-text-muted)]">
-          <span>支持中英文精确检索（SQLite FTS5）· 点击条目直接跳转高亮定位</span>
+          <span>支持搜索联系人、群聊、聊天记录与文件 · 点击结果快速定位</span>
           <span className="font-mono">Ctrl+K / Ctrl+F</span>
         </div>
       </div>

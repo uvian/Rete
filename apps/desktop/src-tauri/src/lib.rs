@@ -22,7 +22,8 @@ use crate::commands_6b::build_auto_reply_config;
 use crate::state::DesktopAppState;
 use crate::system_win::{GlobalHotkeyManager, spawn_idle_monitor};
 use crate::tray::{
-    MAIN_WINDOW_LABEL, attach_close_to_tray_handler, ensure_main_window, setup_tray,
+    MAIN_WINDOW_LABEL, apply_theme_to_window, attach_close_to_tray_handler, ensure_main_window,
+    setup_tray,
 };
 
 fn resolve_data_dir() -> PathBuf {
@@ -224,6 +225,8 @@ pub fn run() {
             commands_6b::revoke_device,
             commands_6b::get_app_settings,
             commands_6b::update_app_settings,
+            commands_6b::import_chat_wallpaper,
+            commands_6b::read_chat_wallpaper,
             commands_6b::get_shortcut_status,
             commands_6b::get_storage_stats,
             commands_6b::cleanup_storage,
@@ -262,6 +265,12 @@ pub fn run() {
                     info!("Silent startup to tray: tearing down initial main WebView2 immediately");
                     let _ = main_win.destroy();
                 } else {
+                    let theme_mode = app
+                        .state::<DesktopAppState>()
+                        .config_snapshot()
+                        .general
+                        .theme_mode;
+                    apply_theme_to_window(&main_win, &theme_mode);
                     attach_close_to_tray_handler(&main_win);
                 }
             }

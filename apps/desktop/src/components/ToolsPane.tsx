@@ -24,8 +24,8 @@ const OFFICE_TOOLS = [
   },
   {
     icon: ScanText,
-    title: "离线文字识别 (OCR)",
-    desc: "纯本地识别截图与图片中的中英文及表格文字，断网可用，识别后自动释放内存。",
+    title: "文字识别 (OCR)",
+    desc: "识别截图与图片中的中英文及表格文字，结果可直接复制使用。",
   },
   {
     icon: QrCode,
@@ -48,7 +48,7 @@ export function ToolsPane({
           效率工具
         </h2>
         <p className="mt-1 text-xs text-[var(--lm-text-muted)]">
-          纯离线本地运行，专为日常办公与局域网协作设计。
+          常用本地办公与局域网协作工具
         </p>
       </div>
 
@@ -121,7 +121,7 @@ export function ToolsPane({
           </h1>
         </div>
         <div className="flex-1 p-4 text-xs leading-relaxed text-[var(--lm-text-muted)]">
-          集成离线文字识别、屏幕截图、桌面贴图与手机扫码互传，全程无需联网。
+          常用效率工具与快捷入口。
         </div>
         <NetworkCapsule
           status={networkStatus}

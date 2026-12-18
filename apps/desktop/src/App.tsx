@@ -17,6 +17,12 @@ import { NavRail } from "./components/NavRail";
 import { SettingsPane } from "./components/SettingsPane";
 import { ToolsPane } from "./components/ToolsPane";
 import { TransferCenterPane } from "./components/TransferCenterPane";
+import { BrandLogo } from "./components/ui/BrandLogo";
+import {
+  applyAppearanceToDocument,
+  loadCachedAppearance,
+  resolveIsDark,
+} from "./lib/appearance";
 import { isTauriRuntime, limesApi } from "./lib/ipc";
 import type {
   AppSettingsDto,
@@ -81,13 +87,6 @@ function getInitialTheme(): ThemeMode {
     // Ignore storage restriction
   }
   return "light";
-}
-
-function applyThemeClass(mode: ThemeMode) {
-  const prefersDark =
-    window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
-  const isDark = mode === "dark" || (mode === "system" && prefersDark);
-  document.documentElement.classList.toggle("dark", isDark);
 }
 
 /**
@@ -295,6 +294,21 @@ function buildBrowserPreviewData(): {
   const messages: Record<string, MessageDto[]> = {
     [`dm:${peer1Uid}`]: [
       {
+        msg_id: "preview-m0",
+        conv_id: `dm:${peer1Uid}`,
+        sender_uid: peer1Uid,
+        sender_did: "dev-p1",
+        sender_name: "张建国",
+        msg_type: "text",
+        content:
+          "昨天的归档哈希先发你备查：https://intranet.design-institute.local/projects/2026/b2-basement/rebar-review/sha256_9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        reply_to_id: null,
+        status: "read",
+        created_at: now - 86_400_000,
+        read_count: 1,
+        transfers: [],
+      },
+      {
         msg_id: "preview-m1",
         conv_id: `dm:${peer1Uid}`,
         sender_uid: selfUid,
@@ -305,6 +319,20 @@ function buildBrowserPreviewData(): {
         reply_to_id: null,
         status: "read",
         created_at: now - 300_000,
+        read_count: 1,
+        transfers: [],
+      },
+      {
+        msg_id: "preview-m1b",
+        conv_id: `dm:${peer1Uid}`,
+        sender_uid: selfUid,
+        sender_did: "dev-self",
+        sender_name: "林工",
+        msg_type: "text",
+        content: "顺便把图纸核对清单也带一下，我一起归档。",
+        reply_to_id: null,
+        status: "read",
+        created_at: now - 260_000,
         read_count: 1,
         transfers: [],
       },
@@ -373,6 +401,15 @@ function buildBrowserPreviewData(): {
 }
 
 function buildDefaultSettings(dataDir = "D:\\LimesData"): AppSettingsDto {
+  const cached = loadCachedAppearance();
+  const validSize =
+    cached.font_size === "compact" ||
+    cached.font_size === "standard" ||
+    cached.font_size === "comfortable" ||
+    cached.font_size === "large"
+      ? cached.font_size
+      : "standard";
+
   return {
     data_dir: dataDir,
     effective_recv_dir: `${dataDir}\\RecvFiles`,
@@ -408,6 +445,14 @@ function buildDefaultSettings(dataDir = "D:\\LimesData"): AppSettingsDto {
     shortcut_show_main: "Ctrl+Alt+W",
     shortcut_screenshot: "Ctrl+Alt+A",
     shortcut_hide_screenshot: "Ctrl+Alt+Shift+A",
+    accent_color: cached.accent_color || "#3370ff",
+    font_family: cached.font_family || "system",
+    font_size: validSize,
+    chat_wallpaper: "none",
+    conv_wallpapers: {},
+    wallpaper_opacity: 40,
+    wallpaper_blur: 0,
+    wallpaper_dark_dim: true,
   };
 }
 
@@ -415,6 +460,9 @@ export function App() {
   const isCompact = useCompactLayout();
   const [compactView, setCompactView] = useState<"list" | "detail">("list");
   const [themeMode, setThemeMode] = useState<ThemeMode>(getInitialTheme);
+  const [isDark, setIsDark] = useState<boolean>(() =>
+    resolveIsDark(getInitialTheme()),
+  );
   const [sendMode, setSendMode] = useState<"enter" | "ctrl_enter">(
     getInitialSendMode,
   );
@@ -426,6 +474,12 @@ export function App() {
   const [historyWindowConvId, setHistoryWindowConvId] = useState<string | null>(
     null,
   );
+  const [hasMoreOlderByConv, setHasMoreOlderByConv] = useState<
+    Record<string, boolean>
+  >({});
+  const [loadingOlderByConv, setLoadingOlderByConv] = useState<
+    Record<string, boolean>
+  >({});
   const [activeTab, setActiveTab] = useState<NavTab>("messages");
   const [snapshot, setSnapshot] = useState<WorkbenchSnapshotDto | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -479,7 +533,15 @@ export function App() {
   );
 
   useEffect(() => {
-    applyThemeClass(themeMode);
+    const sync = () => {
+      const dark = applyAppearanceToDocument(themeMode, {
+        accent_color: appSettings.accent_color,
+        font_family: appSettings.font_family,
+        font_size: appSettings.font_size,
+      });
+      setIsDark(dark);
+    };
+    sync();
     try {
       localStorage.setItem(THEME_STORAGE_KEY, themeMode);
     } catch {
@@ -487,10 +549,14 @@ export function App() {
     }
     if (themeMode !== "system") return;
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = () => applyThemeClass("system");
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, [themeMode]);
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, [
+    themeMode,
+    appSettings.accent_color,
+    appSettings.font_family,
+    appSettings.font_size,
+  ]);
 
   const loadAppSettings = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -599,16 +665,49 @@ export function App() {
     }
   }, []);
 
+  const handleUpdateConvWallpaper = useCallback(
+    async (convId: string, wallpaperRef: string | null) => {
+      const nextMap = { ...appSettings.conv_wallpapers };
+      if (wallpaperRef === null) {
+        delete nextMap[convId];
+      } else {
+        nextMap[convId] = wallpaperRef;
+      }
+      await handleUpdateSettings({ conv_wallpapers: nextMap });
+    },
+    [appSettings.conv_wallpapers, handleUpdateSettings],
+  );
+
   const loadConversationMessages = useCallback(
     async (convId: string, markRead = true) => {
       if (!isTauriRuntime()) return;
       try {
-        const list = await limesApi.listMessages(convId, null, 200);
-        setMessagesByConv((prev) => ({ ...prev, [convId]: list }));
+        const pageSize = 100;
+        const fresh = await limesApi.listMessages(convId, null, pageSize);
+        setMessagesByConv((prev) => {
+          const existing = prev[convId] ?? [];
+          if (existing.length === 0 || fresh.length === 0) {
+            return { ...prev, [convId]: fresh };
+          }
+          // Preserve any already-paginated older history before the fresh tail window
+          const freshIds = new Set(fresh.map((m) => m.msg_id));
+          const oldestFreshTs = fresh[0].created_at;
+          const preservedOlder = existing.filter(
+            (m) => m.created_at < oldestFreshTs && !freshIds.has(m.msg_id),
+          );
+          if (preservedOlder.length === 0) {
+            return { ...prev, [convId]: fresh };
+          }
+          return { ...prev, [convId]: [...preservedOlder, ...fresh] };
+        });
+        setHasMoreOlderByConv((prev) => {
+          if (convId in prev) return prev;
+          return { ...prev, [convId]: fresh.length >= pageSize };
+        });
 
         if (markRead && snapshot) {
           const selfUid = snapshot.self_profile.user_id;
-          const unreadIncoming = list
+          const unreadIncoming = fresh
             .filter(
               (m) =>
                 m.sender_uid !== selfUid &&
@@ -629,6 +728,47 @@ export function App() {
       }
     },
     [notify, refreshSnapshot, snapshot],
+  );
+
+  const loadOlderMessages = useCallback(
+    async (convId: string) => {
+      if (!isTauriRuntime()) return;
+      if (loadingOlderByConv[convId]) return;
+      const existing = messagesByConv[convId] ?? [];
+      if (existing.length === 0) {
+        setHasMoreOlderByConv((prev) => ({ ...prev, [convId]: false }));
+        return;
+      }
+
+      const oldestTs = existing[0].created_at;
+      const pageSize = 100;
+      setLoadingOlderByConv((prev) => ({ ...prev, [convId]: true }));
+      try {
+        const older = await limesApi.listMessages(convId, oldestTs, pageSize);
+        if (older.length < pageSize) {
+          setHasMoreOlderByConv((prev) => ({ ...prev, [convId]: false }));
+        }
+        if (older.length > 0) {
+          setMessagesByConv((prev) => {
+            const cur = prev[convId] ?? [];
+            const seen = new Set(cur.map((m) => m.msg_id));
+            const uniqueOlder = older.filter((m) => !seen.has(m.msg_id));
+            if (uniqueOlder.length === 0) return prev;
+            const merged = [...uniqueOlder, ...cur].sort((a, b) =>
+              a.created_at !== b.created_at
+                ? a.created_at - b.created_at
+                : a.msg_id.localeCompare(b.msg_id),
+            );
+            return { ...prev, [convId]: merged };
+          });
+        }
+      } catch (err) {
+        notify(`加载更早消息失败：${String(err)}`, "error");
+      } finally {
+        setLoadingOlderByConv((prev) => ({ ...prev, [convId]: false }));
+      }
+    },
+    [loadingOlderByConv, messagesByConv, notify],
   );
 
   useEffect(() => {
@@ -1232,8 +1372,9 @@ export function App() {
 
   if (!snapshot) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-[var(--lm-canvas-bg)] text-xs text-[var(--lm-text-muted)]">
-        正在恢复 Limes 工作台状态...
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-[var(--lm-canvas-bg)] text-xs text-[var(--lm-text-muted)]">
+        <BrandLogo size="md" />
+        <span>正在启动 Limes...</span>
       </div>
     );
   }
@@ -1351,6 +1492,26 @@ export function App() {
               }
               sendMode={sendMode}
               onChangeSendMode={handleChangeSendMode}
+              isDark={isDark}
+              fontSize={appSettings.font_size}
+              fontFamily={appSettings.font_family}
+              globalWallpaper={appSettings.chat_wallpaper}
+              convWallpaperOverride={
+                activeConvId
+                  ? (appSettings.conv_wallpapers[activeConvId] ?? null)
+                  : null
+              }
+              wallpaperOpacity={appSettings.wallpaper_opacity}
+              wallpaperBlur={appSettings.wallpaper_blur}
+              wallpaperDarkDim={appSettings.wallpaper_dark_dim}
+              onUpdateConvWallpaper={handleUpdateConvWallpaper}
+              hasMoreOlder={
+                activeConvId ? (hasMoreOlderByConv[activeConvId] ?? false) : false
+              }
+              loadingOlder={
+                activeConvId ? (loadingOlderByConv[activeConvId] ?? false) : false
+              }
+              onLoadOlderMessages={loadOlderMessages}
               showBackButton={isCompact}
               onBack={() => setCompactView("list")}
               onSendText={handleSendText}
@@ -1643,6 +1804,7 @@ export function App() {
       ) : (
         <SettingsPane
           isCompact={isCompact}
+          isDark={isDark}
           selfProfile={snapshot.self_profile}
           appLock={snapshot.app_lock}
           appSettings={appSettings}

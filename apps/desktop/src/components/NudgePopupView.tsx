@@ -1,15 +1,22 @@
 import { useEffect, useState } from "react";
 import { BellRing, ExternalLink, Shield, X } from "lucide-react";
+import { applyAppearanceToDocument } from "../lib/appearance";
 import { formatShortTime } from "../lib/format";
 import { isTauriRuntime, limesApi } from "../lib/ipc";
-import type { ActiveNudgeDto } from "../types/limes";
+import type { ActiveNudgeDto, ThemeMode } from "../types/limes";
 import { Avatar } from "./ui/Avatar";
 
-function applyPopupTheme(mode?: string) {
-  const prefersDark =
-    window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
-  const isDark = mode === "dark" || (mode !== "light" && prefersDark);
-  document.documentElement.classList.toggle("dark", isDark);
+function applyPopupAppearance(
+  mode: ThemeMode = "system",
+  accentColor = "#3370ff",
+  fontFamily = "system",
+  fontSize = "standard",
+) {
+  applyAppearanceToDocument(mode, {
+    accent_color: accentColor,
+    font_family: fontFamily,
+    font_size: fontSize,
+  });
 }
 
 /**
@@ -21,7 +28,7 @@ export function NudgePopupView() {
   const [shakeTick, setShakeTick] = useState(0);
 
   useEffect(() => {
-    applyPopupTheme();
+    applyPopupAppearance();
     if (!isTauriRuntime()) {
       setNudge({
         nudge_id: "preview",
@@ -43,7 +50,14 @@ export function NudgePopupView() {
     void limesApi
       .getAppSettings()
       .then((s) => {
-        if (active) applyPopupTheme(s.theme_mode);
+        if (active) {
+          applyPopupAppearance(
+            s.theme_mode,
+            s.accent_color,
+            s.font_family,
+            s.font_size,
+          );
+        }
       })
       .catch(() => {});
 

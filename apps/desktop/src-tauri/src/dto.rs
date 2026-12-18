@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use lm_core::id_to_hex;
 use lm_net::{NicSnapshot, PeerRoute, RelayStats, Route};
 use lm_proto::{DeviceType, PresenceStatus};
@@ -711,6 +713,15 @@ pub struct AppSettingsDto {
     pub shortcut_show_main: String,
     pub shortcut_screenshot: String,
     pub shortcut_hide_screenshot: String,
+    // Appearance customization (`[appearance]`)
+    pub accent_color: String,
+    pub font_family: String,
+    pub font_size: String,
+    pub chat_wallpaper: String,
+    pub conv_wallpapers: BTreeMap<String, String>,
+    pub wallpaper_opacity: u8,
+    pub wallpaper_blur: u8,
+    pub wallpaper_dark_dim: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -172,7 +172,7 @@ export function NetworkCapsule({
               strokeWidth={1.75}
               className="shrink-0 text-[#2EA121]"
             />
-            <span>中继全程纯内存端到端加密转发，不写入本机磁盘</span>
+            <span>跨网段转发均经过端到端加密</span>
           </div>
 
           {/* Actions */}

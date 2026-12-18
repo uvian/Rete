@@ -1,5 +1,6 @@
 //! Data directory layout, `bootstrap.toml`, `limes.toml`, and Argon2id App Lock persistence.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -74,12 +75,17 @@ impl DataDirLayout {
         self.root.join("logs")
     }
 
-    /// Creates `<DataDir>` and all standard subdirectories (`cas/`, `RecvFiles/`, `logs/`).
+    pub fn wallpapers_dir(&self) -> PathBuf {
+        self.root.join("wallpapers")
+    }
+
+    /// Creates `<DataDir>` and all standard subdirectories (`cas/`, `RecvFiles/`, `logs/`, `wallpapers/`).
     pub fn ensure_dirs(&self) -> Result<(), StorageError> {
         std::fs::create_dir_all(&self.root)?;
         std::fs::create_dir_all(self.cas_dir())?;
         std::fs::create_dir_all(self.default_recv_files_dir())?;
         std::fs::create_dir_all(self.logs_dir())?;
+        std::fs::create_dir_all(self.wallpapers_dir())?;
         Ok(())
     }
 }
@@ -306,12 +312,42 @@ impl Default for ShortcutsConfig {
     }
 }
 
+/// `[appearance]` section persisted in `<DataDir>/limes.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    pub accent_color: String,
+    pub font_family: String,
+    pub font_size: String,
+    pub chat_wallpaper: String,
+    pub conv_wallpapers: BTreeMap<String, String>,
+    pub wallpaper_opacity: u8,
+    pub wallpaper_blur: u8,
+    pub wallpaper_dark_dim: bool,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            accent_color: "#3370ff".to_string(),
+            font_family: "system".to_string(),
+            font_size: "standard".to_string(),
+            chat_wallpaper: "none".to_string(),
+            conv_wallpapers: BTreeMap::new(),
+            wallpaper_opacity: 40,
+            wallpaper_blur: 0,
+            wallpaper_dark_dim: true,
+        }
+    }
+}
+
 /// Root configuration stored in `<DataDir>/limes.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LimesConfig {
     pub storage: StorageConfig,
     pub general: GeneralConfig,
+    pub appearance: AppearanceConfig,
     pub notifications: NotificationsConfig,
     pub auto_reply: AutoReplySettings,
     pub privacy: PrivacyConfig,
@@ -427,5 +463,53 @@ pub fn reset_app_lock_with_recovery_code(
             let new_code = setup_app_lock(path, pw)?;
             Ok(Some(Some(new_code)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_limes_toml_without_appearance_loads_defaults() {
+        let legacy_toml = r#"
+[general]
+theme_mode = "dark"
+send_mode = "ctrl_enter"
+
+[network]
+relay_enabled = false
+"#;
+        let parsed: LimesConfig = toml::from_str(legacy_toml).expect("parse legacy toml");
+        assert_eq!(parsed.general.theme_mode, "dark");
+        assert_eq!(parsed.general.send_mode, "ctrl_enter");
+        assert!(!parsed.network.relay_enabled);
+        assert_eq!(parsed.appearance, AppearanceConfig::default());
+    }
+
+    #[test]
+    fn appearance_config_round_trips_with_conv_wallpapers() {
+        let dir = std::env::temp_dir().join(format!("limes-cfg-test-{}", ulid::Ulid::new()));
+        let layout = DataDirLayout::new(&dir);
+        layout.ensure_dirs().expect("ensure dirs");
+        assert!(layout.wallpapers_dir().is_dir());
+
+        let mut cfg = LimesConfig::default();
+        cfg.appearance.accent_color = "#0e9f6e".to_string();
+        cfg.appearance.font_family = "yahei".to_string();
+        cfg.appearance.font_size = "comfortable".to_string();
+        cfg.appearance.chat_wallpaper = "preset:grid".to_string();
+        cfg.appearance
+            .conv_wallpapers
+            .insert("dm:0001".to_string(), "image:abc.png".to_string());
+        cfg.appearance.wallpaper_opacity = 55;
+        cfg.appearance.wallpaper_blur = 6;
+        cfg.appearance.wallpaper_dark_dim = false;
+
+        cfg.save_atomic(&layout.config_path()).expect("save config");
+        let reloaded = LimesConfig::load_or_default(&layout.config_path()).expect("reload config");
+        assert_eq!(reloaded.appearance, cfg.appearance);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

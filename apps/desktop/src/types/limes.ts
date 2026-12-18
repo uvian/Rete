@@ -33,6 +33,8 @@ export type NavTab = "messages" | "contacts" | "transfers" | "tools" | "settings
 
 export type ThemeMode = "light" | "dark" | "system";
 
+export type FontSizePreset = "compact" | "standard" | "comfortable" | "large";
+
 export interface OnlineDeviceDto {
   device_id: string;
   device_name: string;
@@ -583,6 +585,14 @@ export interface AppSettingsDto {
   shortcut_show_main: string;
   shortcut_screenshot: string;
   shortcut_hide_screenshot: string;
+  accent_color: string;
+  font_family: string;
+  font_size: FontSizePreset;
+  chat_wallpaper: string;
+  conv_wallpapers: Record<string, string>;
+  wallpaper_opacity: number;
+  wallpaper_blur: number;
+  wallpaper_dark_dim: boolean;
 }
 
 export type UpdateAppSettingsPatch = Partial<

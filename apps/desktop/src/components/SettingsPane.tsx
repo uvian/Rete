@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Bell,
   BellRing,
+  Check,
   CheckCircle2,
   FileDown,
   Info,
@@ -12,11 +13,20 @@ import {
   Moon,
   Network,
   RefreshCw,
-  ShieldCheck,
+  RotateCcw,
   SlidersHorizontal,
   Sun,
+  Upload,
   User,
 } from "lucide-react";
+import {
+  ACCENT_PRESETS,
+  FONT_PRESETS,
+  FONT_SIZE_OPTIONS,
+  getWallpaperPresetStyle,
+  isValidHexColor,
+  WALLPAPER_PRESETS,
+} from "../lib/appearance";
 import { formatSpeed } from "../lib/format";
 import { isTauriRuntime, limesApi } from "../lib/ipc";
 import type {
@@ -39,6 +49,7 @@ import {
   StorageLocationModal,
 } from "./SettingsModals";
 import { Avatar } from "./ui/Avatar";
+import { BrandLogo } from "./ui/BrandLogo";
 
 export type SettingsCategory =
   | "account"
@@ -50,6 +61,7 @@ export type SettingsCategory =
 
 interface SettingsPaneProps {
   isCompact: boolean;
+  isDark: boolean;
   selfProfile: SelfProfileDto;
   appLock: AppLockStatusDto;
   appSettings: AppSettingsDto;
@@ -125,6 +137,7 @@ function Switch({
 
 export function SettingsPane({
   isCompact,
+  isDark,
   selfProfile,
   appLock,
   appSettings,
@@ -181,6 +194,17 @@ export function SettingsPane({
   );
   const [exportingDiag, setExportingDiag] = useState(false);
 
+  // Appearance customization local drafts
+  const [accentHexDraft, setAccentHexDraft] = useState(appSettings.accent_color);
+  const [customFontDraft, setCustomFontDraft] = useState(() =>
+    FONT_PRESETS.some((p) => p.id === appSettings.font_family)
+      ? ""
+      : appSettings.font_family,
+  );
+  const [wallpaperScopeConvId, setWallpaperScopeConvId] = useState<string>("__global__");
+  const [wallpaperUploading, setWallpaperUploading] = useState(false);
+  const [wallpaperPreviewUrl, setWallpaperPreviewUrl] = useState<string | null>(null);
+
   useEffect(() => {
     setDisplayName(selfProfile.display_name);
     setDepartment(selfProfile.department);
@@ -193,7 +217,40 @@ export function SettingsPane({
     setAutoAcceptLimitInput(String(appSettings.desktop_auto_accept_max_mb));
     setLockShortcutDraft(appSettings.shortcut_quick_lock);
     setShowMainShortcutDraft(appSettings.shortcut_show_main);
+    setAccentHexDraft(appSettings.accent_color);
+    if (!FONT_PRESETS.some((p) => p.id === appSettings.font_family)) {
+      setCustomFontDraft(appSettings.font_family);
+    }
   }, [appSettings]);
+
+  const activeWallpaperForPreview =
+    wallpaperScopeConvId === "__global__"
+      ? appSettings.chat_wallpaper
+      : (appSettings.conv_wallpapers[wallpaperScopeConvId] ??
+        appSettings.chat_wallpaper);
+
+  useEffect(() => {
+    if (!activeWallpaperForPreview.startsWith("image:")) {
+      setWallpaperPreviewUrl(null);
+      return;
+    }
+    if (!isTauriRuntime()) {
+      setWallpaperPreviewUrl(null);
+      return;
+    }
+    let active = true;
+    void limesApi
+      .readChatWallpaper(activeWallpaperForPreview)
+      .then((url) => {
+        if (active) setWallpaperPreviewUrl(url);
+      })
+      .catch(() => {
+        if (active) setWallpaperPreviewUrl(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeWallpaperForPreview]);
 
   useEffect(() => {
     if (initialOpenAppLock) {
@@ -310,13 +367,13 @@ export function SettingsPane({
 
   const handleExportDiagnostics = async () => {
     if (!isTauriRuntime()) {
-      onNotify("诊断日志包导出需在桌面客户端中运行");
+      onNotify("诊断日志导出需在桌面客户端中运行");
       return;
     }
     const day = new Date().toISOString().slice(0, 10);
     const outPath = await limesApi.pickSaveWithFilter(
       `limes-diagnostics-${day}.zip`,
-      "导出脱敏诊断日志包",
+      "导出诊断日志",
       "ZIP 压缩包",
       ["zip"],
     );
@@ -324,13 +381,52 @@ export function SettingsPane({
     setExportingDiag(true);
     try {
       const res = await limesApi.exportDiagnosticLogs(outPath);
-      onNotify(
-        `已导出脱敏诊断包（含 ${res.files_included} 项，不含任何聊天记录与私钥）`,
-      );
+      onNotify(`已导出诊断日志（共 ${res.files_included} 项）`);
     } catch (err) {
-      onNotify(`导出诊断日志包失败：${String(err)}`, "error");
+      onNotify(`导出诊断日志失败：${String(err)}`, "error");
     } finally {
       setExportingDiag(false);
+    }
+  };
+
+  const handleSelectWallpaper = async (wpRef: string) => {
+    if (wallpaperScopeConvId === "__global__") {
+      await onUpdateSettings({ chat_wallpaper: wpRef });
+    } else {
+      const nextMap = {
+        ...appSettings.conv_wallpapers,
+        [wallpaperScopeConvId]: wpRef,
+      };
+      await onUpdateSettings({ conv_wallpapers: nextMap });
+    }
+  };
+
+  const handleClearConvWallpaperOverride = async (convId: string) => {
+    const nextMap = { ...appSettings.conv_wallpapers };
+    delete nextMap[convId];
+    await onUpdateSettings({ conv_wallpapers: nextMap });
+  };
+
+  const handleUploadWallpaper = async () => {
+    if (!isTauriRuntime()) {
+      onNotify("上传本地背景图片需在桌面客户端中运行");
+      return;
+    }
+    setWallpaperUploading(true);
+    try {
+      const picked = await limesApi.pickImageFile("选择聊天背景图片");
+      if (!picked) return;
+      const wpRef = await limesApi.importChatWallpaper(picked);
+      await handleSelectWallpaper(wpRef);
+      onNotify(
+        wallpaperScopeConvId === "__global__"
+          ? "已更新全局聊天背景"
+          : "已更新该会话的独立背景",
+      );
+    } catch (err) {
+      onNotify(`导入背景图片失败：${String(err)}`, "error");
+    } finally {
+      setWallpaperUploading(false);
     }
   };
 
@@ -489,8 +585,8 @@ export function SettingsPane({
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
                       {appLock.enabled
-                        ? `已开启密码保护（闲置 ${appSettings.auto_lock_minutes > 0 ? `${appSettings.auto_lock_minutes} 分钟` : "不"}自动锁屏），锁屏时后台传输与中继照常运行`
-                        : "设置本地 Argon2id 访问密码与 24 位防忘密恢复码，保护办公隐私"}
+                        ? `已开启密码保护（闲置 ${appSettings.auto_lock_minutes > 0 ? `${appSettings.auto_lock_minutes} 分钟` : "不"}自动锁屏），锁屏时后台传输照常运行`
+                        : "设置访问密码与恢复码，离开工位时保护聊天隐私"}
                     </p>
                   </div>
                   <button
@@ -516,7 +612,7 @@ export function SettingsPane({
                       存储空间与记录备份
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      查看数据库/CAS/日志占用、一键清理、加密备份恢复与导出 Markdown/TXT
+                      查看本地存储占用、清理缓存、备份与导出聊天记录
                     </p>
                   </div>
                   <button
@@ -604,14 +700,27 @@ export function SettingsPane({
           </div>
         );
 
-      case "general":
+      case "general": {
+        const isPresetFont = FONT_PRESETS.some(
+          (p) => p.id === appSettings.font_family,
+        );
+        const scopedHasOverride =
+          wallpaperScopeConvId !== "__global__" &&
+          wallpaperScopeConvId in appSettings.conv_wallpapers;
+        const previewPresetStyle = getWallpaperPresetStyle(
+          activeWallpaperForPreview,
+          isDark,
+        );
+        const overrideEntries = Object.entries(appSettings.conv_wallpapers);
+
         return (
           <div className="space-y-8">
             <section>
               <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
-                外观与输入
+                外观与个性化
               </h2>
               <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)]">
+                {/* Theme Mode */}
                 <div className="flex flex-wrap items-center justify-between gap-4 py-4">
                   <div className="min-w-0">
                     <div className="text-[13.5px] text-[var(--lm-text-primary)]">
@@ -650,6 +759,477 @@ export function SettingsPane({
                   </div>
                 </div>
 
+                {/* Custom Accent Color */}
+                <div className="space-y-3 py-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-[13.5px] text-[var(--lm-text-primary)]">
+                        主题强调色
+                      </div>
+                      <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                        自定义按钮、选中态与本人发件气泡配色
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <label className="relative inline-flex h-7 w-7 cursor-pointer items-center justify-center overflow-hidden rounded-md border border-[var(--lm-border)]">
+                        <input
+                          type="color"
+                          value={
+                            isValidHexColor(appSettings.accent_color)
+                              ? appSettings.accent_color
+                              : "#3370ff"
+                          }
+                          onChange={(e) => {
+                            const hex = e.target.value.toLowerCase();
+                            setAccentHexDraft(hex);
+                            void onUpdateSettings({ accent_color: hex });
+                          }}
+                          aria-label="自定义强调色取色器"
+                          className="h-10 w-10 cursor-pointer border-0 bg-transparent p-0"
+                        />
+                      </label>
+                      <input
+                        value={accentHexDraft}
+                        onChange={(e) => setAccentHexDraft(e.target.value)}
+                        onBlur={() => {
+                          const trimmed = accentHexDraft.trim().toLowerCase();
+                          if (isValidHexColor(trimmed)) {
+                            if (trimmed !== appSettings.accent_color) {
+                              void onUpdateSettings({ accent_color: trimmed });
+                            }
+                          } else {
+                            setAccentHexDraft(appSettings.accent_color);
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            const trimmed = accentHexDraft.trim().toLowerCase();
+                            if (isValidHexColor(trimmed)) {
+                              void onUpdateSettings({ accent_color: trimmed });
+                            }
+                          }
+                        }}
+                        maxLength={7}
+                        aria-label="强调色 HEX 色值"
+                        className="h-7 w-22 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2 font-mono text-xs text-[var(--lm-text-primary)] uppercase focus:border-[var(--lm-brand)] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {ACCENT_PRESETS.map((preset) => {
+                      const active =
+                        appSettings.accent_color.toLowerCase() ===
+                        preset.hex.toLowerCase();
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => {
+                            setAccentHexDraft(preset.hex);
+                            void onUpdateSettings({ accent_color: preset.hex });
+                          }}
+                          className={`inline-flex h-8 items-center gap-2 rounded-lg border px-2.5 text-xs font-medium transition ${
+                            active
+                              ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                              : "border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
+                          }`}
+                        >
+                          <span
+                            style={{ backgroundColor: preset.hex }}
+                            className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full text-white"
+                          >
+                            {active ? <Check size={9} strokeWidth={3} /> : null}
+                          </span>
+                          <span>{preset.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Custom Font Family */}
+                <div className="space-y-3 py-4">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] text-[var(--lm-text-primary)]">
+                      界面字体
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                      选择常用办公字体，或输入本机已安装的字体名称
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    {FONT_PRESETS.map((font) => {
+                      const active = appSettings.font_family === font.id;
+                      return (
+                        <button
+                          key={font.id}
+                          type="button"
+                          onClick={() =>
+                            void onUpdateSettings({ font_family: font.id })
+                          }
+                          className={`flex flex-col items-start rounded-lg border px-3 py-2 text-left transition ${
+                            active
+                              ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)]"
+                              : "border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] hover:bg-[var(--lm-surface)]"
+                          }`}
+                        >
+                          <span
+                            style={{ fontFamily: font.stack }}
+                            className={`text-xs font-medium ${
+                              active
+                                ? "text-[var(--lm-brand)]"
+                                : "text-[var(--lm-text-primary)]"
+                            }`}
+                          >
+                            {font.label}
+                          </span>
+                          <span
+                            style={{ fontFamily: font.stack }}
+                            className="mt-0.5 text-[11px] text-[var(--lm-text-muted)]"
+                          >
+                            {font.sample}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      value={customFontDraft}
+                      onChange={(e) => setCustomFontDraft(e.target.value)}
+                      placeholder="输入本机字体名，如 HarmonyOS Sans SC、LXGW WenKai"
+                      maxLength={80}
+                      className="h-8 flex-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={!customFontDraft.trim()}
+                      onClick={() => {
+                        const name = customFontDraft.trim();
+                        if (name) {
+                          void onUpdateSettings({ font_family: name });
+                        }
+                      }}
+                      className={actionButtonClass}
+                    >
+                      应用字体
+                    </button>
+                    {!isPresetFont ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomFontDraft("");
+                          void onUpdateSettings({ font_family: "system" });
+                        }}
+                        className={actionButtonClass}
+                      >
+                        恢复默认
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {/* Custom Font Size */}
+                <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] text-[var(--lm-text-primary)]">
+                      聊天字号
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                      实时调整聊天消息与输入框文字大小
+                    </p>
+                  </div>
+                  <div className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--lm-surface)] p-1">
+                    {FONT_SIZE_OPTIONS.map((opt) => {
+                      const active = appSettings.font_size === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            void onUpdateSettings({ font_size: opt.id })
+                          }
+                          className={`inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium transition ${
+                            active
+                              ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand)] shadow-2xs"
+                              : "text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
+                          }`}
+                        >
+                          <span>{opt.label}</span>
+                          <span className="text-[10px] opacity-70 tabular-nums">
+                            {opt.px}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Chat Wallpaper Customization */}
+                <div className="space-y-3.5 py-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-[13.5px] text-[var(--lm-text-primary)]">
+                        聊天背景
+                      </div>
+                      <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                        支持全局预设、本地图片上传，也可为单个会话单独设置背景
+                      </p>
+                    </div>
+                    <select
+                      value={wallpaperScopeConvId}
+                      onChange={(e) => setWallpaperScopeConvId(e.target.value)}
+                      aria-label="背景生效范围"
+                      className="h-8 max-w-44 shrink-0 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2.5 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                    >
+                      <option value="__global__">全局默认背景</option>
+                      {conversations.map((c) => (
+                        <option key={c.conv_id} value={c.conv_id}>
+                          会话：{c.title}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Mini Live Preview */}
+                  <div className="relative h-28 overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] p-3">
+                    {activeWallpaperForPreview !== "none" ? (
+                      <>
+                        {wallpaperPreviewUrl ? (
+                          <div
+                            style={{
+                              backgroundImage: `url("${wallpaperPreviewUrl}")`,
+                              backgroundSize: "cover",
+                              backgroundPosition: "center",
+                              opacity: Math.max(
+                                0.05,
+                                appSettings.wallpaper_opacity / 100,
+                              ),
+                              filter:
+                                appSettings.wallpaper_blur > 0
+                                  ? `blur(${appSettings.wallpaper_blur}px)`
+                                  : undefined,
+                              transform:
+                                appSettings.wallpaper_blur > 0
+                                  ? "scale(1.06)"
+                                  : undefined,
+                            }}
+                            className="pointer-events-none absolute inset-0"
+                          />
+                        ) : previewPresetStyle ? (
+                          <div
+                            style={{
+                              ...previewPresetStyle,
+                              opacity: Math.min(
+                                1,
+                                Math.max(
+                                  0.2,
+                                  (appSettings.wallpaper_opacity + 40) / 100,
+                                ),
+                              ),
+                              filter:
+                                appSettings.wallpaper_blur > 0
+                                  ? `blur(${appSettings.wallpaper_blur}px)`
+                                  : undefined,
+                              transform:
+                                appSettings.wallpaper_blur > 0
+                                  ? "scale(1.04)"
+                                  : undefined,
+                            }}
+                            className="pointer-events-none absolute inset-0"
+                          />
+                        ) : null}
+                        {isDark && appSettings.wallpaper_dark_dim ? (
+                          <div
+                            className={`pointer-events-none absolute inset-0 ${
+                              wallpaperPreviewUrl
+                                ? "bg-[#0e1014]/55"
+                                : "bg-[#0e1014]/25"
+                            }`}
+                          />
+                        ) : null}
+                      </>
+                    ) : null}
+
+                    <div className="relative z-10 flex h-full flex-col justify-center gap-2">
+                      <div className="flex justify-start">
+                        <span
+                          style={{ fontSize: "var(--lm-chat-font-size)" }}
+                          className="rounded-lg border border-black/[0.05] bg-[var(--lm-bubble-in)] px-3 py-1.5 text-[var(--lm-text-primary)] shadow-2xs dark:border-white/[0.08]"
+                        >
+                          下午三点在会议室核对图纸。
+                        </span>
+                      </div>
+                      <div className="flex justify-end">
+                        <span
+                          style={{ fontSize: "var(--lm-chat-font-size)" }}
+                          className="rounded-lg border border-black/[0.05] bg-[var(--lm-bubble-out)] px-3 py-1.5 text-[var(--lm-text-primary)] shadow-2xs dark:border-white/[0.08]"
+                        >
+                          好的，我整理好清单马上发你。
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Preset swatches */}
+                  <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+                    {WALLPAPER_PRESETS.map((preset) => {
+                      const active = activeWallpaperForPreview === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => void handleSelectWallpaper(preset.id)}
+                          className={`flex flex-col items-center gap-1 rounded-lg border p-1.5 transition ${
+                            active
+                              ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)]"
+                              : "border-[var(--lm-border)] hover:bg-[var(--lm-surface)]"
+                          }`}
+                        >
+                          <span
+                            style={
+                              isDark ? preset.previewDark : preset.previewLight
+                            }
+                            className="h-9 w-full rounded border border-[var(--lm-border-subtle)]"
+                          />
+                          <span className="truncate text-[10px] text-[var(--lm-text-secondary)]">
+                            {preset.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Upload + Per-conversation reset */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={wallpaperUploading}
+                        onClick={() => void handleUploadWallpaper()}
+                        className={`${actionButtonClass} gap-1.5`}
+                      >
+                        <Upload size={13} strokeWidth={1.75} />
+                        {wallpaperUploading ? "导入中..." : "上传本地图片"}
+                      </button>
+                      {scopedHasOverride ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleClearConvWallpaperOverride(
+                              wallpaperScopeConvId,
+                            )
+                          }
+                          className={`${actionButtonClass} gap-1.5`}
+                        >
+                          <RotateCcw size={13} strokeWidth={1.75} />
+                          恢复跟随全局
+                        </button>
+                      ) : null}
+                    </div>
+                    {activeWallpaperForPreview.startsWith("image:") ? (
+                      <span className="text-[11px] text-[var(--lm-text-muted)]">
+                        已使用本地背景图片
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {/* Opacity, Blur & Dark Mode Scrim */}
+                  <div className="grid grid-cols-1 gap-3 rounded-lg bg-[var(--lm-canvas-subtle)] p-3 sm:grid-cols-2">
+                    <label className="block text-xs">
+                      <div className="mb-1 flex items-center justify-between text-[var(--lm-text-secondary)]">
+                        <span>背景透明度</span>
+                        <span className="tabular-nums text-[var(--lm-text-muted)]">
+                          {appSettings.wallpaper_opacity}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={10}
+                        max={100}
+                        step={5}
+                        value={appSettings.wallpaper_opacity}
+                        onChange={(e) =>
+                          void onUpdateSettings({
+                            wallpaper_opacity: Number(e.target.value),
+                          })
+                        }
+                        className="w-full accent-[var(--lm-brand)]"
+                      />
+                    </label>
+
+                    <label className="block text-xs">
+                      <div className="mb-1 flex items-center justify-between text-[var(--lm-text-secondary)]">
+                        <span>背景模糊度</span>
+                        <span className="tabular-nums text-[var(--lm-text-muted)]">
+                          {appSettings.wallpaper_blur}px
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={20}
+                        step={1}
+                        value={appSettings.wallpaper_blur}
+                        onChange={(e) =>
+                          void onUpdateSettings({
+                            wallpaper_blur: Number(e.target.value),
+                          })
+                        }
+                        className="w-full accent-[var(--lm-brand)]"
+                      />
+                    </label>
+
+                    <div className="flex items-center justify-between gap-3 sm:col-span-2">
+                      <span className="text-xs text-[var(--lm-text-secondary)]">
+                        深色模式下自动压暗背景，保持文字清晰可读
+                      </span>
+                      <Switch
+                        checked={appSettings.wallpaper_dark_dim}
+                        onChange={(next) =>
+                          void onUpdateSettings({ wallpaper_dark_dim: next })
+                        }
+                        ariaLabel="深色模式自动压暗背景"
+                      />
+                    </div>
+                  </div>
+
+                  {overrideEntries.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--lm-text-muted)]">
+                      <span>已单独设置背景的会话：</span>
+                      {overrideEntries.map(([cid]) => {
+                        const title =
+                          conversations.find((c) => c.conv_id === cid)?.title ??
+                          cid;
+                        return (
+                          <button
+                            key={cid}
+                            type="button"
+                            onClick={() =>
+                              void handleClearConvWallpaperOverride(cid)
+                            }
+                            title="点击恢复跟随全局背景"
+                            className="inline-flex items-center gap-1 rounded bg-[var(--lm-surface)] px-2 py-0.5 text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                          >
+                            <span>{title}</span>
+                            <span className="opacity-65">×</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            </section>
+
+            <section>
+              <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
+                聊天与输入
+              </h2>
+              <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)]">
                 <div className="flex flex-wrap items-center justify-between gap-4 py-4">
                   <div className="min-w-0">
                     <div className="text-[13.5px] text-[var(--lm-text-primary)]">
@@ -709,7 +1289,7 @@ export function SettingsPane({
 
             <section>
               <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
-                系统与自动化
+                系统与启动
               </h2>
               <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)]">
                 <div className="flex items-center justify-between gap-4 py-4">
@@ -718,7 +1298,7 @@ export function SettingsPane({
                       无操作自动切为「离开」
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      监测键鼠空闲时长，离开工位自动切换状态并在恢复操作时切回在线
+                      长时间未操作时自动切换为离开状态，恢复操作后切回在线
                     </p>
                   </div>
                   <select
@@ -741,10 +1321,10 @@ export function SettingsPane({
                 <div className="flex items-center justify-between gap-4 py-4">
                   <div className="min-w-0">
                     <div className="text-[13.5px] text-[var(--lm-text-primary)]">
-                      开机自动启动（Windows HKCU）
+                      开机自动启动
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      无需管理员权限，登录 Windows 后自动启动 Limes
+                      登录系统后自动启动 Limes
                     </p>
                   </div>
                   <Switch
@@ -762,7 +1342,7 @@ export function SettingsPane({
                       开机自启时静默隐藏至系统托盘
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      启动后不弹出主窗口、不占 WebView2 渲染内存，核心引擎后台待命
+                      启动后在系统托盘后台运行，不弹出主窗口
                     </p>
                   </div>
                   <Switch
@@ -781,17 +1361,18 @@ export function SettingsPane({
                       关闭主窗口时
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      彻底销毁 WebView2 释放渲染内存，保持核心引擎在托盘后台收发与中继
+                      最小化到系统托盘并释放界面内存，后台继续收发消息
                     </p>
                   </div>
                   <span className="shrink-0 rounded-md bg-[var(--lm-surface)] px-2.5 py-1 text-xs text-[var(--lm-text-secondary)]">
-                    销毁窗口退至托盘
+                    最小化到托盘
                   </span>
                 </div>
               </div>
             </section>
           </div>
         );
+      }
 
       case "network":
         return (
@@ -816,7 +1397,7 @@ export function SettingsPane({
                       </span>
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      为不同网段同事提供纯内存端到端加密转发，全程不写入本机磁盘
+                      为不同网段的同事提供加密流量转发
                     </p>
                   </div>
                   <Switch
@@ -854,12 +1435,12 @@ export function SettingsPane({
                   <div className="flex items-center justify-between gap-4">
                     <div className="min-w-0">
                       <div className="text-[13.5px] text-[var(--lm-text-primary)]">
-                        团队暗号隔离 (network_id)
+                        团队网络暗号
                       </div>
                       <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
                         {appSettings.network_id
                           ? "已设置隔离暗号，仅与输入相同暗号的局域网设备互相发现"
-                          : "默认留空（零配置互通）；设置后可在同栋办公楼按部门隔离"}
+                          : "留空时与同一局域网设备互通；设置后仅发现相同暗号的同事"}
                       </p>
                     </div>
                     <button
@@ -902,7 +1483,7 @@ export function SettingsPane({
             <section>
               <div className="mb-3 flex items-center justify-between">
                 <h2 className="text-xs font-medium text-[var(--lm-text-secondary)]">
-                  Windows 网络类型与防火墙端口自检
+                  网络与防火墙检测
                 </h2>
                 <button
                   type="button"
@@ -910,13 +1491,13 @@ export function SettingsPane({
                   onClick={() => void handleRunDiagnostics()}
                   className={actionButtonClass}
                 >
-                  {diagLoading ? "检测中..." : "一键自检"}
+                  {diagLoading ? "检测中..." : "开始检测"}
                 </button>
               </div>
               <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-3.5 text-xs">
                 {!diagReport ? (
                   <p className="text-[var(--lm-text-muted)]">
-                    点击「一键自检」检查当前网卡是否处于「公用/专用」网络及 Windows Defender 防火墙对 UDP 47681 / 47682 的放行状态。
+                    检测当前网络配置及防火墙对 UDP 47681 / 47682 端口的放行状态。
                   </p>
                 ) : (
                   <div className="space-y-2.5">
@@ -1064,7 +1645,7 @@ export function SettingsPane({
 
             <section>
               <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
-                紧急震动提醒 (Nudge) 与自动回复
+                紧急提醒与自动回复
               </h2>
               <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)]">
                 <div className="flex items-center justify-between gap-4 py-4">
@@ -1174,7 +1755,7 @@ export function SettingsPane({
         const showStatus = statusById.get("show_main_window");
 
         const localRows = [
-          { label: "全局搜索（联系人 / 群聊 / FTS5 消息 / 文件）", keys: "Ctrl + K / Ctrl + F" },
+          { label: "全局搜索（联系人、群聊、消息与文件）", keys: "Ctrl + K / Ctrl + F" },
           { label: "选择并发送文件", keys: "Ctrl + O" },
           { label: "切换到消息 / 通讯录 / 传输 / 工作台 / 设置", keys: "Alt + 1 ~ 5" },
         ];
@@ -1183,7 +1764,7 @@ export function SettingsPane({
           <div className="space-y-8">
             <section>
               <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
-                系统级全局快捷键（后台托盘常驻可用 · 自动检测冲突）
+                全局快捷键
               </h2>
               <div className="space-y-3 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-4 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1279,43 +1860,28 @@ export function SettingsPane({
         return (
           <div className="space-y-8">
             <section className="flex items-center gap-4 border-b border-[var(--lm-border-subtle)] pb-6">
-              <div className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-[var(--lm-brand)] text-lg font-semibold text-white">
-                L
-              </div>
+              <BrandLogo size="lg" />
               <div className="min-w-0">
                 <h2 className="text-base font-semibold text-[var(--lm-text-primary)]">
                   Limes
                 </h2>
                 <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                  局域网办公即时通讯与文件传输 · 版本 0.1.0
+                  局域网即时通讯客户端 · 版本 0.1.0
                 </p>
               </div>
             </section>
 
             <section>
               <h2 className="mb-3 text-xs font-medium text-[var(--lm-text-secondary)]">
-                运行信息与问题排查
+                设备与诊断
               </h2>
               <div className="divide-y divide-[var(--lm-border-subtle)] border-t border-b border-[var(--lm-border-subtle)] text-[13px]">
                 <div className="flex items-center justify-between gap-4 py-3.5">
                   <span className="text-[var(--lm-text-secondary)]">
-                    网络模式
+                    当前版本
                   </span>
-                  <span className="text-right text-[var(--lm-text-primary)]">
-                    纯局域网离线运行（零云端依赖）
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-4 py-3.5">
-                  <span className="text-[var(--lm-text-secondary)]">
-                    安全保护
-                  </span>
-                  <span className="inline-flex items-center gap-1.5 text-right text-[var(--lm-text-primary)]">
-                    <ShieldCheck
-                      size={14}
-                      strokeWidth={1.75}
-                      className="text-[#2EA121]"
-                    />
-                    端到端加密 · 中继零落盘
+                  <span className="font-mono text-xs text-[var(--lm-text-primary)]">
+                    0.1.0
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-4 py-3.5">
@@ -1328,19 +1894,19 @@ export function SettingsPane({
                 </div>
                 <div className="flex items-center justify-between gap-4 py-3.5">
                   <span className="text-[var(--lm-text-secondary)]">
-                    服务端口
+                    监听端口
                   </span>
                   <span className="font-mono text-xs text-[var(--lm-text-primary)]">
                     {networkStatus.quic_addr}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-4 py-3.5">
-                  <div>
+                  <div className="min-w-0">
                     <div className="text-[var(--lm-text-primary)]">
-                      导出脱敏诊断日志包
+                      诊断日志
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      汇总网卡、端口自检、脱敏配置与运行日志（绝不含聊天内容与密钥）
+                      导出网络状态与运行日志，用于排查连接问题
                     </p>
                   </div>
                   <button
@@ -1350,7 +1916,7 @@ export function SettingsPane({
                     className={`${actionButtonClass} gap-1.5`}
                   >
                     <FileDown size={13} strokeWidth={1.75} />
-                    {exportingDiag ? "打包中..." : "一键导出 .zip"}
+                    {exportingDiag ? "导出中..." : "导出诊断日志"}
                   </button>
                 </div>
               </div>
@@ -1428,7 +1994,7 @@ export function SettingsPane({
                   onClick={() => setCategory(item.id)}
                   className={`inline-flex h-7 shrink-0 items-center rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition ${
                     active
-                      ? "bg-[var(--lm-brand)] text-white"
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
                       : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
                   }`}
                 >
@@ -1463,7 +2029,7 @@ export function SettingsPane({
           </h1>
         </div>
 
-        <nav className="flex-1 space-y-0.5 py-2" aria-label="设置分类">
+        <nav className="flex-1 space-y-0.5 p-2" aria-label="设置分类">
           {CATEGORIES.map((item) => {
             const Icon = item.icon;
             const active = category === item.id;
@@ -1472,17 +2038,19 @@ export function SettingsPane({
                 key={item.id}
                 type="button"
                 onClick={() => setCategory(item.id)}
-                className={`flex h-10 w-full items-center gap-3 px-5 text-left text-[13px] font-medium transition ${
+                className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-3 text-left text-[13px] font-medium transition ${
                   active
-                    ? "bg-[var(--lm-brand)] text-white"
-                    : "text-[var(--lm-text-primary)] hover:bg-[var(--lm-surface)]"
+                    ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                    : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
                 }`}
               >
                 <Icon
                   size={16}
                   strokeWidth={1.75}
                   className={
-                    active ? "text-white" : "text-[var(--lm-text-secondary)]"
+                    active
+                      ? "text-[var(--lm-brand)]"
+                      : "text-[var(--lm-text-secondary)]"
                   }
                 />
                 <span className="truncate">{item.label}</span>

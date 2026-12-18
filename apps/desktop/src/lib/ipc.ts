@@ -449,6 +449,14 @@ export const limesApi = {
     return invoke<AppSettingsDto>("update_app_settings", { patch });
   },
 
+  importChatWallpaper(sourcePath: string): Promise<string> {
+    return invoke<string>("import_chat_wallpaper", { sourcePath });
+  },
+
+  readChatWallpaper(wallpaperRef: string): Promise<string> {
+    return invoke<string>("read_chat_wallpaper", { wallpaperRef });
+  },
+
   getShortcutStatus(): Promise<ShortcutStatusDto[]> {
     return invoke<ShortcutStatusDto[]>("get_shortcut_status");
   },
@@ -621,6 +629,22 @@ export const limesApi = {
       multiple: false,
       directory: true,
       title: "选择要流式发送的文件夹",
+    });
+    if (!selected || Array.isArray(selected)) return null;
+    return selected;
+  },
+
+  async pickImageFile(title = "选择聊天背景图片"): Promise<string | null> {
+    const selected = await open({
+      multiple: false,
+      directory: false,
+      title,
+      filters: [
+        {
+          name: "图片文件",
+          extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"],
+        },
+      ],
     });
     if (!selected || Array.isArray(selected)) return null;
     return selected;

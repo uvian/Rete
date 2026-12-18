@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tracing::{info, warn};
 
 use crate::state::DesktopAppState;
-use crate::tray::ensure_main_window;
+use crate::tray::{apply_theme_to_window, ensure_main_window, resolve_tauri_theme};
 
 pub const NUDGE_WINDOW_LABEL: &str = "nudge";
 pub const NUDGE_UPDATED_EVENT: &str = "limes://nudge-updated";
@@ -33,6 +33,7 @@ pub struct ActiveNudgeDto {
 /// of the primary monitor work area.
 pub fn show_nudge_popup(app: &AppHandle, payload: ActiveNudgeDto) {
     let state = app.state::<DesktopAppState>();
+    let theme_mode = state.config_snapshot().general.theme_mode;
     state.set_active_nudge(Some(payload.clone()));
 
     if payload.sound {
@@ -40,6 +41,7 @@ pub fn show_nudge_popup(app: &AppHandle, payload: ActiveNudgeDto) {
     }
 
     if let Some(existing) = app.get_webview_window(NUDGE_WINDOW_LABEL) {
+        apply_theme_to_window(&existing, &theme_mode);
         let _ = existing.emit(NUDGE_UPDATED_EVENT, payload);
         let _ = existing.show();
         let _ = existing.set_focus();
@@ -60,7 +62,8 @@ pub fn show_nudge_popup(app: &AppHandle, payload: ActiveNudgeDto) {
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)
-    .focused(true);
+    .focused(true)
+    .theme(resolve_tauri_theme(&theme_mode));
 
     // Position cleanly at the bottom-right corner of the primary monitor (respecting DPI scale).
     if let Ok(Some(monitor)) = app.primary_monitor() {

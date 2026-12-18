@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import { FolderSync, Users } from "lucide-react";
 import { initialsOf, PRESENCE_META } from "../../lib/format";
 import type { UiPresence } from "../../types/limes";
@@ -15,6 +16,24 @@ const SIZE_CLASSES = {
   sm: "h-8 w-8 text-[11px]",
   md: "h-9 w-9 text-xs",
   lg: "h-12 w-12 text-sm",
+};
+
+const DOT_SPEC = {
+  sm: {
+    sizeClass: "h-2.5 w-2.5",
+    cutoutMask:
+      "radial-gradient(circle 6.5px at calc(100% - 5px) calc(100% - 5px), transparent 6.5px, #000 7px)",
+  },
+  md: {
+    sizeClass: "h-2.5 w-2.5",
+    cutoutMask:
+      "radial-gradient(circle 6.5px at calc(100% - 5px) calc(100% - 5px), transparent 6.5px, #000 7px)",
+  },
+  lg: {
+    sizeClass: "h-3 w-3",
+    cutoutMask:
+      "radial-gradient(circle 8px at calc(100% - 6px) calc(100% - 6px), transparent 8px, #000 8.5px)",
+  },
 };
 
 // Authentic enterprise corporate avatar palette (Feishu / DingTalk restrained hues)
@@ -43,13 +62,21 @@ export function Avatar({
   showPresenceDot = false,
 }: AvatarProps) {
   const dotColor = online ? PRESENCE_META[presence].dotClass : "bg-[#BBBFD0]";
+  const dotSpec = DOT_SPEC[size];
+  const maskStyle: CSSProperties | undefined = showPresenceDot
+    ? {
+        maskImage: dotSpec.cutoutMask,
+        WebkitMaskImage: dotSpec.cutoutMask,
+      }
+    : undefined;
 
   return (
     <div className="relative inline-flex shrink-0 items-center justify-center">
       <div
+        style={maskStyle}
         className={`inline-flex items-center justify-center rounded-full font-medium tracking-tight select-none ${SIZE_CLASSES[size]} ${
           variant === "self"
-            ? "bg-[#3370FF] text-white dark:bg-[#3A75F5]"
+            ? "bg-[var(--lm-brand)] text-white"
             : variant === "group"
               ? "bg-[#0097A7] text-white dark:bg-[#0D8A99]"
               : paletteFor(name)
@@ -66,7 +93,7 @@ export function Avatar({
 
       {showPresenceDot ? (
         <span
-          className={`absolute right-0 bottom-0 h-2.5 w-2.5 rounded-full border-2 border-[var(--lm-sidebar-bg)] ${dotColor}`}
+          className={`pointer-events-none absolute right-0 bottom-0 rounded-full ${dotSpec.sizeClass} ${dotColor}`}
         />
       ) : null}
     </div>
