@@ -7,3 +7,25 @@ authors.workspace = true
 description = "Limes multi-NIC UDP discovery, QUIC transport, TTL=1 bridge gossip, and zero-disk E2EE relay"
 
 [dependencies]
+lm-proto.workspace = true
+lm-crypto.workspace = true
+lm-storage.workspace = true
+
+tokio.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+socket2.workspace = true
+if-addrs.workspace = true
+
+blake3.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
