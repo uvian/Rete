@@ -86,7 +86,7 @@ interface SettingsPaneProps {
   onDownloadUpdate: () => Promise<void>;
   onCancelUpdateDownload: () => Promise<void>;
   onApplyUpdate: () => Promise<void>;
-  onImportRelease: (packagePath: string, manifestPath: string) => Promise<void>;
+  onImportRelease: (packagePath: string, manifestPath: string) => Promise<boolean>;
   onClearSharedRelease: () => Promise<void>;
   initialCategory?: SettingsCategory | null;
   onConsumeInitialCategory?: () => void;
@@ -94,7 +94,7 @@ interface SettingsPaneProps {
   onConsumeInitialOpenAppLock?: () => void;
   onSelectTheme: (mode: ThemeMode) => void;
   onChangeSendMode: (mode: "enter" | "ctrl_enter") => void;
-  onUpdateSettings: (patch: UpdateAppSettingsPatch) => Promise<void>;
+  onUpdateSettings: (patch: UpdateAppSettingsPatch) => Promise<boolean>;
   onReloadSettings: () => Promise<void>;
   onRefreshSnapshot: () => Promise<void>;
   onUpdateProfile: (payload: {
@@ -102,7 +102,7 @@ interface SettingsPaneProps {
     department: string;
     statusText: string;
     offlineNotice: string;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   onOpenAvatarCrop: () => void;
   onResetAvatar: () => Promise<void>;
   onToggleRelay: (enabled: boolean) => Promise<void>;
@@ -150,8 +150,10 @@ function Switch({
       }`}
     >
       <span
-        className={`inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
-          checked ? "translate-x-[18px]" : "translate-x-[2px]"
+        className={`inline-block h-4 w-4 rounded-full shadow-xs transition-transform ${
+          checked
+            ? "translate-x-[18px] bg-[var(--lm-brand-fg)]"
+            : "translate-x-[2px] bg-white"
         }`}
       />
     </button>
@@ -206,6 +208,10 @@ export function SettingsPane({
   const [statusText, setStatusText] = useState(selfProfile.status_text);
   const [offlineNotice, setOfflineNotice] = useState(selfProfile.offline_notice);
   const [savingProfile, setSavingProfile] = useState(false);
+  const [resettingAvatar, setResettingAvatar] = useState(false);
+  const [savingShortcuts, setSavingShortcuts] = useState(false);
+  const [pickingReleaseFile, setPickingReleaseFile] = useState(false);
+  const [wallpaperBusy, setWallpaperBusy] = useState(false);
   const [networkBusy, setNetworkBusy] = useState(false);
 
   // Modals
@@ -275,10 +281,21 @@ export function SettingsPane({
     setScreenshotShortcutDraft(appSettings.shortcut_screenshot);
     setHideScreenshotShortcutDraft(appSettings.shortcut_hide_screenshot);
     setAccentHexDraft(appSettings.accent_color);
-    if (!FONT_PRESETS.some((p) => p.id === appSettings.font_family)) {
+    if (FONT_PRESETS.some((p) => p.id === appSettings.font_family)) {
+      setCustomFontDraft("");
+    } else {
       setCustomFontDraft(appSettings.font_family);
     }
   }, [appSettings]);
+
+  useEffect(() => {
+    if (
+      wallpaperScopeConvId !== "__global__" &&
+      !conversations.some((c) => c.conv_id === wallpaperScopeConvId)
+    ) {
+      setWallpaperScopeConvId("__global__");
+    }
+  }, [conversations, wallpaperScopeConvId]);
 
   const activeWallpaperForPreview =
     wallpaperScopeConvId === "__global__"
@@ -331,28 +348,50 @@ export function SettingsPane({
     if (category === "shortcuts") {
       void refreshShortcutStatus();
     }
-  }, [category, appSettings.shortcut_quick_lock, appSettings.shortcut_show_main]);
+  }, [
+    category,
+    appSettings.shortcut_quick_lock,
+    appSettings.shortcut_show_main,
+    appSettings.shortcut_screenshot,
+    appSettings.shortcut_hide_screenshot,
+  ]);
 
   const handleSaveProfile = async () => {
+    const trimmedName = displayName.trim();
+    if (!trimmedName) {
+      onNotify("姓名不能为空", "error");
+      return;
+    }
     setSavingProfile(true);
     try {
-      await onUpdateProfile({
-        displayName: displayName.trim() || selfProfile.display_name,
+      const ok = await onUpdateProfile({
+        displayName: trimmedName,
         department: department.trim(),
         statusText: statusText.trim(),
         offlineNotice: offlineNotice.trim(),
       });
-      setEditingProfile(false);
+      if (ok) {
+        setEditingProfile(false);
+      }
     } finally {
       setSavingProfile(false);
     }
   };
 
   const handleToggleRelay = async (next: boolean) => {
+    if (networkBusy) return;
     setNetworkBusy(true);
     try {
-      await onUpdateSettings({ relay_enabled: next });
-      await onToggleRelay(next);
+      if (!isTauriRuntime()) {
+        await onUpdateSettings({ relay_enabled: next });
+        await onToggleRelay(next);
+        return;
+      }
+      // Backend `update_app_settings` already applies live relay toggle and emits `relay_toggled`.
+      const ok = await onUpdateSettings({ relay_enabled: next });
+      if (ok) {
+        onNotify(next ? "已开启跨网段转发" : "已暂停跨网段转发");
+      }
     } finally {
       setNetworkBusy(false);
     }
@@ -368,15 +407,19 @@ export function SettingsPane({
   };
 
   const handleSaveNetworkId = async () => {
+    if (networkBusy) return;
+    const trimmed = networkIdDraft.trim();
     setNetworkBusy(true);
     try {
-      await onUpdateSettings({ network_id: networkIdDraft.trim() });
-      setEditingNetworkId(false);
-      onNotify(
-        networkIdDraft.trim()
-          ? "已启用团队隔离暗号，仅与同暗号设备互通"
-          : "已恢复默认局域网零配置互通",
-      );
+      const ok = await onUpdateSettings({ network_id: trimmed });
+      if (ok) {
+        setEditingNetworkId(false);
+        onNotify(
+          trimmed
+            ? "已启用团队隔离暗号，仅与同暗号设备互通"
+            : "已恢复默认局域网互通",
+        );
+      }
     } finally {
       setNetworkBusy(false);
     }
@@ -414,31 +457,77 @@ export function SettingsPane({
   };
 
   const handleSaveShortcuts = async () => {
-    await onUpdateSettings({
-      shortcut_quick_lock: lockShortcutDraft.trim(),
-      shortcut_show_main: showMainShortcutDraft.trim(),
-      shortcut_screenshot: screenshotShortcutDraft.trim(),
-      shortcut_hide_screenshot: hideScreenshotShortcutDraft.trim(),
-    });
-    await refreshShortcutStatus();
-    onNotify("全局快捷键已更新并重新向系统注册");
+    if (savingShortcuts) return;
+    const entries: Array<{ label: string; raw: string }> = [
+      { label: "一键安全锁屏", raw: lockShortcutDraft.trim() },
+      { label: "唤起 / 显示主窗口", raw: showMainShortcutDraft.trim() },
+      { label: "屏幕截图", raw: screenshotShortcutDraft.trim() },
+      { label: "隐藏主窗截图", raw: hideScreenshotShortcutDraft.trim() },
+    ];
+    const seen = new Map<string, string>();
+    for (const item of entries) {
+      if (!item.raw) {
+        onNotify(`「${item.label}」快捷键不能为空`, "error");
+        return;
+      }
+      const parts = item.raw
+        .split("+")
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const hasModifier = parts.some((p) =>
+        /^(ctrl|control|alt|shift|super|win|meta|cmd)$/i.test(p),
+      );
+      const hasMainKey = parts.some(
+        (p) => !/^(ctrl|control|alt|shift|super|win|meta|cmd)$/i.test(p),
+      );
+      if (!hasModifier || !hasMainKey) {
+        onNotify(
+          `「${item.label}」快捷键格式无效，需包含 Ctrl/Alt/Shift 等组合键与主键`,
+          "error",
+        );
+        return;
+      }
+      const normalized = parts.map((p) => p.toLowerCase()).sort().join("+");
+      const dup = seen.get(normalized);
+      if (dup) {
+        onNotify(`「${item.label}」与「${dup}」快捷键重复`, "error");
+        return;
+      }
+      seen.set(normalized, item.label);
+    }
+    setSavingShortcuts(true);
+    try {
+      const ok = await onUpdateSettings({
+        shortcut_quick_lock: entries[0].raw,
+        shortcut_show_main: entries[1].raw,
+        shortcut_screenshot: entries[2].raw,
+        shortcut_hide_screenshot: entries[3].raw,
+      });
+      if (ok) {
+        await refreshShortcutStatus();
+        onNotify("全局快捷键已更新并生效");
+      }
+    } finally {
+      setSavingShortcuts(false);
+    }
   };
 
   const handleExportDiagnostics = async () => {
+    if (exportingDiag) return;
     if (!isTauriRuntime()) {
       onNotify("诊断日志导出需在桌面客户端中运行");
       return;
     }
-    const day = new Date().toISOString().slice(0, 10);
-    const outPath = await limesApi.pickSaveWithFilter(
-      `limes-diagnostics-${day}.zip`,
-      "导出诊断日志",
-      "ZIP 压缩包",
-      ["zip"],
-    );
-    if (!outPath) return;
     setExportingDiag(true);
     try {
+      const day = new Date().toISOString().slice(0, 10);
+      const outPath = await limesApi.pickSaveWithFilter(
+        `limes-diagnostics-${day}.zip`,
+        "导出诊断日志",
+        "ZIP 压缩包",
+        ["zip"],
+      );
+      if (!outPath) return;
       const res = await limesApi.exportDiagnosticLogs(outPath);
       onNotify(`已导出诊断日志（共 ${res.files_included} 项）`);
     } catch (err) {
@@ -449,21 +538,33 @@ export function SettingsPane({
   };
 
   const handleSelectWallpaper = async (wpRef: string) => {
-    if (wallpaperScopeConvId === "__global__") {
-      await onUpdateSettings({ chat_wallpaper: wpRef });
-    } else {
-      const nextMap = {
-        ...appSettings.conv_wallpapers,
-        [wallpaperScopeConvId]: wpRef,
-      };
-      await onUpdateSettings({ conv_wallpapers: nextMap });
+    if (wallpaperBusy) return;
+    setWallpaperBusy(true);
+    try {
+      if (wallpaperScopeConvId === "__global__") {
+        await onUpdateSettings({ chat_wallpaper: wpRef });
+      } else {
+        const nextMap = {
+          ...appSettings.conv_wallpapers,
+          [wallpaperScopeConvId]: wpRef,
+        };
+        await onUpdateSettings({ conv_wallpapers: nextMap });
+      }
+    } finally {
+      setWallpaperBusy(false);
     }
   };
 
   const handleClearConvWallpaperOverride = async (convId: string) => {
-    const nextMap = { ...appSettings.conv_wallpapers };
-    delete nextMap[convId];
-    await onUpdateSettings({ conv_wallpapers: nextMap });
+    if (wallpaperBusy) return;
+    setWallpaperBusy(true);
+    try {
+      const nextMap = { ...appSettings.conv_wallpapers };
+      delete nextMap[convId];
+      await onUpdateSettings({ conv_wallpapers: nextMap });
+    } finally {
+      setWallpaperBusy(false);
+    }
   };
 
   const handleUploadWallpaper = async () => {
@@ -538,8 +639,8 @@ export function SettingsPane({
                         <div className="mt-0.5 truncate text-xs text-[var(--lm-text-muted)]">
                           {selfProfile.device_name} ·{" "}
                           {selfProfile.has_master_user_key
-                            ? "主控桌面端"
-                            : "附属设备"}
+                            ? "当前主设备"
+                            : "已配对设备"}
                         </div>
                       </div>
                     </div>
@@ -555,15 +656,30 @@ export function SettingsPane({
                       {selfProfile.avatar_hash ? (
                         <button
                           type="button"
-                          onClick={() => void onResetAvatar()}
+                          disabled={resettingAvatar}
+                          onClick={() => {
+                            if (resettingAvatar) return;
+                            setResettingAvatar(true);
+                            void onResetAvatar().finally(() =>
+                              setResettingAvatar(false),
+                            );
+                          }}
                           className={actionButtonClass}
                         >
-                          恢复默认
+                          {resettingAvatar ? "恢复中..." : "恢复默认"}
                         </button>
                       ) : null}
                       <button
                         type="button"
-                        onClick={() => setEditingProfile((v) => !v)}
+                        onClick={() => {
+                          if (editingProfile) {
+                            setDisplayName(selfProfile.display_name);
+                            setDepartment(selfProfile.department);
+                            setStatusText(selfProfile.status_text);
+                            setOfflineNotice(selfProfile.offline_notice);
+                          }
+                          setEditingProfile((v) => !v);
+                        }}
                         className={actionButtonClass}
                       >
                         {editingProfile ? "收起" : "编辑资料"}
@@ -625,7 +741,13 @@ export function SettingsPane({
                       <div className="flex justify-end gap-2 pt-1">
                         <button
                           type="button"
-                          onClick={() => setEditingProfile(false)}
+                          onClick={() => {
+                            setDisplayName(selfProfile.display_name);
+                            setDepartment(selfProfile.department);
+                            setStatusText(selfProfile.status_text);
+                            setOfflineNotice(selfProfile.offline_notice);
+                            setEditingProfile(false);
+                          }}
                           className={actionButtonClass}
                         >
                           取消
@@ -634,7 +756,7 @@ export function SettingsPane({
                           type="button"
                           disabled={savingProfile}
                           onClick={() => void handleSaveProfile()}
-                          className="inline-flex h-8 items-center justify-center rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                          className="inline-flex h-8 items-center justify-center rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
                         >
                           {savingProfile ? "保存中..." : "保存更改"}
                         </button>
@@ -649,7 +771,7 @@ export function SettingsPane({
                       我的设备与扫码配对
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      生成 120 秒一次性配对二维码，管理并可一键吊销遗失设备
+                      生成 120 秒一次性配对二维码，管理并可一键移除遗失设备授权
                     </p>
                   </div>
                   <button
@@ -741,19 +863,25 @@ export function SettingsPane({
                         type="number"
                         min={1}
                         max={10240}
+                        step={1}
                         value={autoAcceptLimitInput}
                         disabled={appSettings.desktop_auto_accept_all}
                         onChange={(e) => setAutoAcceptLimitInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.currentTarget.blur();
+                          }
+                        }}
                         onBlur={() => {
                           const v = Number(autoAcceptLimitInput);
-                          if (Number.isFinite(v) && v >= 1 && v <= 10240) {
-                            const rounded = Math.round(v);
-                            if (rounded !== appSettings.desktop_auto_accept_max_mb) {
+                          if (Number.isInteger(v) && v >= 1 && v <= 10240) {
+                            if (v !== appSettings.desktop_auto_accept_max_mb) {
                               void onUpdateSettings({
-                                desktop_auto_accept_max_mb: rounded,
+                                desktop_auto_accept_max_mb: v,
                               });
                             }
                           } else {
+                            onNotify("请输入 1 至 10240 之间的整数", "error");
                             setAutoAcceptLimitInput(
                               String(appSettings.desktop_auto_accept_max_mb),
                             );
@@ -818,7 +946,7 @@ export function SettingsPane({
                       切换界面浅色、深色或跟随系统外观
                     </p>
                   </div>
-                  <div className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--lm-surface)] p-1">
+                  <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-[var(--lm-surface)] p-1">
                     {(
                       [
                         { id: "light", label: "浅色", icon: Sun },
@@ -835,7 +963,7 @@ export function SettingsPane({
                           onClick={() => onSelectTheme(opt.id)}
                           className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition ${
                             active
-                              ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand)] shadow-2xs"
+                              ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand-text)] shadow-2xs"
                               : "text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
                           }`}
                         >
@@ -886,6 +1014,7 @@ export function SettingsPane({
                               void onUpdateSettings({ accent_color: trimmed });
                             }
                           } else {
+                            onNotify("请输入有效的 6 位颜色代码，如 #3370ff", "error");
                             setAccentHexDraft(appSettings.accent_color);
                           }
                         }}
@@ -894,11 +1023,14 @@ export function SettingsPane({
                             const trimmed = accentHexDraft.trim().toLowerCase();
                             if (isValidHexColor(trimmed)) {
                               void onUpdateSettings({ accent_color: trimmed });
+                            } else {
+                              onNotify("请输入有效的 6 位颜色代码，如 #3370ff", "error");
+                              setAccentHexDraft(appSettings.accent_color);
                             }
                           }
                         }}
                         maxLength={7}
-                        aria-label="强调色 HEX 色值"
+                        aria-label="强调色色值"
                         className="h-7 w-22 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2 font-mono text-xs text-[var(--lm-text-primary)] uppercase focus:border-[var(--lm-brand)] focus:outline-none"
                       />
                     </div>
@@ -919,7 +1051,7 @@ export function SettingsPane({
                           }}
                           className={`inline-flex h-8 items-center gap-2 rounded-lg border px-2.5 text-xs font-medium transition ${
                             active
-                              ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                              ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                               : "border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
                           }`}
                         >
@@ -967,7 +1099,7 @@ export function SettingsPane({
                             style={{ fontFamily: font.stack }}
                             className={`text-xs font-medium ${
                               active
-                                ? "text-[var(--lm-brand)]"
+                                ? "text-[var(--lm-brand-text)]"
                                 : "text-[var(--lm-text-primary)]"
                             }`}
                           >
@@ -984,13 +1116,13 @@ export function SettingsPane({
                     })}
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <input
                       value={customFontDraft}
                       onChange={(e) => setCustomFontDraft(e.target.value)}
                       placeholder="输入本机字体名，如 HarmonyOS Sans SC、LXGW WenKai"
                       maxLength={80}
-                      className="h-8 flex-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                      className="h-8 min-w-[160px] flex-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
                     />
                     <button
                       type="button"
@@ -1030,7 +1162,7 @@ export function SettingsPane({
                       实时调整聊天消息与输入框文字大小
                     </p>
                   </div>
-                  <div className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--lm-surface)] p-1">
+                  <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-[var(--lm-surface)] p-1">
                     {FONT_SIZE_OPTIONS.map((opt) => {
                       const active = appSettings.font_size === opt.id;
                       return (
@@ -1042,7 +1174,7 @@ export function SettingsPane({
                           }
                           className={`inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium transition ${
                             active
-                              ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand)] shadow-2xs"
+                              ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand-text)] shadow-2xs"
                               : "text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
                           }`}
                         >
@@ -1329,7 +1461,7 @@ export function SettingsPane({
                         : "按 Ctrl+Enter 发送消息，Enter 换行"}
                     </p>
                   </div>
-                  <div className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--lm-surface)] p-1">
+                  <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-[var(--lm-surface)] p-1">
                     {(
                       [
                         { id: "enter", label: "Enter" },
@@ -1344,7 +1476,7 @@ export function SettingsPane({
                           onClick={() => onChangeSendMode(opt.id)}
                           className={`inline-flex h-7 items-center rounded-md px-3 text-xs font-medium transition ${
                             active
-                              ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand)] shadow-2xs"
+                              ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand-text)] shadow-2xs"
                               : "text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
                           }`}
                         >
@@ -1473,38 +1605,38 @@ export function SettingsPane({
                 <div className="flex items-center justify-between gap-4 py-4">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 text-[13.5px] text-[var(--lm-text-primary)]">
-                      <span>跨网段加密中继</span>
+                      <span>跨网段转发</span>
                       <span
                         className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
                           networkStatus.is_bridge
-                            ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                            ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                             : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)]"
                         }`}
                       >
-                        {networkStatus.is_bridge ? "双网卡桥接" : "单网段"}
+                        {networkStatus.is_bridge ? "双网段桥接" : "单网段"}
                       </span>
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      为不同网段的同事提供加密流量转发
+                      为不同网段的同事提供加密消息与文件转发
                     </p>
                   </div>
                   <Switch
                     checked={networkStatus.relay_enabled}
                     disabled={networkBusy}
                     onChange={(next) => void handleToggleRelay(next)}
-                    ariaLabel="跨网段加密中继开关"
+                    ariaLabel="跨网段转发开关"
                   />
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-4 py-4">
                   <div className="min-w-0">
                     <div className="text-[13.5px] text-[var(--lm-text-primary)]">
-                      局域网节点状态
+                      局域网连接状态
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)] tabular-nums">
-                      在线 {networkStatus.online_peer_count} 人 · 活跃转发流{" "}
+                      在线 {networkStatus.online_peer_count} 人 · 正在转发{" "}
                       {networkStatus.relay_active_streams}/
-                      {networkStatus.relay_max_streams} · 实时带宽{" "}
+                      {networkStatus.relay_max_streams} · 实时速率{" "}
                       {formatSpeed(networkStatus.relay_bytes_per_sec)}
                     </p>
                   </div>
@@ -1533,7 +1665,12 @@ export function SettingsPane({
                     </div>
                     <button
                       type="button"
-                      onClick={() => setEditingNetworkId((v) => !v)}
+                      onClick={() => {
+                        if (editingNetworkId) {
+                          setNetworkIdDraft(appSettings.network_id);
+                        }
+                        setEditingNetworkId((v) => !v);
+                      }}
                       className={actionButtonClass}
                     >
                       {editingNetworkId
@@ -1549,7 +1686,7 @@ export function SettingsPane({
                       <input
                         value={networkIdDraft}
                         onChange={(e) => setNetworkIdDraft(e.target.value)}
-                        placeholder="留空表示默认开放局域网；输入暗号如 design-dept-01"
+                        placeholder="留空表示默认开放局域网；输入暗号如 研发一组"
                         maxLength={64}
                         className="h-8 min-w-48 flex-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
                       />
@@ -1557,7 +1694,7 @@ export function SettingsPane({
                         type="button"
                         disabled={networkBusy}
                         onClick={() => void handleSaveNetworkId()}
-                        className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                        className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
                       >
                         应用并重扫
                       </button>
@@ -1585,7 +1722,7 @@ export function SettingsPane({
               <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-3.5 text-xs">
                 {!diagReport ? (
                   <p className="text-[var(--lm-text-muted)]">
-                    检测当前网络配置及防火墙对 UDP 47681 / 47682 端口的放行状态。
+                    检测当前网络配置及防火墙对局域网通信端口（47681 / 47682）的放行状态。
                   </p>
                 ) : (
                   <div className="space-y-2.5">
@@ -1598,19 +1735,19 @@ export function SettingsPane({
                           <CheckCircle2
                             size={15}
                             strokeWidth={1.75}
-                            className="mt-0.5 shrink-0 text-[#2EA121]"
+                            className="mt-0.5 shrink-0 text-[#2EA121] dark:text-[#6CD368]"
                           />
                         ) : item.status === "warn" ? (
                           <AlertTriangle
                             size={15}
                             strokeWidth={1.75}
-                            className="mt-0.5 shrink-0 text-[#D97706]"
+                            className="mt-0.5 shrink-0 text-[#D97706] dark:text-[#FFB156]"
                           />
                         ) : (
                           <AlertCircle
                             size={15}
                             strokeWidth={1.75}
-                            className="mt-0.5 shrink-0 text-[#D83931]"
+                            className="mt-0.5 shrink-0 text-[#D83931] dark:text-[#FF827D]"
                           />
                         )}
                         <div className="min-w-0 flex-1">
@@ -1621,7 +1758,7 @@ export function SettingsPane({
                             {item.detail}
                           </div>
                           {item.suggestion ? (
-                            <div className="mt-1 text-[11px] text-[var(--lm-brand)]">
+                            <div className="mt-1 text-[11px] text-[var(--lm-brand-text)]">
                               建议：{item.suggestion}
                             </div>
                           ) : null}
@@ -1767,7 +1904,7 @@ export function SettingsPane({
                           <span
                             className={`mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md ${
                               active
-                                ? "bg-[var(--lm-brand)] text-white"
+                                ? "bg-[var(--lm-brand)] text-[var(--lm-brand-fg)]"
                                 : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)]"
                             }`}
                           >
@@ -1778,7 +1915,7 @@ export function SettingsPane({
                               <span
                                 className={`text-xs font-medium ${
                                   active
-                                    ? "text-[var(--lm-brand)]"
+                                    ? "text-[var(--lm-brand-text)]"
                                     : "text-[var(--lm-text-primary)]"
                                 }`}
                               >
@@ -1788,7 +1925,7 @@ export function SettingsPane({
                                 <span
                                   className={`rounded px-1.5 py-0 text-[10px] leading-4 font-medium ${
                                     active
-                                      ? "bg-[var(--lm-brand)]/15 text-[var(--lm-brand)]"
+                                      ? "bg-[var(--lm-brand)]/15 text-[var(--lm-brand-text)]"
                                       : "bg-[var(--lm-surface)] text-[var(--lm-text-muted)]"
                                   }`}
                                 >
@@ -1898,6 +2035,7 @@ export function SettingsPane({
                   <div className="flex shrink-0 items-center gap-3">
                     <button
                       type="button"
+                      disabled={!appSettings.allow_nudge}
                       onClick={() => {
                         if (isTauriRuntime()) {
                           void limesApi.previewNudgePopup().catch((e) => onNotify(String(e), "error"));
@@ -1926,7 +2064,7 @@ export function SettingsPane({
                     <div className="flex items-center gap-2 text-[13.5px] text-[var(--lm-text-primary)]">
                       <span>离开 / 忙碌自动回复</span>
                       {appSettings.auto_reply_enabled ? (
-                        <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-brand)]">
+                        <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-brand-text)]">
                           已开启
                         </span>
                       ) : null}
@@ -1973,7 +2111,7 @@ export function SettingsPane({
               <div className="space-y-3 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-4 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
+                    <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
                       <span>一键安全锁屏</span>
                       {lockStatus ? (
                         lockStatus.registered ? (
@@ -1981,7 +2119,7 @@ export function SettingsPane({
                             已注册生效
                           </span>
                         ) : (
-                          <span className="rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+                          <span className="min-w-0 rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] [overflow-wrap:anywhere] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
                             冲突：{lockStatus.conflict_reason}
                           </span>
                         )
@@ -1998,7 +2136,7 @@ export function SettingsPane({
 
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--lm-border-subtle)] pt-3">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
+                    <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
                       <span>唤起 / 显示主窗口</span>
                       {showStatus ? (
                         showStatus.registered ? (
@@ -2006,7 +2144,7 @@ export function SettingsPane({
                             已注册生效
                           </span>
                         ) : (
-                          <span className="rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+                          <span className="min-w-0 rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] [overflow-wrap:anywhere] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
                             冲突：{showStatus.conflict_reason}
                           </span>
                         )
@@ -2023,7 +2161,7 @@ export function SettingsPane({
 
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--lm-border-subtle)] pt-3">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
+                    <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
                       <span>屏幕截图</span>
                       {screenshotStatus ? (
                         screenshotStatus.registered ? (
@@ -2031,7 +2169,7 @@ export function SettingsPane({
                             已注册生效
                           </span>
                         ) : (
-                          <span className="rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+                          <span className="min-w-0 rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] [overflow-wrap:anywhere] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
                             冲突：{screenshotStatus.conflict_reason}
                           </span>
                         )
@@ -2048,7 +2186,7 @@ export function SettingsPane({
 
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--lm-border-subtle)] pt-3">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
+                    <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
                       <span>隐藏主窗截图</span>
                       {hideScreenshotStatus ? (
                         hideScreenshotStatus.registered ? (
@@ -2056,7 +2194,7 @@ export function SettingsPane({
                             已注册生效
                           </span>
                         ) : (
-                          <span className="rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+                          <span className="min-w-0 rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] [overflow-wrap:anywhere] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
                             冲突：{hideScreenshotStatus.conflict_reason}
                           </span>
                         )
@@ -2073,16 +2211,17 @@ export function SettingsPane({
                   />
                 </div>
 
-                <div className="flex items-center justify-between border-t border-[var(--lm-border-subtle)] pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--lm-border-subtle)] pt-3">
                   <span className="text-[11px] text-[var(--lm-text-muted)]">
-                    格式示例：Ctrl+Alt+A、Ctrl+Alt+Shift+A（需含修饰键）
+                    格式示例：Ctrl+Alt+A、Ctrl+Alt+Shift+A（需包含组合键）
                   </span>
                   <button
                     type="button"
+                    disabled={savingShortcuts}
                     onClick={() => void handleSaveShortcuts()}
-                    className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)]"
+                    className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
                   >
-                    保存并重新注册
+                    {savingShortcuts ? "保存中..." : "保存并生效"}
                   </button>
                 </div>
               </div>
@@ -2153,37 +2292,62 @@ export function SettingsPane({
         };
 
         const handlePickInstaller = async () => {
+          if (pickingReleaseFile) return;
           if (!isTauriRuntime()) {
             onNotify("选择安装包需在桌面客户端中运行");
             return;
           }
-          const picked = await limesApi.pickUpdateInstallerFile();
-          if (picked) setImportPackagePath(picked);
+          setPickingReleaseFile(true);
+          try {
+            const picked = await limesApi.pickUpdateInstallerFile();
+            if (picked) setImportPackagePath(picked);
+          } catch (err) {
+            onNotify(`选择安装包失败：${String(err)}`, "error");
+          } finally {
+            setPickingReleaseFile(false);
+          }
         };
 
         const handlePickManifest = async () => {
+          if (pickingReleaseFile) return;
           if (!isTauriRuntime()) {
             onNotify("选择更新清单需在桌面客户端中运行");
             return;
           }
-          const picked = await limesApi.pickUpdateManifestFile();
-          if (picked) setImportManifestPath(picked);
+          setPickingReleaseFile(true);
+          try {
+            const picked = await limesApi.pickUpdateManifestFile();
+            if (picked) setImportManifestPath(picked);
+          } catch (err) {
+            onNotify(`选择更新清单失败：${String(err)}`, "error");
+          } finally {
+            setPickingReleaseFile(false);
+          }
         };
 
         const handleSubmitImport = async () => {
-          if (!importPackagePath.trim() || !importManifestPath.trim()) {
+          const pkg = importPackagePath.trim();
+          const mf = importManifestPath.trim();
+          if (!pkg || !mf) {
             onNotify("请先选择安装包与对应的更新清单文件", "error");
+            return;
+          }
+          if (!/\.(exe|msi)$/i.test(pkg)) {
+            onNotify("安装包文件须为 .exe 或 .msi 格式", "error");
+            return;
+          }
+          if (!/\.json$/i.test(mf)) {
+            onNotify("更新清单文件须为 .json 格式", "error");
             return;
           }
           setImportingRelease(true);
           try {
-            await onImportRelease(
-              importPackagePath.trim(),
-              importManifestPath.trim(),
-            );
-            setImportPanelOpen(false);
-            setImportPackagePath("");
-            setImportManifestPath("");
+            const ok = await onImportRelease(pkg, mf);
+            if (ok) {
+              setImportPanelOpen(false);
+              setImportPackagePath("");
+              setImportManifestPath("");
+            }
           } finally {
             setImportingRelease(false);
           }
@@ -2237,7 +2401,7 @@ export function SettingsPane({
                         <ArrowUpCircle
                           size={16}
                           strokeWidth={1.75}
-                          className="shrink-0 text-[var(--lm-brand)]"
+                          className="shrink-0 text-[var(--lm-brand-text)]"
                         />
                         <span className="text-sm font-semibold text-[var(--lm-text-primary)]">
                           发现新版本 v{available.version}
@@ -2247,7 +2411,7 @@ export function SettingsPane({
                           已通过安全校验
                         </span>
                       </div>
-                      <p className="mt-1 text-xs text-[var(--lm-text-muted)]">
+                      <p className="mt-1 min-w-0 [overflow-wrap:anywhere] text-xs text-[var(--lm-text-muted)]">
                         {available.file_name} · {formatBytes(available.file_size)}
                         {updateStatus && updateStatus.available_seeder_count > 0
                           ? ` · 局域网内 ${updateStatus.available_seeder_count} 台设备可获取`
@@ -2260,7 +2424,7 @@ export function SettingsPane({
                         type="button"
                         disabled={updateActionBusy}
                         onClick={() => void handleApplyClick()}
-                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
                       >
                         <RotateCcw size={13} strokeWidth={1.75} />
                         {updateActionBusy ? "准备重启..." : "立即重启更新"}
@@ -2268,7 +2432,14 @@ export function SettingsPane({
                     ) : phase === "downloading" || phase === "verifying" ? (
                       <button
                         type="button"
-                        onClick={() => void onCancelUpdateDownload()}
+                        disabled={updateActionBusy}
+                        onClick={() => {
+                          if (updateActionBusy) return;
+                          setUpdateActionBusy(true);
+                          void onCancelUpdateDownload().finally(() =>
+                            setUpdateActionBusy(false),
+                          );
+                        }}
                         className={actionButtonClass}
                       >
                         暂停
@@ -2278,7 +2449,7 @@ export function SettingsPane({
                         type="button"
                         disabled={updateActionBusy}
                         onClick={() => void handleDownloadClick()}
-                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
                       >
                         <Download size={13} strokeWidth={1.75} />
                         {phase === "failed" ? "重试获取" : "获取更新"}
@@ -2294,7 +2465,7 @@ export function SettingsPane({
 
                   {phase === "downloading" || phase === "verifying" ? (
                     <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px] text-[var(--lm-text-secondary)] tabular-nums">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--lm-text-secondary)] tabular-nums">
                         <span>
                           {phase === "verifying"
                             ? "下载完成，正在进行安全校验..."
@@ -2359,7 +2530,7 @@ export function SettingsPane({
                       <div className="flex flex-wrap items-center gap-2 text-[13.5px] text-[var(--lm-text-primary)]">
                         <span>分享已校验的新版本安装包</span>
                         {shared ? (
-                          <span className="inline-flex items-center gap-1 rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-brand)]">
+                          <span className="inline-flex items-center gap-1 rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-brand-text)]">
                             <Share2 size={10} strokeWidth={1.75} />
                             正在分享 v{shared.version}
                           </span>
@@ -2373,7 +2544,14 @@ export function SettingsPane({
                       {shared ? (
                         <button
                           type="button"
-                          onClick={() => void onClearSharedRelease()}
+                          disabled={updateActionBusy}
+                          onClick={() => {
+                            if (updateActionBusy) return;
+                            setUpdateActionBusy(true);
+                            void onClearSharedRelease().finally(() =>
+                              setUpdateActionBusy(false),
+                            );
+                          }}
                           className={`${actionButtonClass} gap-1.5 text-[#D83931] dark:text-[#FF827D]`}
                         >
                           <Trash2 size={13} strokeWidth={1.75} />
@@ -2456,7 +2634,7 @@ export function SettingsPane({
                         />
                       </div>
 
-                      <div className="flex items-center justify-between gap-3 pt-1">
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                         <span className="text-[11px] text-[var(--lm-text-muted)]">
                           仅通过安全校验的官方安装包允许在局域网内分发
                         </span>
@@ -2468,7 +2646,7 @@ export function SettingsPane({
                             !importManifestPath.trim()
                           }
                           onClick={() => void handleSubmitImport()}
-                          className="inline-flex h-8 shrink-0 items-center justify-center rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                          className="inline-flex h-8 shrink-0 items-center justify-center rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
                         >
                           {importingRelease ? "校验中..." : "校验并开启分享"}
                         </button>
@@ -2501,11 +2679,11 @@ export function SettingsPane({
                     {selfProfile.device_name}
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-4 py-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 py-3.5">
                   <span className="text-[var(--lm-text-secondary)]">
-                    监听端口
+                    通信地址
                   </span>
-                  <span className="font-mono text-xs text-[var(--lm-text-primary)]">
+                  <span className="min-w-0 break-all text-right font-mono text-xs text-[var(--lm-text-primary)]">
                     {networkStatus.quic_addr}
                   </span>
                 </div>
@@ -2580,6 +2758,7 @@ export function SettingsPane({
           settings={appSettings}
           onUpdateSettings={onUpdateSettings}
           onClose={() => setAutoReplyModalOpen(false)}
+          onNotify={onNotify}
         />
       ) : null}
     </>
@@ -2594,7 +2773,7 @@ export function SettingsPane({
               设置
             </h1>
           </div>
-          <div className="no-scrollbar flex items-center gap-1 overflow-x-auto px-3 pb-2.5">
+          <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2.5">
             {CATEGORIES.map((item) => {
               const active = category === item.id;
               return (
@@ -2604,7 +2783,7 @@ export function SettingsPane({
                   onClick={() => setCategory(item.id)}
                   className={`inline-flex h-7 shrink-0 items-center rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition ${
                     active
-                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                       : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
                   }`}
                 >
@@ -2650,7 +2829,7 @@ export function SettingsPane({
                 onClick={() => setCategory(item.id)}
                 className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-3 text-left text-[13px] font-medium transition ${
                   active
-                    ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                    ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                     : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
                 }`}
               >
@@ -2659,7 +2838,7 @@ export function SettingsPane({
                   strokeWidth={1.75}
                   className={
                     active
-                      ? "text-[var(--lm-brand)]"
+                      ? "text-[var(--lm-brand-text)]"
                       : "text-[var(--lm-text-secondary)]"
                   }
                 />

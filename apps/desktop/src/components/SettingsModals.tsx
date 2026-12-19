@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -34,26 +34,18 @@ import type {
   UpdateAppSettingsPatch,
 } from "../types/limes";
 
+import { useEscapeClose } from "../lib/useEscapeClose";
+
 const modalOverlayClass =
   "fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4";
 const modalCardClass =
   "flex max-h-[84vh] w-full flex-col overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl";
 const inputClass =
-  "h-8 w-full rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2.5 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none";
+  "h-8 w-full min-w-0 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2.5 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none";
 const secondaryBtnClass =
-  "inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-[var(--lm-border)] px-3 text-xs font-medium text-[var(--lm-text-primary)] transition hover:bg-[var(--lm-hover)] disabled:opacity-45";
+  "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-[var(--lm-border)] px-3 text-xs font-medium text-[var(--lm-text-primary)] transition hover:bg-[var(--lm-hover)] disabled:opacity-45";
 const primaryBtnClass =
-  "inline-flex h-8 items-center justify-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45";
-
-function useEscapeClose(onClose: () => void) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-}
+  "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45";
 
 // ---------------------------------------------------------------------------
 // 1. My Devices & One-Time 120s QR Pairing Modal
@@ -74,7 +66,10 @@ export function DevicesAndPairingModal({
   const [qrBusy, setQrBusy] = useState(false);
   const [remainingSecs, setRemainingSecs] = useState(0);
   const [revokingId, setRevokingId] = useState<string | null>(null);
-  useEscapeClose(onClose);
+  const qrActiveRef = useRef(false);
+  qrActiveRef.current = qr !== null;
+  const canClose = !qrBusy && revokingId === null;
+  useEscapeClose(true, onClose, canClose);
 
   const loadDevices = async () => {
     if (!isTauriRuntime()) {
@@ -109,7 +104,7 @@ export function DevicesAndPairingModal({
   useEffect(() => {
     void loadDevices();
     return () => {
-      if (isTauriRuntime()) {
+      if (isTauriRuntime() && qrActiveRef.current) {
         void limesApi.cancelPairingQr().catch(() => {});
       }
     };
@@ -121,9 +116,14 @@ export function DevicesAndPairingModal({
     const update = () => {
       const rem = Math.max(0, Math.ceil((qr.expires_at_ms - Date.now()) / 1000));
       setRemainingSecs(rem);
+      return rem;
     };
-    update();
-    const timer = window.setInterval(update, 500);
+    if (update() === 0) return;
+    const timer = window.setInterval(() => {
+      if (update() === 0) {
+        window.clearInterval(timer);
+      }
+    }, 500);
     return () => window.clearInterval(timer);
   }, [qr]);
 
@@ -148,24 +148,31 @@ export function DevicesAndPairingModal({
     setRevokingId(dev.device_id);
     try {
       await limesApi.revokeDevice(dev.device_id);
-      onNotify(`已吊销设备「${dev.device_name}」并广播至局域网`);
+      onNotify(`已移除设备「${dev.device_name}」授权并同步至局域网`);
       await loadDevices();
     } catch (err) {
-      onNotify(`吊销设备失败：${String(err)}`, "error");
+      onNotify(`移除设备授权失败：${String(err)}`, "error");
     } finally {
       setRevokingId(null);
     }
   };
 
   return (
-    <div className={modalOverlayClass} onClick={onClose}>
+    <div
+      className={modalOverlayClass}
+      onClick={() => {
+        if (canClose) onClose();
+      }}
+    >
       <div
+        role="dialog"
+        aria-modal="true"
         className={`${modalCardClass} max-w-2xl`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex h-13 shrink-0 items-center justify-between border-b border-[var(--lm-border)] px-5">
           <div className="flex items-center gap-2">
-            <QrCode size={16} strokeWidth={1.75} className="text-[var(--lm-brand)]" />
+            <QrCode size={16} strokeWidth={1.75} className="text-[var(--lm-brand-text)]" />
             <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
               我的设备与扫码配对
             </h2>
@@ -188,7 +195,7 @@ export function DevicesAndPairingModal({
                 一次性扫码配对（120 秒有效）
               </span>
               {qr && remainingSecs > 0 ? (
-                <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--lm-brand)] tabular-nums">
+                <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--lm-brand-text)] tabular-nums">
                   剩余 {remainingSecs}s
                 </span>
               ) : null}
@@ -200,7 +207,7 @@ export function DevicesAndPairingModal({
             <div className="my-4 flex flex-1 flex-col items-center justify-center">
               {!hasMasterUserKey ? (
                 <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 text-center text-xs text-[var(--lm-text-muted)]">
-                  当前设备为附属设备，仅主控桌面端可签发新设备证书。
+                  当前设备为已配对设备，仅当前主设备可生成新设备配对码。
                 </div>
               ) : qr ? (
                 <div className="flex flex-col items-center">
@@ -215,14 +222,14 @@ export function DevicesAndPairingModal({
                         <button
                           type="button"
                           onClick={() => void handleGenerateQr()}
-                          className="mt-2 rounded-md bg-[var(--lm-brand)] px-3 py-1 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)]"
+                          className="mt-2 rounded-md bg-[var(--lm-brand)] px-3 py-1 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)]"
                         >
                           重新生成
                         </button>
                       </div>
                     ) : null}
                   </div>
-                  <div className="mt-2.5 max-w-full text-center font-mono text-[10px] text-[var(--lm-text-muted)]">
+                  <div className="mt-2.5 max-w-full [overflow-wrap:anywhere] text-center font-mono text-[10px] text-[var(--lm-text-muted)]">
                     直连：{qr.direct_addrs.slice(0, 2).join(" / ")}
                     {qr.bridge_addrs.length > 0
                       ? ` · 中继 ${qr.bridge_addrs.length} 个`
@@ -250,7 +257,9 @@ export function DevicesAndPairingModal({
                     type="button"
                     onClick={() => {
                       setQr(null);
-                      if (isTauriRuntime()) void limesApi.cancelPairingQr();
+                      if (isTauriRuntime()) {
+                        void limesApi.cancelPairingQr().catch(() => {});
+                      }
                     }}
                     className={secondaryBtnClass}
                   >
@@ -316,13 +325,13 @@ export function DevicesAndPairingModal({
                               {dev.device_name}
                             </span>
                             {dev.is_current ? (
-                              <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-brand)]">
+                              <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-brand-text)]">
                                 本机
                               </span>
                             ) : null}
                             {dev.is_revoked ? (
                               <span className="rounded bg-[#FEECEB] px-1.5 py-0.5 text-[10px] font-medium text-[#D83931] dark:bg-[#422325] dark:text-[#FF827D]">
-                                已吊销
+                                已移除
                               </span>
                             ) : dev.is_online ? (
                               <span className="rounded bg-[#E8F8E7] px-1.5 py-0.5 text-[10px] font-medium text-[#1D7F14] dark:bg-[#1D3521] dark:text-[#6CD368]">
@@ -349,7 +358,7 @@ export function DevicesAndPairingModal({
                           className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[#F9C6C4] px-2 text-[11px] font-medium text-[#D83931] hover:bg-[#FEECEB] disabled:opacity-45 dark:border-[#5C2B2C] dark:text-[#FF827D] dark:hover:bg-[#422325]"
                         >
                           <ShieldAlert size={12} strokeWidth={1.75} />
-                          {revokingId === dev.device_id ? "吊销中" : "吊销"}
+                          {revokingId === dev.device_id ? "移除中" : "移除授权"}
                         </button>
                       ) : null}
                     </div>
@@ -378,7 +387,7 @@ export function AppLockManageModal({
 }: {
   appLock: AppLockStatusDto;
   settings: AppSettingsDto;
-  onUpdateSettings: (patch: UpdateAppSettingsPatch) => Promise<void>;
+  onUpdateSettings: (patch: UpdateAppSettingsPatch) => Promise<boolean>;
   onRefreshSnapshot: () => Promise<void>;
   onClose: () => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
@@ -394,22 +403,35 @@ export function AppLockManageModal({
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  useEscapeClose(onClose);
+  const copiedTimerRef = useRef<number | null>(null);
+  const canDismiss = !busy && !generatedCode;
+  useEscapeClose(true, onClose, canDismiss);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleSetup = async () => {
-    if (newPw.trim().length < 4) {
+    const trimmedNew = newPw.trim();
+    const trimmedConfirm = confirmPw.trim();
+    if (trimmedNew.length < 4) {
       setError("访问密码至少需要 4 位字符");
       return;
     }
-    if (newPw !== confirmPw) {
+    if (trimmedNew !== trimmedConfirm) {
       setError("两次输入的密码不一致");
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      const code = await limesApi.setupAppLock(newPw);
+      const code = await limesApi.setupAppLock(trimmedNew);
       setGeneratedCode(code);
+      setSubMode("change");
       setNewPw("");
       setConfirmPw("");
       await onRefreshSnapshot();
@@ -426,24 +448,26 @@ export function AppLockManageModal({
       setError("请输入当前密码");
       return;
     }
-    if (newPw.trim().length < 4) {
+    const trimmedNew = newPw.trim();
+    const trimmedConfirm = confirmPw.trim();
+    if (trimmedNew.length < 4) {
       setError("新密码至少需要 4 位字符");
       return;
     }
-    if (newPw !== confirmPw) {
+    if (trimmedNew !== trimmedConfirm) {
       setError("两次输入的新密码不一致");
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      const code = await limesApi.changeAppLockPassword(currentPw, newPw);
+      const code = await limesApi.changeAppLockPassword(currentPw, trimmedNew);
       setGeneratedCode(code);
       setCurrentPw("");
       setNewPw("");
       setConfirmPw("");
       await onRefreshSnapshot();
-      onNotify("访问密码已修改，并已轮换新的一次性 24 位恢复码");
+      onNotify("访问密码已修改，并已生成新的一次性 24 位恢复码");
     } catch (err) {
       setError(String(err));
     } finally {
@@ -476,11 +500,21 @@ export function AppLockManageModal({
   };
 
   const handleRecoveryReset = async () => {
-    if (!recoveryInput.trim()) {
+    const cleanCode = recoveryInput.trim();
+    if (!cleanCode) {
       setError("请输入 24 位恢复码");
       return;
     }
-    if (newPw.trim() && newPw !== confirmPw) {
+    if (newPw.length > 0 && newPw.trim().length === 0) {
+      setError("新密码不能全部为空格");
+      return;
+    }
+    const trimmedNew = newPw.trim();
+    if (trimmedNew && trimmedNew.length < 4) {
+      setError("新密码至少需要 4 位字符");
+      return;
+    }
+    if (trimmedNew && trimmedNew !== confirmPw.trim()) {
       setError("两次输入的新密码不一致");
       return;
     }
@@ -488,8 +522,8 @@ export function AppLockManageModal({
     setError(null);
     try {
       const res = await limesApi.resetAppLockWithRecoveryCode(
-        recoveryInput.trim(),
-        newPw.trim() || null,
+        cleanCode,
+        trimmedNew || null,
       );
       if (!res.valid) {
         setError("恢复码无效，请核对后重试");
@@ -498,6 +532,10 @@ export function AppLockManageModal({
       await onRefreshSnapshot();
       if (res.new_recovery_code) {
         setGeneratedCode(res.new_recovery_code);
+        setSubMode("change");
+        setRecoveryInput("");
+        setNewPw("");
+        setConfirmPw("");
         onNotify("已通过恢复码重置密码并生成新恢复码");
       } else {
         onNotify("已通过恢复码关闭访问密码锁屏");
@@ -512,28 +550,51 @@ export function AppLockManageModal({
 
   const handleCopyCode = async () => {
     if (!generatedCode) return;
-    await navigator.clipboard.writeText(generatedCode);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
+    try {
+      if (isTauriRuntime()) {
+        await limesApi.copyPlainText(generatedCode);
+      } else {
+        await navigator.clipboard.writeText(generatedCode);
+      }
+      setCopied(true);
+      onNotify("已复制 24 位恢复码");
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
+    } catch (err) {
+      onNotify(`复制恢复码失败：${String(err)}`, "error");
+    }
   };
 
   return (
-    <div className={modalOverlayClass} onClick={onClose}>
+    <div
+      className={modalOverlayClass}
+      onClick={() => {
+        if (canDismiss) onClose();
+      }}
+    >
       <div
+        role="dialog"
+        aria-modal="true"
         className={`${modalCardClass} max-w-lg`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex h-13 shrink-0 items-center justify-between border-b border-[var(--lm-border)] px-5">
           <div className="flex items-center gap-2">
-            <Lock size={16} strokeWidth={1.75} className="text-[var(--lm-brand)]" />
+            <Lock size={16} strokeWidth={1.75} className="text-[var(--lm-brand-text)]" />
             <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
               应用安全锁屏与恢复码
             </h2>
           </div>
           <button
             type="button"
+            disabled={!canDismiss}
             onClick={onClose}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] disabled:opacity-35"
             aria-label="关闭"
           >
             <X size={16} strokeWidth={1.75} />
@@ -543,15 +604,15 @@ export function AppLockManageModal({
         <div className="space-y-4 overflow-y-auto p-5">
           {/* Recovery Code Display Banner */}
           {generatedCode ? (
-            <div className="rounded-lg border border-[#F5D0A9] bg-[#FFF7EB] p-4 text-xs text-[#9A4D00] dark:border-[#6B4A23] dark:bg-[#3A2B18] dark:text-[#FFBE73]">
+            <div className="space-y-3 rounded-lg border border-[#F5D0A9] bg-[#FFF7EB] p-4 text-xs text-[#9A4D00] dark:border-[#6B4A23] dark:bg-[#3A2B18] dark:text-[#FFBE73]">
               <div className="flex items-center gap-1.5 font-semibold">
                 <KeyRound size={14} strokeWidth={1.75} />
                 一次性 24 位恢复码（仅展示这一次，请立即保存）
               </div>
-              <p className="mt-1 leading-relaxed opacity-90">
+              <p className="leading-relaxed opacity-90">
                 请妥善保存此恢复码；忘记密码时可使用它重置锁屏，不会影响现有聊天记录。
               </p>
-              <div className="mt-2.5 flex items-center justify-between gap-2 rounded-md bg-white/85 px-3 py-2 font-mono text-[12px] font-semibold tracking-wider text-[#1F2329] select-all dark:bg-black/30 dark:text-[#F3F4F6]">
+              <div className="flex items-center justify-between gap-2 rounded-md bg-white/85 px-3 py-2 font-mono text-[12px] font-semibold tracking-wider text-[#1F2329] select-all dark:bg-black/30 dark:text-[#F3F4F6]">
                 <span className="break-all">{generatedCode}</span>
                 <button
                   type="button"
@@ -560,7 +621,7 @@ export function AppLockManageModal({
                 >
                   {copied ? (
                     <>
-                      <Check size={12} strokeWidth={2} className="text-[#2EA121]" />
+                      <Check size={12} strokeWidth={2} className="text-[#2EA121] dark:text-[#6CD368]" />
                       已复制
                     </>
                   ) : (
@@ -569,6 +630,15 @@ export function AppLockManageModal({
                       复制
                     </>
                   )}
+                </button>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setGeneratedCode(null)}
+                  className={primaryBtnClass}
+                >
+                  我已妥善保存
                 </button>
               </div>
             </div>
@@ -623,7 +693,7 @@ export function AppLockManageModal({
             </div>
 
             {appLock.enabled ? (
-              <div className="flex items-center justify-between border-t border-[var(--lm-border-subtle)] pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--lm-border-subtle)] pt-3">
                 <span className="text-[11px] text-[var(--lm-text-secondary)]">
                   快捷键 <kbd className="rounded bg-[var(--lm-surface)] px-1 font-mono">{settings.shortcut_quick_lock}</kbd> 或托盘右键均可一键锁屏
                 </span>
@@ -661,7 +731,7 @@ export function AppLockManageModal({
                   }}
                   className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
                     subMode === t.id
-                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                       : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-surface)]"
                   }`}
                 >
@@ -697,7 +767,7 @@ export function AppLockManageModal({
                   className={inputClass}
                 />
               </label>
-              {error ? <p className="text-xs text-[#D83931]">{error}</p> : null}
+              {error ? <p className="text-xs text-[#D83931] dark:text-[#FF827D]">{error}</p> : null}
               <div className="flex justify-end gap-2 pt-1">
                 <button type="button" onClick={onClose} className={secondaryBtnClass}>
                   取消
@@ -708,7 +778,7 @@ export function AppLockManageModal({
                   onClick={() => void handleSetup()}
                   className={primaryBtnClass}
                 >
-                  {busy ? "生成密钥..." : "开启访问密码并生成恢复码"}
+                  {busy ? "正在保存..." : "开启访问密码并生成恢复码"}
                 </button>
               </div>
             </div>
@@ -725,7 +795,7 @@ export function AppLockManageModal({
                   className={inputClass}
                 />
               </label>
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="block">
                   <span className="mb-1 block text-xs text-[var(--lm-text-secondary)]">
                     新密码
@@ -749,7 +819,7 @@ export function AppLockManageModal({
                   />
                 </label>
               </div>
-              {error ? <p className="text-xs text-[#D83931]">{error}</p> : null}
+              {error ? <p className="text-xs text-[#D83931] dark:text-[#FF827D]">{error}</p> : null}
               <div className="flex justify-end gap-2 pt-1">
                 <button type="button" onClick={onClose} className={secondaryBtnClass}>
                   关闭
@@ -760,7 +830,7 @@ export function AppLockManageModal({
                   onClick={() => void handleChange()}
                   className={primaryBtnClass}
                 >
-                  {busy ? "更新中..." : "修改密码并轮换恢复码"}
+                  {busy ? "更新中..." : "修改密码并更新恢复码"}
                 </button>
               </div>
             </div>
@@ -777,7 +847,7 @@ export function AppLockManageModal({
                   className={inputClass}
                 />
               </label>
-              {error ? <p className="text-xs text-[#D83931]">{error}</p> : null}
+              {error ? <p className="text-xs text-[#D83931] dark:text-[#FF827D]">{error}</p> : null}
               <div className="flex justify-end gap-2 pt-1">
                 <button type="button" onClick={onClose} className={secondaryBtnClass}>
                   取消
@@ -805,7 +875,7 @@ export function AppLockManageModal({
                   className={`${inputClass} font-mono`}
                 />
               </label>
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="block">
                   <span className="mb-1 block text-xs text-[var(--lm-text-secondary)]">
                     新密码（留空则直接关闭）
@@ -829,7 +899,7 @@ export function AppLockManageModal({
                   />
                 </label>
               </div>
-              {error ? <p className="text-xs text-[#D83931]">{error}</p> : null}
+              {error ? <p className="text-xs text-[#D83931] dark:text-[#FF827D]">{error}</p> : null}
               <div className="flex justify-end gap-2 pt-1">
                 <button type="button" onClick={onClose} className={secondaryBtnClass}>
                   取消
@@ -882,10 +952,11 @@ export function StorageAndBackupModal({
 
   // Readable export state
   const [exportConvId, setExportConvId] = useState(
-    conversations[0]?.conv_id ?? "self",
+    conversations[0]?.conv_id ?? "",
   );
   const [exportFormat, setExportFormat] = useState<"markdown" | "txt">("markdown");
-  useEscapeClose(onClose);
+  const [backupPassConfirm, setBackupPassConfirm] = useState("");
+  useEscapeClose(true, onClose, !busy);
 
   const loadStats = async () => {
     if (!isTauriRuntime()) {
@@ -928,7 +999,7 @@ export function StorageAndBackupModal({
       const rep = await limesApi.cleanupStorage(clearCas, clearLogs, vacuumDb);
       const freed = rep.cas_freed_bytes + rep.logs_freed_bytes;
       onNotify(
-        `清理完成：释放 ${formatBytes(freed)}（缓存 ${rep.cas_removed_objects} 项，日志 ${rep.logs_removed_files} 份${rep.vacuumed ? "，已完成数据库瘦身" : ""}）`,
+        `清理完成：释放 ${formatBytes(freed)}（缓存 ${rep.cas_removed_objects} 项，日志 ${rep.logs_removed_files} 份${rep.vacuumed ? "，已整理存储空间" : ""}）`,
       );
       await loadStats();
     } catch (err) {
@@ -939,25 +1010,38 @@ export function StorageAndBackupModal({
   };
 
   const handleExportBackup = async () => {
-    if (!isTauriRuntime()) return;
-    if (includeIdentity && !backupPass.trim()) {
-      onNotify("包含主身份密钥时必须设置加密口令", "error");
+    if (busy) return;
+    if (!isTauriRuntime()) {
+      onNotify("备份导出需在桌面客户端中运行");
       return;
     }
-    const day = new Date().toISOString().slice(0, 10);
-    const outPath = await limesApi.pickSaveWithFilter(
-      `limes-backup-${day}.limes-backup`,
-      "导出聊天记录备份包",
-      "Limes 备份包",
-      ["limes-backup"],
-    );
-    if (!outPath) return;
+    const trimmedPass = backupPass.trim();
+    if (includeIdentity && !trimmedPass) {
+      onNotify("包含账号凭证时必须设置加密口令", "error");
+      return;
+    }
+    if (trimmedPass && trimmedPass.length < 4) {
+      onNotify("备份加密口令至少需要 4 位字符", "error");
+      return;
+    }
+    if (trimmedPass && trimmedPass !== backupPassConfirm.trim()) {
+      onNotify("两次输入的加密口令不一致", "error");
+      return;
+    }
     setBusy(true);
     try {
+      const day = new Date().toISOString().slice(0, 10);
+      const outPath = await limesApi.pickSaveWithFilter(
+        `limes-backup-${day}.limes-backup`,
+        "导出聊天记录备份包",
+        "Limes 备份包",
+        ["limes-backup"],
+      );
+      if (!outPath) return;
       const rep = await limesApi.exportEncryptedBackup(
         outPath,
         includeIdentity,
-        backupPass.trim() || null,
+        trimmedPass || null,
       );
       onNotify(
         `备份导出成功（${formatBytes(rep.total_backup_bytes)}，含 ${rep.cas_file_count} 项媒体${rep.encrypted ? "，已加密" : ""}）`,
@@ -970,16 +1054,20 @@ export function StorageAndBackupModal({
   };
 
   const handleImportMerge = async () => {
-    if (!isTauriRuntime()) return;
-    const path = await limesApi.pickBackupFile();
-    if (!path) return;
+    if (busy) return;
+    if (!isTauriRuntime()) {
+      onNotify("备份恢复需在桌面客户端中运行");
+      return;
+    }
     setBusy(true);
     try {
+      const path = await limesApi.pickBackupFile();
+      if (!path) return;
       const rep = await limesApi.importBackupMerge(path, importPass.trim() || null);
       await onRefreshSnapshot();
       await loadStats();
       onNotify(
-        `合并完成：新增 ${rep.merged_messages} 条消息、${rep.merged_conversations} 个会话、${rep.merged_cas_objects} 项媒体，已重建全文索引`,
+        `合并完成：新增 ${rep.merged_messages} 条消息、${rep.merged_conversations} 个会话、${rep.merged_cas_objects} 项媒体，已更新搜索索引`,
       );
     } catch (err) {
       onNotify(`合并恢复失败：${String(err)}`, "error");
@@ -989,20 +1077,24 @@ export function StorageAndBackupModal({
   };
 
   const handleFullRestore = async () => {
-    if (!isTauriRuntime()) return;
-    const backupPath = await limesApi.pickBackupFile();
-    if (!backupPath) return;
-    const targetDir = await limesApi.pickDirectory("选择换机完整恢复的目标数据目录");
-    if (!targetDir) return;
+    if (busy) return;
+    if (!isTauriRuntime()) {
+      onNotify("完整恢复需在桌面客户端中运行");
+      return;
+    }
     setBusy(true);
     try {
+      const backupPath = await limesApi.pickBackupFile();
+      if (!backupPath) return;
+      const targetDir = await limesApi.pickDirectory("选择换机完整恢复的目标数据目录");
+      if (!targetDir) return;
       const rep = await limesApi.restoreBackupFull(
         backupPath,
         targetDir,
         importPass.trim() || null,
       );
       setRestoreResult(rep);
-      onNotify("完整恢复已写入目标目录并更新启动引导，重启应用后生效");
+      onNotify("完整恢复已写入目标目录并更新配置，重启应用后生效");
     } catch (err) {
       onNotify(`完整恢复失败：${String(err)}`, "error");
     } finally {
@@ -1011,19 +1103,23 @@ export function StorageAndBackupModal({
   };
 
   const handleExportReadable = async () => {
-    if (!isTauriRuntime()) return;
-    const conv = conversations.find((c) => c.conv_id === exportConvId);
-    const ext = exportFormat === "markdown" ? "md" : "txt";
-    const safeTitle = (conv?.title || "chat").replace(/[\\/:*?"<>|]/g, "_");
-    const outPath = await limesApi.pickSaveWithFilter(
-      `${safeTitle}-记录归档.${ext}`,
-      "导出会话聊天记录",
-      exportFormat === "markdown" ? "Markdown 文档" : "纯文本文件",
-      [ext],
-    );
-    if (!outPath) return;
+    if (busy || !exportConvId) return;
+    if (!isTauriRuntime()) {
+      onNotify("会话导出需在桌面客户端中运行");
+      return;
+    }
     setBusy(true);
     try {
+      const conv = conversations.find((c) => c.conv_id === exportConvId);
+      const ext = exportFormat === "markdown" ? "md" : "txt";
+      const safeTitle = (conv?.title || "chat").replace(/[\\/:*?"<>|]/g, "_");
+      const outPath = await limesApi.pickSaveWithFilter(
+        `${safeTitle}-记录归档.${ext}`,
+        "导出会话聊天记录",
+        exportFormat === "markdown" ? "Markdown 文档" : "纯文本文件",
+        [ext],
+      );
+      if (!outPath) return;
       const count = await limesApi.exportConversationReadable(
         exportConvId,
         exportFormat,
@@ -1038,14 +1134,21 @@ export function StorageAndBackupModal({
   };
 
   return (
-    <div className={modalOverlayClass} onClick={onClose}>
+    <div
+      className={modalOverlayClass}
+      onClick={() => {
+        if (!busy) onClose();
+      }}
+    >
       <div
+        role="dialog"
+        aria-modal="true"
         className={`${modalCardClass} max-w-xl`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex h-13 shrink-0 items-center justify-between border-b border-[var(--lm-border)] px-5">
           <div className="flex items-center gap-2">
-            <HardDrive size={16} strokeWidth={1.75} className="text-[var(--lm-brand)]" />
+            <HardDrive size={16} strokeWidth={1.75} className="text-[var(--lm-brand-text)]" />
             <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
               存储空间与记录备份
             </h2>
@@ -1060,12 +1163,12 @@ export function StorageAndBackupModal({
           </button>
         </div>
 
-        <div className="flex shrink-0 gap-1 border-b border-[var(--lm-border-subtle)] px-5 pt-2 text-xs">
+        <div className="flex shrink-0 flex-wrap gap-1 border-b border-[var(--lm-border-subtle)] px-5 pt-2 text-xs">
           {(
             [
               { id: "stats", label: "空间统计与清理" },
-              { id: "backup", label: "加密备份与跨机恢复" },
-              { id: "export", label: "会话导出 (MD/TXT)" },
+              { id: "backup", label: "加密备份与恢复" },
+              { id: "export", label: "会话导出" },
             ] as const
           ).map((t) => (
             <button
@@ -1074,7 +1177,7 @@ export function StorageAndBackupModal({
               onClick={() => setTab(t.id)}
               className={`border-b-2 px-3 pb-2 font-medium transition ${
                 tab === t.id
-                  ? "border-[var(--lm-brand)] text-[var(--lm-brand)]"
+                  ? "border-[var(--lm-brand)] text-[var(--lm-brand-text)]"
                   : "border-transparent text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
               }`}
             >
@@ -1183,7 +1286,7 @@ export function StorageAndBackupModal({
               {/* Export Backup */}
               <div className="space-y-3 rounded-lg border border-[var(--lm-border)] p-4">
                 <div className="flex items-center gap-1.5 font-semibold text-[var(--lm-text-primary)]">
-                  <Archive size={14} strokeWidth={1.75} className="text-[var(--lm-brand)]" />
+                  <Archive size={14} strokeWidth={1.75} className="text-[var(--lm-brand-text)]" />
                   导出完整备份包 (.limes-backup)
                 </div>
                 <p className="text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
@@ -1204,11 +1307,20 @@ export function StorageAndBackupModal({
                   onChange={(e) => setBackupPass(e.target.value)}
                   placeholder={
                     includeIdentity
-                      ? "请输入备份加密口令（必填）"
-                      : "可选：输入加密口令（建议设置以保护隐私）"
+                      ? "请输入备份加密口令（必填，至少 4 位）"
+                      : "可选：输入加密口令（至少 4 位，建议设置）"
                   }
                   className={inputClass}
                 />
+                {backupPass.trim() ? (
+                  <input
+                    type="password"
+                    value={backupPassConfirm}
+                    onChange={(e) => setBackupPassConfirm(e.target.value)}
+                    placeholder="再次输入备份加密口令确认"
+                    className={inputClass}
+                  />
+                ) : null}
                 <div className="flex justify-end">
                   <button
                     type="button"
@@ -1225,7 +1337,7 @@ export function StorageAndBackupModal({
               {/* Import / Merge / Full Restore */}
               <div className="space-y-3 rounded-lg border border-[var(--lm-border)] p-4">
                 <div className="flex items-center gap-1.5 font-semibold text-[var(--lm-text-primary)]">
-                  <Upload size={14} strokeWidth={1.75} className="text-[var(--lm-brand)]" />
+                  <Upload size={14} strokeWidth={1.75} className="text-[var(--lm-brand-text)]" />
                   从备份恢复或合并记录
                 </div>
                 <input
@@ -1256,13 +1368,22 @@ export function StorageAndBackupModal({
                 </div>
 
                 {restoreResult ? (
-                  <div className="flex items-center justify-between gap-3 rounded-md bg-[var(--lm-brand-soft)] p-3 text-[11px] text-[var(--lm-text-primary)]">
-                    <span>
-                      已恢复至 <code className="font-mono">{restoreResult.target_dir}</code>，重启应用后生效。
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-md bg-[var(--lm-brand-soft)] p-3 text-[11px] text-[var(--lm-text-primary)]">
+                    <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                      已恢复至 <code className="break-all font-mono">{restoreResult.target_dir}</code>，重启应用后生效。
                     </span>
                     <button
                       type="button"
-                      onClick={() => void limesApi.restartApp()}
+                      disabled={busy}
+                      onClick={() => {
+                        setBusy(true);
+                        void limesApi
+                          .restartApp()
+                          .catch((err) => {
+                            onNotify(`重启应用失败：${String(err)}`, "error");
+                            setBusy(false);
+                          });
+                      }}
                       className={primaryBtnClass}
                     >
                       立即重启
@@ -1310,7 +1431,7 @@ export function StorageAndBackupModal({
                       onClick={() => setExportFormat(opt.id)}
                       className={`h-7 rounded-md px-3 text-xs font-medium transition ${
                         exportFormat === opt.id
-                          ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand)] shadow-2xs"
+                          ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand-text)] shadow-2xs"
                           : "text-[var(--lm-text-secondary)]"
                       }`}
                     >
@@ -1359,19 +1480,33 @@ export function StorageLocationModal({
   const [newDataDir, setNewDataDir] = useState("");
   const [busy, setBusy] = useState(false);
   const [migResult, setMigResult] = useState<DataDirMigrationDto | null>(null);
-  useEscapeClose(onClose);
+  useEscapeClose(true, onClose, !busy);
 
   const handleBrowseRecv = async () => {
-    if (!isTauriRuntime()) return;
-    const picked = await limesApi.pickDirectory("选择文件默认接收目录");
-    if (picked) setNewRecvDir(picked);
+    if (busy) return;
+    if (!isTauriRuntime()) {
+      onNotify("选择目录需在桌面客户端中运行");
+      return;
+    }
+    try {
+      const picked = await limesApi.pickDirectory("选择文件默认接收目录");
+      if (picked) setNewRecvDir(picked);
+    } catch (err) {
+      onNotify(`选择目录失败：${String(err)}`, "error");
+    }
   };
 
   const handleSaveRecvDir = async () => {
-    if (!isTauriRuntime() || !newRecvDir.trim()) return;
+    if (busy) return;
+    if (!isTauriRuntime()) {
+      onNotify("更改接收目录需在桌面客户端中运行");
+      return;
+    }
+    const target = newRecvDir.trim();
+    if (!target) return;
     setBusy(true);
     try {
-      const rep = await limesApi.changeRecvDir(newRecvDir.trim(), moveExistingRecv);
+      const rep = await limesApi.changeRecvDir(target, moveExistingRecv);
       await onReloadSettings();
       onNotify(
         `文件接收目录已更新${rep.files_migrated > 0 ? `，已校验迁移 ${rep.files_migrated} 个历史文件` : "，立即对新接收文件生效"}`,
@@ -1384,18 +1519,39 @@ export function StorageLocationModal({
   };
 
   const handleBrowseDataDir = async () => {
-    if (!isTauriRuntime()) return;
-    const picked = await limesApi.pickDirectory("选择新的数据根目录（如 D:\\LimesData）");
-    if (picked) setNewDataDir(picked);
+    if (busy) return;
+    if (!isTauriRuntime()) {
+      onNotify("选择目录需在桌面客户端中运行");
+      return;
+    }
+    try {
+      const picked = await limesApi.pickDirectory("选择新的数据根目录（如 D:\\LimesData）");
+      if (picked) setNewDataDir(picked);
+    } catch (err) {
+      onNotify(`选择目录失败：${String(err)}`, "error");
+    }
   };
 
   const handleMigrateDataDir = async () => {
-    if (!isTauriRuntime() || !newDataDir.trim()) return;
+    if (busy) return;
+    if (!isTauriRuntime()) {
+      onNotify("迁移数据目录需在桌面客户端中运行");
+      return;
+    }
+    const target = newDataDir.trim();
+    if (!target) return;
+    if (
+      target.replace(/[\\/]+$/, "").toLowerCase() ===
+      settings.data_dir.replace(/[\\/]+$/, "").toLowerCase()
+    ) {
+      onNotify("新目录与当前数据目录相同，请选择其他目录", "error");
+      return;
+    }
     setBusy(true);
     try {
-      const rep = await limesApi.migrateDataDir(newDataDir.trim());
+      const rep = await limesApi.migrateDataDir(target);
       setMigResult(rep);
-      onNotify(`数据目录搬家成功（已校验 ${rep.files_copied} 个文件），请重启应用生效`);
+      onNotify(`数据目录迁移成功（已校验 ${rep.files_copied} 个文件），请重启应用生效`);
     } catch (err) {
       onNotify(`数据目录迁移失败（原目录完好无损）：${String(err)}`, "error");
     } finally {
@@ -1404,14 +1560,21 @@ export function StorageLocationModal({
   };
 
   return (
-    <div className={modalOverlayClass} onClick={onClose}>
+    <div
+      className={modalOverlayClass}
+      onClick={() => {
+        if (!busy) onClose();
+      }}
+    >
       <div
+        role="dialog"
+        aria-modal="true"
         className={`${modalCardClass} max-w-xl`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex h-13 shrink-0 items-center justify-between border-b border-[var(--lm-border)] px-5">
           <div className="flex items-center gap-2">
-            <FolderCog size={16} strokeWidth={1.75} className="text-[var(--lm-brand)]" />
+            <FolderCog size={16} strokeWidth={1.75} className="text-[var(--lm-brand-text)]" />
             <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
               文件接收路径与数据目录搬家
             </h2>
@@ -1440,6 +1603,7 @@ export function StorageLocationModal({
               />
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => void handleBrowseRecv()}
                 className={secondaryBtnClass}
               >
@@ -1477,8 +1641,8 @@ export function StorageLocationModal({
                 自动校验迁移
               </span>
             </div>
-            <p className="text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
-              当前目录：<code className="font-mono text-[var(--lm-text-primary)]">{settings.data_dir}</code>。
+            <p className="text-[11px] leading-relaxed [overflow-wrap:anywhere] text-[var(--lm-text-muted)]">
+              当前目录：<code className="break-all font-mono text-[var(--lm-text-primary)]">{settings.data_dir}</code>。
               会将现有聊天记录与缓存完整复制并校验至新目录，若中途失败则保持原目录不变。
             </p>
             <div className="flex gap-2">
@@ -1490,6 +1654,7 @@ export function StorageLocationModal({
               />
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => void handleBrowseDataDir()}
                 className={secondaryBtnClass}
               >
@@ -1501,16 +1666,25 @@ export function StorageLocationModal({
               <div className="space-y-2 rounded-md border border-[#C6E8C3] bg-[#F2FBF1] p-3 text-[11px] text-[#1D7F14] dark:border-[#2B4E30] dark:bg-[#1A2F1D] dark:text-[#6CD368]">
                 <div className="flex items-center gap-1.5 font-semibold">
                   <ShieldCheck size={14} strokeWidth={1.75} />
-                  搬家校验通过（共 {migResult.files_copied} 个文件，{formatBytes(migResult.bytes_copied)}）
+                  迁移校验通过（共 {migResult.files_copied} 个文件，{formatBytes(migResult.bytes_copied)}）
                 </div>
-                <div>
-                  引导指针已更新至 <code className="font-mono">{migResult.target_dir}</code>
+                <div className="[overflow-wrap:anywhere]">
+                  数据目录已切换至 <code className="break-all font-mono">{migResult.target_dir}</code>
                   ，旧目录保留供您核对后自行清理。
                 </div>
                 <div className="flex justify-end pt-1">
                   <button
                     type="button"
-                    onClick={() => void limesApi.restartApp()}
+                    disabled={busy}
+                    onClick={() => {
+                      setBusy(true);
+                      void limesApi
+                        .restartApp()
+                        .catch((err) => {
+                          onNotify(`重启应用失败：${String(err)}`, "error");
+                          setBusy(false);
+                        });
+                    }}
                     className={primaryBtnClass}
                   >
                     立即重启应用切换到新目录
@@ -1518,7 +1692,7 @@ export function StorageLocationModal({
                 </div>
               </div>
             ) : (
-              <div className="flex items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <span className="inline-flex items-center gap-1 text-[11px] text-[var(--lm-text-muted)]">
                   <AlertTriangle size={12} strokeWidth={1.75} />
                   迁移完成后需要重启应用切换新目录
@@ -1548,10 +1722,12 @@ export function AutoReplyModal({
   settings,
   onUpdateSettings,
   onClose,
+  onNotify,
 }: {
   settings: AppSettingsDto;
-  onUpdateSettings: (patch: UpdateAppSettingsPatch) => Promise<void>;
+  onUpdateSettings: (patch: UpdateAppSettingsPatch) => Promise<boolean>;
   onClose: () => void;
+  onNotify: (msg: string, tone?: "info" | "error") => void;
 }) {
   const [enabled, setEnabled] = useState(settings.auto_reply_enabled);
   const [message, setMessage] = useState(
@@ -1562,7 +1738,7 @@ export function AutoReplyModal({
   const [triggerDnd, setTriggerDnd] = useState(settings.auto_reply_trigger_dnd);
   const [cooldownSecs, setCooldownSecs] = useState(settings.auto_reply_cooldown_secs);
   const [saving, setSaving] = useState(false);
-  useEscapeClose(onClose);
+  useEscapeClose(true, onClose, !saving);
 
   const presets = [
     "您好，我现在暂时离开工位，稍后看到消息第一时间回复。",
@@ -1571,9 +1747,18 @@ export function AutoReplyModal({
   ];
 
   const handleSave = async () => {
+    if (saving) return;
+    if (enabled && !message.trim()) {
+      onNotify("启用自动回复时请填写回复内容", "error");
+      return;
+    }
+    if (enabled && !triggerAway && !triggerBusy && !triggerDnd) {
+      onNotify("启用自动回复时请至少选择一个触发状态", "error");
+      return;
+    }
     setSaving(true);
     try {
-      await onUpdateSettings({
+      const ok = await onUpdateSettings({
         auto_reply_enabled: enabled,
         auto_reply_message: message.trim(),
         auto_reply_trigger_away: triggerAway,
@@ -1581,15 +1766,25 @@ export function AutoReplyModal({
         auto_reply_trigger_dnd: triggerDnd,
         auto_reply_cooldown_secs: cooldownSecs,
       });
-      onClose();
+      if (ok) {
+        onNotify("自动回复设置已保存");
+        onClose();
+      }
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <div className={modalOverlayClass} onClick={onClose}>
+    <div
+      className={modalOverlayClass}
+      onClick={() => {
+        if (!saving) onClose();
+      }}
+    >
       <div
+        role="dialog"
+        aria-modal="true"
         className={`${modalCardClass} max-w-md`}
         onClick={(e) => e.stopPropagation()}
       >
@@ -1598,7 +1793,7 @@ export function AutoReplyModal({
             <MessageSquareReply
               size={16}
               strokeWidth={1.75}
-              className="text-[var(--lm-brand)]"
+              className="text-[var(--lm-brand-text)]"
             />
             <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
               离开 / 忙碌自动回复

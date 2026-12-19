@@ -194,7 +194,7 @@ export function ToolsPane({
         <ToolCard
           icon={Pin}
           title="桌面贴图"
-          desc="将本地图片或截图置顶悬浮在屏幕任意位置，支持滚轮缩放、透明度与 OCR。"
+          desc="将本地图片或截图置顶悬浮在屏幕任意位置，支持滚轮缩放、透明度与文字识别。"
           meta="无边框置顶 · 支持右键菜单"
           onClick={onPinLocalImage}
         />
@@ -342,7 +342,7 @@ export function ToolsPane({
                   onClick={() => onChangeSection(item.id)}
                   className={`inline-flex h-8 min-w-0 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium transition ${
                     active
-                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                       : "bg-[var(--lm-surface)]/70 text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                   }`}
                 >
@@ -392,7 +392,7 @@ export function ToolsPane({
                 onClick={() => onChangeSection(item.id)}
                 className={`flex h-9 w-full items-center justify-between gap-2 rounded-lg px-3 text-left text-[13px] transition ${
                   active
-                    ? "bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand)]"
+                    ? "bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand-text)]"
                     : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                 }`}
               >
@@ -404,7 +404,7 @@ export function ToolsPane({
                   <span
                     className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px] leading-none tabular-nums ${
                       active
-                        ? "bg-[var(--lm-brand)]/15 text-[var(--lm-brand)]"
+                        ? "bg-[var(--lm-brand)]/15 text-[var(--lm-brand-text)]"
                         : "bg-[var(--lm-surface)] text-[var(--lm-text-muted)]"
                     }`}
                   >
@@ -451,13 +451,13 @@ function ToolCard({
     >
       <div className="min-w-0">
         <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--lm-brand-soft)] text-[var(--lm-brand)] transition group-hover:bg-[var(--lm-brand)] group-hover:text-white">
+          <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)] transition group-hover:bg-[var(--lm-brand)] group-hover:text-[var(--lm-brand-fg)]">
             <Icon size={18} strokeWidth={1.75} />
           </span>
           <ArrowRight
             size={14}
             strokeWidth={1.75}
-            className="text-[var(--lm-text-muted)] transition group-hover:translate-x-0.5 group-hover:text-[var(--lm-brand)]"
+            className="text-[var(--lm-text-muted)] transition group-hover:translate-x-0.5 group-hover:text-[var(--lm-brand-text)]"
           />
         </div>
         <h3 className="mt-3 text-[13.5px] font-semibold text-[var(--lm-text-primary)]">

@@ -20,6 +20,7 @@ import type {
   UiPresence,
 } from "../types/limes";
 import { Avatar, PresenceBadge } from "./ui/Avatar";
+import { AnchoredPopover } from "./ui/AnchoredPopover";
 import { Tooltip } from "./ui/Tooltip";
 
 interface NavRailProps {
@@ -37,7 +38,7 @@ interface NavRailProps {
     department: string;
     statusText: string;
     offlineNotice: string;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   onOpenAvatarCrop: () => void;
   onResetAvatar: () => Promise<void>;
   onClickLockPlaceholder: () => void;
@@ -72,38 +73,58 @@ export function NavRail({
   const [statusText, setStatusText] = useState(selfProfile.status_text);
   const [offlineNotice, setOfflineNotice] = useState(selfProfile.offline_notice);
   const [saving, setSaving] = useState(false);
-  const popoverRef = useRef<HTMLDivElement>(null);
+  const [presenceBusy, setPresenceBusy] = useState(false);
+  const [resettingAvatar, setResettingAvatar] = useState(false);
+  const [nameError, setNameError] = useState<string | null>(null);
+  const avatarBtnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     setDisplayName(selfProfile.display_name);
     setDepartment(selfProfile.department);
     setStatusText(selfProfile.status_text);
     setOfflineNotice(selfProfile.offline_notice);
-  }, [selfProfile]);
-
-  useEffect(() => {
-    if (!profileOpen) return;
-    const handleOutside = (e: MouseEvent) => {
-      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
-        setProfileOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", handleOutside);
-    return () => window.removeEventListener("mousedown", handleOutside);
-  }, [profileOpen]);
+    setNameError(null);
+  }, [selfProfile, profileOpen]);
 
   const handleSaveProfile = async () => {
+    if (saving) return;
+    const trimmedName = displayName.trim();
+    if (!trimmedName) {
+      setNameError("姓名不能为空");
+      return;
+    }
+    setNameError(null);
     setSaving(true);
     try {
-      await onUpdateProfile({
-        displayName: displayName.trim() || selfProfile.display_name,
+      const ok = await onUpdateProfile({
+        displayName: trimmedName,
         department: department.trim(),
         statusText: statusText.trim(),
         offlineNotice: offlineNotice.trim(),
       });
-      setProfileOpen(false);
+      if (ok) setProfileOpen(false);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handlePresence = async (p: UiPresence) => {
+    if (presenceBusy) return;
+    setPresenceBusy(true);
+    try {
+      await onChangePresence(p);
+    } finally {
+      setPresenceBusy(false);
+    }
+  };
+
+  const handleReset = async () => {
+    if (resettingAvatar) return;
+    setResettingAvatar(true);
+    try {
+      await onResetAvatar();
+    } finally {
+      setResettingAvatar(false);
     }
   };
 
@@ -160,19 +181,17 @@ export function NavRail({
     <aside className="relative z-30 flex h-full w-16 shrink-0 flex-col items-center justify-between border-r border-[var(--lm-border)] bg-[var(--lm-rail-bg)] py-3 select-none">
       {/* Top: Self Avatar & Primary Workspace Tabs */}
       <div className="flex w-full flex-col items-center">
-        <div
-          className="relative flex w-full items-center justify-center"
-          ref={popoverRef}
-        >
+        <div className="relative flex w-full items-center justify-center">
           <Tooltip
             label={`${selfProfile.display_name} · ${PRESENCE_META[selfProfile.presence].label}`}
             side="right"
             disabled={profileOpen}
           >
             <button
+              ref={avatarBtnRef}
               type="button"
               onClick={() => setProfileOpen((v) => !v)}
-              className="inline-flex h-10 w-10 items-center justify-center rounded-full transition hover:ring-2 hover:ring-[#3370FF]/25 focus:outline-none"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/25 focus:outline-none"
               aria-label="编辑在线状态与个人资料"
             >
               <Avatar
@@ -186,8 +205,16 @@ export function NavRail({
             </button>
           </Tooltip>
 
-          {profileOpen ? (
-            <div className="absolute top-0 left-15 z-50 w-[336px] max-w-[calc(100vw-76px)] rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl">
+          <AnchoredPopover
+            open={profileOpen}
+            anchorRef={avatarBtnRef}
+            onClose={() => {
+              if (!saving) setProfileOpen(false);
+            }}
+            side="right"
+            align="start"
+            className="w-[336px] max-w-[calc(100vw-76px)] rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl"
+          >
               <div className="mb-3 flex items-center gap-3">
                 <button
                   type="button"
@@ -232,11 +259,12 @@ export function NavRail({
                     {selfProfile.avatar_hash ? (
                       <button
                         type="button"
-                        onClick={() => void onResetAvatar()}
-                        className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                        disabled={resettingAvatar}
+                        onClick={() => void handleReset()}
+                        className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-45"
                       >
                         <RotateCcw size={11} strokeWidth={1.75} />
-                        恢复默认
+                        {resettingAvatar ? "恢复中..." : "恢复默认"}
                       </button>
                     ) : null}
                   </div>
@@ -247,17 +275,18 @@ export function NavRail({
                 <div className="mb-1.5 text-[11px] font-medium text-[var(--lm-text-secondary)]">
                   个人状态
                 </div>
-                <div className="grid grid-cols-5 gap-1">
+                <div className="flex flex-wrap gap-1">
                   {PRESENCE_OPTIONS.map((p) => {
                     const active = selfProfile.presence === p;
                     return (
                       <button
                         key={p}
                         type="button"
-                        onClick={() => void onChangePresence(p)}
-                        className={`inline-flex h-8 items-center justify-center gap-1 rounded-md border px-1 text-[11.5px] font-medium whitespace-nowrap transition ${
+                        disabled={presenceBusy}
+                        onClick={() => void handlePresence(p)}
+                        className={`inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-md border px-2 text-[11.5px] font-medium whitespace-nowrap transition disabled:opacity-50 ${
                           active
-                            ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                            ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                             : "border-[var(--lm-border)] bg-transparent text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                         }`}
                       >
@@ -277,10 +306,18 @@ export function NavRail({
                     </span>
                     <input
                       value={displayName}
-                      onChange={(e) => setDisplayName(e.target.value)}
+                      onChange={(e) => {
+                        setDisplayName(e.target.value);
+                        if (nameError) setNameError(null);
+                      }}
                       maxLength={32}
                       className="h-8 w-full rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2.5 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
                     />
+                    {nameError ? (
+                      <span className="mt-1 block text-[10.5px] text-[#D83931] dark:text-[#FF827D]">
+                        {nameError}
+                      </span>
+                    ) : null}
                   </label>
                   <label className="block">
                     <span className="mb-1 block text-[11px] text-[var(--lm-text-secondary)]">
@@ -334,14 +371,13 @@ export function NavRail({
                     type="button"
                     disabled={saving}
                     onClick={() => void handleSaveProfile()}
-                    className="inline-flex h-8 items-center justify-center rounded-md bg-[var(--lm-brand)] px-3 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
+                    className="inline-flex h-8 items-center justify-center rounded-md bg-[var(--lm-brand)] px-3 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
                   >
                     {saving ? "保存中..." : "保存"}
                   </button>
                 </div>
               </div>
-            </div>
-          ) : null}
+            </AnchoredPopover>
         </div>
 
         {/* Strict center-axis primary navigation rail */}
@@ -365,7 +401,7 @@ export function NavRail({
                   onClick={() => onSelectTab(item.id)}
                   className={`relative mx-auto flex h-11 w-12 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg text-center transition ${
                     active
-                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                       : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                   }`}
                   aria-label={item.fullLabel}
@@ -429,7 +465,7 @@ export function NavRail({
             onClick={() => onSelectTab("settings")}
             className={`relative mx-auto inline-flex h-9 w-9 items-center justify-center rounded-lg transition ${
               activeTab === "settings"
-                ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                 : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
             }`}
             aria-label="设置"

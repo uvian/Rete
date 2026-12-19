@@ -36,6 +36,13 @@ export function QuickPhrasePopover({
   const [selectedCat, setSelectedCat] = useState<string>("全部");
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
+  useEffect(() => {
+    if (!open) {
+      setQuery("");
+      setSelectedCat("全部");
+    }
+  }, [open]);
+
   const categories = useMemo(() => {
     const set = new Set<string>();
     for (const p of phrases) {
@@ -103,13 +110,16 @@ export function QuickPhrasePopover({
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
     };
     window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open, anchorRef, onClose]);
 
@@ -133,7 +143,7 @@ export function QuickPhrasePopover({
             <BookMarked
               size={14}
               strokeWidth={1.75}
-              className="text-[var(--lm-brand)]"
+              className="text-[var(--lm-brand-text)]"
             />
             常用短语
           </div>
@@ -171,7 +181,7 @@ export function QuickPhrasePopover({
                 onClick={() => setSelectedCat(cat)}
                 className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium transition ${
                   selectedCat === cat
-                    ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                    ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                     : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                 }`}
               >
@@ -197,7 +207,7 @@ export function QuickPhrasePopover({
                 onClose();
                 onOpenManage();
               }}
-              className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand-soft)] px-2.5 text-[11.5px] font-medium text-[var(--lm-brand)] hover:bg-[var(--lm-brand)] hover:text-white"
+              className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand-soft)] px-2.5 text-[11.5px] font-medium text-[var(--lm-brand-text)] hover:bg-[var(--lm-brand)] hover:text-[var(--lm-brand-fg)]"
             >
               前往工作台添加
             </button>
@@ -240,7 +250,7 @@ export function QuickPhrasePopover({
             onClose();
             onOpenManage();
           }}
-          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--lm-brand)] hover:underline"
+          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--lm-brand-text)] hover:underline"
         >
           <span>管理短语</span>
           <ExternalLink size={11} strokeWidth={1.75} />

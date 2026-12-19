@@ -19,7 +19,7 @@ export function BrandLogo({ size = "md", className = "" }: BrandLogoProps) {
 
   return (
     <span
-      className={`inline-flex shrink-0 items-center justify-center bg-[var(--lm-brand)] text-white shadow-xs select-none ${spec.box} ${className}`}
+      className={`inline-flex shrink-0 items-center justify-center bg-[var(--lm-brand)] text-[var(--lm-brand-fg)] shadow-xs select-none ${spec.box} ${className}`}
       aria-label="Limes"
     >
       <svg

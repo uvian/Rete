@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useEscapeClose } from "../lib/useEscapeClose";
 import {
   AlertTriangle,
   CalendarSearch,
@@ -54,6 +55,7 @@ export function BroadcastModal({
   const [filePath, setFilePath] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [result, setResult] = useState<BroadcastResultDto | null>(null);
+  useEscapeClose(true, onClose, !sending);
 
   const visiblePeers = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -72,8 +74,13 @@ export function BroadcastModal({
   };
 
   const handlePickFile = async () => {
-    const picked = await limesApi.pickFiles(false);
-    if (picked.length > 0) setFilePath(picked[0]);
+    if (sending) return;
+    try {
+      const picked = await limesApi.pickFiles(false);
+      if (picked.length > 0) setFilePath(picked[0]);
+    } catch (err) {
+      onNotify(`选择文件失败：${String(err)}`, "error");
+    }
   };
 
   const handleSend = async () => {
@@ -97,9 +104,13 @@ export function BroadcastModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-      onClick={onClose}
+      onClick={() => {
+        if (!sending) onClose();
+      }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -108,7 +119,7 @@ export function BroadcastModal({
             <Send
               size={16}
               strokeWidth={1.75}
-              className="text-[var(--lm-brand)]"
+              className="text-[var(--lm-brand-text)]"
             />
             <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
               批量群发
@@ -127,8 +138,8 @@ export function BroadcastModal({
           </button>
         </div>
 
-        <div className="grid flex-1 grid-cols-1 overflow-hidden md:grid-cols-2">
-          <div className="flex flex-col border-r border-[var(--lm-border)] p-4">
+        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto md:grid-cols-2 md:overflow-hidden">
+          <div className="flex min-h-0 flex-col border-b border-[var(--lm-border)] p-4 md:border-r md:border-b-0">
             <div className="mb-2 flex items-center justify-between">
               <span className="text-xs font-medium text-[var(--lm-text-secondary)]">
                 选择同事（已选 {selected.length} 人）
@@ -142,7 +153,7 @@ export function BroadcastModal({
                       : visiblePeers.map((p) => p.user_id),
                   )
                 }
-                className="text-xs font-medium text-[var(--lm-brand)] hover:underline"
+                className="text-xs font-medium text-[var(--lm-brand-text)] hover:underline"
               >
                 {selected.length === visiblePeers.length && visiblePeers.length > 0
                   ? "取消全选"
@@ -186,7 +197,7 @@ export function BroadcastModal({
                       <span
                         className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
                           checked
-                            ? "border-[var(--lm-brand)] bg-[var(--lm-brand)] text-white"
+                            ? "border-[var(--lm-brand)] bg-[var(--lm-brand)] text-[var(--lm-brand-fg)]"
                             : "border-[var(--lm-border)]"
                         }`}
                       >
@@ -254,7 +265,7 @@ export function BroadcastModal({
                 <FileUp
                   size={22}
                   strokeWidth={1.75}
-                  className="mb-2 text-[var(--lm-brand)]"
+                  className="mb-2 text-[var(--lm-brand-text)]"
                 />
                 {filePath ? (
                   <p className="mb-3 max-w-full truncate font-mono text-xs text-[var(--lm-text-primary)]">
@@ -322,7 +333,7 @@ export function BroadcastModal({
               (mode === "text" ? !text.trim() : !filePath)
             }
             onClick={() => void handleSend()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
           >
             <Send size={13} strokeWidth={1.75} />
             {sending ? "发送中..." : `独立发送给 ${selected.length} 人`}
@@ -357,6 +368,7 @@ export function CreateGroupModal({
   const [name, setName] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  useEscapeClose(true, onClose, !busy);
 
   const toggle = (uid: string) =>
     setSelected((prev) =>
@@ -380,9 +392,13 @@ export function CreateGroupModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-      onClick={onClose}
+      onClick={() => {
+        if (!busy) onClose();
+      }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -391,7 +407,7 @@ export function CreateGroupModal({
             <Users
               size={16}
               strokeWidth={1.75}
-              className="text-[var(--lm-brand)]"
+              className="text-[var(--lm-brand-text)]"
             />
             <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
               新建局域网群聊
@@ -447,7 +463,7 @@ export function CreateGroupModal({
                       <span
                         className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
                           checked
-                            ? "border-[var(--lm-brand)] bg-[var(--lm-brand)] text-white"
+                            ? "border-[var(--lm-brand)] bg-[var(--lm-brand)] text-[var(--lm-brand-fg)]"
                             : "border-[var(--lm-border)]"
                         }`}
                       >
@@ -484,7 +500,7 @@ export function CreateGroupModal({
             type="button"
             disabled={busy || !name.trim()}
             onClick={() => void handleCreate()}
-            className="inline-flex h-8 items-center justify-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+            className="inline-flex h-8 items-center justify-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
           >
             {busy ? "创建中..." : "创建群聊"}
           </button>
@@ -523,6 +539,7 @@ export function GroupManageModal({
     group.members.map((m) => m.user_id),
   );
   const [busy, setBusy] = useState(false);
+  useEscapeClose(true, onClose, !busy);
 
   const isOwner = group.owner_uid === selfUserId;
   const selectablePeers = useMemo(
@@ -578,9 +595,13 @@ export function GroupManageModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-      onClick={onClose}
+      onClick={() => {
+        if (!busy) onClose();
+      }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-lg overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -593,12 +614,12 @@ export function GroupManageModal({
               {group.members.length} 人 · v{group.member_version}
             </p>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               disabled={busy}
               onClick={() => void handleSyncGroup()}
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--lm-border)] px-2.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+              className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--lm-border)] px-2.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
             >
               <RefreshCw size={12} strokeWidth={1.75} />
               补齐消息
@@ -627,7 +648,7 @@ export function GroupManageModal({
               onClick={() => setTab(t.id)}
               className={`border-b-2 px-3 pb-2 text-xs font-medium transition ${
                 tab === t.id
-                  ? "border-[var(--lm-brand)] text-[var(--lm-brand)]"
+                  ? "border-[var(--lm-brand)] text-[var(--lm-brand-text)]"
                   : "border-transparent text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
               }`}
             >
@@ -641,26 +662,39 @@ export function GroupManageModal({
             <textarea
               value={announcement}
               onChange={(e) => setAnnouncement(e.target.value)}
+              readOnly={!isOwner}
+              maxLength={1000}
               rows={5}
-              placeholder="输入群公告内容，发布后置顶于聊天顶部并联动成员已读回执..."
-              className="w-full resize-none rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] p-3 text-xs leading-relaxed text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
+              placeholder={
+                isOwner
+                  ? "输入群公告内容，发布后置顶于聊天顶部并联动成员已读回执..."
+                  : "暂无群公告"
+              }
+              className="w-full resize-none rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] p-3 text-xs leading-relaxed text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none read-only:cursor-default"
             />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={busy || !announcement.trim()}
-                onClick={() => void handlePublishAnnouncement()}
-                className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
-              >
-                {busy ? "发布中..." : "发布并置顶"}
-              </button>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[var(--lm-text-muted)]">
+                {isOwner ? `${announcement.length}/1000` : "仅群主可编辑并发布群公告"}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+                >
+                  {isOwner ? "取消" : "关闭"}
+                </button>
+                {isOwner ? (
+                  <button
+                    type="button"
+                    disabled={busy || !announcement.trim()}
+                    onClick={() => void handlePublishAnnouncement()}
+                    className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                  >
+                    {busy ? "发布中..." : "发布并置顶"}
+                  </button>
+                ) : null}
+              </div>
             </div>
           </div>
         ) : (
@@ -684,7 +718,7 @@ export function GroupManageModal({
                       {m.display_name}
                     </span>
                     {m.role === "owner" ? (
-                      <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-brand)]">
+                      <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-brand-text)]">
                         群主
                       </span>
                     ) : null}
@@ -699,10 +733,10 @@ export function GroupManageModal({
                             : [...prev, m.user_id],
                         )
                       }
-                      className={`text-[11px] font-medium ${
+                      className={`shrink-0 text-[11px] font-medium ${
                         selectedMembers.includes(m.user_id)
-                          ? "text-[#D83931] hover:underline"
-                          : "text-[#1D7F14] hover:underline"
+                          ? "text-[#D83931] hover:underline dark:text-[#FF827D]"
+                          : "text-[#1D7F14] hover:underline dark:text-[#6CD368]"
                       }`}
                     >
                       {selectedMembers.includes(m.user_id) ? "移出" : "撤销"}
@@ -735,7 +769,7 @@ export function GroupManageModal({
                           }
                           className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition ${
                             added
-                              ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                              ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                               : "border-[var(--lm-border)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                           }`}
                         >
@@ -761,7 +795,7 @@ export function GroupManageModal({
                   type="button"
                   disabled={busy}
                   onClick={() => void handleSaveMembers()}
-                  className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                  className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
                 >
                   {busy ? "保存中..." : "保存成员"}
                 </button>
@@ -797,6 +831,7 @@ export function ForwardModal({
 }: ForwardModalProps) {
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  useEscapeClose(true, onClose, !busy);
 
   const toggle = (id: string) =>
     setSelected((prev) =>
@@ -820,9 +855,13 @@ export function ForwardModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-      onClick={onClose}
+      onClick={() => {
+        if (!busy) onClose();
+      }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -831,7 +870,7 @@ export function ForwardModal({
             <Forward
               size={16}
               strokeWidth={1.75}
-              className="text-[var(--lm-brand)]"
+              className="text-[var(--lm-brand-text)]"
             />
             <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
               转发给
@@ -839,8 +878,9 @@ export function ForwardModal({
           </div>
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] disabled:opacity-40"
             aria-label="关闭"
           >
             <X size={16} strokeWidth={1.75} />
@@ -849,7 +889,7 @@ export function ForwardModal({
 
         <div className="space-y-3 p-5">
           <div className="rounded-md bg-[var(--lm-surface)] px-3 py-2 text-xs text-[var(--lm-text-secondary)]">
-            <span className="line-clamp-2">{previewText}</span>
+            <span className="line-clamp-2 [overflow-wrap:anywhere]">{previewText}</span>
           </div>
 
           <div className="max-h-60 space-y-0.5 overflow-y-auto">
@@ -869,7 +909,7 @@ export function ForwardModal({
                   <span
                     className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
                       checked
-                        ? "border-[var(--lm-brand)] bg-[var(--lm-brand)] text-white"
+                        ? "border-[var(--lm-brand)] bg-[var(--lm-brand)] text-[var(--lm-brand-fg)]"
                         : "border-[var(--lm-border)]"
                     }`}
                   >
@@ -907,7 +947,7 @@ export function ForwardModal({
             type="button"
             disabled={busy || selected.length === 0}
             onClick={() => void handleConfirm()}
-            className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+            className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
           >
             {busy ? "转发中..." : `确认转发 (${selected.length})`}
           </button>
@@ -935,14 +975,18 @@ export function DropConfirmModal({
   onConfirm,
 }: DropConfirmModalProps) {
   const [sending, setSending] = useState(false);
+  useEscapeClose(true, onCancel, !sending);
   const totalFiles = items.reduce((acc, i) => acc + i.file_count, 0);
   const totalBytes = items.reduce((acc, i) => acc + i.total_bytes, 0);
   const hasDir = items.some((i) => i.is_dir);
 
   const handleConfirm = async () => {
+    if (sending) return;
     setSending(true);
     try {
       await onConfirm();
+    } catch {
+      // Caller notifies user
     } finally {
       setSending(false);
     }
@@ -951,35 +995,40 @@ export function DropConfirmModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-      onClick={onCancel}
+      onClick={() => {
+        if (!sending) onCancel();
+      }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex h-13 items-center justify-between border-b border-[var(--lm-border)] px-5">
-          <div className="flex items-center gap-2">
+        <div className="flex h-13 items-center justify-between gap-2 border-b border-[var(--lm-border)] px-5">
+          <div className="flex min-w-0 items-center gap-2">
             {hasDir ? (
               <AlertTriangle
                 size={16}
                 strokeWidth={1.75}
-                className="text-[#E37318]"
+                className="shrink-0 text-[#E37318] dark:text-[#FFB156]"
               />
             ) : (
               <FileUp
                 size={16}
                 strokeWidth={1.75}
-                className="text-[var(--lm-brand)]"
+                className="shrink-0 text-[var(--lm-brand-text)]"
               />
             )}
-            <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+            <h2 className="min-w-0 truncate text-sm font-semibold text-[var(--lm-text-primary)]">
               发送给「{targetTitle}」
             </h2>
           </div>
           <button
             type="button"
+            disabled={sending}
             onClick={onCancel}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] disabled:opacity-40"
             aria-label="取消"
           >
             <X size={16} strokeWidth={1.75} />
@@ -990,7 +1039,7 @@ export function DropConfirmModal({
           <div className="rounded-md bg-[var(--lm-brand-soft)] px-3 py-2 text-xs text-[var(--lm-text-primary)] tabular-nums">
             共 <span className="font-semibold">{totalFiles}</span> 个文件，总计{" "}
             <span className="font-semibold">{formatBytes(totalBytes)}</span>
-            {hasDir ? "（保留目录结构流式直传）" : ""}
+            {hasDir ? "（保留原目录结构）" : ""}
           </div>
 
           <div className="max-h-52 space-y-1 overflow-y-auto">
@@ -1010,7 +1059,7 @@ export function DropConfirmModal({
                     <ImageIcon
                       size={15}
                       strokeWidth={1.75}
-                      className="shrink-0 text-[var(--lm-brand)]"
+                      className="shrink-0 text-[var(--lm-brand-text)]"
                     />
                   ) : (
                     <FileText
@@ -1045,7 +1094,7 @@ export function DropConfirmModal({
             type="button"
             disabled={sending}
             onClick={() => void handleConfirm()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
           >
             <Send size={13} strokeWidth={1.75} />
             {sending ? "发送中..." : "确认发送"}
@@ -1081,11 +1130,18 @@ export function PasteImageModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCancel();
+      if (e.key === "Escape") {
+        if (!sending) onCancel();
+        return;
+      }
       if (e.key === "Enter" && !sending) {
+        const activeTag = document.activeElement?.tagName;
+        if (activeTag === "BUTTON") return;
         e.preventDefault();
         setSending(true);
-        void onConfirm().finally(() => setSending(false));
+        void onConfirm()
+          .catch(() => {})
+          .finally(() => setSending(false));
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1095,20 +1151,24 @@ export function PasteImageModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-      onClick={onCancel}
+      onClick={() => {
+        if (!sending) onCancel();
+      }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex h-13 items-center justify-between border-b border-[var(--lm-border)] px-5">
-          <div className="flex items-center gap-2">
+        <div className="flex h-13 items-center justify-between gap-2 border-b border-[var(--lm-border)] px-5">
+          <div className="flex min-w-0 items-center gap-2">
             <ImageIcon
               size={16}
               strokeWidth={1.75}
-              className="text-[var(--lm-brand)]"
+              className="shrink-0 text-[var(--lm-brand-text)]"
             />
-            <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+            <h2 className="min-w-0 truncate text-sm font-semibold text-[var(--lm-text-primary)]">
               发送图片给「{targetTitle}」
             </h2>
           </div>
@@ -1148,10 +1208,13 @@ export function PasteImageModal({
             type="button"
             disabled={sending}
             onClick={() => {
+              if (sending) return;
               setSending(true);
-              void onConfirm().finally(() => setSending(false));
+              void onConfirm()
+                .catch(() => {})
+                .finally(() => setSending(false));
             }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
           >
             {sending ? "发送中..." : "发送图片 (Enter)"}
           </button>
@@ -1176,12 +1239,15 @@ export function GroupReadStatusModal({
   loading,
   onClose,
 }: GroupReadStatusModalProps) {
+  useEscapeClose(true, onClose, true);
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -1204,7 +1270,7 @@ export function GroupReadStatusModal({
             正在读取已读统计...
           </div>
         ) : (
-          <div className="grid grid-cols-2 divide-x divide-[var(--lm-border)]">
+          <div className="grid grid-cols-1 divide-y divide-[var(--lm-border)] sm:grid-cols-2 sm:divide-x sm:divide-y-0">
             <div className="p-4">
               <div className="mb-2 text-xs font-medium text-[#1D7F14] tabular-nums dark:text-[#6CD368]">
                 已读 ({status.read_count})
@@ -1319,15 +1385,20 @@ export function GlobalSearchPlaceholderModal({
         </div>
 
         <div className="p-2.5">
-          <div className="mb-1.5 flex items-center justify-between px-2 text-[11px] text-[var(--lm-text-muted)]">
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 px-2 text-[11px] text-[var(--lm-text-muted)]">
             <span>最近会话</span>
             <span className="inline-flex items-center gap-1 text-[var(--lm-text-muted)]">
               <CalendarSearch size={12} strokeWidth={1.75} />
-              全文与日历检索即将支持
+              按会话名快速切换
             </span>
           </div>
           <div className="max-h-60 space-y-0.5 overflow-y-auto">
-            {matches.map((c) => (
+            {matches.length === 0 ? (
+              <div className="py-6 text-center text-xs text-[var(--lm-text-muted)]">
+                未找到匹配的会话
+              </div>
+            ) : (
+              matches.map((c) => (
               <button
                 key={c.conv_id}
                 type="button"
@@ -1344,7 +1415,8 @@ export function GlobalSearchPlaceholderModal({
                   {c.last_msg_preview || "打开会话"}
                 </span>
               </button>
-            ))}
+              ))
+            )}
           </div>
         </div>
       </div>

@@ -10,6 +10,7 @@ import {
   Unlock,
 } from "lucide-react";
 import { limesApi } from "../lib/ipc";
+import { copyTextSafely } from "./workbench/ClipboardHistoryPanel";
 import { BrandLogo } from "./ui/BrandLogo";
 
 interface AppLockScreenProps {
@@ -102,9 +103,14 @@ export function AppLockScreen({
 
   const handleCopyRotated = async () => {
     if (!rotatedCode) return;
-    await navigator.clipboard.writeText(rotatedCode);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
+    try {
+      await copyTextSafely(rotatedCode);
+      setCopied(true);
+      onNotify("已复制新的恢复码");
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch (err) {
+      onNotify(`复制失败：${String(err)}`, "error");
+    }
   };
 
   return (
@@ -114,7 +120,7 @@ export function AppLockScreen({
         <div className="flex flex-col items-center text-center">
           <div className="relative">
             <BrandLogo size="lg" />
-            <span className="absolute -right-1 -bottom-1 inline-flex h-5 w-5 items-center justify-center rounded-full border-2 border-[var(--lm-surface-elevated)] bg-[var(--lm-surface)] text-[var(--lm-brand)]">
+            <span className="absolute -right-1 -bottom-1 inline-flex h-5 w-5 items-center justify-center rounded-full border-2 border-[var(--lm-surface-elevated)] bg-[var(--lm-surface)] text-[var(--lm-brand-text)]">
               {mode === "password" ? (
                 <Lock size={11} strokeWidth={2} />
               ) : (
@@ -162,7 +168,7 @@ export function AppLockScreen({
             <button
               type="button"
               onClick={() => void onUnlocked()}
-              className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-md bg-[var(--lm-brand)] text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)]"
+              className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-md bg-[var(--lm-brand)] text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)]"
             >
               <Unlock size={14} strokeWidth={1.75} />
               我已妥善保存，进入 Limes
@@ -203,7 +209,7 @@ export function AppLockScreen({
             <button
               type="submit"
               disabled={busy || !password}
-              className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-md bg-[var(--lm-brand)] text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+              className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-md bg-[var(--lm-brand)] text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
             >
               <Unlock size={14} strokeWidth={1.75} />
               {busy ? "验证中..." : "解锁工作台"}
@@ -216,7 +222,7 @@ export function AppLockScreen({
                   setMode("recovery");
                   setError(null);
                 }}
-                className="text-xs text-[var(--lm-text-secondary)] hover:text-[var(--lm-brand)] hover:underline"
+                className="text-xs text-[var(--lm-text-secondary)] hover:text-[var(--lm-brand-text)] hover:underline"
               >
                 忘记密码？使用 24 位恢复码重置
               </button>
@@ -281,7 +287,7 @@ export function AppLockScreen({
             <button
               type="submit"
               disabled={busy || !recoveryCode.trim()}
-              className="inline-flex h-9 w-full items-center justify-center rounded-md bg-[var(--lm-brand)] text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+              className="inline-flex h-9 w-full items-center justify-center rounded-md bg-[var(--lm-brand)] text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
             >
               {busy ? "校验恢复码..." : newPassword.trim() ? "重置密码并解锁" : "校验并解除锁屏"}
             </button>
@@ -293,7 +299,7 @@ export function AppLockScreen({
                   setMode("password");
                   setError(null);
                 }}
-                className="text-xs text-[var(--lm-text-secondary)] hover:text-[var(--lm-brand)] hover:underline"
+                className="text-xs text-[var(--lm-text-secondary)] hover:text-[var(--lm-brand-text)] hover:underline"
               >
                 返回密码解锁
               </button>

@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -100,6 +101,7 @@ import {
 import { EmojiStickerPicker } from "./EmojiStickerPicker";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox";
 import { DropConfirmModal, PasteImageModal } from "./Modals";
+import { AnchoredPopover } from "./ui/AnchoredPopover";
 import { OcrResultModal, type OcrTargetRequest } from "./OcrResultModal";
 import { QuickPhrasePopover } from "./QuickPhrasePopover";
 import {
@@ -153,7 +155,7 @@ interface ChatPaneProps {
   onUpdateConvWallpaper: (
     convId: string,
     wallpaperRef: string | null,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   hasMoreOlder: boolean;
   loadingOlder: boolean;
   onLoadOlderMessages: (convId: string) => Promise<void>;
@@ -163,7 +165,7 @@ interface ChatPaneProps {
     convId: string,
     text: string,
     replyToId: string | null,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onSendAckNotice: (
     convId: string,
     title: string,
@@ -206,7 +208,7 @@ interface ChatPaneProps {
     convId: string,
     sticker: CustomStickerDto,
     replyToId: string | null,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onUploadSticker: () => Promise<void>;
   onDeleteSticker: (stickerId: string) => Promise<void>;
   onReorderStickers: (orderedIds: string[]) => Promise<void>;
@@ -498,7 +500,7 @@ function buildReplyPreviewFromMessage(msg: MessageDto): ReplyPreviewDto {
   };
 }
 
-export function ChatPane({
+export const ChatPane = memo(function ChatPane({
   conversation,
   peer,
   peersById,
@@ -626,13 +628,35 @@ export function ChatPane({
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
   const scrollParentRef = useRef<HTMLDivElement>(null);
-  const wallpaperPopoverRef = useRef<HTMLDivElement>(null);
+  const wallpaperBtnRef = useRef<HTMLButtonElement>(null);
+  const nudgeBtnRef = useRef<HTMLButtonElement>(null);
   const emojiBtnRef = useRef<HTMLButtonElement>(null);
   const phraseBtnRef = useRef<HTMLButtonElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const inputTextRef = useRef(inputText);
+  inputTextRef.current = inputText;
   const draftTimerRef = useRef<number | null>(null);
+  const pendingDraftRef = useRef<{
+    convId: string;
+    content: string;
+    replyId: string | null;
+  } | null>(null);
+  const pendingReplyDraftIdRef = useRef<string | null>(null);
   const activeConvIdRef = useRef<string | null>(null);
   const isNearBottomRef = useRef(true);
+  const pickingRef = useRef(false);
+  const sendingStickerRef = useRef(false);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const innerMeasureRafRef = useRef<number | null>(null);
+  const scrollBottomRafRef = useRef<number | null>(null);
+  const scrollBottomRaf2Ref = useRef<number | null>(null);
+  const jumpRafRef = useRef<number | null>(null);
+  const [busyTransferIds, setBusyTransferIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const inFlightReactionsRef = useRef<Set<string>>(new Set());
+  const inFlightRetriesRef = useRef<Set<string>>(new Set());
   const prependAnchorRef = useRef<{
     scrollHeight: number;
     scrollTop: number;
@@ -657,25 +681,49 @@ export function ChatPane({
           [effectiveWallpaper]: dataUrl,
         }));
       })
-      .catch(() => {
-        requestedWallpapersRef.current.delete(effectiveWallpaper);
+      .catch((err) => {
+        console.warn("Failed to load chat wallpaper:", err);
       });
   }, [effectiveWallpaper, wallpaperDataCache]);
 
-  // Close wallpaper popover on outside click
+  const flushPendingDraft = useCallback(() => {
+    if (draftTimerRef.current !== null) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    const pending = pendingDraftRef.current;
+    pendingDraftRef.current = null;
+    if (pending && isTauriRuntime()) {
+      void limesApi
+        .saveDraft(pending.convId, pending.content, pending.replyId)
+        .catch((err) => {
+          console.warn("Failed to save draft:", err);
+        });
+    }
+  }, []);
+
   useEffect(() => {
-    if (!wallpaperPopoverOpen) return;
-    const onOutside = (e: MouseEvent) => {
-      if (
-        wallpaperPopoverRef.current &&
-        !wallpaperPopoverRef.current.contains(e.target as Node)
-      ) {
-        setWallpaperPopoverOpen(false);
+    return () => {
+      flushPendingDraft();
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      if (innerMeasureRafRef.current !== null) {
+        cancelAnimationFrame(innerMeasureRafRef.current);
+      }
+      if (scrollBottomRafRef.current !== null) {
+        cancelAnimationFrame(scrollBottomRafRef.current);
+      }
+      if (scrollBottomRaf2Ref.current !== null) {
+        cancelAnimationFrame(scrollBottomRaf2Ref.current);
+      }
+      if (jumpRafRef.current !== null) {
+        cancelAnimationFrame(jumpRafRef.current);
       }
     };
-    window.addEventListener("mousedown", onOutside);
-    return () => window.removeEventListener("mousedown", onOutside);
-  }, [wallpaperPopoverOpen]);
+  }, [flushPendingDraft]);
 
   const messagesById = useMemo(() => {
     const map = new Map<string, MessageDto>();
@@ -694,7 +742,7 @@ export function ChatPane({
       if (dayKey !== lastDayKey) {
         items.push({
           kind: "date",
-          key: `date:${dayKey}`,
+          key: `date:${conversation?.conv_id ?? "none"}:${dayKey}`,
           label: formatDateDivider(m.created_at),
         });
       }
@@ -725,7 +773,7 @@ export function ChatPane({
     }
 
     return items;
-  }, [messages]);
+  }, [messages, conversation?.conv_id]);
 
   const latestAnnouncementMsg = useMemo(() => {
     if (!group || !group.announcement) return null;
@@ -743,27 +791,54 @@ export function ChatPane({
   useEffect(() => {
     const convId = conversation?.conv_id ?? null;
     if (activeConvIdRef.current !== convId) {
+      flushPendingDraft();
       activeConvIdRef.current = convId;
       setInputText(draft?.content ?? "");
       if (draft?.reply_to_id) {
-        setReplyTo(messagesById.get(draft.reply_to_id) ?? null);
+        const hit = messagesById.get(draft.reply_to_id) ?? null;
+        setReplyTo(hit);
+        pendingReplyDraftIdRef.current = hit ? null : draft.reply_to_id;
       } else {
         setReplyTo(null);
+        pendingReplyDraftIdRef.current = null;
       }
       setAnnouncementExpanded(false);
       setHighlightedMsgId(null);
       setNudgePopoverOpen(false);
+      setNudgeText("");
       setWallpaperPopoverOpen(false);
       setMsgContextMenu(null);
       setContextReactionExpanded(false);
       setEmojiPickerOpen(false);
+      setPhrasePopoverOpen(false);
+      setAckMode(false);
+      setAckTitle("");
+      setCreatePollOpen(false);
+      setCreateRaffleOpen(false);
+      setIsDragging(false);
+      setPendingDropItems(null);
+      setPendingPaste(null);
+      setOcrTarget(null);
+      setLightboxIndex(null);
       setFloatingReaction(null);
       setUnreadBelowCount(0);
       setShowScrollBottomBtn(false);
       isNearBottomRef.current = true;
       prependAnchorRef.current = null;
+    } else if (pendingReplyDraftIdRef.current) {
+      const hit = messagesById.get(pendingReplyDraftIdRef.current);
+      if (hit) {
+        pendingReplyDraftIdRef.current = null;
+        setReplyTo(hit);
+      }
     }
-  }, [conversation?.conv_id, draft?.content, draft?.reply_to_id, messagesById]);
+  }, [
+    conversation?.conv_id,
+    draft?.content,
+    draft?.reply_to_id,
+    messagesById,
+    flushPendingDraft,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -775,26 +850,25 @@ export function ChatPane({
 
   const persistDraftDebounced = useCallback(
     (convId: string, content: string, replyId: string | null) => {
+      pendingDraftRef.current = { convId, content, replyId };
       onSaveDraftLocal(convId, content, replyId);
       if (draftTimerRef.current !== null) {
         window.clearTimeout(draftTimerRef.current);
       }
       draftTimerRef.current = window.setTimeout(() => {
+        draftTimerRef.current = null;
+        const pending = pendingDraftRef.current;
+        if (!pending || pending.convId !== convId) return;
+        pendingDraftRef.current = null;
         if (isTauriRuntime()) {
-          void limesApi.saveDraft(convId, content, replyId).catch(() => {});
+          void limesApi.saveDraft(convId, content, replyId).catch((err) => {
+            console.warn("Failed to save draft:", err);
+          });
         }
       }, 300);
     },
     [onSaveDraftLocal],
   );
-
-  useEffect(() => {
-    return () => {
-      if (draftTimerRef.current !== null) {
-        window.clearTimeout(draftTimerRef.current);
-      }
-    };
-  }, []);
 
   const conversationImages = useMemo<LightboxImageItem[]>(() => {
     const list: LightboxImageItem[] = [];
@@ -826,7 +900,8 @@ export function ChatPane({
   }, [messages]);
 
   useEffect(() => {
-    if (!isTauriRuntime() || !conversation) return;
+    const convId = conversation?.conv_id ?? null;
+    if (!isTauriRuntime() || !convId) return;
     let active = true;
     let unlisten: (() => void) | null = null;
 
@@ -844,26 +919,35 @@ export function ChatPane({
             void limesApi
               .inspectDroppedPaths(payload.paths)
               .then((items) => {
-                if (items.length > 0) {
+                if (active && items.length > 0) {
                   setPendingDropItems(items);
                 }
               })
               .catch((err) => {
-                onNotify(`读取拖放文件信息失败：${String(err)}`, "error");
+                if (active) {
+                  onNotify(`读取拖放文件信息失败：${String(err)}`, "error");
+                }
               });
           }
         }
       })
       .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
         unlisten = fn;
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.warn("Failed to attach drag-drop listener:", err);
+      });
 
     return () => {
       active = false;
+      setIsDragging(false);
       unlisten?.();
     };
-  }, [conversation, onNotify]);
+  }, [conversation?.conv_id, onNotify]);
 
   const virtualizer = useVirtualizer({
     count: streamItems.length,
@@ -899,7 +983,13 @@ export function ChatPane({
       });
     };
     syncMounted();
-    requestAnimationFrame(syncMounted);
+    if (innerMeasureRafRef.current !== null) {
+      cancelAnimationFrame(innerMeasureRafRef.current);
+    }
+    innerMeasureRafRef.current = requestAnimationFrame(() => {
+      innerMeasureRafRef.current = null;
+      syncMounted();
+    });
   }, [virtualizer]);
 
   // Automatically re-measure virtualized row heights when the container's outer layout width
@@ -1001,9 +1091,20 @@ export function ChatPane({
     isNearBottomRef.current = true;
     setUnreadBelowCount(0);
     setShowScrollBottomBtn(false);
-    requestAnimationFrame(() => {
+    if (scrollBottomRafRef.current !== null) {
+      cancelAnimationFrame(scrollBottomRafRef.current);
+    }
+    if (scrollBottomRaf2Ref.current !== null) {
+      cancelAnimationFrame(scrollBottomRaf2Ref.current);
+    }
+    const targetConvId = activeConvIdRef.current;
+    scrollBottomRafRef.current = requestAnimationFrame(() => {
+      scrollBottomRafRef.current = null;
+      if (activeConvIdRef.current !== targetConvId) return;
       virtualizer.scrollToIndex(streamItems.length - 1, { align: "end" });
-      requestAnimationFrame(() => {
+      scrollBottomRaf2Ref.current = requestAnimationFrame(() => {
+        scrollBottomRaf2Ref.current = null;
+        if (activeConvIdRef.current !== targetConvId) return;
         const el = scrollParentRef.current;
         if (el) el.scrollTop = el.scrollHeight;
       });
@@ -1026,13 +1127,19 @@ export function ChatPane({
         prevConvForScrollRef.current = convId;
         prevLastMsgIdRef.current = messages[messages.length - 1]?.msg_id ?? null;
         prevMsgCountRef.current = messages.length;
-        requestAnimationFrame(() => {
+        if (jumpRafRef.current !== null) cancelAnimationFrame(jumpRafRef.current);
+        jumpRafRef.current = requestAnimationFrame(() => {
+          jumpRafRef.current = null;
           virtualizer.scrollToIndex(idx, { align: "center" });
         });
         setHighlightedMsgId(jumpTargetMsgId);
         onConsumeJumpTarget?.();
         const target = jumpTargetMsgId;
-        window.setTimeout(() => {
+        if (highlightTimerRef.current !== null) {
+          window.clearTimeout(highlightTimerRef.current);
+        }
+        highlightTimerRef.current = window.setTimeout(() => {
+          highlightTimerRef.current = null;
           setHighlightedMsgId((cur) => (cur === target ? null : cur));
         }, 2200);
         return;
@@ -1105,7 +1212,11 @@ export function ChatPane({
         scrollTop: el.scrollTop,
         firstMsgId: messages[0]?.msg_id ?? null,
       };
-      void onLoadOlderMessages(conversation.conv_id);
+      void onLoadOlderMessages(conversation.conv_id).finally(() => {
+        if (prependAnchorRef.current?.firstMsgId === (messages[0]?.msg_id ?? null)) {
+          prependAnchorRef.current = null;
+        }
+      });
     }
   }, [
     conversation,
@@ -1130,7 +1241,11 @@ export function ChatPane({
     }
     virtualizer.scrollToIndex(idx, { align: "center" });
     setHighlightedMsgId(msgId);
-    window.setTimeout(() => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
       setHighlightedMsgId((cur) => (cur === msgId ? null : cur));
     }, 2200);
   };
@@ -1154,7 +1269,7 @@ export function ChatPane({
       setNudgeText("");
       if (status.includes("Silenced")) {
         onNotify(
-          `已发送给「${conversation.title}」（对方处于忙碌/勿扰，已静默降级提醒）`,
+          `已发送给「${conversation.title}」（对方处于忙碌/勿扰，已转为静默提醒）`,
         );
       } else {
         onNotify(`已向「${conversation.title}」弹出震动提醒`);
@@ -1172,9 +1287,10 @@ export function ChatPane({
     const textToInsert = pendingInsertText.text;
     onConsumePendingInsert();
     const ta = textareaRef.current;
-    const start = ta?.selectionStart ?? inputText.length;
-    const end = ta?.selectionEnd ?? inputText.length;
-    const next = `${inputText.slice(0, start)}${textToInsert}${inputText.slice(end)}`;
+    const cur = inputTextRef.current;
+    const start = ta?.selectionStart ?? cur.length;
+    const end = ta?.selectionEnd ?? cur.length;
+    const next = `${cur.slice(0, start)}${textToInsert}${cur.slice(end)}`;
     setInputText(next);
     persistDraftDebounced(conversation.conv_id, next, replyTo?.msg_id ?? null);
     requestAnimationFrame(() => {
@@ -1187,38 +1303,72 @@ export function ChatPane({
   }, [
     pendingInsertText,
     conversation,
-    inputText,
     replyTo,
     onConsumePendingInsert,
+    persistDraftDebounced,
   ]);
 
   const handleSubmit = async () => {
     if (!conversation) return;
+    const targetConvId = conversation.conv_id;
     const trimmed = inputText.trim();
     if (!trimmed || sending) return;
     setSending(true);
+    let ok = false;
     try {
       if (ackMode) {
         await onSendAckNotice(
-          conversation.conv_id,
+          targetConvId,
           ackTitle.trim(),
           trimmed,
           replyTo?.msg_id ?? null,
         );
-        setAckMode(false);
-        setAckTitle("");
+        ok = true;
+        if (activeConvIdRef.current === targetConvId) {
+          setAckMode(false);
+          setAckTitle("");
+        }
       } else {
-        await onSendText(conversation.conv_id, trimmed, replyTo?.msg_id ?? null);
+        ok = await onSendText(targetConvId, trimmed, replyTo?.msg_id ?? null);
       }
-      setInputText("");
-      setReplyTo(null);
-      onSaveDraftLocal(conversation.conv_id, "", null);
+      if (ok && activeConvIdRef.current === targetConvId) {
+        if (draftTimerRef.current !== null) {
+          window.clearTimeout(draftTimerRef.current);
+          draftTimerRef.current = null;
+        }
+        pendingDraftRef.current = null;
+        pendingReplyDraftIdRef.current = null;
+        setInputText("");
+        setReplyTo(null);
+        onSaveDraftLocal(targetConvId, "", null);
+        requestAnimationFrame(() => textareaRef.current?.focus());
+      }
+    } catch {
+      // Caller already notified the user; keep draft & reply intact.
     } finally {
       setSending(false);
     }
   };
 
   const handleInputKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape") {
+      if (replyTo) {
+        e.preventDefault();
+        setReplyTo(null);
+        pendingReplyDraftIdRef.current = null;
+        if (conversation) {
+          persistDraftDebounced(conversation.conv_id, inputText, null);
+        }
+        return;
+      }
+      if (ackMode) {
+        e.preventDefault();
+        setAckMode(false);
+        setAckTitle("");
+        return;
+      }
+    }
     if (e.key === "Enter") {
       if (sendMode === "enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
@@ -1232,6 +1382,7 @@ export function ChatPane({
 
   const handlePaste = async (e: ClipboardEvent<HTMLTextAreaElement>) => {
     if (!conversation) return;
+    const targetConvId = conversation.conv_id;
     const items = e.clipboardData?.items;
     if (!items) return;
 
@@ -1241,63 +1392,86 @@ export function ChatPane({
         e.preventDefault();
         const blob = item.getAsFile();
         if (!blob) return;
-        const ext = item.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+        if (blob.size > 25 * 1024 * 1024) {
+          onNotify("剪贴板图片超过 25 MB，请保存后通过发送文件传输", "error");
+          return;
+        }
+        const rawSub = item.type.split("/")[1]?.toLowerCase() ?? "png";
+        const ext =
+          rawSub === "jpeg"
+            ? "jpg"
+            : rawSub.includes("svg")
+              ? "svg"
+              : rawSub.replace(/[^a-z0-9]/g, "") || "png";
         const fileName = `screenshot_${new Date()
           .toISOString()
           .replace(/[:.]/g, "-")
           .slice(0, 19)}.${ext}`;
-        const buf = await blob.arrayBuffer();
-        const bytes = Array.from(new Uint8Array(buf));
-        const previewUrl = URL.createObjectURL(blob);
-        setPendingPaste({
-          fileName,
-          previewUrl,
-          bytes,
-          sizeBytes: blob.size,
-        });
+        try {
+          const buf = await blob.arrayBuffer();
+          if (activeConvIdRef.current !== targetConvId) return;
+          const bytes = Array.from(new Uint8Array(buf));
+          const previewUrl = URL.createObjectURL(blob);
+          setPendingPaste({
+            fileName,
+            previewUrl,
+            bytes,
+            sizeBytes: blob.size,
+          });
+        } catch (err) {
+          onNotify(`读取剪贴板图片失败：${String(err)}`, "error");
+        }
         return;
       }
     }
   };
 
   const handlePickFiles = useCallback(async () => {
-    if (!conversation) return;
+    if (!conversation || pickingRef.current) return;
+    const targetConvId = conversation.conv_id;
     if (!isTauriRuntime()) {
       onNotify("本地文件选择对话框需在桌面客户端中运行");
       return;
     }
+    pickingRef.current = true;
     try {
       const paths = await limesApi.pickFiles(true);
-      if (paths.length === 0) return;
+      if (paths.length === 0 || activeConvIdRef.current !== targetConvId) return;
       const inspected = await limesApi.inspectDroppedPaths(paths);
-      if (inspected.length > 0) {
+      if (inspected.length > 0 && activeConvIdRef.current === targetConvId) {
         setPendingDropItems(inspected);
       }
     } catch (err) {
       onNotify(`选择文件失败：${String(err)}`, "error");
+    } finally {
+      pickingRef.current = false;
     }
   }, [conversation, onNotify]);
 
   const handlePickFolder = useCallback(async () => {
-    if (!conversation) return;
+    if (!conversation || pickingRef.current) return;
+    const targetConvId = conversation.conv_id;
     if (!isTauriRuntime()) {
       onNotify("文件夹发送需在桌面客户端中运行");
       return;
     }
+    pickingRef.current = true;
     try {
       const dir = await limesApi.pickFolder();
-      if (!dir) return;
+      if (!dir || activeConvIdRef.current !== targetConvId) return;
       const inspected = await limesApi.inspectDroppedPaths([dir]);
-      if (inspected.length > 0) {
+      if (inspected.length > 0 && activeConvIdRef.current === targetConvId) {
         setPendingDropItems(inspected);
       }
     } catch (err) {
       onNotify(`选择文件夹失败：${String(err)}`, "error");
+    } finally {
+      pickingRef.current = false;
     }
   }, [conversation, onNotify]);
 
   const handlePickConvWallpaperImage = async () => {
-    if (!conversation) return;
+    if (!conversation || wallpaperBusy) return;
     if (!isTauriRuntime()) {
       onNotify("上传本地背景图片需在桌面客户端中运行");
       return;
@@ -1307,8 +1481,10 @@ export function ChatPane({
       const picked = await limesApi.pickImageFile("选择当前会话的背景图片");
       if (!picked) return;
       const wpRef = await limesApi.importChatWallpaper(picked);
-      await onUpdateConvWallpaper(conversation.conv_id, wpRef);
-      onNotify("已更新当前会话聊天背景");
+      const ok = await onUpdateConvWallpaper(conversation.conv_id, wpRef);
+      if (ok) {
+        onNotify("已更新当前会话聊天背景");
+      }
     } catch (err) {
       onNotify(`设置会话背景失败：${String(err)}`, "error");
     } finally {
@@ -1317,10 +1493,59 @@ export function ChatPane({
   };
 
   const handleSaveAsPending = async (transfer: TransferDto) => {
-    if (!isTauriRuntime()) return;
-    const dest = await limesApi.pickSavePath(transfer.file_name);
-    if (dest) {
-      await onAcceptTransfer(transfer.transfer_id, dest);
+    if (!isTauriRuntime() || busyTransferIds.has(transfer.transfer_id)) return;
+    setBusyTransferIds((prev) => new Set(prev).add(transfer.transfer_id));
+    try {
+      const dest = await limesApi.pickSavePath(transfer.file_name);
+      if (dest) {
+        await onAcceptTransfer(transfer.transfer_id, dest);
+      }
+    } catch (err) {
+      onNotify(`选择保存路径失败：${String(err)}`, "error");
+    } finally {
+      setBusyTransferIds((prev) => {
+        const next = new Set(prev);
+        next.delete(transfer.transfer_id);
+        return next;
+      });
+    }
+  };
+
+  const runTransferAction = async (
+    transferId: string,
+    action: () => Promise<void>,
+  ) => {
+    if (busyTransferIds.has(transferId)) return;
+    setBusyTransferIds((prev) => new Set(prev).add(transferId));
+    try {
+      await action();
+    } finally {
+      setBusyTransferIds((prev) => {
+        const next = new Set(prev);
+        next.delete(transferId);
+        return next;
+      });
+    }
+  };
+
+  const handleToggleReactionGuarded = async (msgId: string, emoji: string) => {
+    const key = `${msgId}:${emoji}`;
+    if (inFlightReactionsRef.current.has(key)) return;
+    inFlightReactionsRef.current.add(key);
+    try {
+      await onToggleReaction(msgId, emoji);
+    } finally {
+      inFlightReactionsRef.current.delete(key);
+    }
+  };
+
+  const handleRetryMessageGuarded = async (msgId: string) => {
+    if (inFlightRetriesRef.current.has(msgId)) return;
+    inFlightRetriesRef.current.add(msgId);
+    try {
+      await onRetryMessage(msgId);
+    } finally {
+      inFlightRetriesRef.current.delete(msgId);
     }
   };
 
@@ -1328,6 +1553,7 @@ export function ChatPane({
     e: ReactPointerEvent<HTMLDivElement>,
   ) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     const startY = e.clientY;
     const startHeight = composerHeight;
     let latestHeight = startHeight;
@@ -1340,10 +1566,17 @@ export function ChatPane({
       setComposerHeight(latestHeight);
     };
 
-    const onUp = () => {
+    const cleanup = () => {
       setResizingComposer(false);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", onUp);
+      resizeCleanupRef.current = null;
+    };
+
+    const onUp = () => {
+      cleanup();
       try {
         localStorage.setItem(
           COMPOSER_HEIGHT_STORAGE_KEY,
@@ -1354,8 +1587,11 @@ export function ChatPane({
       }
     };
 
+    resizeCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("blur", onUp);
   };
 
   // Fixed: proper dependency array for global Ctrl+O keydown listener
@@ -1405,16 +1641,25 @@ export function ChatPane({
 
   const handleSendStickerClick = useCallback(
     async (sticker: CustomStickerDto) => {
-      if (!conversation) return;
-      await onSendSticker(
-        conversation.conv_id,
-        sticker,
-        replyTo?.msg_id ?? null,
-      );
-      setReplyTo(null);
-      onSaveDraftLocal(conversation.conv_id, inputText, null);
+      if (!conversation || sendingStickerRef.current) return;
+      const targetConvId = conversation.conv_id;
+      sendingStickerRef.current = true;
+      try {
+        const ok = await onSendSticker(
+          targetConvId,
+          sticker,
+          replyTo?.msg_id ?? null,
+        );
+        if (ok && activeConvIdRef.current === targetConvId) {
+          setReplyTo(null);
+          pendingReplyDraftIdRef.current = null;
+          onSaveDraftLocal(targetConvId, inputTextRef.current, null);
+        }
+      } finally {
+        sendingStickerRef.current = false;
+      }
     },
-    [conversation, inputText, onSaveDraftLocal, onSendSticker, replyTo?.msg_id],
+    [conversation, onSaveDraftLocal, onSendSticker, replyTo?.msg_id],
   );
 
   const handleOpenMessageContextMenu = useCallback(
@@ -1467,7 +1712,13 @@ export function ChatPane({
         icon: CornerUpLeft,
         onSelect: () => {
           setReplyTo(msg);
-          persistDraftDebounced(conversation.conv_id, inputText, msg.msg_id);
+          pendingReplyDraftIdRef.current = null;
+          persistDraftDebounced(
+            conversation.conv_id,
+            inputTextRef.current,
+            msg.msg_id,
+          );
+          requestAnimationFrame(() => textareaRef.current?.focus());
         },
       });
     }
@@ -1479,8 +1730,18 @@ export function ChatPane({
         label: "复制选中文字",
         icon: Copy,
         onSelect: () => {
-          void navigator.clipboard.writeText(textToCopy);
-          onNotify("已复制选中内容");
+          void (async () => {
+            try {
+              if (isTauriRuntime()) {
+                await limesApi.copyPlainText(textToCopy);
+              } else {
+                await navigator.clipboard.writeText(textToCopy);
+              }
+              onNotify("已复制选中内容");
+            } catch (err) {
+              onNotify(`复制失败：${String(err)}`, "error");
+            }
+          })();
         },
       });
     }
@@ -1494,8 +1755,18 @@ export function ChatPane({
         label: hasSelection ? "复制整条消息" : "复制",
         icon: Copy,
         onSelect: () => {
-          void navigator.clipboard.writeText(msg.content);
-          onNotify("已复制");
+          void (async () => {
+            try {
+              if (isTauriRuntime()) {
+                await limesApi.copyPlainText(msg.content);
+              } else {
+                await navigator.clipboard.writeText(msg.content);
+              }
+              onNotify("已复制");
+            } catch (err) {
+              onNotify(`复制失败：${String(err)}`, "error");
+            }
+          })();
         },
       });
     }
@@ -1590,7 +1861,7 @@ export function ChatPane({
         id: "retry",
         label: "重新发送",
         icon: RotateCw,
-        onSelect: () => void onRetryMessage(msg.msg_id),
+        onSelect: () => void handleRetryMessageGuarded(msg.msg_id),
       });
     }
     if (isSelf && msg.status !== "recalled" && msg.msg_type !== "system") {
@@ -1628,7 +1899,6 @@ export function ChatPane({
     contextMenuMsg,
     msgContextMenu,
     selfUserId,
-    inputText,
     persistDraftDebounced,
     onNotify,
     onOpenForward,
@@ -1844,14 +2114,24 @@ export function ChatPane({
               </button>
             </Tooltip>
 
-            <div className="relative" ref={wallpaperPopoverRef}>
-              <Tooltip label="本会话聊天背景" side="bottom">
+            <div className="relative">
+              <Tooltip
+                label="本会话聊天背景"
+                side="bottom"
+                disabled={wallpaperPopoverOpen}
+              >
                 <button
+                  ref={wallpaperBtnRef}
                   type="button"
-                  onClick={() => setWallpaperPopoverOpen((v) => !v)}
+                  onClick={() => {
+                    setEmojiPickerOpen(false);
+                    setPhrasePopoverOpen(false);
+                    setNudgePopoverOpen(false);
+                    setWallpaperPopoverOpen((v) => !v);
+                  }}
                   className={`inline-flex h-8 w-8 items-center justify-center rounded-md transition ${
                     wallpaperPopoverOpen || convWallpaperOverride !== null
-                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                       : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                   }`}
                   aria-label="本会话聊天背景"
@@ -1860,76 +2140,84 @@ export function ChatPane({
                 </button>
               </Tooltip>
 
-              {wallpaperPopoverOpen ? (
-                <div className="absolute top-10 right-0 z-50 w-64 max-w-[calc(100vw-32px)] rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 shadow-xl">
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[var(--lm-text-primary)]">
-                      当前会话背景
-                    </span>
-                    {convWallpaperOverride !== null ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void onUpdateConvWallpaper(conversation.conv_id, null)
-                        }
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--lm-brand)] hover:underline"
-                      >
-                        <RotateCcw size={11} strokeWidth={1.75} />
-                        跟随全局
-                      </button>
-                    ) : (
-                      <span className="text-[10px] text-[var(--lm-text-muted)]">
-                        当前跟随全局
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {WALLPAPER_PRESETS.map((preset) => {
-                      const active = effectiveWallpaper === preset.id;
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          onClick={() =>
-                            void onUpdateConvWallpaper(
-                              conversation.conv_id,
-                              preset.id,
-                            )
-                          }
-                          className={`group flex flex-col items-center gap-1 rounded-lg border p-1 transition ${
-                            active
-                              ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)]"
-                              : "border-[var(--lm-border)] hover:bg-[var(--lm-surface)]"
-                          }`}
-                        >
-                          <span
-                            style={
-                              isDark ? preset.previewDark : preset.previewLight
-                            }
-                            className="h-9 w-full rounded border border-[var(--lm-border-subtle)]"
-                          />
-                          <span className="truncate text-[10px] text-[var(--lm-text-secondary)]">
-                            {preset.label}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <div className="mt-2.5 border-t border-[var(--lm-border-subtle)] pt-2.5">
+              <AnchoredPopover
+                open={wallpaperPopoverOpen}
+                anchorRef={wallpaperBtnRef}
+                onClose={() => setWallpaperPopoverOpen(false)}
+                side="bottom"
+                align="end"
+                ariaLabel="当前会话背景"
+                className="w-64 rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 shadow-xl"
+              >
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--lm-text-primary)]">
+                    当前会话背景
+                  </span>
+                  {convWallpaperOverride !== null ? (
                     <button
                       type="button"
                       disabled={wallpaperBusy}
-                      onClick={() => void handlePickConvWallpaperImage()}
-                      className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] text-xs font-medium text-[var(--lm-text-primary)] transition hover:bg-[var(--lm-hover)] disabled:opacity-45"
+                      onClick={() =>
+                        void onUpdateConvWallpaper(conversation.conv_id, null)
+                      }
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--lm-brand-text)] hover:underline disabled:opacity-45"
                     >
-                      <Upload size={13} strokeWidth={1.75} />
-                      {wallpaperBusy ? "导入中..." : "选择本地图片..."}
+                      <RotateCcw size={11} strokeWidth={1.75} />
+                      跟随全局
                     </button>
-                  </div>
+                  ) : (
+                    <span className="text-[10px] text-[var(--lm-text-muted)]">
+                      当前跟随全局
+                    </span>
+                  )}
                 </div>
-              ) : null}
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  {WALLPAPER_PRESETS.map((preset) => {
+                    const active = effectiveWallpaper === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        disabled={wallpaperBusy}
+                        onClick={() =>
+                          void onUpdateConvWallpaper(
+                            conversation.conv_id,
+                            preset.id,
+                          )
+                        }
+                        className={`group flex min-w-0 flex-col items-center gap-1 rounded-lg border p-1 transition disabled:opacity-45 ${
+                          active
+                            ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)]"
+                            : "border-[var(--lm-border)] hover:bg-[var(--lm-surface)]"
+                        }`}
+                      >
+                        <span
+                          style={
+                            isDark ? preset.previewDark : preset.previewLight
+                          }
+                          className="h-9 w-full rounded border border-[var(--lm-border-subtle)]"
+                        />
+                        <span className="max-w-full truncate text-[10px] text-[var(--lm-text-secondary)]">
+                          {preset.label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="mt-2.5 border-t border-[var(--lm-border-subtle)] pt-2.5">
+                  <button
+                    type="button"
+                    disabled={wallpaperBusy}
+                    onClick={() => void handlePickConvWallpaperImage()}
+                    className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] text-xs font-medium text-[var(--lm-text-primary)] transition hover:bg-[var(--lm-hover)] disabled:opacity-45"
+                  >
+                    <Upload size={13} strokeWidth={1.75} />
+                    {wallpaperBusy ? "导入中..." : "选择本地图片..."}
+                  </button>
+                </div>
+              </AnchoredPopover>
             </div>
           </div>
         </header>
@@ -1945,10 +2233,10 @@ export function ChatPane({
                 <Pin
                   size={13}
                   strokeWidth={1.75}
-                  className="mt-0.5 shrink-0 text-[var(--lm-brand)]"
+                  className="mt-0.5 shrink-0 text-[var(--lm-brand-text)]"
                 />
                 <div className="min-w-0 flex-1 text-xs text-[var(--lm-text-primary)]">
-                  <span className="mr-1.5 font-medium text-[var(--lm-brand)]">
+                  <span className="mr-1.5 font-medium text-[var(--lm-brand-text)]">
                     群公告
                   </span>
                   <span
@@ -1972,7 +2260,7 @@ export function ChatPane({
                         latestAnnouncementMsg.msg_id,
                       )
                     }
-                    className="font-medium text-[var(--lm-brand)] hover:underline"
+                    className="font-medium text-[var(--lm-brand-text)] hover:underline"
                   >
                     已读名单
                   </button>
@@ -1991,7 +2279,7 @@ export function ChatPane({
 
         {/* Pre-synced Offline Notice Strip */}
         {offlineBannerText ? (
-          <div className="relative z-10 shrink-0 border-b border-[var(--lm-border-subtle)] bg-[#FFF7EB] px-3 py-2 text-xs text-[#A85500] sm:px-5 dark:bg-[#3A2B18] dark:text-[#FFBE73]">
+          <div className="relative z-10 min-w-0 shrink-0 border-b border-[var(--lm-border-subtle)] bg-[#FFF7EB] px-3 py-2 text-xs whitespace-pre-wrap [overflow-wrap:anywhere] text-[#A85500] sm:px-5 dark:bg-[#3A2B18] dark:text-[#FFBE73]">
             <span className="font-medium">对方离线留言：</span>
             {offlineBannerText}
           </div>
@@ -2004,7 +2292,7 @@ export function ChatPane({
             <button
               type="button"
               onClick={() => void onReturnToLatest(conversation.conv_id)}
-              className="shrink-0 font-medium text-[var(--lm-brand)] hover:underline"
+              className="shrink-0 font-medium text-[var(--lm-brand-text)] hover:underline"
             >
               回到最新消息
             </button>
@@ -2096,7 +2384,7 @@ export function ChatPane({
                           }
                           void onLoadOlderMessages(conversation.conv_id);
                         }}
-                        className="rounded-full bg-[var(--lm-surface)]/85 px-3 py-0.5 text-[11px] text-[var(--lm-brand)] transition hover:bg-[var(--lm-hover)]"
+                        className="rounded-full bg-[var(--lm-surface)]/85 px-3 py-0.5 text-[11px] text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-hover)]"
                       >
                         加载更早的历史消息
                       </button>
@@ -2170,7 +2458,7 @@ export function ChatPane({
                       >
                         {msg.status === "recalled" ? (
                           <div className="flex justify-center py-1">
-                            <span className="rounded-full bg-[var(--lm-surface)]/85 px-2.5 py-0.5 text-[11px] text-[var(--lm-text-muted)]">
+                            <span className="max-w-full rounded-full bg-[var(--lm-surface)]/85 px-2.5 py-0.5 text-center text-[11px] [overflow-wrap:anywhere] text-[var(--lm-text-muted)]">
                               {isSelf
                                 ? "你撤回了一条消息"
                                 : `${msg.sender_name} 撤回了一条消息`}
@@ -2182,7 +2470,7 @@ export function ChatPane({
                               <Pin
                                 size={13}
                                 strokeWidth={1.75}
-                                className="shrink-0 text-[var(--lm-brand)]"
+                                className="shrink-0 text-[var(--lm-brand-text)]"
                               />
                               <span className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">
                                 <EmojiText text={msg.content} />
@@ -2196,7 +2484,7 @@ export function ChatPane({
                                       msg.msg_id,
                                     )
                                   }
-                                  className="ml-1 shrink-0 font-medium text-[var(--lm-brand)] hover:underline"
+                                  className="ml-1 shrink-0 font-medium text-[var(--lm-brand-text)] hover:underline"
                                 >
                                   已读明细
                                 </button>
@@ -2246,7 +2534,7 @@ export function ChatPane({
                               {/* Sender & time (hidden on consecutive 2-min merged messages) */}
                               {!groupedWithPrev ? (
                                 <div
-                                  className={`mb-1 flex max-w-full items-center gap-2 text-[11px] text-[var(--lm-text-muted)] ${
+                                  className={`mb-1 flex min-w-0 max-w-full items-center gap-2 text-[11px] text-[var(--lm-text-muted)] ${
                                     isSelf ? "flex-row-reverse" : "flex-row"
                                   }`}
                                 >
@@ -2446,7 +2734,7 @@ export function ChatPane({
                                           <FileText
                                             size={18}
                                             strokeWidth={1.75}
-                                            className="shrink-0 text-[var(--lm-brand)]"
+                                            className="shrink-0 text-[var(--lm-brand-text)]"
                                           />
                                           <span className="min-w-0 truncate font-medium">
                                             {msg.content}
@@ -2590,7 +2878,7 @@ export function ChatPane({
                                             className="w-full min-w-0 max-w-full overflow-hidden rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 sm:w-80"
                                           >
                                             <div className="flex min-w-0 items-start gap-2.5">
-                                              <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+                                              <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
                                                 {ft.rel_path ? (
                                                   <Folder
                                                     size={18}
@@ -2619,7 +2907,7 @@ export function ChatPane({
                                                   {live?.speed_bytes_per_sec &&
                                                   ft.state ===
                                                     "transferring" ? (
-                                                    <span className="text-[var(--lm-brand)]">
+                                                    <span className="text-[var(--lm-brand-text)]">
                                                       {formatSpeed(
                                                         live.speed_bytes_per_sec,
                                                       )}
@@ -2648,12 +2936,17 @@ export function ChatPane({
                                               <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-[var(--lm-border-subtle)] pt-2.5">
                                                 <button
                                                   type="button"
+                                                  disabled={busyTransferIds.has(ft.transfer_id)}
                                                   onClick={() =>
-                                                    void onAcceptTransfer(
+                                                    void runTransferAction(
                                                       ft.transfer_id,
+                                                      () =>
+                                                        onAcceptTransfer(
+                                                          ft.transfer_id,
+                                                        ),
                                                     )
                                                   }
-                                                  className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md bg-[var(--lm-brand)] px-2 text-[11px] font-medium text-white hover:bg-[var(--lm-brand-hover)]"
+                                                  className="inline-flex h-7 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-2 text-[11px] font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
                                                 >
                                                   <Check
                                                     size={12}
@@ -2663,10 +2956,11 @@ export function ChatPane({
                                                 </button>
                                                 <button
                                                   type="button"
+                                                  disabled={busyTransferIds.has(ft.transfer_id)}
                                                   onClick={() =>
                                                     void handleSaveAsPending(ft)
                                                   }
-                                                  className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-[var(--lm-border)] px-2 text-[11px] text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)]"
+                                                  className="inline-flex h-7 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-[var(--lm-border)] px-2 text-[11px] text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)] disabled:opacity-45"
                                                 >
                                                   <FolderOpen
                                                     size={12}
@@ -2676,12 +2970,17 @@ export function ChatPane({
                                                 </button>
                                                 <button
                                                   type="button"
+                                                  disabled={busyTransferIds.has(ft.transfer_id)}
                                                   onClick={() =>
-                                                    void onRejectTransfer(
+                                                    void runTransferAction(
                                                       ft.transfer_id,
+                                                      () =>
+                                                        onRejectTransfer(
+                                                          ft.transfer_id,
+                                                        ),
                                                     )
                                                   }
-                                                  className="inline-flex h-7 items-center justify-center rounded-md border border-[var(--lm-border)] px-2 text-[11px] text-[#D83931] hover:bg-[#FEECEB] dark:text-[#FF827D] dark:hover:bg-[#422325]"
+                                                  className="inline-flex h-7 items-center justify-center whitespace-nowrap rounded-md border border-[var(--lm-border)] px-2 text-[11px] text-[#D83931] hover:bg-[#FEECEB] disabled:opacity-45 dark:text-[#FF827D] dark:hover:bg-[#422325]"
                                                 >
                                                   拒收
                                                 </button>
@@ -2692,7 +2991,7 @@ export function ChatPane({
                                             ft.state === "queued" ||
                                             ft.state === "transferring" ? (
                                               <div className="mt-2 flex flex-wrap items-center justify-between gap-1 border-t border-[var(--lm-border-subtle)] pt-2">
-                                                <div className="flex items-center gap-1">
+                                                <div className="flex flex-wrap items-center gap-1">
                                                   {canOpenLocal ? (
                                                     <>
                                                       <button
@@ -2702,7 +3001,7 @@ export function ChatPane({
                                                             ft.local_path,
                                                           )
                                                         }
-                                                        className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                                                        className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                                                       >
                                                         <ExternalLink
                                                           size={12}
@@ -2717,7 +3016,7 @@ export function ChatPane({
                                                             ft.local_path,
                                                           )
                                                         }
-                                                        className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                                                        className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                                                       >
                                                         <FolderSearch
                                                           size={12}
@@ -2733,12 +3032,17 @@ export function ChatPane({
                                                 ft.state === "transferring" ? (
                                                   <button
                                                     type="button"
+                                                    disabled={busyTransferIds.has(ft.transfer_id)}
                                                     onClick={() =>
-                                                      void onCancelTransfer(
+                                                      void runTransferAction(
                                                         ft.transfer_id,
+                                                        () =>
+                                                          onCancelTransfer(
+                                                            ft.transfer_id,
+                                                          ),
                                                       )
                                                     }
-                                                    className="inline-flex h-6 items-center rounded px-1.5 text-[11px] text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[#D83931]"
+                                                    className="inline-flex h-6 items-center whitespace-nowrap rounded px-1.5 text-[11px] text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[#D83931] disabled:opacity-45 dark:hover:text-[#FF827D]"
                                                   >
                                                     取消
                                                   </button>
@@ -2779,7 +3083,7 @@ export function ChatPane({
                                     }}
                                     title="添加表情评论"
                                     aria-label="添加表情评论"
-                                    className={`absolute bottom-0.5 z-10 inline-flex h-6 w-6 items-center justify-center rounded-full border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-muted)] shadow-xs transition-opacity duration-150 hover:border-[var(--lm-brand)]/45 hover:text-[var(--lm-brand)] ${
+                                    className={`absolute bottom-0.5 z-10 inline-flex h-6 w-6 items-center justify-center rounded-full border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-muted)] shadow-xs transition-opacity duration-150 hover:border-[var(--lm-brand)]/45 hover:text-[var(--lm-brand-text)] ${
                                       isSelf ? "-left-7" : "-right-7"
                                     } ${
                                       floatingReaction?.msgId === msg.msg_id
@@ -2808,14 +3112,14 @@ export function ChatPane({
                                       <button
                                         type="button"
                                         onClick={() =>
-                                          void onToggleReaction(
+                                          void handleToggleReactionGuarded(
                                             msg.msg_id,
                                             rxn.emoji,
                                           )
                                         }
                                         className={`inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[12px] leading-none transition ${
                                           rxn.reacted_by_me
-                                            ? "border-[var(--lm-brand)]/45 bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand)]"
+                                            ? "border-[var(--lm-brand)]/45 bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand-text)]"
                                             : "border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                                         }`}
                                       >
@@ -2839,7 +3143,7 @@ export function ChatPane({
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        void onRetryMessage(msg.msg_id)
+                                        void handleRetryMessageGuarded(msg.msg_id)
                                       }
                                       className="inline-flex items-center gap-1 text-[#D83931] hover:underline dark:text-[#FF827D]"
                                     >
@@ -2859,7 +3163,7 @@ export function ChatPane({
                                           msg.msg_id,
                                         )
                                       }
-                                      className="inline-flex items-center gap-1 text-[var(--lm-text-muted)] tabular-nums hover:text-[var(--lm-brand)]"
+                                      className="inline-flex items-center gap-1 text-[var(--lm-text-muted)] tabular-nums hover:text-[var(--lm-brand-text)]"
                                     >
                                       <CheckCheck
                                         size={12}
@@ -2873,12 +3177,12 @@ export function ChatPane({
                                       <CheckCheck
                                         size={12}
                                         strokeWidth={1.75}
-                                        className="text-[#2EA121]"
+                                        className="text-[#2EA121] dark:text-[#6CD368]"
                                       />
                                       已读
                                     </span>
                                   ) : msg.status === "delivered" ? (
-                                    <span className="inline-flex items-center gap-1 text-[var(--lm-brand)]">
+                                    <span className="inline-flex items-center gap-1 text-[var(--lm-brand-text)]">
                                       <Check size={12} strokeWidth={1.75} />
                                       未读
                                     </span>
@@ -2911,7 +3215,7 @@ export function ChatPane({
               onClick={scrollToBottom}
               className={`absolute right-4 bottom-3 z-20 inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium shadow-md transition ${
                 unreadBelowCount > 0
-                  ? "border-[var(--lm-brand)] bg-[var(--lm-brand)] text-white hover:bg-[var(--lm-brand-hover)]"
+                  ? "border-[var(--lm-brand)] bg-[var(--lm-brand)] text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)]"
                   : "border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
               }`}
             >
@@ -2931,9 +3235,9 @@ export function ChatPane({
             <UploadCloud
               size={32}
               strokeWidth={1.75}
-              className="mb-2 text-[var(--lm-brand)]"
+              className="mb-2 text-[var(--lm-brand-text)]"
             />
-            <p className="text-sm font-medium text-[var(--lm-text-primary)]">
+            <p className="max-w-full px-4 text-center text-sm font-medium [overflow-wrap:anywhere] text-[var(--lm-text-primary)]">
               松开发送给「{conversation.title}」
             </p>
             <p className="mt-1 text-xs text-[var(--lm-text-secondary)]">
@@ -2978,7 +3282,7 @@ export function ChatPane({
                       imgClassName="h-full w-full object-cover"
                     />
                   ) : composerReply.msg_type === "image" ? (
-                    <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+                    <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
                       <ImageIcon size={13} strokeWidth={1.75} />
                     </span>
                   ) : composerReply.msg_type === "folder" ? (
@@ -2986,13 +3290,13 @@ export function ChatPane({
                       <Folder size={13} strokeWidth={1.75} />
                     </span>
                   ) : composerReply.msg_type === "file" ? (
-                    <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+                    <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
                       <FileText size={13} strokeWidth={1.75} />
                     </span>
                   ) : null}
 
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[11px] font-medium text-[var(--lm-brand)]">
+                    <div className="truncate text-[11px] font-medium text-[var(--lm-brand-text)]">
                       回复 {composerReply.sender_name}
                     </div>
                     <div className="truncate text-[11px] text-[var(--lm-text-secondary)]">
@@ -3004,7 +3308,9 @@ export function ChatPane({
                   type="button"
                   onClick={() => {
                     setReplyTo(null);
+                    pendingReplyDraftIdRef.current = null;
                     persistDraftDebounced(conversation.conv_id, inputText, null);
+                    requestAnimationFrame(() => textareaRef.current?.focus());
                   }}
                   className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--lm-text-muted)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                   aria-label="取消引用"
@@ -3017,7 +3323,7 @@ export function ChatPane({
 
           {/* Composer icon strip */}
           <div className="flex h-9 items-center justify-between px-3">
-            <div className="flex items-center gap-0.5">
+            <div className="flex min-w-0 items-center gap-0.5 overflow-x-auto no-scrollbar">
               <Tooltip
                 label="表情与自定义表情"
                 side="top"
@@ -3028,11 +3334,13 @@ export function ChatPane({
                   type="button"
                   onClick={() => {
                     setPhrasePopoverOpen(false);
+                    setNudgePopoverOpen(false);
+                    setWallpaperPopoverOpen(false);
                     setEmojiPickerOpen((v) => !v);
                   }}
-                  className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition ${
+                  className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition ${
                     emojiPickerOpen
-                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                       : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                   }`}
                   aria-label="表情与自定义表情"
@@ -3051,11 +3359,13 @@ export function ChatPane({
                   type="button"
                   onClick={() => {
                     setEmojiPickerOpen(false);
+                    setNudgePopoverOpen(false);
+                    setWallpaperPopoverOpen(false);
                     setPhrasePopoverOpen((v) => !v);
                   }}
-                  className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition ${
+                  className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition ${
                     phrasePopoverOpen
-                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                       : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                   }`}
                   aria-label="常用短语"
@@ -3088,24 +3398,28 @@ export function ChatPane({
 
               <div className="mx-1 h-3.5 w-px bg-[var(--lm-border)]" />
 
-              <div className="relative">
+              <div className="relative shrink-0">
                 <Tooltip
                   label="发送震动提醒"
                   side="top"
                   disabled={nudgePopoverOpen}
                 >
                   <button
+                    ref={nudgeBtnRef}
                     type="button"
                     onClick={() => {
                       if (conversation.conv_type !== "dm" || !peer) {
                         onNotify("请在同事单聊窗口中使用震动提醒");
                         return;
                       }
+                      setEmojiPickerOpen(false);
+                      setPhrasePopoverOpen(false);
+                      setWallpaperPopoverOpen(false);
                       setNudgePopoverOpen((v) => !v);
                     }}
                     className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition ${
                       nudgePopoverOpen
-                        ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                        ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                         : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                     }`}
                     aria-label="发送震动提醒"
@@ -3114,48 +3428,55 @@ export function ChatPane({
                   </button>
                 </Tooltip>
 
-                {nudgePopoverOpen && peer ? (
-                  <div className="absolute bottom-9 left-0 z-40 w-72 max-w-[calc(100vw-88px)] rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 shadow-xl">
-                    <div className="mb-1.5 flex items-center justify-between">
-                      <span className="truncate text-xs font-semibold text-[var(--lm-text-primary)]">
-                        震动提醒 · {conversation.title}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setNudgePopoverOpen(false)}
-                        className="text-[var(--lm-text-muted)] hover:text-[var(--lm-text-primary)]"
-                        aria-label="关闭"
-                      >
-                        <X size={13} strokeWidth={1.75} />
-                      </button>
-                    </div>
-                    <p className="mb-2 text-[11px] text-[var(--lm-text-muted)]">
-                      对方在后台时也会弹出提醒卡片（15 秒冷却，忙碌或勿扰时静默）。
-                    </p>
-                    <textarea
-                      value={nudgeText}
-                      onChange={(e) => setNudgeText(e.target.value)}
-                      rows={2}
-                      maxLength={200}
-                      placeholder="可选：输入提醒内容（留空则发送默认提醒）..."
-                      className="w-full resize-none rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] p-2 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
-                    />
-                    <div className="mt-2 flex items-center justify-between">
-                      <span className="text-[10px] text-[var(--lm-text-muted)] tabular-nums">
-                        {nudgeText.length}/200
-                      </span>
-                      <button
-                        type="button"
-                        disabled={nudgeBusy}
-                        onClick={() => void handleSendNudge()}
-                        className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-3 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
-                      >
-                        <Send size={12} strokeWidth={1.75} />
-                        {nudgeBusy ? "发送中..." : "立即提醒"}
-                      </button>
-                    </div>
+                <AnchoredPopover
+                  open={nudgePopoverOpen && peer !== null}
+                  anchorRef={nudgeBtnRef}
+                  onClose={() => setNudgePopoverOpen(false)}
+                  side="top"
+                  align="start"
+                  ariaLabel="发送震动提醒"
+                  className="w-72 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 shadow-xl"
+                >
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="min-w-0 truncate text-xs font-semibold text-[var(--lm-text-primary)]">
+                      震动提醒 · {conversation.title}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setNudgePopoverOpen(false)}
+                      className="shrink-0 text-[var(--lm-text-muted)] hover:text-[var(--lm-text-primary)]"
+                      aria-label="关闭"
+                    >
+                      <X size={13} strokeWidth={1.75} />
+                    </button>
                   </div>
-                ) : null}
+                  <p className="mb-2 text-[11px] text-[var(--lm-text-muted)]">
+                    对方在后台时也会弹出提醒卡片（15 秒内不重复提醒，忙碌或勿扰时静默）。
+                  </p>
+                  <textarea
+                    value={nudgeText}
+                    onChange={(e) => setNudgeText(e.target.value)}
+                    rows={2}
+                    maxLength={200}
+                    autoFocus
+                    placeholder="可选：输入提醒内容（留空则发送默认提醒）..."
+                    className="w-full resize-none rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] p-2 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
+                  />
+                  <div className="mt-2 flex items-center justify-between">
+                    <span className="text-[10px] text-[var(--lm-text-muted)] tabular-nums">
+                      {nudgeText.length}/200
+                    </span>
+                    <button
+                      type="button"
+                      disabled={nudgeBusy}
+                      onClick={() => void handleSendNudge()}
+                      className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-3 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                    >
+                      <Send size={12} strokeWidth={1.75} />
+                      {nudgeBusy ? "发送中..." : "立即提醒"}
+                    </button>
+                  </div>
+                </AnchoredPopover>
               </div>
 
               <Tooltip label="发起投票或接龙" side="top">
@@ -3195,7 +3516,7 @@ export function ChatPane({
                   onClick={() => setAckMode((v) => !v)}
                   className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
                     ackMode
-                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                       : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                   }`}
                   aria-label="需要确认模式"
@@ -3229,7 +3550,7 @@ export function ChatPane({
           {/* Optional Strong-Ack Mode Strip */}
           {ackMode ? (
             <div className="flex flex-wrap items-center gap-2 border-y border-[var(--lm-border-subtle)] bg-[var(--lm-brand-soft)]/55 px-4 py-1.5 text-xs">
-              <span className="inline-flex shrink-0 items-center gap-1 font-medium text-[var(--lm-brand)]">
+              <span className="inline-flex shrink-0 items-center gap-1 font-medium text-[var(--lm-brand-text)]">
                 <ClipboardCheck size={13} strokeWidth={1.75} />
                 确认通知
               </span>
@@ -3238,7 +3559,7 @@ export function ChatPane({
                 onChange={(e) => setAckTitle(e.target.value)}
                 maxLength={80}
                 placeholder="可选：输入通知标题（如：图纸提交节点）"
-                className="h-6 min-w-0 flex-1 rounded bg-[var(--lm-canvas-bg)]/90 px-2 text-[11.5px] text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:ring-1 focus:ring-[var(--lm-brand)] focus:outline-none"
+                className="h-6 min-w-[140px] flex-1 rounded bg-[var(--lm-canvas-bg)]/90 px-2 text-[11.5px] text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:ring-1 focus:ring-[var(--lm-brand)] focus:outline-none"
               />
               <button
                 type="button"
@@ -3305,7 +3626,7 @@ export function ChatPane({
               type="button"
               disabled={sending || !inputText.trim()}
               onClick={() => void handleSubmit()}
-              className="inline-flex h-7 shrink-0 items-center justify-center whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
+              className="inline-flex h-7 shrink-0 items-center justify-center whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
             >
               {ackMode ? "发送确认通知" : "发送"}
             </button>
@@ -3438,7 +3759,7 @@ export function ChatPane({
         }
         onPick={(emoji) => {
           if (floatingReaction) {
-            void onToggleReaction(floatingReaction.msgId, emoji);
+            void handleToggleReactionGuarded(floatingReaction.msgId, emoji);
           }
         }}
         onClose={() => setFloatingReaction(null)}
@@ -3467,7 +3788,7 @@ export function ChatPane({
                 const mid = contextMenuMsg.msg_id;
                 setMsgContextMenu(null);
                 setContextReactionExpanded(false);
-                void onToggleReaction(mid, emoji);
+                void handleToggleReactionGuarded(mid, emoji);
               }}
             />
           ) : null
@@ -3479,7 +3800,7 @@ export function ChatPane({
       />
     </div>
   );
-}
+});
 
 function StickerBubble({
   sticker,
@@ -3544,7 +3865,7 @@ function ReplyQuoteCard({
           imgClassName="h-full w-full object-cover"
         />
       ) : !isMutedState && msgType === "image" ? (
-        <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+        <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
           <ImageIcon size={14} strokeWidth={1.75} />
         </span>
       ) : !isMutedState && msgType === "folder" ? (
@@ -3552,13 +3873,13 @@ function ReplyQuoteCard({
           <Folder size={14} strokeWidth={1.75} />
         </span>
       ) : !isMutedState && msgType === "file" ? (
-        <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+        <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
           <FileText size={14} strokeWidth={1.75} />
         </span>
       ) : null}
 
       <div className="min-w-0 flex-1">
-        <div className="truncate text-[11px] font-medium text-[var(--lm-brand)]">
+        <div className="truncate text-[11px] font-medium text-[var(--lm-brand-text)]">
           {senderLabel}
         </div>
         <div
@@ -3586,7 +3907,7 @@ function FolderSummaryCard({
 }) {
   const info = parseFolderSummary(content);
   return (
-    <div className="w-full min-w-0 max-w-full rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 sm:w-80">
+    <div className="w-full min-w-0 max-w-full overflow-hidden rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 sm:w-80">
       <div className="flex min-w-0 items-center gap-2.5">
         <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[#FFF3E5] text-[#E37318] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
           <Folder size={18} strokeWidth={1.75} />
@@ -3603,19 +3924,19 @@ function FolderSummaryCard({
         </div>
       </div>
       {info.localPath ? (
-        <div className="mt-2 flex items-center gap-1 border-t border-[var(--lm-border-subtle)] pt-2">
+        <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-[var(--lm-border-subtle)] pt-2">
           <button
             type="button"
             onClick={() => void onOpenFile(info.localPath!)}
-            className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+            className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
           >
             <ExternalLink size={12} strokeWidth={1.75} />
-            打开文件
+            打开文件夹
           </button>
           <button
             type="button"
             onClick={() => void onRevealFile(info.localPath!)}
-            className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+            className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
           >
             <FolderSearch size={12} strokeWidth={1.75} />
             在文件夹中显示

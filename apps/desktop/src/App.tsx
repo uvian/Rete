@@ -350,7 +350,7 @@ function buildBrowserPreviewData(): {
         sender_name: "张建国",
         msg_type: "text",
         content:
-          "昨天的归档哈希先发你备查：https://intranet.design-institute.local/projects/2026/b2-basement/rebar-review/sha256_9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "昨天的归档编号先发你备查：https://intranet.design-institute.local/projects/2026/b2-basement/rebar-review/ref_9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
         extra_json: null,
         sticker: null,
         ack_card: null,
@@ -896,8 +896,82 @@ export function App() {
 
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const toastIdRef = useRef(1);
+  const toastTimersRef = useRef<Set<number>>(new Set());
+  const discoveryTimerRef = useRef<number | null>(null);
   const activeConvIdRef = useRef<string | null>(null);
   activeConvIdRef.current = activeConvId;
+  const historyWindowConvIdRef = useRef<string | null>(null);
+  historyWindowConvIdRef.current = historyWindowConvId;
+  const snapshotRef = useRef<WorkbenchSnapshotDto | null>(null);
+  snapshotRef.current = snapshot;
+  const hasSnapshotRef = useRef(false);
+  if (snapshot) hasSnapshotRef.current = true;
+  const selfUidRef = useRef<string>("");
+  selfUidRef.current = snapshot?.self_profile.user_id ?? "";
+  const themeModeRef = useRef<ThemeMode>(themeMode);
+  themeModeRef.current = themeMode;
+  const sendModeRef = useRef<"enter" | "ctrl_enter">(sendMode);
+  sendModeRef.current = sendMode;
+  const isCompactRef = useRef(isCompact);
+  isCompactRef.current = isCompact;
+  const activeTabRef = useRef<NavTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const isLockedRef = useRef(false);
+  isLockedRef.current = Boolean(
+    snapshot?.app_lock.enabled && snapshot?.app_lock.locked,
+  );
+  const clipboardFilterRef = useRef<{
+    query?: string;
+    kind?: "all" | "text" | "image";
+  }>({});
+  const markedReadIdsRef = useRef<Map<string, Set<string>>>(new Map());
+  const draftLocalEditAtRef = useRef<Map<string, number>>(new Map());
+  const refreshSnapshotInFlightRef = useRef<Promise<void> | null>(null);
+  const refreshSnapshotDirtyRef = useRef(false);
+  const jumpReqSeqRef = useRef(0);
+  const groupReadSeqRef = useRef(0);
+  const inFlightActionsRef = useRef<Set<string>>(new Set());
+  const progressBufferRef = useRef<Map<string, LiveTransferProgress>>(new Map());
+  const progressFlushTimerRef = useRef<number | null>(null);
+  const updateProgressBufferRef = useRef<{
+    downloaded_bytes: number;
+    total_bytes: number;
+  } | null>(null);
+  const updateProgressFlushTimerRef = useRef<number | null>(null);
+  const pendingNavTakenRef = useRef(false);
+
+  const runWithGuard = useCallback(
+    async <T,>(key: string, task: () => Promise<T>): Promise<T | undefined> => {
+      if (inFlightActionsRef.current.has(key)) return undefined;
+      inFlightActionsRef.current.add(key);
+      try {
+        return await task();
+      } finally {
+        inFlightActionsRef.current.delete(key);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const toastTimers = toastTimersRef.current;
+    return () => {
+      for (const id of toastTimers) window.clearTimeout(id);
+      toastTimers.clear();
+      if (discoveryTimerRef.current !== null) {
+        window.clearTimeout(discoveryTimerRef.current);
+        discoveryTimerRef.current = null;
+      }
+      if (progressFlushTimerRef.current !== null) {
+        window.clearTimeout(progressFlushTimerRef.current);
+        progressFlushTimerRef.current = null;
+      }
+      if (updateProgressFlushTimerRef.current !== null) {
+        window.clearTimeout(updateProgressFlushTimerRef.current);
+        updateProgressFlushTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const notify = useCallback(
     (
@@ -907,9 +981,26 @@ export function App() {
     ) => {
       const id = toastIdRef.current++;
       setToasts((prev) => [...prev.slice(-2), { id, message, tone, action }]);
-      window.setTimeout(() => {
+      const timerId = window.setTimeout(() => {
+        toastTimersRef.current.delete(timerId);
         setToasts((prev) => prev.filter((t) => t.id !== id));
       }, action ? 6500 : 3600);
+      toastTimersRef.current.add(timerId);
+    },
+    [],
+  );
+
+  const selectConversation = useCallback(
+    (convId: string | null, opts?: { switchToMessages?: boolean }) => {
+      setHistoryWindowConvId(null);
+      setJumpTargetMsgId(null);
+      setActiveConvId(convId);
+      if (opts?.switchToMessages) {
+        setActiveTab("messages");
+      }
+      if (isCompactRef.current && convId) {
+        setCompactView("detail");
+      }
     },
     [],
   );
@@ -999,23 +1090,70 @@ export function App() {
       }
       if (cfg.send_mode === "enter" || cfg.send_mode === "ctrl_enter") {
         setSendMode(cfg.send_mode);
+        try {
+          localStorage.setItem(SEND_MODE_STORAGE_KEY, cfg.send_mode);
+        } catch {
+          // Ignore storage error
+        }
       }
-    } catch {
-      // Fall back to defaults
+    } catch (err) {
+      console.warn("Failed to load app settings:", err);
     }
   }, []);
 
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void limesApi
+      .subscribeSettingsUpdated((cfg) => {
+        if (!active) return;
+        setAppSettings(cfg);
+        if (
+          cfg.theme_mode === "light" ||
+          cfg.theme_mode === "dark" ||
+          cfg.theme_mode === "system"
+        ) {
+          setThemeMode(cfg.theme_mode);
+        }
+        if (cfg.send_mode === "enter" || cfg.send_mode === "ctrl_enter") {
+          setSendMode(cfg.send_mode);
+          try {
+            localStorage.setItem(SEND_MODE_STORAGE_KEY, cfg.send_mode);
+          } catch {
+            // Ignore storage error
+          }
+        }
+      })
+      .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch((err) => {
+        console.warn("Failed to subscribe settings updates:", err);
+      });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
   const handleUpdateSettings = useCallback(
-    async (patch: UpdateAppSettingsPatch) => {
+    async (patch: UpdateAppSettingsPatch): Promise<boolean> => {
       if (!isTauriRuntime()) {
         setAppSettings((prev) => ({ ...prev, ...patch }));
-        return;
+        return true;
       }
       try {
         const updated = await limesApi.updateAppSettings(patch);
         setAppSettings(updated);
+        return true;
       } catch (err) {
         notify(`保存设置失败：${String(err)}`, "error");
+        return false;
       }
     },
     [notify],
@@ -1023,29 +1161,44 @@ export function App() {
 
   const handleSelectTheme = useCallback(
     (mode: ThemeMode) => {
+      const prevMode = themeModeRef.current;
       setThemeMode(mode);
-      void handleUpdateSettings({ theme_mode: mode });
+      void handleUpdateSettings({ theme_mode: mode }).then((ok) => {
+        if (!ok) setThemeMode(prevMode);
+      });
     },
     [handleUpdateSettings],
   );
 
   const cycleTheme = useCallback(() => {
-    setThemeMode((cur) => {
-      const next = cur === "light" ? "dark" : cur === "dark" ? "system" : "light";
-      void handleUpdateSettings({ theme_mode: next });
-      return next;
+    const prevMode = themeModeRef.current;
+    const next: ThemeMode =
+      prevMode === "light" ? "dark" : prevMode === "dark" ? "system" : "light";
+    setThemeMode(next);
+    void handleUpdateSettings({ theme_mode: next }).then((ok) => {
+      if (!ok) setThemeMode(prevMode);
     });
   }, [handleUpdateSettings]);
 
   const handleChangeSendMode = useCallback(
     (mode: "enter" | "ctrl_enter") => {
+      const prevMode = sendModeRef.current;
       setSendMode(mode);
       try {
         localStorage.setItem(SEND_MODE_STORAGE_KEY, mode);
       } catch {
         // Ignore storage error
       }
-      void handleUpdateSettings({ send_mode: mode });
+      void handleUpdateSettings({ send_mode: mode }).then((ok) => {
+        if (!ok) {
+          setSendMode(prevMode);
+          try {
+            localStorage.setItem(SEND_MODE_STORAGE_KEY, prevMode);
+          } catch {
+            // Ignore storage error
+          }
+        }
+      });
     },
     [handleUpdateSettings],
   );
@@ -1067,8 +1220,8 @@ export function App() {
     try {
       const list = await limesApi.listCustomStickers();
       setCustomStickers(list);
-    } catch {
-      // Ignore transient sticker fetch error
+    } catch (err) {
+      console.warn("Failed to load custom stickers:", err);
     }
   }, []);
 
@@ -1078,6 +1231,15 @@ export function App() {
 
   const refreshClipboardHistory = useCallback(
     async (query?: string, kind?: "all" | "text" | "image") => {
+      const hasExplicitFilter = query !== undefined || kind !== undefined;
+      if (hasExplicitFilter) {
+        clipboardFilterRef.current = {
+          query: query ?? clipboardFilterRef.current.query,
+          kind: kind ?? clipboardFilterRef.current.kind,
+        };
+      }
+      const effectiveQuery = clipboardFilterRef.current.query;
+      const effectiveKind = clipboardFilterRef.current.kind ?? "all";
       if (!isTauriRuntime()) {
         setClipboardEntries((prev) => {
           if (prev.length > 0) return prev;
@@ -1112,16 +1274,16 @@ export function App() {
       try {
         const [rows, status] = await Promise.all([
           limesApi.listClipboardHistory({
-            query: query ?? null,
-            kind: kind ?? "all",
+            query: effectiveQuery ?? null,
+            kind: effectiveKind,
             limit: 100,
           }),
           limesApi.getClipboardMonitorStatus(),
         ]);
         setClipboardEntries(rows);
         setClipboardStatus(status);
-      } catch {
-        // Ignore transient clipboard load error
+      } catch (err) {
+        console.warn("Failed to load clipboard history:", err);
       }
     },
     [],
@@ -1160,8 +1322,8 @@ export function App() {
     try {
       const list = await limesApi.listQuickPhrases();
       setQuickPhrases(list);
-    } catch {
-      // Ignore transient phrase load error
+    } catch (err) {
+      console.warn("Failed to load quick phrases:", err);
     }
   }, []);
 
@@ -1180,45 +1342,94 @@ export function App() {
       setActiveConvId((prev) => prev ?? preview.snapshot.conversations[1]?.conv_id ?? "self");
       return;
     }
-    try {
-      const snap = await limesApi.getWorkbenchSnapshot();
-      setSnapshot(snap);
-      setLoadError(null);
-      setDraftsByConv(() => {
-        const map: Record<string, DraftDto> = {};
-        for (const d of snap.drafts) map[d.conv_id] = d;
-        return map;
-      });
-      setActiveConvId((prev) => {
-        if (prev && snap.conversations.some((c) => c.conv_id === prev)) {
-          return prev;
-        }
-        return snap.conversations[0]?.conv_id ?? null;
-      });
-    } catch (err) {
-      setLoadError(String(err));
+    if (refreshSnapshotInFlightRef.current) {
+      refreshSnapshotDirtyRef.current = true;
+      return refreshSnapshotInFlightRef.current;
     }
-  }, []);
+    const run = async () => {
+      try {
+        do {
+          refreshSnapshotDirtyRef.current = false;
+          const snap = await limesApi.getWorkbenchSnapshot();
+          setSnapshot(snap);
+          setLoadError(null);
+          setDraftsByConv((prev) => {
+            const now = Date.now();
+            const map: Record<string, DraftDto> = {};
+            for (const d of snap.drafts) {
+              const localTs = draftLocalEditAtRef.current.get(d.conv_id);
+              if (localTs && now - localTs < 1500 && prev[d.conv_id]) {
+                map[d.conv_id] = prev[d.conv_id];
+              } else {
+                map[d.conv_id] = d;
+              }
+            }
+            for (const [cid, localTs] of draftLocalEditAtRef.current.entries()) {
+              if (now - localTs < 1500 && prev[cid] && !(cid in map)) {
+                map[cid] = prev[cid];
+              } else if (now - localTs >= 1500) {
+                draftLocalEditAtRef.current.delete(cid);
+              }
+            }
+            return map;
+          });
+          setActiveConvId((prev) => {
+            if (prev && snap.conversations.some((c) => c.conv_id === prev)) {
+              return prev;
+            }
+            return snap.conversations[0]?.conv_id ?? null;
+          });
+        } while (refreshSnapshotDirtyRef.current);
+      } catch (err) {
+        if (!hasSnapshotRef.current) {
+          setLoadError(String(err));
+        } else {
+          notify(`刷新数据失败：${String(err)}`, "error");
+        }
+      } finally {
+        refreshSnapshotInFlightRef.current = null;
+      }
+    };
+    const promise = run();
+    refreshSnapshotInFlightRef.current = promise;
+    return promise;
+  }, [notify]);
 
   const handleUpdateConvWallpaper = useCallback(
-    async (convId: string, wallpaperRef: string | null) => {
+    async (convId: string, wallpaperRef: string | null): Promise<boolean> => {
       const nextMap = { ...appSettings.conv_wallpapers };
       if (wallpaperRef === null) {
         delete nextMap[convId];
       } else {
         nextMap[convId] = wallpaperRef;
       }
-      await handleUpdateSettings({ conv_wallpapers: nextMap });
+      return handleUpdateSettings({ conv_wallpapers: nextMap });
     },
     [appSettings.conv_wallpapers, handleUpdateSettings],
   );
 
   const loadConversationMessages = useCallback(
-    async (convId: string, markRead = true) => {
+    async (
+      convId: string,
+      markRead = true,
+      opts?: { allowDuringHistoryWindow?: boolean; specificUnreadIds?: string[] },
+    ) => {
       if (!isTauriRuntime()) return;
+      if (
+        !opts?.allowDuringHistoryWindow &&
+        historyWindowConvIdRef.current === convId
+      ) {
+        return;
+      }
       try {
         const pageSize = 100;
         const fresh = await limesApi.listMessages(convId, null, pageSize);
+        if (
+          !opts?.allowDuringHistoryWindow &&
+          historyWindowConvIdRef.current === convId
+        ) {
+          return;
+        }
         setMessagesByConv((prev) => {
           const existing = prev[convId] ?? [];
           if (existing.length === 0 || fresh.length === 0) {
@@ -1240,29 +1451,50 @@ export function App() {
           return { ...prev, [convId]: fresh.length >= pageSize };
         });
 
-        if (markRead && snapshot) {
-          const selfUid = snapshot.self_profile.user_id;
-          const unreadIncoming = fresh
-            .filter(
-              (m) =>
-                m.sender_uid !== selfUid &&
-                m.status !== "recalled" &&
-                m.msg_type !== "system",
-            )
-            .slice(-50)
-            .map((m) => m.msg_id);
-          if (unreadIncoming.length > 0) {
-            void limesApi
-              .markConversationRead(convId, unreadIncoming)
-              .then(() => refreshSnapshot())
-              .catch(() => {});
+        if (markRead) {
+          const selfUid = selfUidRef.current;
+          const conv = snapshotRef.current?.conversations.find(
+            (c) => c.conv_id === convId,
+          );
+          const hasConvUnread = (conv?.unread_count ?? 0) > 0;
+          const shouldMark =
+            hasConvUnread || Boolean(opts?.specificUnreadIds?.length);
+          if (selfUid && shouldMark) {
+            let markedSet = markedReadIdsRef.current.get(convId);
+            if (!markedSet) {
+              markedSet = new Set<string>();
+              markedReadIdsRef.current.set(convId, markedSet);
+            }
+            const candidateIds =
+              opts?.specificUnreadIds && opts.specificUnreadIds.length > 0
+                ? opts.specificUnreadIds
+                : fresh
+                    .filter(
+                      (m) =>
+                        m.sender_uid !== selfUid &&
+                        m.status !== "recalled" &&
+                        m.msg_type !== "system",
+                    )
+                    .slice(-50)
+                    .map((m) => m.msg_id);
+            const toMark = candidateIds.filter((id) => !markedSet!.has(id));
+            if (toMark.length > 0) {
+              for (const id of toMark) markedSet.add(id);
+              void limesApi
+                .markConversationRead(convId, toMark)
+                .then(() => refreshSnapshot())
+                .catch((err) => {
+                  for (const id of toMark) markedSet?.delete(id);
+                  console.warn("Failed to mark conversation read:", err);
+                });
+            }
           }
         }
       } catch (err) {
         notify(`加载聊天记录失败：${String(err)}`, "error");
       }
     },
-    [notify, refreshSnapshot, snapshot],
+    [notify, refreshSnapshot],
   );
 
   const loadOlderMessages = useCallback(
@@ -1338,51 +1570,64 @@ export function App() {
     void refreshUpdateStatus();
   }, [refreshSnapshot, loadAppSettings, refreshUpdateStatus]);
 
-  // Handle pending navigation from Nudge popup (including after tray WebView2 rebuild)
+  // Handle pending navigation from Nudge popup (including after tray rebuild)
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let active = true;
     let unlisten: (() => void) | null = null;
 
     const navigateToConv = (convId: string) => {
-      if (!active || !convId) return;
-      setActiveTab("messages");
-      setActiveConvId(convId);
-      setHistoryWindowConvId(null);
-      if (isCompact) setCompactView("detail");
+      if (!convId) return;
+      selectConversation(convId, { switchToMessages: true });
     };
 
-    void limesApi
-      .takePendingNavigation()
-      .then((cid) => {
-        if (cid) navigateToConv(cid);
-      })
-      .catch(() => {});
+    if (!pendingNavTakenRef.current) {
+      pendingNavTakenRef.current = true;
+      void limesApi
+        .takePendingNavigation()
+        .then((cid) => {
+          if (cid) navigateToConv(cid);
+        })
+        .catch((err) => {
+          console.warn("Failed to take pending navigation:", err);
+        });
+
+      void limesApi
+        .takePendingOcrTarget()
+        .then((pendingOcr) => {
+          if (pendingOcr) {
+            setWorkbenchOcrTarget({
+              fileName: pendingOcr.file_name,
+              localPath: pendingOcr.local_path,
+            });
+          }
+        })
+        .catch((err) => {
+          console.warn("Failed to take pending OCR target:", err);
+        });
+    }
 
     void limesApi
-      .takePendingOcrTarget()
-      .then((pendingOcr) => {
-        if (pendingOcr) {
-          setWorkbenchOcrTarget({
-            fileName: pendingOcr.file_name,
-            localPath: pendingOcr.local_path,
-          });
-        }
+      .subscribeNavigateConv((cid) => {
+        if (!active) return;
+        navigateToConv(cid);
       })
-      .catch(() => {});
-
-    void limesApi
-      .subscribeNavigateConv((cid) => navigateToConv(cid))
       .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
         unlisten = fn;
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.warn("Failed to subscribe navigate-conv:", err);
+      });
 
     return () => {
       active = false;
       unlisten?.();
     };
-  }, [isCompact]);
+  }, [selectConversation]);
 
   useEffect(() => {
     if (activeConvId && historyWindowConvId !== activeConvId) {
@@ -1407,62 +1652,154 @@ export function App() {
       void limesApi
         .getNetworkStatus()
         .then((net) => {
-          setSnapshot((prev) =>
-            prev ? { ...prev, network_status: net } : prev,
-          );
+          setSnapshot((prev) => {
+            if (!prev) return prev;
+            const cur = prev.network_status;
+            const sameNics =
+              cur.nics.length === net.nics.length &&
+              cur.nics.every(
+                (n, i) =>
+                  n.name === net.nics[i]?.name &&
+                  n.ip === net.nics[i]?.ip &&
+                  n.prefix_len === net.nics[i]?.prefix_len,
+              );
+            if (
+              sameNics &&
+              cur.online_peer_count === net.online_peer_count &&
+              cur.is_bridge === net.is_bridge &&
+              cur.relay_enabled === net.relay_enabled &&
+              cur.relay_active_streams === net.relay_active_streams &&
+              cur.relay_max_streams === net.relay_max_streams &&
+              cur.relay_bytes_per_sec === net.relay_bytes_per_sec &&
+              cur.relay_total_bytes === net.relay_total_bytes &&
+              cur.quic_addr === net.quic_addr &&
+              cur.discovery_addr === net.discovery_addr
+            ) {
+              return prev;
+            }
+            return { ...prev, network_status: net };
+          });
         })
         .catch(() => {});
     }, 3000);
     return () => window.clearInterval(timer);
   }, []);
 
+  const coreHandlersRef = useRef({
+    loadConversationMessages,
+    notify,
+    refreshClipboardHistory,
+    refreshSnapshot,
+    refreshUpdateStatus,
+  });
+  coreHandlersRef.current = {
+    loadConversationMessages,
+    notify,
+    refreshClipboardHistory,
+    refreshSnapshot,
+    refreshUpdateStatus,
+  };
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let active = true;
     let unlisten: (() => void) | null = null;
+    let retryTimer: number | null = null;
 
-    const handleEvent = (ev: UiCoreEvent) => {
-      if (!active) return;
+    const clearTransferProgress = (transferId: string) => {
+      progressBufferRef.current.delete(transferId);
+      setLiveProgress((prev) => {
+        if (!(transferId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[transferId];
+        return copy;
+      });
+    };
 
-      switch (ev.type) {
-        case "file_transfer_progress": {
-          const now = Date.now();
-          setLiveProgress((prev) => {
-            const old = prev[ev.transfer_id];
+    const scheduleProgressFlush = () => {
+      if (progressFlushTimerRef.current !== null) return;
+      progressFlushTimerRef.current = window.setTimeout(() => {
+        progressFlushTimerRef.current = null;
+        if (!active || progressBufferRef.current.size === 0) return;
+        const batch = Array.from(progressBufferRef.current.values());
+        progressBufferRef.current.clear();
+        setLiveProgress((prev) => {
+          const next = { ...prev };
+          for (const item of batch) {
+            const old = next[item.transfer_id];
             let speed = old?.speed_bytes_per_sec ?? 0;
-            if (old && now > old.updated_at) {
-              const dtSec = (now - old.updated_at) / 1000;
-              const delta = Math.max(0, ev.transferred_bytes - old.transferred_bytes);
-              if (dtSec >= 0.25) {
+            if (old && item.updated_at > old.updated_at) {
+              const dtSec = (item.updated_at - old.updated_at) / 1000;
+              const delta = Math.max(
+                0,
+                item.transferred_bytes - old.transferred_bytes,
+              );
+              if (dtSec >= 0.15) {
                 speed = Math.round(delta / dtSec);
               }
             }
-            return {
-              ...prev,
-              [ev.transfer_id]: {
-                transfer_id: ev.transfer_id,
-                transferred_bytes: ev.transferred_bytes,
-                total_bytes: ev.total_bytes,
-                speed_bytes_per_sec: speed,
-                updated_at: now,
-              },
-            };
+            next[item.transfer_id] = { ...item, speed_bytes_per_sec: speed };
+          }
+          return next;
+        });
+      }, 150);
+    };
+
+    const scheduleUpdateProgressFlush = () => {
+      if (updateProgressFlushTimerRef.current !== null) return;
+      updateProgressFlushTimerRef.current = window.setTimeout(() => {
+        updateProgressFlushTimerRef.current = null;
+        if (!active || !updateProgressBufferRef.current) return;
+        const latest = updateProgressBufferRef.current;
+        updateProgressBufferRef.current = null;
+        setUpdateStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                download_phase: "downloading",
+                downloaded_bytes: latest.downloaded_bytes,
+                total_bytes: latest.total_bytes,
+              }
+            : prev,
+        );
+      }, 150);
+    };
+
+    const handleEvent = (ev: UiCoreEvent) => {
+      if (!active) return;
+      const h = coreHandlersRef.current;
+
+      switch (ev.type) {
+        case "file_transfer_progress": {
+          progressBufferRef.current.set(ev.transfer_id, {
+            transfer_id: ev.transfer_id,
+            transferred_bytes: ev.transferred_bytes,
+            total_bytes: ev.total_bytes,
+            speed_bytes_per_sec: 0,
+            updated_at: Date.now(),
           });
+          scheduleProgressFlush();
           break;
         }
         case "message_received": {
-          void refreshSnapshot();
+          void h.refreshSnapshot();
           if (ev.message.conv_id === activeConvIdRef.current) {
-            void loadConversationMessages(ev.message.conv_id, true);
+            const isIncoming =
+              ev.message.sender_uid !== selfUidRef.current &&
+              ev.message.status !== "recalled" &&
+              ev.message.msg_type !== "system";
+            void h.loadConversationMessages(ev.message.conv_id, isIncoming, {
+              specificUnreadIds: isIncoming ? [ev.message.msg_id] : undefined,
+            });
           }
           break;
         }
         case "message_status_updated":
         case "message_recalled":
         case "read_receipt_received": {
-          void refreshSnapshot();
+          void h.refreshSnapshot();
           if (ev.conv_id === activeConvIdRef.current) {
-            void loadConversationMessages(ev.conv_id, false);
+            void h.loadConversationMessages(ev.conv_id, false);
           }
           break;
         }
@@ -1474,56 +1811,54 @@ export function App() {
           break;
         }
         case "file_offer_pending": {
-          notify(`收到大文件「${ev.file_name}」，请确认接收或另存为`);
-          void refreshSnapshot();
+          h.notify(`收到大文件「${ev.file_name}」，请确认接收或另存为`);
+          void h.refreshSnapshot();
           if (activeConvIdRef.current) {
-            void loadConversationMessages(activeConvIdRef.current, false);
+            void h.loadConversationMessages(activeConvIdRef.current, false);
           }
           break;
         }
         case "file_transfer_completed": {
-          setLiveProgress((prev) => {
-            const copy = { ...prev };
-            delete copy[ev.transfer_id];
-            return copy;
-          });
-          notify(
+          clearTransferProgress(ev.transfer_id);
+          h.notify(
             `${ev.direction === "send" ? "发送完成" : "接收完成"}：${ev.file_name}`,
           );
-          void refreshSnapshot();
+          void h.refreshSnapshot();
           if (activeConvIdRef.current) {
-            void loadConversationMessages(activeConvIdRef.current, false);
+            void h.loadConversationMessages(activeConvIdRef.current, false);
           }
           break;
         }
         case "file_transfer_rejected": {
-          notify(`文件「${ev.file_name}」已被拒收：${ev.detail}`, "error");
-          void refreshSnapshot();
+          if (ev.transfer_id) clearTransferProgress(ev.transfer_id);
+          h.notify(`文件「${ev.file_name}」已被拒收：${ev.detail}`, "error");
+          void h.refreshSnapshot();
           break;
         }
         case "file_transfer_failed": {
-          notify(`文件传输失败：${ev.reason}`, "error");
-          void refreshSnapshot();
+          if (ev.transfer_id) clearTransferProgress(ev.transfer_id);
+          h.notify(`文件传输失败：${ev.reason}`, "error");
+          void h.refreshSnapshot();
           break;
         }
         case "nudge_received": {
           if (ev.silenced) {
-            notify(`收到静默提醒（当前忙碌/勿扰）：${ev.message || "对方提醒您查看消息"}`);
+            h.notify(`收到静默提醒（当前忙碌/勿扰）：${ev.message || "对方提醒您查看消息"}`);
           }
           break;
         }
         case "device_paired": {
-          notify(`新设备「${ev.device_name}」已成功配对，正在自动同步记录`);
-          void refreshSnapshot();
+          h.notify(`新设备「${ev.device_name}」已成功配对，正在自动同步记录`);
+          void h.refreshSnapshot();
           break;
         }
         case "device_revoked": {
-          notify("已吊销指定设备授权");
-          void refreshSnapshot();
+          h.notify("已移除指定设备授权");
+          void h.refreshSnapshot();
           break;
         }
         case "system_notice": {
-          notify(ev.message, ev.tone);
+          h.notify(ev.message, ev.tone);
           break;
         }
         case "open_ocr_result": {
@@ -1535,18 +1870,18 @@ export function App() {
         }
         case "message_reaction_updated": {
           if (activeConvIdRef.current === ev.conv_id) {
-            void loadConversationMessages(ev.conv_id, false);
+            void h.loadConversationMessages(ev.conv_id, false);
           }
           break;
         }
         case "card_updated": {
           if (activeConvIdRef.current === ev.conv_id) {
-            void loadConversationMessages(ev.conv_id, false);
+            void h.loadConversationMessages(ev.conv_id, false);
           }
           break;
         }
         case "clipboard_history_updated": {
-          void refreshClipboardHistory();
+          void h.refreshClipboardHistory();
           break;
         }
         case "self_profile_updated": {
@@ -1565,48 +1900,43 @@ export function App() {
                 }
               : prev,
           );
-          void refreshSnapshot();
+          void h.refreshSnapshot();
           break;
         }
         case "update_available": {
           setDismissedUpdateVersion((prev) =>
             prev === ev.version ? prev : null,
           );
-          void refreshUpdateStatus();
+          void h.refreshUpdateStatus();
           break;
         }
         case "update_download_progress": {
-          setUpdateStatus((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  download_phase: "downloading",
-                  downloaded_bytes: ev.downloaded_bytes,
-                  total_bytes: ev.total_bytes,
-                }
-              : prev,
-          );
+          updateProgressBufferRef.current = {
+            downloaded_bytes: ev.downloaded_bytes,
+            total_bytes: ev.total_bytes,
+          };
+          scheduleUpdateProgressFlush();
           break;
         }
         case "update_ready_to_install": {
           setDismissedUpdateVersion(null);
-          notify(`新版本 v${ev.version} 已下载并通过安全校验`, "info", {
+          h.notify(`新版本 v${ev.version} 已下载并通过安全校验`, "info", {
             label: "立即重启更新",
             onClick: () => {
               setInitialSettingsCategory("about");
               setActiveTab("settings");
             },
           });
-          void refreshUpdateStatus();
+          void h.refreshUpdateStatus();
           break;
         }
         case "update_download_failed": {
-          notify(`获取新版本 v${ev.version} 失败：${ev.reason}`, "error");
-          void refreshUpdateStatus();
+          h.notify(`获取新版本 v${ev.version} 失败：${ev.reason}`, "error");
+          void h.refreshUpdateStatus();
           break;
         }
         case "update_status_changed": {
-          void refreshUpdateStatus();
+          void h.refreshUpdateStatus();
           break;
         }
         case "share_cabinets_changed":
@@ -1616,19 +1946,31 @@ export function App() {
         }
         case "peer_discovered":
         case "peer_updated":
-        case "peer_offline":
-        case "peer_profile_updated":
-        case "presence_changed":
+        case "peer_profile_updated": {
+          setOfflineNoticesByUser((prev) => {
+            if (!("user_id" in ev) || !(ev.user_id in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[ev.user_id];
+            return copy;
+          });
+          void h.refreshSnapshot();
+          break;
+        }
         case "group_updated":
         case "group_announcement_updated":
-        case "sync_completed":
+        case "sync_completed": {
+          void h.refreshSnapshot();
+          if (activeConvIdRef.current) {
+            void h.loadConversationMessages(activeConvIdRef.current, false);
+          }
+          break;
+        }
+        case "peer_offline":
+        case "presence_changed":
         case "network_healed":
         case "relay_toggled":
         case "app_lock_changed": {
-          void refreshSnapshot();
-          if (activeConvIdRef.current) {
-            void loadConversationMessages(activeConvIdRef.current, false);
-          }
+          void h.refreshSnapshot();
           break;
         }
         default:
@@ -1636,34 +1978,52 @@ export function App() {
       }
     };
 
-    void limesApi
-      .subscribeCoreEvents(handleEvent)
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => {});
+    const subscribe = (attempt = 0) => {
+      void limesApi
+        .subscribeCoreEvents(handleEvent)
+        .then((fn) => {
+          if (!active) {
+            fn();
+            return;
+          }
+          unlisten = fn;
+        })
+        .catch((err) => {
+          if (!active) return;
+          console.error("Failed to subscribe core events:", err);
+          if (attempt === 0) {
+            coreHandlersRef.current.notify(
+              "实时消息通道连接异常，正在自动重连",
+              "error",
+            );
+          }
+          if (attempt < 5) {
+            retryTimer = window.setTimeout(() => subscribe(attempt + 1), 1500);
+          }
+        });
+    };
+    subscribe();
 
     return () => {
       active = false;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
       unlisten?.();
     };
-  }, [
-    loadConversationMessages,
-    notify,
-    refreshClipboardHistory,
-    refreshSnapshot,
-    refreshUpdateStatus,
-  ]);
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isLockedRef.current) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setSearchModalState({ scope: "all", tab: "all" });
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         setSearchModalState({
-          scope: activeConvIdRef.current ? "current" : "all",
+          scope:
+            activeTabRef.current === "messages" && activeConvIdRef.current
+              ? "current"
+              : "all",
           tab: "all",
         });
       } else if (e.altKey && e.key === "1") {
@@ -1740,27 +2100,33 @@ export function App() {
             }
           : prev,
       );
-      notify(enabled ? "已开启跨网段加密中继" : "已暂停本机中继转发");
+      notify(enabled ? "已开启跨网段转发" : "已暂停跨网段转发");
       return;
     }
     try {
       const net = await limesApi.setRelayEnabled(enabled);
       setSnapshot((prev) => (prev ? { ...prev, network_status: net } : prev));
-      notify(enabled ? "已开启跨网段加密中继" : "已暂停本机中继转发");
+      notify(enabled ? "已开启跨网段转发" : "已暂停跨网段转发");
     } catch (err) {
-      notify(`切换中继失败：${String(err)}`, "error");
+      notify(`切换转发开关失败：${String(err)}`, "error");
     }
   };
 
   const handleRefreshDiscovery = async () => {
     if (!isTauriRuntime()) {
-      notify("已刷新局域网在线节点");
+      notify("已刷新在线同事列表");
       return;
     }
     try {
       await limesApi.triggerDiscoveryBurst();
-      notify("已触发局域网发现刷新");
-      window.setTimeout(() => void refreshSnapshot(), 600);
+      notify("正在重新查找在线同事");
+      if (discoveryTimerRef.current !== null) {
+        window.clearTimeout(discoveryTimerRef.current);
+      }
+      discoveryTimerRef.current = window.setTimeout(() => {
+        discoveryTimerRef.current = null;
+        void refreshSnapshot();
+      }, 600);
     } catch (err) {
       notify(`刷新网络失败：${String(err)}`, "error");
     }
@@ -1788,7 +2154,7 @@ export function App() {
     department: string;
     statusText: string;
     offlineNotice: string;
-  }) => {
+  }): Promise<boolean> => {
     if (!isTauriRuntime()) {
       setSnapshot((prev) =>
         prev
@@ -1805,14 +2171,16 @@ export function App() {
           : prev,
       );
       notify("个人资料已更新");
-      return;
+      return true;
     }
     try {
       await limesApi.updateProfile(payload);
       await refreshSnapshot();
       notify("个人资料已同步至在线同事");
+      return true;
     } catch (err) {
       notify(`更新资料失败：${String(err)}`, "error");
+      return false;
     }
   };
 
@@ -1871,7 +2239,7 @@ export function App() {
     convId: string,
     text: string,
     replyToId: string | null,
-  ) => {
+  ): Promise<boolean> => {
     if (!isTauriRuntime()) {
       const quotedTarget = replyToId
         ? (messagesByConv[convId] ?? []).find((m) => m.msg_id === replyToId)
@@ -1930,7 +2298,7 @@ export function App() {
             }
           : prev,
       );
-      return;
+      return true;
     }
     try {
       if (convId === "self") {
@@ -1950,20 +2318,24 @@ export function App() {
       }
       await refreshSnapshot();
       await loadConversationMessages(convId, false);
+      return true;
     } catch (err) {
       notify(`发送消息失败：${String(err)}`, "error");
+      return false;
     }
   };
 
   const handleSendFiles = async (convId: string, paths: string[]) => {
-    try {
-      const count = await limesApi.sendFilesToConversation(convId, paths);
-      notify(`已将 ${count} 项加入流式传输队列`);
-      await refreshSnapshot();
-      await loadConversationMessages(convId, false);
-    } catch (err) {
-      notify(`发送文件失败：${String(err)}`, "error");
-    }
+    await runWithGuard(`send-files:${convId}`, async () => {
+      try {
+        const count = await limesApi.sendFilesToConversation(convId, paths);
+        notify(`已将 ${count} 项加入发送队列`);
+        await refreshSnapshot();
+        await loadConversationMessages(convId, false);
+      } catch (err) {
+        notify(`发送文件失败：${String(err)}`, "error");
+      }
+    });
   };
 
   const handleSendPastedImage = async (
@@ -1971,13 +2343,15 @@ export function App() {
     fileName: string,
     bytes: number[],
   ) => {
-    try {
-      await limesApi.sendPastedImage(convId, fileName, bytes);
-      await refreshSnapshot();
-      await loadConversationMessages(convId, false);
-    } catch (err) {
-      notify(`发送图片失败：${String(err)}`, "error");
-    }
+    await runWithGuard(`send-image:${convId}`, async () => {
+      try {
+        await limesApi.sendPastedImage(convId, fileName, bytes);
+        await refreshSnapshot();
+        await loadConversationMessages(convId, false);
+      } catch (err) {
+        notify(`发送图片失败：${String(err)}`, "error");
+      }
+    });
   };
 
   const handleToggleReaction = async (msgId: string, emoji: string) => {
@@ -2064,6 +2438,8 @@ export function App() {
       notify("添加自定义表情需在桌面客户端中运行");
       return;
     }
+    if (inFlightActionsRef.current.has("upload-sticker")) return;
+    inFlightActionsRef.current.add("upload-sticker");
     setUploadingSticker(true);
     try {
       const picked = await limesApi.pickImageFile("选择本地表情图片（PNG/JPG/WebP/GIF）");
@@ -2074,19 +2450,22 @@ export function App() {
     } catch (err) {
       notify(`添加表情失败：${String(err)}`, "error");
     } finally {
+      inFlightActionsRef.current.delete("upload-sticker");
       setUploadingSticker(false);
     }
   };
 
   const handleDeleteSticker = async (stickerId: string) => {
     if (!isTauriRuntime()) return;
-    try {
-      await limesApi.deleteCustomSticker(stickerId);
-      setCustomStickers((prev) => prev.filter((s) => s.sticker_id !== stickerId));
-      notify("已删除自定义表情");
-    } catch (err) {
-      notify(`删除表情失败：${String(err)}`, "error");
-    }
+    await runWithGuard(`del-sticker:${stickerId}`, async () => {
+      try {
+        await limesApi.deleteCustomSticker(stickerId);
+        setCustomStickers((prev) => prev.filter((s) => s.sticker_id !== stickerId));
+        notify("已删除自定义表情");
+      } catch (err) {
+        notify(`删除表情失败：${String(err)}`, "error");
+      }
+    });
   };
 
   const handleReorderStickers = async (orderedIds: string[]) => {
@@ -2112,29 +2491,37 @@ export function App() {
     convId: string,
     sticker: CustomStickerDto,
     replyToId: string | null,
-  ) => {
+  ): Promise<boolean> => {
     if (!isTauriRuntime()) {
       notify("发送自定义表情需在桌面客户端中运行");
-      return;
+      return false;
     }
-    try {
-      const report = await limesApi.sendCustomSticker(
-        convId,
-        sticker.sticker_id,
-        replyToId,
-      );
-      if (report.offline_notice && convId.startsWith("dm:")) {
-        const uid = convId.slice(3);
-        setOfflineNoticesByUser((prev) => ({
-          ...prev,
-          [uid]: report.offline_notice!,
-        }));
-      }
-      await refreshSnapshot();
-      await loadConversationMessages(convId, false);
-    } catch (err) {
-      notify(`发送表情失败：${String(err)}`, "error");
-    }
+    const res = await runWithGuard(
+      `send-sticker:${convId}:${sticker.sticker_id}`,
+      async () => {
+        try {
+          const report = await limesApi.sendCustomSticker(
+            convId,
+            sticker.sticker_id,
+            replyToId,
+          );
+          if (report.offline_notice && convId.startsWith("dm:")) {
+            const uid = convId.slice(3);
+            setOfflineNoticesByUser((prev) => ({
+              ...prev,
+              [uid]: report.offline_notice!,
+            }));
+          }
+          await refreshSnapshot();
+          await loadConversationMessages(convId, false);
+          return true;
+        } catch (err) {
+          notify(`发送表情失败：${String(err)}`, "error");
+          return false;
+        }
+      },
+    );
+    return res ?? false;
   };
 
   const handleSaveMessageAsSticker = async (payload: {
@@ -2159,17 +2546,23 @@ export function App() {
 
   const handleInsertTextToActiveChat = useCallback(
     (text: string) => {
-      if (!activeConvIdRef.current && snapshot?.conversations[0]) {
-        setActiveConvId(snapshot.conversations[0].conv_id);
+      const targetConvId =
+        activeConvIdRef.current ?? snapshotRef.current?.conversations[0]?.conv_id;
+      if (!targetConvId) {
+        notify("请先创建或选择一个会话", "error");
+        return;
+      }
+      if (!activeConvIdRef.current) {
+        setActiveConvId(targetConvId);
       }
       setPendingInsertText({
         id: insertTextSeqRef.current++,
         text,
       });
       setActiveTab("messages");
-      if (isCompact) setCompactView("detail");
+      if (isCompactRef.current) setCompactView("detail");
     },
-    [isCompact, snapshot?.conversations],
+    [notify],
   );
 
   const handleSendAckNotice = async (
@@ -2749,6 +3142,7 @@ export function App() {
   };
 
   const handleOpenGroupReadStatus = async (groupId: string, msgId: string) => {
+    const reqId = ++groupReadSeqRef.current;
     if (!isTauriRuntime()) {
       setGroupReadModal({
         loading: false,
@@ -2771,8 +3165,10 @@ export function App() {
     setGroupReadModal({ loading: true, status: null });
     try {
       const status = await limesApi.getGroupMessageReadStatus(groupId, msgId);
+      if (reqId !== groupReadSeqRef.current) return;
       setGroupReadModal({ loading: false, status });
     } catch (err) {
+      if (reqId !== groupReadSeqRef.current) return;
       setGroupReadModal(null);
       notify(`获取群已读名单失败：${String(err)}`, "error");
     }
@@ -2780,9 +3176,10 @@ export function App() {
 
   const handleJumpToConversation = useCallback(
     async (convId: string, targetMsgId?: string | null) => {
+      const reqId = ++jumpReqSeqRef.current;
       setActiveTab("messages");
       setActiveConvId(convId);
-      if (isCompact) setCompactView("detail");
+      if (isCompactRef.current) setCompactView("detail");
 
       if (!targetMsgId) {
         setHistoryWindowConvId(null);
@@ -2797,20 +3194,29 @@ export function App() {
 
       try {
         const res = await limesApi.listMessagesAround(convId, targetMsgId);
+        if (
+          reqId !== jumpReqSeqRef.current ||
+          activeConvIdRef.current !== convId
+        ) {
+          return;
+        }
         if (res.messages.length > 0) {
           setMessagesByConv((prev) => ({ ...prev, [convId]: res.messages }));
+          setHasMoreOlderByConv((prev) => ({ ...prev, [convId]: true }));
           setHistoryWindowConvId(convId);
           setJumpTargetMsgId(res.target_msg_id ?? targetMsgId);
         }
       } catch (err) {
+        if (reqId !== jumpReqSeqRef.current) return;
         notify(`定位消息失败：${String(err)}`, "error");
       }
     },
-    [isCompact, notify],
+    [notify],
   );
 
   const handleJumpToDate = useCallback(
     async (convId: string, year: number, month: number, day: number) => {
+      const reqId = ++jumpReqSeqRef.current;
       if (!isTauriRuntime()) {
         const list = messagesByConv[convId] ?? [];
         const match = list.find((m) => {
@@ -2830,17 +3236,25 @@ export function App() {
       }
       try {
         const res = await limesApi.jumpToDate(convId, year, month, day);
+        if (
+          reqId !== jumpReqSeqRef.current ||
+          activeConvIdRef.current !== convId
+        ) {
+          return;
+        }
         if (!res.target_msg_id || res.messages.length === 0) {
           notify("当天没有聊天记录");
           return;
         }
         setMessagesByConv((prev) => ({ ...prev, [convId]: res.messages }));
+        setHasMoreOlderByConv((prev) => ({ ...prev, [convId]: true }));
         setHistoryWindowConvId(convId);
         setJumpTargetMsgId(res.target_msg_id);
         notify(
           `已跳转至 ${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")} 首条消息`,
         );
       } catch (err) {
+        if (reqId !== jumpReqSeqRef.current) return;
         notify(`按日期跳转失败：${String(err)}`, "error");
       }
     },
@@ -2851,14 +3265,17 @@ export function App() {
     async (convId: string) => {
       setHistoryWindowConvId(null);
       setJumpTargetMsgId(null);
-      await loadConversationMessages(convId, true);
+      await loadConversationMessages(convId, true, {
+        allowDuringHistoryWindow: true,
+      });
     },
     [loadConversationMessages],
   );
 
   const handleClickLockRail = useCallback(() => {
-    if (!snapshot) return;
-    if (snapshot.app_lock.enabled) {
+    const snap = snapshotRef.current;
+    if (!snap) return;
+    if (snap.app_lock.enabled) {
       if (isTauriRuntime()) {
         void limesApi
           .lockApp()
@@ -2875,22 +3292,133 @@ export function App() {
       setActiveTab("settings");
       setOpenAppLockOnSettings(true);
     }
-  }, [notify, refreshSnapshot, snapshot]);
+  }, [notify, refreshSnapshot]);
+
+  const handleCheckUpdates = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      notify("当前已是最新版本");
+      return;
+    }
+    await runWithGuard("update-check", async () => {
+      try {
+        const st = await limesApi.checkLanUpdates();
+        setUpdateStatus(st);
+        if (st.available_update) {
+          setDismissedUpdateVersion(null);
+          notify(`发现局域网新版本 v${st.available_update.version}`);
+        } else {
+          notify("未发现更新版本，当前已是最新");
+        }
+      } catch (err) {
+        notify(`检查更新失败：${String(err)}`, "error");
+      }
+    });
+  }, [notify, runWithGuard]);
+
+  const handleDownloadUpdate = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      notify("获取更新需在桌面客户端中运行");
+      return;
+    }
+    await runWithGuard("update-download", async () => {
+      try {
+        const st = await limesApi.downloadAvailableUpdate();
+        setUpdateStatus(st);
+        if (st.download_phase === "ready_to_install") {
+          notify("安装包已就绪并通过安全校验，可立即重启更新");
+        }
+      } catch (err) {
+        notify(`获取更新失败：${String(err)}`, "error");
+        void refreshUpdateStatus();
+      }
+    });
+  }, [notify, refreshUpdateStatus, runWithGuard]);
+
+  const handleCancelUpdateDownload = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    await runWithGuard("update-cancel", async () => {
+      try {
+        const st = await limesApi.cancelUpdateDownload();
+        setUpdateStatus(st);
+        notify("已暂停获取更新，下次可继续下载");
+      } catch (err) {
+        notify(`暂停失败：${String(err)}`, "error");
+      }
+    });
+  }, [notify, runWithGuard]);
+
+  const handleApplyUpdate = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      notify("重启更新需在桌面客户端中运行");
+      return;
+    }
+    await runWithGuard("update-apply", async () => {
+      try {
+        await limesApi.applyVerifiedUpdate();
+      } catch (err) {
+        notify(`启动安装程序失败：${String(err)}`, "error");
+        void refreshUpdateStatus();
+      }
+    });
+  }, [notify, refreshUpdateStatus, runWithGuard]);
+
+  const handleImportRelease = useCallback(
+    async (packagePath: string, manifestPath: string): Promise<boolean> => {
+      if (!isTauriRuntime()) {
+        notify("导入安装包需在桌面客户端中运行");
+        return false;
+      }
+      const res = await runWithGuard("update-import", async () => {
+        try {
+          const st = await limesApi.importSignedRelease(packagePath, manifestPath);
+          setUpdateStatus(st);
+          notify(
+            st.shared_release
+              ? `v${st.shared_release.version} 已通过安全校验并开启局域网分享`
+              : "已通过安全校验并开启分享",
+          );
+          return true;
+        } catch (err) {
+          notify(String(err), "error");
+          return false;
+        }
+      });
+      return res ?? false;
+    },
+    [notify, runWithGuard],
+  );
+
+  const handleClearSharedRelease = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    await runWithGuard("update-clear-share", async () => {
+      try {
+        const st = await limesApi.clearSharedRelease();
+        setUpdateStatus(st);
+        notify("已停止局域网安装包分享");
+      } catch (err) {
+        notify(`停止分享失败：${String(err)}`, "error");
+      }
+    });
+  }, [notify, runWithGuard]);
 
   if (loadError) {
     return (
       <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--lm-canvas-bg)] p-6 text-center">
-        <AlertCircle size={28} strokeWidth={1.75} className="mb-3 text-[#D83931]" />
+        <AlertCircle
+          size={28}
+          strokeWidth={1.75}
+          className="mb-3 text-[#D83931] dark:text-[#FF827D]"
+        />
         <h1 className="text-sm font-semibold text-[var(--lm-text-primary)]">
-          无法连接到 Limes 本地引擎
+          无法连接到 Limes 本地服务
         </h1>
-        <p className="mt-1 max-w-md text-xs text-[var(--lm-text-muted)]">
+        <p className="mt-1 min-w-0 max-w-full [overflow-wrap:anywhere] text-xs text-[var(--lm-text-muted)] sm:max-w-md">
           {loadError}
         </p>
         <button
           type="button"
           onClick={() => void refreshSnapshot()}
-          className="mt-4 inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)]"
+          className="mt-4 inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)]"
         >
           重试连接
         </button>
@@ -2911,98 +3439,6 @@ export function App() {
     ? groupsById.get(groupManageState.groupId) ?? null
     : null;
 
-  const handleCheckUpdates = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      notify("当前已是最新版本");
-      return;
-    }
-    try {
-      const st = await limesApi.checkLanUpdates();
-      setUpdateStatus(st);
-      if (st.available_update) {
-        setDismissedUpdateVersion(null);
-        notify(`发现局域网新版本 v${st.available_update.version}`);
-      } else {
-        notify("未发现更新版本，当前已是最新");
-      }
-    } catch (err) {
-      notify(`检查更新失败：${String(err)}`, "error");
-    }
-  }, [notify]);
-
-  const handleDownloadUpdate = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      notify("获取更新需在桌面客户端中运行");
-      return;
-    }
-    try {
-      const st = await limesApi.downloadAvailableUpdate();
-      setUpdateStatus(st);
-      if (st.download_phase === "ready_to_install") {
-        notify("安装包已就绪并通过安全校验，可立即重启更新");
-      }
-    } catch (err) {
-      notify(`获取更新失败：${String(err)}`, "error");
-      void refreshUpdateStatus();
-    }
-  }, [notify, refreshUpdateStatus]);
-
-  const handleCancelUpdateDownload = useCallback(async () => {
-    if (!isTauriRuntime()) return;
-    try {
-      const st = await limesApi.cancelUpdateDownload();
-      setUpdateStatus(st);
-      notify("已暂停获取更新，后续可继续断点续传");
-    } catch (err) {
-      notify(`暂停失败：${String(err)}`, "error");
-    }
-  }, [notify]);
-
-  const handleApplyUpdate = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      notify("重启更新需在桌面客户端中运行");
-      return;
-    }
-    try {
-      await limesApi.applyVerifiedUpdate();
-    } catch (err) {
-      notify(`启动安装程序失败：${String(err)}`, "error");
-      void refreshUpdateStatus();
-    }
-  }, [notify, refreshUpdateStatus]);
-
-  const handleImportRelease = useCallback(
-    async (packagePath: string, manifestPath: string) => {
-      if (!isTauriRuntime()) {
-        notify("导入安装包需在桌面客户端中运行");
-        return;
-      }
-      try {
-        const st = await limesApi.importSignedRelease(packagePath, manifestPath);
-        setUpdateStatus(st);
-        notify(
-          st.shared_release
-            ? `v${st.shared_release.version} 已通过安全校验并开启局域网分享`
-            : "已通过安全校验并开启分享",
-        );
-      } catch (err) {
-        notify(String(err), "error");
-      }
-    },
-    [notify],
-  );
-
-  const handleClearSharedRelease = useCallback(async () => {
-    if (!isTauriRuntime()) return;
-    try {
-      const st = await limesApi.clearSharedRelease();
-      setUpdateStatus(st);
-      notify("已停止局域网安装包分享");
-    } catch (err) {
-      notify(`停止分享失败：${String(err)}`, "error");
-    }
-  }, [notify]);
-
   const activeUpdateBanner =
     updateStatus?.available_update &&
     dismissedUpdateVersion !== updateStatus.available_update.version
@@ -3012,14 +3448,14 @@ export function App() {
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--lm-canvas-bg)] text-[var(--lm-text-primary)]">
       {activeUpdateBanner ? (
-        <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--lm-border)] bg-[var(--lm-brand-soft)] px-3 text-xs">
-          <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--lm-border)] bg-[var(--lm-brand-soft)] px-3 py-1.5 text-xs">
+          <div className="flex min-w-0 max-w-full flex-1 items-center gap-2">
             <ArrowUpCircle
               size={14}
               strokeWidth={1.75}
-              className="shrink-0 text-[var(--lm-brand)]"
+              className="shrink-0 text-[var(--lm-brand-text)]"
             />
-            <span className="truncate font-medium text-[var(--lm-text-primary)]">
+            <span className="min-w-0 max-w-full [overflow-wrap:anywhere] font-medium text-[var(--lm-text-primary)]">
               {updateStatus?.download_phase === "ready_to_install"
                 ? `新版本 v${activeUpdateBanner.version} 已通过安全校验，可立即更新`
                 : updateStatus?.download_phase === "downloading"
@@ -3038,12 +3474,12 @@ export function App() {
                   : `发现新版本 v${activeUpdateBanner.version}`}
             </span>
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             {updateStatus?.download_phase === "ready_to_install" ? (
               <button
                 type="button"
                 onClick={() => void handleApplyUpdate()}
-                className="inline-flex h-6 items-center rounded bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-white transition hover:bg-[var(--lm-brand-hover)]"
+                className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)]"
               >
                 立即重启更新
               </button>
@@ -3055,7 +3491,7 @@ export function App() {
                   setInitialSettingsCategory("about");
                   setActiveTab("settings");
                 }}
-                className="inline-flex h-6 items-center rounded bg-[var(--lm-surface-elevated)] px-2.5 text-[11px] font-medium text-[var(--lm-brand)] transition hover:bg-[var(--lm-surface)]"
+                className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded bg-[var(--lm-surface-elevated)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-surface)]"
               >
                 查看进度
               </button>
@@ -3067,14 +3503,14 @@ export function App() {
                     setInitialSettingsCategory("about");
                     setActiveTab("settings");
                   }}
-                  className="inline-flex h-6 items-center rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
+                  className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-primary)] transition hover:bg-[var(--lm-surface)]"
                 >
                   查看详情
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleDownloadUpdate()}
-                  className="inline-flex h-6 items-center rounded bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-white transition hover:bg-[var(--lm-brand-hover)]"
+                  className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)]"
                 >
                   获取更新
                 </button>
@@ -3085,7 +3521,7 @@ export function App() {
               onClick={() =>
                 setDismissedUpdateVersion(activeUpdateBanner.version)
               }
-              className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
               aria-label="暂时忽略更新提示"
             >
               <X size={13} strokeWidth={1.75} />
@@ -3197,6 +3633,41 @@ export function App() {
               })();
             }}
             onDeleteConversation={(cid) => {
+              const purgeConvState = () => {
+                setMessagesByConv((prev) => {
+                  if (!(cid in prev)) return prev;
+                  const copy = { ...prev };
+                  delete copy[cid];
+                  return copy;
+                });
+                setDraftsByConv((prev) => {
+                  if (!(cid in prev)) return prev;
+                  const copy = { ...prev };
+                  delete copy[cid];
+                  return copy;
+                });
+                setHasMoreOlderByConv((prev) => {
+                  if (!(cid in prev)) return prev;
+                  const copy = { ...prev };
+                  delete copy[cid];
+                  return copy;
+                });
+                setLoadingOlderByConv((prev) => {
+                  if (!(cid in prev)) return prev;
+                  const copy = { ...prev };
+                  delete copy[cid];
+                  return copy;
+                });
+                markedReadIdsRef.current.delete(cid);
+                draftLocalEditAtRef.current.delete(cid);
+                if (historyWindowConvIdRef.current === cid) {
+                  setHistoryWindowConvId(null);
+                  setJumpTargetMsgId(null);
+                }
+                if (activeConvIdRef.current === cid) {
+                  setActiveConvId(null);
+                }
+              };
               if (!isTauriRuntime()) {
                 setSnapshot((prev) =>
                   prev
@@ -3208,11 +3679,15 @@ export function App() {
                       }
                     : prev,
                 );
+                purgeConvState();
                 return;
               }
               void limesApi
                 .deleteConversation(cid)
-                .then(() => refreshSnapshot())
+                .then(() => {
+                  purgeConvState();
+                  return refreshSnapshot();
+                })
                 .catch((err) => notify(String(err), "error"));
             }}
             onOpenCreateGroup={() => setCreateGroupOpen(true)}
@@ -3402,19 +3877,28 @@ export function App() {
               }
             }}
             onCancelTransfer={async (tid) => {
-              try {
-                await limesApi.cancelTransfer(tid);
-                notify("已取消传输");
-                await refreshSnapshot();
-              } catch (err) {
-                notify(`取消失败：${String(err)}`, "error");
-              }
+              await runWithGuard(`cancel-transfer:${tid}`, async () => {
+                try {
+                  await limesApi.cancelTransfer(tid);
+                  progressBufferRef.current.delete(tid);
+                  setLiveProgress((prev) => {
+                    if (!(tid in prev)) return prev;
+                    const copy = { ...prev };
+                    delete copy[tid];
+                    return copy;
+                  });
+                  notify("已取消传输");
+                  await refreshSnapshot();
+                } catch (err) {
+                  notify(`取消失败：${String(err)}`, "error");
+                }
+              });
             }}
             onRevealFile={handleRevealFile}
             onOpenFile={handleOpenFile}
             onStartScreenshot={(hideMain) => {
               if (!isTauriRuntime()) {
-                notify("原生超级截图需在 Windows 桌面客户端中使用");
+                notify("屏幕截图需在 Windows 桌面客户端中使用");
                 return;
               }
               void limesApi.startScreenshot(hideMain).catch((err) => {
@@ -3422,6 +3906,7 @@ export function App() {
               });
             }}
             onSaveDraftLocal={(convId, content, replyId) => {
+              draftLocalEditAtRef.current.set(convId, Date.now());
               setDraftsByConv((prev) => {
                 const next = { ...prev };
                 if (!content.trim() && !replyId) {
@@ -3489,17 +3974,13 @@ export function App() {
               onBack={() => setCompactView("list")}
               onStartChat={async (uid) => {
                 if (!isTauriRuntime()) {
-                  setActiveConvId(`dm:${uid}`);
-                  setActiveTab("messages");
-                  if (isCompact) setCompactView("detail");
+                  selectConversation(`dm:${uid}`, { switchToMessages: true });
                   return;
                 }
                 try {
                   const convId = await limesApi.openDmConversation(uid);
                   await refreshSnapshot();
-                  setActiveConvId(convId);
-                  setActiveTab("messages");
-                  if (isCompact) setCompactView("detail");
+                  selectConversation(convId, { switchToMessages: true });
                 } catch (err) {
                   notify(`打开会话失败：${String(err)}`, "error");
                 }
@@ -3561,13 +4042,22 @@ export function App() {
             }
           }}
           onCancelTransfer={async (tid) => {
-            try {
-              await limesApi.cancelTransfer(tid);
-              notify("已取消传输");
-              await refreshSnapshot();
-            } catch (err) {
-              notify(`取消失败：${String(err)}`, "error");
-            }
+            await runWithGuard(`cancel-transfer:${tid}`, async () => {
+              try {
+                await limesApi.cancelTransfer(tid);
+                progressBufferRef.current.delete(tid);
+                setLiveProgress((prev) => {
+                  if (!(tid in prev)) return prev;
+                  const copy = { ...prev };
+                  delete copy[tid];
+                  return copy;
+                });
+                notify("已取消传输");
+                await refreshSnapshot();
+              } catch (err) {
+                notify(`取消失败：${String(err)}`, "error");
+              }
+            });
           }}
           onDeleteTransfer={async (tid) => {
             if (!isTauriRuntime()) {
@@ -3675,8 +4165,12 @@ export function App() {
           }}
           onCopyClipboardEntry={async (entry) => {
             if (!isTauriRuntime()) {
-              await navigator.clipboard.writeText(entry.text_content);
-              notify("已复制到剪贴板");
+              try {
+                await navigator.clipboard.writeText(entry.text_content);
+                notify("已复制到剪贴板");
+              } catch (err) {
+                notify(`复制失败：${String(err)}`, "error");
+              }
               return;
             }
             try {
@@ -3693,19 +4187,20 @@ export function App() {
               notify("请先选择一个会话", "error");
               return;
             }
-            try {
-              await limesApi.sendClipboardImageToConversation(
-                targetConv,
-                entryId,
-              );
-              setActiveTab("messages");
-              setActiveConvId(targetConv);
-              await refreshSnapshot();
-              await loadConversationMessages(targetConv, false);
-              notify("已发送剪贴板图片");
-            } catch (err) {
-              notify(`发送图片失败：${String(err)}`, "error");
-            }
+            await runWithGuard(`send-clip-img:${entryId}`, async () => {
+              try {
+                await limesApi.sendClipboardImageToConversation(
+                  targetConv,
+                  entryId,
+                );
+                selectConversation(targetConv, { switchToMessages: true });
+                await refreshSnapshot();
+                await loadConversationMessages(targetConv, false);
+                notify("已发送剪贴板图片");
+              } catch (err) {
+                notify(`发送图片失败：${String(err)}`, "error");
+              }
+            });
           }}
           onToggleClipboardPin={async (entryId, pinned) => {
             if (!isTauriRuntime()) {
@@ -3877,9 +4372,7 @@ export function App() {
           }}
           onCreateGroupRaffle={async (payload) => {
             await handleSendRaffleCard(payload);
-            setActiveTab("messages");
-            setActiveConvId(payload.convId);
-            if (isCompact) setCompactView("detail");
+            selectConversation(payload.convId, { switchToMessages: true });
           }}
           onOpenBroadcast={() => setBroadcastOpen(true)}
           onOpenManualIp={() => {
@@ -3916,7 +4409,7 @@ export function App() {
           }}
           onStartScreenshot={(hideMain) => {
             if (!isTauriRuntime()) {
-              notify("原生超级截图需在 Windows 桌面客户端中使用");
+              notify("屏幕截图需在 Windows 桌面客户端中使用");
               return;
             }
             void limesApi.startScreenshot(hideMain).catch((err) => {
@@ -3996,8 +4489,7 @@ export function App() {
           onClose={() => setCreateGroupOpen(false)}
           onCreated={async (grp) => {
             await refreshSnapshot();
-            setActiveConvId(grp.conv_id);
-            setActiveTab("messages");
+            selectConversation(grp.conv_id, { switchToMessages: true });
             notify(`已创建群聊「${grp.name}」`);
           }}
           onNotify={notify}
@@ -4092,11 +4584,11 @@ export function App() {
       ) : null}
 
       {toasts.length > 0 ? (
-        <div className="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-2">
+        <div className="pointer-events-none fixed right-4 bottom-4 left-4 z-50 flex max-w-[calc(100vw-2rem)] flex-col items-end gap-2 sm:left-auto">
           {toasts.map((t) => (
             <div
               key={t.id}
-              className={`pointer-events-auto flex max-w-sm items-center gap-2 rounded-lg border px-3.5 py-2.5 text-xs font-medium shadow-lg ${
+              className={`pointer-events-auto flex w-full min-w-0 max-w-full items-center gap-2 rounded-lg border px-3.5 py-2.5 text-xs font-medium shadow-lg sm:w-auto sm:max-w-sm ${
                 t.tone === "error"
                   ? "border-[#F9C6C4] bg-[var(--lm-surface-elevated)] text-[#D83931] dark:border-[#5C2B2C] dark:text-[#FF827D]"
                   : "border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-primary)]"
@@ -4108,10 +4600,10 @@ export function App() {
                 <CheckCircle2
                   size={15}
                   strokeWidth={1.75}
-                  className="shrink-0 text-[var(--lm-brand)]"
+                  className="shrink-0 text-[var(--lm-brand-text)]"
                 />
               )}
-              <span className="flex-1">{t.message}</span>
+              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{t.message}</span>
               {t.action ? (
                 <button
                   type="button"
@@ -4119,7 +4611,7 @@ export function App() {
                     t.action?.onClick();
                     setToasts((prev) => prev.filter((item) => item.id !== t.id));
                   }}
-                  className="shrink-0 rounded bg-[var(--lm-brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--lm-brand)] transition hover:bg-[var(--lm-brand)] hover:text-white"
+                  className="shrink-0 rounded bg-[var(--lm-brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-brand)] hover:text-[var(--lm-brand-fg)]"
                 >
                   {t.action.label}
                 </button>
@@ -4129,7 +4621,7 @@ export function App() {
                 onClick={() =>
                   setToasts((prev) => prev.filter((item) => item.id !== t.id))
                 }
-                className="text-[var(--lm-text-muted)] hover:text-[var(--lm-text-primary)]"
+                className="shrink-0 text-[var(--lm-text-muted)] hover:text-[var(--lm-text-primary)]"
                 aria-label="关闭通知"
               >
                 <X size={13} strokeWidth={1.75} />

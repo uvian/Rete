@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowLeft,
@@ -7,6 +7,8 @@ import {
   ChevronRight,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   File,
   FileArchive,
   FileImage,
@@ -48,6 +50,15 @@ import type {
 } from "../../types/limes";
 import { Avatar } from "../ui/Avatar";
 import { Tooltip } from "../ui/Tooltip";
+import { useEscapeClose } from "../../lib/useEscapeClose";
+
+const MAX_SHARE_NAME_BYTES = 96;
+const MAX_SHARE_PASSCODE_BYTES = 64;
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8ByteLen(value: string): number {
+  return UTF8_ENCODER.encode(value).length;
+}
 
 interface ShareCabinetPanelProps {
   peers: PeerDto[];
@@ -118,10 +129,13 @@ export function ShareCabinetPanel({
   // Local Cabinet Add/Edit Modal
   const [editor, setEditor] = useState<EditorFormState | null>(null);
   const [savingEditor, setSavingEditor] = useState(false);
+  const [pickingDir, setPickingDir] = useState(false);
+  const [showEditorPasscode, setShowEditorPasscode] = useState(false);
   const [pendingDelete, setPendingDelete] =
     useState<LocalShareCabinetDto | null>(null);
 
   // Remote Browser State
+  const browseSeqRef = useRef(0);
   const [activeRemote, setActiveRemote] =
     useState<RemoteShareCabinetDto | null>(null);
   const [currentRelPath, setCurrentRelPath] = useState("");
@@ -133,12 +147,14 @@ export function ShareCabinetPanel({
     message: string;
     retryAfterSecs: number | null;
   } | null>(null);
+  const [cooldownSecs, setCooldownSecs] = useState(0);
 
   // Session passcode cache keyed by `${peer_device_id}:${share_id}`
   const [passcodeCache, setPasscodeCache] = useState<Record<string, string>>(
     {},
   );
   const [passcodeInput, setPasscodeInput] = useState("");
+  const [showUnlockPasscode, setShowUnlockPasscode] = useState(false);
   const [needsPasscodePrompt, setNeedsPasscodePrompt] = useState(false);
 
   // Search & Batch selection inside active remote browser
@@ -150,6 +166,7 @@ export function ShareCabinetPanel({
   const [pullingPaths, setPullingPaths] = useState<Set<string>>(
     () => new Set(),
   );
+  const [batchPulling, setBatchPulling] = useState(false);
   // Maps `${peer_device_id}:${share_id}:${rel_path}` -> transfer_id
   const [sessionTransfers, setSessionTransfers] = useState<
     Record<string, string>
@@ -217,16 +234,74 @@ export function ShareCabinetPanel({
     void loadRemoteCabinets(false);
   }, [refreshSignal, loadLocalCabinets, loadRemoteCabinets]);
 
+  // Keep activeRemote metadata synced with latest discovered cabinet list
+  useEffect(() => {
+    if (!activeRemote) return;
+    const latest = remoteCabinets.find(
+      (c) =>
+        c.peer_device_id === activeRemote.peer_device_id &&
+        c.share_id === activeRemote.share_id,
+    );
+    if (latest && latest !== activeRemote) {
+      setActiveRemote(latest);
+    }
+  }, [remoteCabinets, activeRemote]);
+
+  // Rate-limit retry cooldown countdown
+  useEffect(() => {
+    if (cooldownSecs <= 0) return;
+    const timer = window.setInterval(() => {
+      setCooldownSecs((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [cooldownSecs]);
+
+  // Invalidate in-flight browse/search requests on unmount
+  useEffect(() => {
+    return () => {
+      browseSeqRef.current += 1;
+    };
+  }, []);
+
+  useEscapeClose(Boolean(editor) && !savingEditor, () => setEditor(null));
+  useEscapeClose(Boolean(pendingDelete), () => setPendingDelete(null));
+
+  const resetRemoteBrowserState = useCallback(() => {
+    browseSeqRef.current += 1;
+    setActiveRemote(null);
+    setCurrentRelPath("");
+    setSearchInput("");
+    setActiveSearchQuery("");
+    setEntries([]);
+    setEntriesTruncated(false);
+    setSelectedRelPaths(new Set());
+    setBrowserError(null);
+    setCooldownSecs(0);
+    setPasscodeInput("");
+    setShowUnlockPasscode(false);
+    setNeedsPasscodePrompt(false);
+    setBrowsing(false);
+  }, []);
+
   // -------------------------------------------------------------------------
   // Local Cabinet Actions ("我的共享柜")
   // -------------------------------------------------------------------------
 
   const openCreateModal = async () => {
+    if (pickingDir) return;
     let pickedPath = "";
     if (isTauriRuntime()) {
-      const dir = await limesApi.pickDirectory("选择要共享的本地文件夹");
-      if (!dir) return;
-      pickedPath = dir;
+      setPickingDir(true);
+      try {
+        const dir = await limesApi.pickDirectory("选择要共享的本地文件夹");
+        if (!dir) return;
+        pickedPath = dir;
+      } catch (err) {
+        onNotify(`选择文件夹失败：${String(err)}`, "error");
+        return;
+      } finally {
+        setPickingDir(false);
+      }
     } else {
       pickedPath = "D:\\项目资料";
     }
@@ -235,6 +310,7 @@ export function ShareCabinetPanel({
         .replace(/[\\/]+$/, "")
         .split(/[\\/]/)
         .pop() || "共享文件夹";
+    setShowEditorPasscode(false);
     setEditor({
       shareId: null,
       name: folderName,
@@ -250,6 +326,7 @@ export function ShareCabinetPanel({
   };
 
   const openEditModal = (cab: LocalShareCabinetDto) => {
+    setShowEditorPasscode(false);
     setEditor({
       shareId: cab.share_id,
       name: cab.name,
@@ -265,29 +342,45 @@ export function ShareCabinetPanel({
   };
 
   const handlePickEditorFolder = async () => {
-    if (!editor || !isTauriRuntime()) return;
-    const dir = await limesApi.pickDirectory("选择要共享的本地文件夹");
-    if (!dir) return;
-    const folderName =
-      dir
-        .replace(/[\\/]+$/, "")
-        .split(/[\\/]/)
-        .pop() || editor.name;
-    setEditor((prev) =>
-      prev
-        ? {
-            ...prev,
-            rootPath: dir,
-            name: prev.name.trim() ? prev.name : folderName,
-          }
-        : prev,
-    );
+    if (!editor || !isTauriRuntime() || pickingDir || savingEditor) return;
+    setPickingDir(true);
+    try {
+      const dir = await limesApi.pickDirectory("选择要共享的本地文件夹");
+      if (!dir) return;
+      const folderName =
+        dir
+          .replace(/[\\/]+$/, "")
+          .split(/[\\/]/)
+          .pop() || editor.name;
+      setEditor((prev) =>
+        prev
+          ? {
+              ...prev,
+              rootPath: dir,
+              name: prev.name.trim() ? prev.name : folderName,
+            }
+          : prev,
+      );
+    } catch (err) {
+      onNotify(`选择文件夹失败：${String(err)}`, "error");
+    } finally {
+      setPickingDir(false);
+    }
   };
 
   const handleSaveEditor = async () => {
     if (!editor || savingEditor) return;
+    const trimmedName = editor.name.trim();
     if (!editor.rootPath.trim()) {
       onNotify("请选择需要共享的本地文件夹", "error");
+      return;
+    }
+    if (!trimmedName) {
+      onNotify("请输入共享柜名称", "error");
+      return;
+    }
+    if (utf8ByteLen(trimmedName) > MAX_SHARE_NAME_BYTES) {
+      onNotify("共享柜名称过长，请精简后再保存", "error");
       return;
     }
     if (
@@ -298,9 +391,16 @@ export function ShareCabinetPanel({
       onNotify("请至少选择一位同事或一个群组", "error");
       return;
     }
-    if (editor.passcodeMode === "set" && !editor.passcodeValue.trim()) {
-      onNotify("请输入访问口令，或切换为免口令访问", "error");
-      return;
+    const trimmedPasscode = editor.passcodeValue.trim();
+    if (editor.passcodeMode === "set") {
+      if (!trimmedPasscode) {
+        onNotify("请输入访问口令，或切换为免口令访问", "error");
+        return;
+      }
+      if (utf8ByteLen(trimmedPasscode) > MAX_SHARE_PASSCODE_BYTES) {
+        onNotify("访问口令过长，请缩短后再保存", "error");
+        return;
+      }
     }
 
     setSavingEditor(true);
@@ -308,7 +408,7 @@ export function ShareCabinetPanel({
       if (!isTauriRuntime()) {
         const mock: LocalShareCabinetDto = {
           share_id: editor.shareId ?? `mock-${Date.now()}`,
-          name: editor.name.trim() || "共享文件夹",
+          name: trimmedName,
           root_path: editor.rootPath.trim(),
           enabled: editor.enabled,
           root_available: true,
@@ -335,15 +435,14 @@ export function ShareCabinetPanel({
 
       await limesApi.upsertLocalShareCabinet({
         share_id: editor.shareId,
-        name: editor.name.trim(),
+        name: trimmedName,
         root_path: editor.rootPath.trim(),
         enabled: editor.enabled,
         visibility: editor.visibility,
         allowed_user_ids: editor.allowedUserIds,
         allowed_group_ids: editor.allowedGroupIds,
         passcode_mode: editor.passcodeMode,
-        passcode_value:
-          editor.passcodeMode === "set" ? editor.passcodeValue.trim() : null,
+        passcode_value: editor.passcodeMode === "set" ? trimmedPasscode : null,
       });
       await loadLocalCabinets();
       setEditor(null);
@@ -444,6 +543,7 @@ export function ShareCabinetPanel({
       passcodeOverride?: string | null,
     ) => {
       if (!isTauriRuntime()) return;
+      const seq = ++browseSeqRef.current;
       const cacheKey = `${cab.peer_device_id}:${cab.share_id}`;
       const code =
         passcodeOverride !== undefined
@@ -462,6 +562,7 @@ export function ShareCabinetPanel({
           relPath,
           passcode: code,
         });
+        if (seq !== browseSeqRef.current) return;
 
         if (resp.error_code) {
           if (
@@ -470,6 +571,9 @@ export function ShareCabinetPanel({
             resp.error_code === "rate_limited"
           ) {
             setNeedsPasscodePrompt(true);
+          }
+          if (resp.retry_after_secs && resp.retry_after_secs > 0) {
+            setCooldownSecs(resp.retry_after_secs);
           }
           setBrowserError({
             code: resp.error_code,
@@ -484,32 +588,39 @@ export function ShareCabinetPanel({
         if (code && code.trim()) {
           setPasscodeCache((prev) => ({ ...prev, [cacheKey]: code.trim() }));
         }
+        setCooldownSecs(0);
         setNeedsPasscodePrompt(false);
         setCurrentRelPath(resp.rel_path);
         setEntries(resp.entries);
         setEntriesTruncated(resp.truncated);
       } catch (err) {
+        if (seq !== browseSeqRef.current) return;
         setBrowserError({
           code: "network",
           message: `连接对方共享柜失败：${String(err)}`,
           retryAfterSecs: null,
         });
         setEntries([]);
+        setEntriesTruncated(false);
       } finally {
-        setBrowsing(false);
+        if (seq === browseSeqRef.current) setBrowsing(false);
       }
     },
     [passcodeCache],
   );
 
   const openRemoteCabinet = (cab: RemoteShareCabinetDto) => {
+    browseSeqRef.current += 1;
     setActiveRemote(cab);
     setCurrentRelPath("");
     setSearchInput("");
     setActiveSearchQuery("");
     setEntries([]);
+    setEntriesTruncated(false);
     setSelectedRelPaths(new Set());
     setBrowserError(null);
+    setCooldownSecs(0);
+    setShowUnlockPasscode(false);
 
     const cacheKey = cabinetCacheKey(cab);
     const savedCode = passcodeCache[cacheKey];
@@ -523,7 +634,7 @@ export function ShareCabinetPanel({
   };
 
   const handleUnlockSubmit = () => {
-    if (!activeRemote) return;
+    if (!activeRemote || browsing || cooldownSecs > 0) return;
     const code = passcodeInput.trim();
     if (!code) {
       onNotify("请输入访问口令", "error");
@@ -533,12 +644,13 @@ export function ShareCabinetPanel({
   };
 
   const handleSearchRemote = async () => {
-    if (!activeRemote || !isTauriRuntime()) return;
+    if (!activeRemote || !isTauriRuntime() || browsing) return;
     const q = searchInput.trim();
     if (!q) {
       void fetchRemoteDirectory(activeRemote, currentRelPath);
       return;
     }
+    const seq = ++browseSeqRef.current;
     const cacheKey = cabinetCacheKey(activeRemote);
     const code = passcodeCache[cacheKey] ?? null;
 
@@ -554,6 +666,7 @@ export function ShareCabinetPanel({
         passcode: code,
         limit: 100,
       });
+      if (seq !== browseSeqRef.current) return;
       if (resp.error_code) {
         if (
           resp.error_code === "auth_required" ||
@@ -562,30 +675,44 @@ export function ShareCabinetPanel({
         ) {
           setNeedsPasscodePrompt(true);
         }
+        if (resp.retry_after_secs && resp.retry_after_secs > 0) {
+          setCooldownSecs(resp.retry_after_secs);
+        }
         setBrowserError({
           code: resp.error_code,
           message: resp.error_message ?? "检索失败",
           retryAfterSecs: resp.retry_after_secs,
         });
         setEntries([]);
+        setEntriesTruncated(false);
         return;
       }
       setActiveSearchQuery(q);
       setEntries(resp.entries);
       setEntriesTruncated(resp.truncated);
     } catch (err) {
+      if (seq !== browseSeqRef.current) return;
+      setEntries([]);
+      setEntriesTruncated(false);
       setBrowserError({
         code: "network",
         message: `搜索失败：${String(err)}`,
         retryAfterSecs: null,
       });
     } finally {
-      setBrowsing(false);
+      if (seq === browseSeqRef.current) setBrowsing(false);
     }
   };
 
   const handlePullSingleFile = async (entry: ShareEntryDto) => {
-    if (!activeRemote || entry.is_dir || !isTauriRuntime()) return;
+    if (
+      !activeRemote ||
+      entry.is_dir ||
+      !isTauriRuntime() ||
+      pullingPaths.has(entry.rel_path)
+    ) {
+      return;
+    }
     const cacheKey = cabinetCacheKey(activeRemote);
     const code = passcodeCache[cacheKey] ?? null;
     const rowKey = `${cacheKey}:${entry.rel_path}`;
@@ -617,13 +744,19 @@ export function ShareCabinetPanel({
   };
 
   const handleBatchPull = async () => {
-    if (!activeRemote || selectedRelPaths.size === 0 || !isTauriRuntime()) {
+    if (
+      !activeRemote ||
+      batchPulling ||
+      selectedRelPaths.size === 0 ||
+      !isTauriRuntime()
+    ) {
       return;
     }
     const paths = Array.from(selectedRelPaths);
     const cacheKey = cabinetCacheKey(activeRemote);
     const code = passcodeCache[cacheKey] ?? null;
 
+    setBatchPulling(true);
     setPullingPaths((prev) => {
       const next = new Set(prev);
       for (const p of paths) next.add(p);
@@ -662,6 +795,7 @@ export function ShareCabinetPanel({
     } catch (err) {
       onNotify(`批量下载失败：${String(err)}`, "error");
     } finally {
+      setBatchPulling(false);
       setPullingPaths((prev) => {
         const next = new Set(prev);
         for (const p of paths) next.delete(p);
@@ -725,11 +859,7 @@ export function ShareCabinetPanel({
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
-              onClick={() => {
-                setActiveRemote(null);
-                setBrowserError(null);
-                setNeedsPasscodePrompt(false);
-              }}
+              onClick={resetRemoteBrowserState}
               className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2.5 text-xs font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
             >
               <ArrowLeft size={14} strokeWidth={1.75} />
@@ -776,41 +906,60 @@ export function ShareCabinetPanel({
 
         {needsPasscodePrompt ? (
           <div className="mx-auto max-w-md rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-6 text-center">
-            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
               <KeyRound size={20} strokeWidth={1.75} />
             </div>
             <h3 className="mt-3 text-sm font-semibold text-[var(--lm-text-primary)]">
               需要输入访问口令
             </h3>
-            <p className="mt-1 text-xs text-[var(--lm-text-muted)]">
+            <p className="mt-1 [overflow-wrap:anywhere] text-xs text-[var(--lm-text-muted)]">
               「{cab.name}」已启用口令验证，请输入对方提供的口令后继续浏览。
             </p>
 
-            <div className="mt-4 flex items-center gap-2">
-              <input
-                type="password"
-                value={passcodeInput}
-                onChange={(e) => setPasscodeInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") handleUnlockSubmit();
-                }}
-                placeholder="输入访问口令"
-                autoFocus
-                className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 text-xs text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
-              />
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <div className="relative min-w-[160px] flex-1">
+                <input
+                  type={showUnlockPasscode ? "text" : "password"}
+                  value={passcodeInput}
+                  onChange={(e) => setPasscodeInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") handleUnlockSubmit();
+                  }}
+                  placeholder="输入访问口令"
+                  autoFocus
+                  className="h-9 w-full rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface)] pr-9 pl-3 text-xs text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowUnlockPasscode((v) => !v)}
+                  aria-label={showUnlockPasscode ? "隐藏口令" : "显示口令"}
+                  className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-[var(--lm-text-muted)] hover:text-[var(--lm-text-primary)]"
+                >
+                  {showUnlockPasscode ? (
+                    <EyeOff size={14} strokeWidth={1.75} />
+                  ) : (
+                    <Eye size={14} strokeWidth={1.75} />
+                  )}
+                </button>
+              </div>
               <button
                 type="button"
-                disabled={browsing}
+                disabled={browsing || cooldownSecs > 0}
                 onClick={handleUnlockSubmit}
-                className="inline-flex h-9 shrink-0 items-center justify-center rounded-lg bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
+                className="inline-flex h-9 shrink-0 items-center justify-center rounded-lg bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
               >
-                {browsing ? "验证中..." : "进入"}
+                {browsing
+                  ? "验证中..."
+                  : cooldownSecs > 0
+                    ? `请等待 ${cooldownSecs}s`
+                    : "进入"}
               </button>
             </div>
 
             {browserError ? (
-              <div className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/8 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
+              <div className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/8 px-3 py-2 text-xs [overflow-wrap:anywhere] text-rose-600 dark:text-rose-400">
                 {browserError.message}
+                {cooldownSecs > 0 ? `（${cooldownSecs} 秒后可重试）` : ""}
               </div>
             ) : null}
           </div>
@@ -832,7 +981,7 @@ export function ShareCabinetPanel({
                     }}
                     className={`rounded-md px-2 py-1 font-medium transition ${
                       !currentRelPath && !activeSearchQuery
-                        ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                        ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                         : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                     }`}
                   >
@@ -859,7 +1008,7 @@ export function ShareCabinetPanel({
                           }}
                           className={`max-w-44 truncate rounded-md px-2 py-1 font-medium transition ${
                             isLast
-                              ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                              ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                               : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                           }`}
                         >
@@ -906,8 +1055,9 @@ export function ShareCabinetPanel({
 
                   <button
                     type="button"
+                    disabled={browsing}
                     onClick={() => void handleSearchRemote()}
-                    className="inline-flex h-8 shrink-0 items-center rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2.5 text-xs font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                    className="inline-flex h-8 shrink-0 items-center rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2.5 text-xs font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-50"
                   >
                     搜索
                   </button>
@@ -947,7 +1097,7 @@ export function ShareCabinetPanel({
                         <CheckSquare
                           size={14}
                           strokeWidth={1.75}
-                          className="text-[var(--lm-brand)]"
+                          className="text-[var(--lm-brand-text)]"
                         />
                       ) : (
                         <Square size={14} strokeWidth={1.75} />
@@ -958,7 +1108,7 @@ export function ShareCabinetPanel({
                     </button>
                   ) : null}
                   {activeSearchQuery ? (
-                    <span>
+                    <span className="min-w-0 [overflow-wrap:anywhere]">
                       搜索「{activeSearchQuery}」命中 {entries.length} 项
                       {entriesTruncated ? "（已显示前 100 项）" : ""}
                     </span>
@@ -973,11 +1123,14 @@ export function ShareCabinetPanel({
                 {selectedRelPaths.size > 0 ? (
                   <button
                     type="button"
+                    disabled={batchPulling}
                     onClick={() => void handleBatchPull()}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)]"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
                   >
                     <Download size={13} strokeWidth={1.75} />
-                    批量下载 ({selectedRelPaths.size})
+                    {batchPulling
+                      ? "请求中..."
+                      : `批量下载 (${selectedRelPaths.size})`}
                   </button>
                 ) : null}
               </div>
@@ -986,16 +1139,21 @@ export function ShareCabinetPanel({
             {/* Directory Listing Body */}
             {browserError ? (
               <div className="p-8 text-center">
-                <p className="text-sm font-medium text-rose-600 dark:text-rose-400">
+                <p className="text-sm font-medium [overflow-wrap:anywhere] text-rose-600 dark:text-rose-400">
                   {browserError.message}
                 </p>
                 <button
                   type="button"
-                  onClick={() => void fetchRemoteDirectory(cab, currentRelPath)}
-                  className="mt-3 inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--lm-border)] px-3 text-xs font-medium text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+                  disabled={browsing || cooldownSecs > 0}
+                  onClick={() =>
+                    activeSearchQuery
+                      ? void handleSearchRemote()
+                      : void fetchRemoteDirectory(cab, currentRelPath)
+                  }
+                  className="mt-3 inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--lm-border)] px-3 text-xs font-medium text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] disabled:opacity-50"
                 >
                   <RefreshCw size={13} strokeWidth={1.75} />
-                  重试
+                  {cooldownSecs > 0 ? `等待 ${cooldownSecs}s` : "重试"}
                 </button>
               </div>
             ) : browsing && entries.length === 0 ? (
@@ -1069,14 +1227,14 @@ export function ShareCabinetPanel({
                           <button
                             type="button"
                             onClick={() => toggleSelectFile(entry.rel_path)}
-                            className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-[var(--lm-text-muted)] hover:text-[var(--lm-brand)]"
+                            className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-[var(--lm-text-muted)] hover:text-[var(--lm-brand-text)]"
                             aria-label={`选择 ${entry.name}`}
                           >
                             {selected ? (
                               <CheckSquare
                                 size={15}
                                 strokeWidth={1.75}
-                                className="text-[var(--lm-brand)]"
+                                className="text-[var(--lm-brand-text)]"
                               />
                             ) : (
                               <Square size={15} strokeWidth={1.75} />
@@ -1102,7 +1260,7 @@ export function ShareCabinetPanel({
                                 setSearchInput("");
                                 void fetchRemoteDirectory(cab, entry.rel_path);
                               }}
-                              className="block max-w-full truncate text-left text-[13px] font-medium text-[var(--lm-text-primary)] hover:text-[var(--lm-brand)]"
+                              className="block max-w-full truncate text-left text-[13px] font-medium text-[var(--lm-text-primary)] hover:text-[var(--lm-brand-text)]"
                             >
                               {entry.name}
                             </button>
@@ -1126,7 +1284,7 @@ export function ShareCabinetPanel({
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-1.5 pl-6 sm:pl-0">
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5 pl-6 sm:pl-0">
                         {entry.is_dir ? (
                           <button
                             type="button"
@@ -1176,7 +1334,7 @@ export function ShareCabinetPanel({
                                 style={{ width: `${pct}%` }}
                               />
                             </div>
-                            <span className="w-8 text-right text-[11px] font-medium text-[var(--lm-brand)] tabular-nums">
+                            <span className="w-8 text-right text-[11px] font-medium text-[var(--lm-brand-text)] tabular-nums">
                               {pct}%
                             </span>
                           </div>
@@ -1185,7 +1343,7 @@ export function ShareCabinetPanel({
                             type="button"
                             disabled={isPulling}
                             onClick={() => void handlePullSingleFile(entry)}
-                            className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2.5 text-xs font-medium text-[var(--lm-text-primary)] transition hover:border-[var(--lm-brand)]/45 hover:bg-[var(--lm-brand-soft)] hover:text-[var(--lm-brand)] disabled:opacity-50"
+                            className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2.5 text-xs font-medium text-[var(--lm-text-primary)] transition hover:border-[var(--lm-brand)]/45 hover:bg-[var(--lm-brand-soft)] hover:text-[var(--lm-brand-text)] disabled:opacity-50"
                           >
                             <Download size={12} strokeWidth={1.75} />
                             {isPulling ? "请求中..." : "下载"}
@@ -1217,6 +1375,9 @@ export function ShareCabinetPanel({
             }}
           >
             <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={editor.shareId ? "编辑共享柜设置" : "添加只读共享文件夹"}
               onClick={(e) => e.stopPropagation()}
               className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
             >
@@ -1249,11 +1410,12 @@ export function ShareCabinetPanel({
                     />
                     <button
                       type="button"
+                      disabled={pickingDir || savingEditor}
                       onClick={() => void handlePickEditorFolder()}
-                      className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-3 text-xs font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                      className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-3 text-xs font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-50"
                     >
                       <FolderOpen size={14} strokeWidth={1.75} />
-                      更改
+                      {pickingDir ? "选择中..." : "更改"}
                     </button>
                   </div>
                 </div>
@@ -1271,9 +1433,13 @@ export function ShareCabinetPanel({
                       )
                     }
                     placeholder="例如：项目图纸资料"
-                    maxLength={48}
                     className="h-9 w-full rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 text-xs text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
                   />
+                  {utf8ByteLen(editor.name.trim()) > MAX_SHARE_NAME_BYTES ? (
+                    <p className="text-[11px] text-[#D83931] dark:text-[#FF827D]">
+                      名称过长，请精简后再保存
+                    </p>
+                  ) : null}
                 </div>
 
                 {/* Visibility Scope */}
@@ -1281,7 +1447,7 @@ export function ShareCabinetPanel({
                   <label className="block text-xs font-medium text-[var(--lm-text-secondary)]">
                     可见范围
                   </label>
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <button
                       type="button"
                       onClick={() =>
@@ -1291,7 +1457,7 @@ export function ShareCabinetPanel({
                       }
                       className={`flex h-9 items-center justify-center gap-1.5 rounded-lg border text-xs font-medium transition ${
                         editor.visibility === "all_peers"
-                          ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                          ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                           : "border-[var(--lm-border)] bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                       }`}
                     >
@@ -1309,7 +1475,7 @@ export function ShareCabinetPanel({
                       }
                       className={`flex h-9 items-center justify-center gap-1.5 rounded-lg border text-xs font-medium transition ${
                         editor.visibility === "selected_targets"
-                          ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                          ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                           : "border-[var(--lm-border)] bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                       }`}
                     >
@@ -1347,7 +1513,7 @@ export function ShareCabinetPanel({
                                   }
                                   className={`inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs transition ${
                                     active
-                                      ? "bg-[var(--lm-brand)] font-medium text-white"
+                                      ? "bg-[var(--lm-brand)] font-medium text-[var(--lm-brand-fg)]"
                                       : "bg-[var(--lm-surface-elevated)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                                   }`}
                                 >
@@ -1396,7 +1562,7 @@ export function ShareCabinetPanel({
                                   }
                                   className={`inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs transition ${
                                     active
-                                      ? "bg-[var(--lm-brand)] font-medium text-white"
+                                      ? "bg-[var(--lm-brand)] font-medium text-[var(--lm-brand-fg)]"
                                       : "bg-[var(--lm-surface-elevated)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                                   }`}
                                 >
@@ -1432,7 +1598,7 @@ export function ShareCabinetPanel({
                         }
                         className={`h-8 rounded-lg px-3 text-xs font-medium transition ${
                           editor.passcodeMode === "keep"
-                            ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)] ring-1 ring-[var(--lm-brand)]/35"
+                            ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)] ring-1 ring-[var(--lm-brand)]/35"
                             : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                         }`}
                       >
@@ -1454,7 +1620,7 @@ export function ShareCabinetPanel({
                       }
                       className={`h-8 rounded-lg px-3 text-xs font-medium transition ${
                         editor.passcodeMode === "clear"
-                          ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)] ring-1 ring-[var(--lm-brand)]/35"
+                          ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)] ring-1 ring-[var(--lm-brand)]/35"
                           : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                       }`}
                     >
@@ -1469,7 +1635,7 @@ export function ShareCabinetPanel({
                       }
                       className={`h-8 rounded-lg px-3 text-xs font-medium transition ${
                         editor.passcodeMode === "set"
-                          ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)] ring-1 ring-[var(--lm-brand)]/35"
+                          ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)] ring-1 ring-[var(--lm-brand)]/35"
                           : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                       }`}
                     >
@@ -1478,20 +1644,41 @@ export function ShareCabinetPanel({
                   </div>
 
                   {editor.passcodeMode === "set" ? (
-                    <input
-                      type="password"
-                      value={editor.passcodeValue}
-                      onChange={(e) =>
-                        setEditor((prev) =>
-                          prev
-                            ? { ...prev, passcodeValue: e.target.value }
-                            : prev,
-                        )
-                      }
-                      placeholder="输入访问口令（区分大小写）"
-                      maxLength={32}
-                      className="h-9 w-full rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 text-xs text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
-                    />
+                    <div className="space-y-1">
+                      <div className="relative">
+                        <input
+                          type={showEditorPasscode ? "text" : "password"}
+                          value={editor.passcodeValue}
+                          onChange={(e) =>
+                            setEditor((prev) =>
+                              prev
+                                ? { ...prev, passcodeValue: e.target.value }
+                                : prev,
+                            )
+                          }
+                          placeholder="输入访问口令（区分大小写）"
+                          className="h-9 w-full rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface)] pr-9 pl-3 text-xs text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowEditorPasscode((v) => !v)}
+                          aria-label={showEditorPasscode ? "隐藏口令" : "显示口令"}
+                          className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-[var(--lm-text-muted)] hover:text-[var(--lm-text-primary)]"
+                        >
+                          {showEditorPasscode ? (
+                            <EyeOff size={14} strokeWidth={1.75} />
+                          ) : (
+                            <Eye size={14} strokeWidth={1.75} />
+                          )}
+                        </button>
+                      </div>
+                      {utf8ByteLen(editor.passcodeValue.trim()) >
+                      MAX_SHARE_PASSCODE_BYTES ? (
+                        <p className="text-[11px] text-[#D83931] dark:text-[#FF827D]">
+                          口令过长，请缩短后再保存
+                        </p>
+                      ) : null}
+                    </div>
                   ) : null}
                 </div>
 
@@ -1513,7 +1700,7 @@ export function ShareCabinetPanel({
                   type="button"
                   disabled={savingEditor}
                   onClick={() => void handleSaveEditor()}
-                  className="inline-flex h-8 items-center rounded-lg bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
+                  className="inline-flex h-8 items-center rounded-lg bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
                 >
                   {savingEditor ? "保存中..." : "保存并应用"}
                 </button>
@@ -1532,11 +1719,14 @@ export function ShareCabinetPanel({
             onClick={() => setPendingDelete(null)}
           >
             <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={`移除共享柜「${pendingDelete.name}」`}
               onClick={(e) => e.stopPropagation()}
               className="w-full max-w-sm rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-5 shadow-2xl"
             >
               <div className="flex items-start justify-between gap-3">
-                <h3 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+                <h3 className="min-w-0 [overflow-wrap:anywhere] text-sm font-semibold text-[var(--lm-text-primary)]">
                   移除共享柜「{pendingDelete.name}」？
                 </h3>
                 <button
@@ -1594,18 +1784,19 @@ export function ShareCabinetPanel({
           {subTab === "mine" ? (
             <button
               type="button"
+              disabled={pickingDir}
               onClick={() => void openCreateModal()}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)]"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
             >
               <FolderPlus size={15} strokeWidth={1.75} />
-              添加共享文件夹
+              {pickingDir ? "选择中..." : "添加共享文件夹"}
             </button>
           ) : !activeRemote ? (
             <button
               type="button"
               disabled={discovering}
               onClick={() => void loadRemoteCabinets(true)}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
             >
               <RefreshCw
                 size={14}
@@ -1632,7 +1823,7 @@ export function ShareCabinetPanel({
           <HardDrive size={14} strokeWidth={1.75} />
           <span>发现共享柜</span>
           {remoteCabinets.length > 0 ? (
-            <span className="rounded-full bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--lm-brand)] tabular-nums">
+            <span className="rounded-full bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--lm-brand-text)] tabular-nums">
               {remoteCabinets.length}
             </span>
           ) : null}
@@ -1642,7 +1833,7 @@ export function ShareCabinetPanel({
           type="button"
           onClick={() => {
             setSubTab("mine");
-            setActiveRemote(null);
+            resetRemoteBrowserState();
           }}
           className={`inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition ${
             subTab === "mine"
@@ -1701,7 +1892,7 @@ export function ShareCabinetPanel({
                       />
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate text-[13.5px] font-semibold text-[var(--lm-text-primary)] group-hover:text-[var(--lm-brand)]">
+                          <span className="truncate text-[13.5px] font-semibold text-[var(--lm-text-primary)] group-hover:text-[var(--lm-brand-text)]">
                             {cab.name}
                           </span>
                           {cab.requires_passcode ? (
@@ -1725,11 +1916,11 @@ export function ShareCabinetPanel({
                     </span>
                   </div>
 
-                  <div className="flex items-center justify-between border-t border-[var(--lm-border-subtle)] pt-2.5 text-[11px] text-[var(--lm-text-muted)] tabular-nums">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--lm-border-subtle)] pt-2.5 text-[11px] text-[var(--lm-text-muted)] tabular-nums">
                     <span>
                       {cab.file_count} 个文件 · {formatBytes(cab.total_bytes)}
                     </span>
-                    <span className="inline-flex items-center gap-0.5 font-medium text-[var(--lm-brand)]">
+                    <span className="inline-flex items-center gap-0.5 font-medium text-[var(--lm-brand-text)]">
                       浏览文件
                       <ChevronRight size={13} strokeWidth={1.75} />
                     </span>
@@ -1754,8 +1945,9 @@ export function ShareCabinetPanel({
           </p>
           <button
             type="button"
+            disabled={pickingDir}
             onClick={() => void openCreateModal()}
-            className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)]"
+            className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
           >
             <FolderPlus size={15} strokeWidth={1.75} />
             选择文件夹开始共享
@@ -1782,7 +1974,7 @@ export function ShareCabinetPanel({
                         !cab.root_available
                           ? "bg-amber-500/12 text-amber-600 dark:text-amber-400"
                           : cab.enabled
-                            ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                            ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                             : "bg-[var(--lm-surface)] text-[var(--lm-text-muted)]"
                       }`}
                     >
@@ -1816,7 +2008,10 @@ export function ShareCabinetPanel({
                         ) : null}
                       </div>
 
-                      <div className="mt-1 truncate font-mono text-[11px] text-[var(--lm-text-muted)]">
+                      <div
+                        title={cab.root_path}
+                        className="mt-1 truncate font-mono text-[11px] text-[var(--lm-text-muted)]"
+                      >
                         {cab.root_path}
                       </div>
 
@@ -1839,7 +2034,7 @@ export function ShareCabinetPanel({
                       className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition disabled:opacity-50 ${
                         cab.enabled
                           ? "border-[var(--lm-border)] bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                          : "border-[var(--lm-brand)]/40 bg-[var(--lm-brand-soft)] text-[var(--lm-brand)] hover:bg-[var(--lm-brand)] hover:text-white"
+                          : "border-[var(--lm-brand)]/40 bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)] hover:bg-[var(--lm-brand)] hover:text-[var(--lm-brand-fg)]"
                       }`}
                     >
                       {cab.enabled ? (

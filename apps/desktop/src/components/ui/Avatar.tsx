@@ -168,7 +168,7 @@ export function Avatar({
           showImage
             ? "bg-[var(--lm-surface)]"
             : variant === "self"
-              ? "bg-[var(--lm-brand)] text-white"
+              ? "bg-[var(--lm-brand)] text-[var(--lm-brand-fg)]"
               : variant === "group"
                 ? "bg-[#0097A7] text-white dark:bg-[#0D8A99]"
                 : isGrayedOut

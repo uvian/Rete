@@ -29,6 +29,7 @@ import {
   TRANSFER_STATE_META,
 } from "../lib/format";
 import { limesApi } from "../lib/ipc";
+import { useEscapeClose } from "../lib/useEscapeClose";
 import type {
   LiveTransferProgress,
   NetworkStatusDto,
@@ -110,7 +111,13 @@ export function TransferCenterPane({
   const [pendingCleanup, setPendingCleanup] =
     useState<TransferCleanupScope | null>(null);
   const [cleanupBusy, setCleanupBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [busyTransferIds, setBusyTransferIds] = useState<Set<string>>(() => new Set());
   const [deletingIds, setDeletingIds] = useState<Set<string>>(() => new Set());
+
+  useEscapeClose(Boolean(pendingCleanup) && !cleanupBusy, () =>
+    setPendingCleanup(null),
+  );
 
   const cleanupBtnRef = useRef<HTMLButtonElement>(null);
   const cleanupMenuRef = useRef<HTMLDivElement>(null);
@@ -219,11 +226,46 @@ export function TransferCenterPane({
     };
   }, [cleanupMenuOpen]);
 
-  const handleSaveAs = async (transfer: TransferDto) => {
-    const dest = await limesApi.pickSavePath(transfer.file_name);
-    if (dest) {
-      await onAcceptTransfer(transfer.transfer_id, dest);
+  const withTransferBusy = async (id: string, fn: () => Promise<void>) => {
+    setBusyTransferIds((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+    try {
+      await fn();
+    } finally {
+      setBusyTransferIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
     }
+  };
+
+  const handleRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await onRefreshTransfers();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleSaveAs = async (transfer: TransferDto) => {
+    if (busyTransferIds.has(transfer.transfer_id)) return;
+    await withTransferBusy(transfer.transfer_id, async () => {
+      try {
+        const dest = await limesApi.pickSavePath(transfer.file_name);
+        if (dest) {
+          await onAcceptTransfer(transfer.transfer_id, dest);
+        }
+      } catch (err) {
+        console.error("Failed to save transfer:", err);
+      }
+    });
   };
 
   const handleSingleDelete = async (transferId: string) => {
@@ -321,7 +363,7 @@ export function TransferCenterPane({
         onClick={() => setCleanupMenuOpen((v) => !v)}
         className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition disabled:opacity-45 ${
           cleanupMenuOpen
-            ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+            ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
             : "border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
         }`}
       >
@@ -377,6 +419,7 @@ export function TransferCenterPane({
                 t.direction === "send");
             const canJumpToMsg = Boolean(t.conv_id && t.msg_id);
             const isDeleting = deletingIds.has(t.transfer_id);
+            const isActionBusy = busyTransferIds.has(t.transfer_id);
 
             return (
               <div key={t.transfer_id} className="px-4 py-3.5">
@@ -385,7 +428,7 @@ export function TransferCenterPane({
                     <span
                       className={`mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
                         t.direction === "send"
-                          ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                          ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                           : "bg-[#E8F7EA] text-[#1D7F14] dark:bg-[#1E3A24] dark:text-[#6CD368]"
                       }`}
                     >
@@ -416,7 +459,7 @@ export function TransferCenterPane({
                       </div>
 
                       <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[var(--lm-text-muted)] tabular-nums">
-                        <span className="whitespace-nowrap">
+                        <span className="max-w-full truncate">
                           {t.direction === "send" ? "发给" : "来自"}{" "}
                           {t.peer_name}
                         </span>
@@ -425,7 +468,7 @@ export function TransferCenterPane({
                         </span>
                         {live?.speed_bytes_per_sec &&
                         t.state === "transferring" ? (
-                          <span className="whitespace-nowrap font-medium text-[var(--lm-brand)]">
+                          <span className="whitespace-nowrap font-medium text-[var(--lm-brand-text)]">
                             {formatSpeed(live.speed_bytes_per_sec)}
                           </span>
                         ) : null}
@@ -446,24 +489,35 @@ export function TransferCenterPane({
                       <>
                         <button
                           type="button"
-                          onClick={() => void onAcceptTransfer(t.transfer_id)}
-                          className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-2.5 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)]"
+                          disabled={isActionBusy}
+                          onClick={() =>
+                            void withTransferBusy(t.transfer_id, () =>
+                              onAcceptTransfer(t.transfer_id),
+                            )
+                          }
+                          className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-2.5 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
                         >
                           <Check size={13} strokeWidth={1.75} />
                           接收
                         </button>
                         <button
                           type="button"
+                          disabled={isActionBusy}
                           onClick={() => void handleSaveAs(t)}
-                          className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--lm-border)] px-2.5 text-xs text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)]"
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--lm-border)] px-2.5 text-xs text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)] disabled:opacity-45"
                         >
                           <FolderOpen size={13} strokeWidth={1.75} />
                           另存为
                         </button>
                         <button
                           type="button"
-                          onClick={() => void onRejectTransfer(t.transfer_id)}
-                          className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--lm-border)] px-2.5 text-xs text-[#D83931] hover:bg-[#FEECEB] dark:text-[#FF827D] dark:hover:bg-[#422325]"
+                          disabled={isActionBusy}
+                          onClick={() =>
+                            void withTransferBusy(t.transfer_id, () =>
+                              onRejectTransfer(t.transfer_id),
+                            )
+                          }
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--lm-border)] px-2.5 text-xs text-[#D83931] hover:bg-[#FEECEB] disabled:opacity-45 dark:text-[#FF827D] dark:hover:bg-[#422325]"
                         >
                           <X size={13} strokeWidth={1.75} />
                           拒收
@@ -474,8 +528,13 @@ export function TransferCenterPane({
                     {t.state === "queued" || t.state === "transferring" ? (
                       <button
                         type="button"
-                        onClick={() => void onCancelTransfer(t.transfer_id)}
-                        className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[#D83931]"
+                        disabled={isActionBusy}
+                        onClick={() =>
+                          void withTransferBusy(t.transfer_id, () =>
+                            onCancelTransfer(t.transfer_id),
+                          )
+                        }
+                        className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[#D83931] disabled:opacity-45 dark:hover:text-[#FF827D]"
                       >
                         <X size={13} strokeWidth={1.75} />
                         取消
@@ -510,7 +569,7 @@ export function TransferCenterPane({
                           type="button"
                           onClick={() => onJumpToMessage(t.conv_id!, t.msg_id)}
                           aria-label="跳转至聊天消息"
-                          className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-brand-soft)] hover:text-[var(--lm-brand)]"
+                          className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-brand-soft)] hover:text-[var(--lm-brand-text)]"
                         >
                           <LocateFixed size={13} strokeWidth={1.75} />
                           <span>定位消息</span>
@@ -616,6 +675,9 @@ export function TransferCenterPane({
             }}
           >
             <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={CLEANUP_META[pendingCleanup].confirmTitle}
               onClick={(e) => e.stopPropagation()}
               className="w-full max-w-sm rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-5 shadow-2xl"
             >
@@ -675,11 +737,16 @@ export function TransferCenterPane({
             <Tooltip label="刷新列表" side="bottom">
               <button
                 type="button"
-                onClick={() => void onRefreshTransfers()}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                disabled={refreshing}
+                onClick={() => void handleRefresh()}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-50"
                 aria-label="刷新列表"
               >
-                <RefreshCw size={15} strokeWidth={1.75} />
+                <RefreshCw
+                  size={15}
+                  strokeWidth={1.75}
+                  className={refreshing ? "animate-spin" : ""}
+                />
               </button>
             </Tooltip>
           </div>
@@ -692,7 +759,7 @@ export function TransferCenterPane({
                 onClick={() => setTab(item.id)}
                 className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition tabular-nums ${
                   tab === item.id
-                    ? "bg-[var(--lm-brand)] text-white"
+                    ? "bg-[var(--lm-brand)] text-[var(--lm-brand-fg)]"
                     : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
                 }`}
               >
@@ -727,11 +794,16 @@ export function TransferCenterPane({
           <Tooltip label="刷新列表" side="bottom">
             <button
               type="button"
-              onClick={() => void onRefreshTransfers()}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+              disabled={refreshing}
+              onClick={() => void handleRefresh()}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-50"
               aria-label="刷新列表"
             >
-              <RefreshCw size={15} strokeWidth={1.75} />
+              <RefreshCw
+                size={15}
+                strokeWidth={1.75}
+                className={refreshing ? "animate-spin" : ""}
+              />
             </button>
           </Tooltip>
         </div>
@@ -744,7 +816,7 @@ export function TransferCenterPane({
               onClick={() => setTab(item.id)}
               className={`flex h-9 w-full items-center justify-between rounded-md px-3 text-xs font-medium transition ${
                 tab === item.id
-                  ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                  ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                   : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
               }`}
             >

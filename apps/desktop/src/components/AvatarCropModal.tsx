@@ -73,11 +73,11 @@ export function AvatarCropModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !saving) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, saving]);
 
   useEffect(() => {
     return () => {
@@ -232,7 +232,9 @@ export function AvatarCropModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
-      onClick={onClose}
+      onClick={() => {
+        if (!saving) onClose();
+      }}
     >
       <div
         role="dialog"
@@ -256,8 +258,9 @@ export function AvatarCropModal({
           </h2>
           <button
             type="button"
+            disabled={saving}
             onClick={onClose}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-40"
             aria-label="关闭"
           >
             <X size={15} strokeWidth={1.75} />
@@ -272,7 +275,7 @@ export function AvatarCropModal({
               onClick={() => fileInputRef.current?.click()}
               className="flex h-60 w-full flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] text-center transition hover:border-[var(--lm-brand)] hover:bg-[var(--lm-brand-soft)]/35"
             >
-              <span className="inline-flex h-11 w-11 items-center justify-center rounded-full bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+              <span className="inline-flex h-11 w-11 items-center justify-center rounded-full bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
                 <Upload size={20} strokeWidth={1.75} />
               </span>
               <div className="space-y-0.5">
@@ -360,7 +363,7 @@ export function AvatarCropModal({
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="font-medium text-[var(--lm-brand)] hover:underline"
+                  className="font-medium text-[var(--lm-brand-text)] hover:underline"
                 >
                   重新选择图片
                 </button>
@@ -373,8 +376,9 @@ export function AvatarCropModal({
         <div className="flex h-13 items-center justify-end gap-2 border-t border-[var(--lm-border)] px-5">
           <button
             type="button"
+            disabled={saving}
             onClick={onClose}
-            className="inline-flex h-8 items-center justify-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+            className="inline-flex h-8 items-center justify-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] disabled:opacity-40"
           >
             取消
           </button>
@@ -382,7 +386,7 @@ export function AvatarCropModal({
             type="button"
             disabled={!imgEl || saving}
             onClick={() => void handleSave()}
-            className="inline-flex h-8 items-center justify-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+            className="inline-flex h-8 items-center justify-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
           >
             {saving ? "保存中..." : "保存头像"}
           </button>

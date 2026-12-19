@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   BarChart3,
   Check,
@@ -21,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { formatShortTime } from "../lib/format";
+import { useEscapeClose } from "../lib/useEscapeClose";
 import type {
   AckNoticeCardDto,
   BlindBoxRevealMode,
@@ -76,9 +78,9 @@ export function AckNoticeCard({
           <ClipboardCheck
             size={14}
             strokeWidth={1.75}
-            className="shrink-0 text-[var(--lm-brand)]"
+            className="shrink-0 text-[var(--lm-brand-text)]"
           />
-          <span className="truncate text-[11.5px] font-semibold text-[var(--lm-brand)]">
+          <span className="truncate text-[11.5px] font-semibold text-[var(--lm-brand-text)]">
             {card.title ? `确认通知 · ${card.title}` : "需要确认的通知"}
           </span>
         </div>
@@ -124,7 +126,7 @@ export function AckNoticeCard({
               type="button"
               disabled={busy}
               onClick={() => void handleAck()}
-              className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-3 text-[11.5px] font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+              className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-3 text-[11.5px] font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
             >
               <Check size={13} strokeWidth={2} />
               {busy ? "确认中..." : "已收到"}
@@ -154,11 +156,11 @@ export function AckNoticeCard({
                 {card.confirmed_members.map((m) => (
                   <span
                     key={m.user_id}
-                    className="inline-flex items-center gap-1 rounded bg-[var(--lm-surface-elevated)] px-1.5 py-0.5 text-[10.5px] text-[var(--lm-text-primary)] ring-1 ring-[var(--lm-border-subtle)]"
+                    className="inline-flex max-w-full items-center gap-1 rounded bg-[var(--lm-surface-elevated)] px-1.5 py-0.5 text-[10.5px] [overflow-wrap:anywhere] text-[var(--lm-text-primary)] ring-1 ring-[var(--lm-border-subtle)]"
                   >
-                    <span>{m.display_name}</span>
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{m.display_name}</span>
                     {m.acked_at ? (
-                      <span className="text-[9.5px] text-[var(--lm-text-muted)] tabular-nums">
+                      <span className="shrink-0 text-[9.5px] text-[var(--lm-text-muted)] tabular-nums">
                         {formatShortTime(m.acked_at)}
                       </span>
                     ) : null}
@@ -178,7 +180,7 @@ export function AckNoticeCard({
                 {card.unconfirmed_members.map((m) => (
                   <span
                     key={m.user_id}
-                    className="rounded bg-[var(--lm-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--lm-text-secondary)]"
+                    className="max-w-full rounded bg-[var(--lm-surface)] px-1.5 py-0.5 text-[10.5px] [overflow-wrap:anywhere] text-[var(--lm-text-secondary)]"
                   >
                     {m.display_name}
                   </span>
@@ -218,9 +220,12 @@ export function PollJielongCard({
   const [busy, setBusy] = useState(false);
   const [showVoters, setShowVoters] = useState(false);
 
+  const myVoteKey = card.my_vote_option_ids.join("|");
+
   useEffect(() => {
     setSelectedMulti(card.my_vote_option_ids);
-  }, [card.my_vote_option_ids]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [myVoteKey]);
 
   useEffect(() => {
     setJielongDraft(card.my_jielong_text);
@@ -312,16 +317,16 @@ export function PollJielongCard({
             <ListOrdered
               size={14}
               strokeWidth={1.75}
-              className="shrink-0 text-[var(--lm-brand)]"
+              className="shrink-0 text-[var(--lm-brand-text)]"
             />
           ) : (
             <BarChart3
               size={14}
               strokeWidth={1.75}
-              className="shrink-0 text-[var(--lm-brand)]"
+              className="shrink-0 text-[var(--lm-brand-text)]"
             />
           )}
-          <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--lm-brand)]">
+          <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--lm-brand-text)]">
             {modeLabel}
           </span>
         </div>
@@ -367,11 +372,11 @@ export function PollJielongCard({
                       : "bg-[var(--lm-surface)]"
                   }`}
                 >
-                  <span className="mt-0.5 w-4 shrink-0 text-[11px] font-semibold text-[var(--lm-brand)] tabular-nums">
+                  <span className="mt-0.5 w-4 shrink-0 text-[11px] font-semibold text-[var(--lm-brand-text)] tabular-nums">
                     {idx + 1}.
                   </span>
                   <div className="min-w-0 flex-1">
-                    <span className="font-medium text-[var(--lm-text-primary)]">
+                    <span className="[overflow-wrap:anywhere] font-medium text-[var(--lm-text-primary)]">
                       {entry.display_name}
                     </span>
                     <span className="mx-1 text-[var(--lm-text-muted)]">·</span>
@@ -404,7 +409,7 @@ export function PollJielongCard({
                   type="button"
                   disabled={busy || !jielongDraft.trim()}
                   onClick={() => void handleJielongSave()}
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-2.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-2.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
                 >
                   <Send size={12} strokeWidth={1.75} />
                   {card.my_jielong_text ? "更新" : "接龙"}
@@ -416,7 +421,7 @@ export function PollJielongCard({
                     type="button"
                     disabled={busy}
                     onClick={() => void handleJielongWithdraw()}
-                    className="text-[11px] text-[var(--lm-text-muted)] hover:text-[#D83931]"
+                    className="text-[11px] text-[var(--lm-text-muted)] hover:text-[#D83931] dark:hover:text-[#FF827D]"
                   >
                     退出我的接龙
                   </button>
@@ -458,7 +463,7 @@ export function PollJielongCard({
                         card.mode === "single" ? "rounded-full" : "rounded"
                       } ${
                         isChecked
-                          ? "border-[var(--lm-brand)] bg-[var(--lm-brand)] text-white"
+                          ? "border-[var(--lm-brand)] bg-[var(--lm-brand)] text-[var(--lm-brand-fg)]"
                           : "border-[var(--lm-border)] bg-[var(--lm-surface-elevated)]"
                       }`}
                     >
@@ -478,7 +483,7 @@ export function PollJielongCard({
                   </div>
                 </button>
                 {showVoters && opt.voter_names.length > 0 ? (
-                  <div className="mt-1 px-1 text-[10.5px] text-[var(--lm-text-muted)]">
+                  <div className="mt-1 px-1 text-[10.5px] [overflow-wrap:anywhere] text-[var(--lm-text-muted)]">
                     {opt.voter_names.join("、")}
                   </div>
                 ) : null}
@@ -492,10 +497,14 @@ export function PollJielongCard({
                 type="button"
                 disabled={busy}
                 onClick={() => void handleSubmitMulti()}
-                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md bg-[var(--lm-brand)] text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md bg-[var(--lm-brand)] text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
               >
                 <Check size={13} strokeWidth={2} />
-                {busy ? "提交中..." : "提交所选投票"}
+                {busy
+                  ? "提交中..."
+                  : selectedMulti.length === 0
+                    ? "清除我的投票"
+                    : "提交所选投票"}
               </button>
             </div>
           ) : null}
@@ -513,7 +522,7 @@ export function PollJielongCard({
             <button
               type="button"
               onClick={() => setShowVoters((v) => !v)}
-              className="shrink-0 whitespace-nowrap text-[var(--lm-brand)] hover:underline"
+              className="shrink-0 whitespace-nowrap text-[var(--lm-brand-text)] hover:underline"
             >
               {showVoters ? "收起名单" : "查看名单"}
             </button>
@@ -525,7 +534,7 @@ export function PollJielongCard({
             type="button"
             disabled={busy}
             onClick={() => void handleClose()}
-            className="shrink-0 whitespace-nowrap text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:text-[#D83931]"
+            className="shrink-0 whitespace-nowrap text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:text-[#D83931] dark:hover:text-[#FF827D]"
           >
             {card.mode === "jielong" ? "结束接龙" : "截止投票"}
           </button>
@@ -558,17 +567,28 @@ export function CreatePollModal({
   const [mode, setMode] = useState<PollMode>("single");
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
-  const [options, setOptions] = useState<string[]>(["", ""]);
+  const nextOptIdRef = useRef(3);
+  const [options, setOptions] = useState<Array<{ id: number; text: string }>>([
+    { id: 1, text: "" },
+    { id: 2, text: "" },
+  ]);
   const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const validOptions = options.map((s) => s.trim()).filter(Boolean);
+  useEscapeClose(!submitting, onClose);
+
+  const validOptions = options.map((o) => o.text.trim()).filter(Boolean);
+  const hasDuplicateOptions =
+    mode !== "jielong" && new Set(validOptions).size !== validOptions.length;
   const canSubmit =
     title.trim().length > 0 &&
-    (mode === "jielong" || validOptions.length >= 2) &&
+    (mode === "jielong" ||
+      (validOptions.length >= 2 && !hasDuplicateOptions)) &&
     !submitting;
 
   const handleConfirm = async () => {
     if (!canSubmit) return;
+    setErrorMsg(null);
     setSubmitting(true);
     try {
       await onSubmit({
@@ -578,17 +598,26 @@ export function CreatePollModal({
         options: mode === "jielong" ? [] : validOptions,
       });
       onClose();
+    } catch (err) {
+      setErrorMsg(String(err) || "发布失败，请稍后重试");
     } finally {
       setSubmitting(false);
     }
   };
 
-  return (
+  if (typeof document === "undefined") return null;
+
+  return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-      onClick={onClose}
+      className="fixed inset-0 z-[9990] flex items-center justify-center bg-black/40 p-4"
+      onClick={() => {
+        if (!submitting) onClose();
+      }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="发起投票或接龙"
         className="flex max-h-[86vh] w-full max-w-md flex-col overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -597,7 +626,7 @@ export function CreatePollModal({
             <BarChart3
               size={16}
               strokeWidth={1.75}
-              className="shrink-0 text-[var(--lm-brand)]"
+              className="shrink-0 text-[var(--lm-brand-text)]"
             />
             <h2 className="truncate text-sm font-semibold text-[var(--lm-text-primary)]">
               发起投票 / 接龙
@@ -605,8 +634,9 @@ export function CreatePollModal({
           </div>
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] disabled:opacity-40"
             aria-label="关闭"
           >
             <X size={16} strokeWidth={1.75} />
@@ -614,6 +644,11 @@ export function CreatePollModal({
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
+          {errorMsg ? (
+            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs [overflow-wrap:anywhere] text-[#D83931] dark:text-[#FF827D]">
+              {errorMsg}
+            </div>
+          ) : null}
           {/* Mode selector */}
           <div className="grid grid-cols-3 gap-1 rounded-lg bg-[var(--lm-surface)] p-1">
             {(
@@ -682,15 +717,17 @@ export function CreatePollModal({
               </div>
               <div className="space-y-2">
                 {options.map((opt, idx) => (
-                  <div key={idx} className="flex items-center gap-1.5">
+                  <div key={opt.id} className="flex items-center gap-1.5">
                     <span className="w-5 text-center text-[11px] text-[var(--lm-text-muted)] tabular-nums">
                       {idx + 1}.
                     </span>
                     <input
-                      value={opt}
+                      value={opt.text}
                       onChange={(e) =>
                         setOptions((prev) =>
-                          prev.map((v, i) => (i === idx ? e.target.value : v)),
+                          prev.map((v) =>
+                            v.id === opt.id ? { ...v, text: e.target.value } : v,
+                          ),
                         )
                       }
                       maxLength={80}
@@ -701,9 +738,11 @@ export function CreatePollModal({
                       <button
                         type="button"
                         onClick={() =>
-                          setOptions((prev) => prev.filter((_, i) => i !== idx))
+                          setOptions((prev) =>
+                            prev.filter((v) => v.id !== opt.id),
+                          )
                         }
-                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-muted)] hover:bg-[var(--lm-hover)] hover:text-[#D83931]"
+                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-muted)] hover:bg-[var(--lm-hover)] hover:text-[#D83931] dark:hover:text-[#FF827D]"
                         aria-label="删除选项"
                       >
                         <Trash2 size={13} strokeWidth={1.75} />
@@ -712,11 +751,19 @@ export function CreatePollModal({
                   </div>
                 ))}
               </div>
+              {hasDuplicateOptions ? (
+                <p className="mt-1.5 text-[11px] text-[#D83931] dark:text-[#FF827D]">
+                  存在重复选项，请修改后再发布
+                </p>
+              ) : null}
               {options.length < 20 ? (
                 <button
                   type="button"
-                  onClick={() => setOptions((prev) => [...prev, ""])}
-                  className="mt-2 inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-[var(--lm-brand)] hover:bg-[var(--lm-brand-soft)]"
+                  onClick={() => {
+                    const nextId = nextOptIdRef.current++;
+                    setOptions((prev) => [...prev, { id: nextId, text: "" }]);
+                  }}
+                  className="mt-2 inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-[var(--lm-brand-text)] hover:bg-[var(--lm-brand-soft)]"
                 >
                   <Plus size={13} strokeWidth={2} />
                   添加选项
@@ -730,15 +777,22 @@ export function CreatePollModal({
           )}
         </div>
 
-        <div className="flex h-13 shrink-0 items-center justify-between border-t border-[var(--lm-border)] px-5">
-          <span className="truncate text-[11px] text-[var(--lm-text-muted)]">
-            发往「{targetTitle}」
+        <div className="flex h-13 shrink-0 items-center justify-between gap-2 border-t border-[var(--lm-border)] px-5">
+          <span className="min-w-0 truncate text-[11px] text-[var(--lm-text-muted)]">
+            {!title.trim()
+              ? "请先填写主题"
+              : mode !== "jielong" && validOptions.length < 2
+                ? "请至少填写 2 个选项"
+                : hasDuplicateOptions
+                  ? "请修改重复选项"
+                  : `发往「${targetTitle}」`}
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
+              disabled={submitting}
               onClick={onClose}
-              className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+              className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] disabled:opacity-40"
             >
               取消
             </button>
@@ -746,7 +800,7 @@ export function CreatePollModal({
               type="button"
               disabled={!canSubmit}
               onClick={() => void handleConfirm()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
             >
               <Send size={12} strokeWidth={1.75} />
               {submitting ? "发布中..." : "立即发布"}
@@ -754,7 +808,8 @@ export function CreatePollModal({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -819,16 +874,16 @@ export function LiveRaffleCard({
             <Dices
               size={14}
               strokeWidth={1.75}
-              className="shrink-0 text-[var(--lm-brand)]"
+              className="shrink-0 text-[var(--lm-brand-text)]"
             />
           ) : (
             <Ticket
               size={14}
               strokeWidth={1.75}
-              className="shrink-0 text-[var(--lm-brand)]"
+              className="shrink-0 text-[var(--lm-brand-text)]"
             />
           )}
-          <span className="truncate rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--lm-brand)]">
+          <span className="truncate rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--lm-brand-text)]">
             {badgeLabel}
           </span>
         </div>
@@ -890,7 +945,7 @@ export function LiveRaffleCard({
                         key={p.user_id}
                         className={`inline-flex max-w-full items-center gap-1 rounded px-2 py-0.5 text-[11px] ${
                           p.is_mine
-                            ? "bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand)]"
+                            ? "bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand-text)]"
                             : "bg-[var(--lm-surface-elevated)] text-[var(--lm-text-primary)] ring-1 ring-[var(--lm-border-subtle)]"
                         }`}
                       >
@@ -917,7 +972,7 @@ export function LiveRaffleCard({
                   type="button"
                   disabled={busy}
                   onClick={() => void runAction(() => onJoinSignup(msgId))}
-                  className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--lm-brand)] text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                  className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--lm-brand)] text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
                 >
                   <Dices size={14} strokeWidth={1.75} />
                   {busy ? "报名中..." : "参与抽签"}
@@ -928,13 +983,13 @@ export function LiveRaffleCard({
             /* Finalized Signup Result */
             <div className="space-y-2 rounded-lg bg-[var(--lm-canvas-subtle)] p-2.5">
               {card.sub_mode === "group" && card.teams.length > 0 ? (
-                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-1.5">
                   {card.teams.map((team) => (
                     <div
                       key={team.index}
                       className="min-w-0 rounded-md border border-[var(--lm-border-subtle)] bg-[var(--lm-surface-elevated)] p-2"
                     >
-                      <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-[var(--lm-brand)]">
+                      <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-[var(--lm-brand-text)]">
                         <span>第 {team.index} 组</span>
                         <span className="text-[10px] font-normal text-[var(--lm-text-muted)] tabular-nums">
                           {team.members.length} 人
@@ -944,7 +999,7 @@ export function LiveRaffleCard({
                         {team.members.map((name, idx) => (
                           <span
                             key={`${team.index}-${idx}`}
-                            className="rounded bg-[var(--lm-surface)] px-1.5 py-0.5 text-[11px] text-[var(--lm-text-primary)]"
+                            className="max-w-full rounded bg-[var(--lm-surface)] px-1.5 py-0.5 text-[11px] [overflow-wrap:anywhere] text-[var(--lm-text-primary)]"
                           >
                             {name}
                           </span>
@@ -964,7 +1019,7 @@ export function LiveRaffleCard({
                       className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-[var(--lm-border-subtle)] bg-[var(--lm-surface-elevated)] px-2.5 py-1.5 text-xs"
                     >
                       <div className="flex min-w-0 items-center gap-2">
-                        <span className="inline-flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-full bg-[var(--lm-brand-soft)] text-[10.5px] font-semibold text-[var(--lm-brand)] tabular-nums">
+                        <span className="inline-flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-full bg-[var(--lm-brand-soft)] text-[10.5px] font-semibold text-[var(--lm-brand-text)] tabular-nums">
                           {idx + 1}
                         </span>
                         <span className="truncate font-medium text-[var(--lm-text-primary)]">
@@ -1015,7 +1070,7 @@ export function LiveRaffleCard({
           {/* Personal Draw Result OR Draw CTA */}
           {card.drawn_by_me ? (
             <div className="rounded-lg border border-[var(--lm-brand)]/35 bg-[var(--lm-brand-soft)]/65 px-3 py-2">
-              <div className="flex items-center justify-between gap-2 text-[10.5px] font-medium text-[var(--lm-brand)]">
+              <div className="flex items-center justify-between gap-2 text-[10.5px] font-medium text-[var(--lm-brand-text)]">
                 <span>我的抽签结果</span>
                 {card.my_slot_index !== null ? (
                   <span className="tabular-nums">
@@ -1034,7 +1089,7 @@ export function LiveRaffleCard({
               type="button"
               disabled={busy}
               onClick={() => void runAction(() => onDrawBlindBox(msgId))}
-              className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--lm-brand)] text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+              className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--lm-brand)] text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
             >
               <Ticket size={14} strokeWidth={1.75} />
               {busy ? "领签中..." : "抽一签"}
@@ -1064,7 +1119,7 @@ export function LiveRaffleCard({
                   <span
                     className={`min-w-0 truncate text-right ${
                       d.lot_text
-                        ? "font-medium text-[var(--lm-brand)]"
+                        ? "font-medium text-[var(--lm-brand-text)]"
                         : "text-[10.5px] text-[var(--lm-text-muted)]"
                     }`}
                     title={d.lot_text ?? "待揭晓"}
@@ -1110,10 +1165,10 @@ export function LiveRaffleCard({
             <button
               type="button"
               onClick={() => setProofOpen((v) => !v)}
-              className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-[var(--lm-brand)] hover:underline"
+              className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-[var(--lm-brand-text)] hover:underline"
             >
               <ShieldCheck size={11} strokeWidth={1.75} />
-              <span>{proofOpen ? "收起凭证" : "核验凭证"}</span>
+              <span>{proofOpen ? "收起记录" : "查看记录"}</span>
               {proofOpen ? (
                 <ChevronUp size={11} strokeWidth={1.75} />
               ) : (
@@ -1129,7 +1184,7 @@ export function LiveRaffleCard({
             type="button"
             disabled={busy}
             onClick={() => void runAction(() => onFinalizeSignup(msgId))}
-            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-[var(--lm-brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--lm-brand)] transition hover:bg-[var(--lm-brand)] hover:text-white disabled:opacity-45"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-[var(--lm-brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-brand)] hover:text-[var(--lm-brand-fg)] disabled:opacity-45"
           >
             <Shuffle size={11} strokeWidth={2} />
             立即开奖
@@ -1139,7 +1194,7 @@ export function LiveRaffleCard({
             type="button"
             disabled={busy}
             onClick={() => void runAction(() => onRevealBlindBox(msgId))}
-            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-brand)] disabled:opacity-45"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-brand-text)] disabled:opacity-45"
           >
             <Eye size={11} strokeWidth={1.75} />
             提前揭晓
@@ -1154,7 +1209,7 @@ export function LiveRaffleCard({
             <>
               <div className="flex items-center justify-between gap-2">
                 <span className="font-medium text-[var(--lm-text-primary)]">
-                  联合开奖校验
+                  参与结果核对
                 </span>
                 <span
                   className={
@@ -1163,19 +1218,19 @@ export function LiveRaffleCard({
                       : "text-[var(--lm-text-muted)]"
                   }
                 >
-                  {card.signup_verified ? "校验一致" : "等待开奖"}
+                  {card.signup_verified ? "所有人结果一致" : "等待开奖"}
                 </span>
               </div>
               {card.combined_seed_short ? (
                 <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-[var(--lm-text-muted)]">
-                  <span>联合凭证</span>
+                  <span>开奖编号</span>
                   <span className="tabular-nums">{card.combined_seed_short}</span>
                 </div>
               ) : null}
               {card.participants.length > 0 ? (
                 <div className="space-y-0.5 pt-0.5">
                   <div className="text-[10px] text-[var(--lm-text-muted)]">
-                    成员随机凭据（共同决定排序）
+                    各成员参与编号（共同决定顺序）
                   </div>
                   <div className="max-h-24 space-y-0.5 overflow-y-auto">
                     {card.participants.map((p) => (
@@ -1197,7 +1252,7 @@ export function LiveRaffleCard({
             <>
               <div className="flex items-center justify-between gap-2">
                 <span className="font-medium text-[var(--lm-text-primary)]">
-                  盲盒封签校验
+                  签筒记录核对
                 </span>
                 <span
                   className={
@@ -1207,19 +1262,19 @@ export function LiveRaffleCard({
                   }
                 >
                   {card.blind_box_verified
-                    ? "封签与开签一致"
-                    : "待全部抽完自动校验"}
+                    ? "与发布时签筒一致"
+                    : "抽完后自动核对"}
                 </span>
               </div>
               {card.seed_commit_short ? (
                 <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-[var(--lm-text-muted)]">
-                  <span>封签承诺</span>
+                  <span>封签号</span>
                   <span className="tabular-nums">{card.seed_commit_short}</span>
                 </div>
               ) : null}
               {card.revealed_seed_short ? (
                 <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-[var(--lm-text-muted)]">
-                  <span>开签凭据</span>
+                  <span>开奖码</span>
                   <span className="tabular-nums">{card.revealed_seed_short}</span>
                 </div>
               ) : null}
@@ -1286,10 +1341,10 @@ export function CreateRaffleModal({
 
   // Mode 1: Signup Joint Draw
   const [subMode, setSubMode] = useState<RaffleSubMode>("draw");
-  const [drawCount, setDrawCount] = useState(1);
-  const [groupCount, setGroupCount] = useState(2);
+  const [drawCountDraft, setDrawCountDraft] = useState("1");
+  const [groupCountDraft, setGroupCountDraft] = useState("2");
   const [useMaxCap, setUseMaxCap] = useState(false);
-  const [maxParticipants, setMaxParticipants] = useState(4);
+  const [maxCapDraft, setMaxCapDraft] = useState("4");
 
   // Mode 2: Blind Box
   const [revealMode, setRevealMode] = useState<BlindBoxRevealMode>("immediate");
@@ -1298,6 +1353,9 @@ export function CreateRaffleModal({
   );
 
   const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEscapeClose(!submitting, onClose);
 
   const targetConvId = fixedConvId ?? selectedConvId;
   const resolvedTargetTitle =
@@ -1305,27 +1363,54 @@ export function CreateRaffleModal({
     groups.find((g) => g.conv_id === targetConvId)?.name ??
     "目标群聊";
 
-  const poolItems = poolText
+  const rawPoolItems = poolText
     .split(/\r?\n/)
     .map((s) => s.trim())
-    .filter(Boolean)
-    .slice(0, 64);
+    .filter(Boolean);
+  const poolTooMany = rawPoolItems.length > 64;
+  const poolItemTooLong = rawPoolItems.some((s) => s.length > 80);
+  const poolValid =
+    rawPoolItems.length >= 2 && !poolTooMany && !poolItemTooLong;
 
-  const signupCapValid =
-    !useMaxCap ||
-    (maxParticipants >= 2 &&
-      maxParticipants <= 256 &&
-      (subMode !== "draw" || drawCount <= maxParticipants) &&
-      (subMode !== "group" || groupCount <= maxParticipants));
+  const drawCount = Number(drawCountDraft);
+  const groupCount = Number(groupCountDraft);
+  const maxParticipants = Number(maxCapDraft);
+
+  const drawCountValid =
+    subMode !== "draw" ||
+    (Number.isInteger(drawCount) && drawCount >= 1 && drawCount <= 64);
+  const groupCountValid =
+    subMode !== "group" ||
+    (Number.isInteger(groupCount) && groupCount >= 2 && groupCount <= 32);
+
+  let signupError: string | null = null;
+  if (!drawCountValid) {
+    signupError = "中签人数需为 1–64 之间的整数";
+  } else if (!groupCountValid) {
+    signupError = "分组数量需为 2–32 之间的整数";
+  } else if (useMaxCap) {
+    if (
+      !Number.isInteger(maxParticipants) ||
+      maxParticipants < 2 ||
+      maxParticipants > 256
+    ) {
+      signupError = "人数上限需为 2–256 之间的整数";
+    } else if (subMode === "draw" && drawCount > maxParticipants) {
+      signupError = "人数上限不能小于中签人数";
+    } else if (subMode === "group" && groupCount > maxParticipants) {
+      signupError = "人数上限不能小于分组数量";
+    }
+  }
 
   const canSubmit =
     !submitting &&
     Boolean(targetConvId) &&
     title.trim().length > 0 &&
-    (mode === "signup" ? signupCapValid : poolItems.length >= 2);
+    (mode === "signup" ? signupError === null : poolValid);
 
   const handleConfirm = async () => {
     if (!canSubmit) return;
+    setErrorMsg(null);
     setSubmitting(true);
     try {
       if (mode === "signup") {
@@ -1335,8 +1420,8 @@ export function CreateRaffleModal({
           title: title.trim(),
           description: description.trim(),
           subMode,
-          drawCount: Math.max(1, drawCount),
-          groupCount: Math.max(2, groupCount),
+          drawCount: subMode === "draw" ? drawCount : 1,
+          groupCount: subMode === "group" ? groupCount : 2,
           maxParticipants: useMaxCap ? maxParticipants : null,
         });
       } else {
@@ -1345,22 +1430,31 @@ export function CreateRaffleModal({
           convId: targetConvId,
           title: title.trim(),
           description: description.trim(),
-          pool: poolItems,
+          pool: rawPoolItems,
           revealMode,
         });
       }
       onClose();
+    } catch (err) {
+      setErrorMsg(String(err) || "发布失败，请稍后重试");
     } finally {
       setSubmitting(false);
     }
   };
 
-  return (
+  if (typeof document === "undefined") return null;
+
+  return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-      onClick={onClose}
+      className="fixed inset-0 z-[9990] flex items-center justify-center bg-black/40 p-4"
+      onClick={() => {
+        if (!submitting) onClose();
+      }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="发起群互动抓阄"
         className="flex max-h-[88vh] w-full max-w-md flex-col overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -1369,7 +1463,7 @@ export function CreateRaffleModal({
             <Dices
               size={16}
               strokeWidth={1.75}
-              className="shrink-0 text-[var(--lm-brand)]"
+              className="shrink-0 text-[var(--lm-brand-text)]"
             />
             <h2 className="truncate text-sm font-semibold text-[var(--lm-text-primary)]">
               发起群互动抓阄
@@ -1377,8 +1471,9 @@ export function CreateRaffleModal({
           </div>
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] disabled:opacity-40"
             aria-label="关闭"
           >
             <X size={16} strokeWidth={1.75} />
@@ -1386,23 +1481,35 @@ export function CreateRaffleModal({
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
+          {errorMsg ? (
+            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs [overflow-wrap:anywhere] text-[#D83931] dark:text-[#FF827D]">
+              {errorMsg}
+            </div>
+          ) : null}
+
           {/* Target Group Selector when opened from Workbench */}
           {!fixedConvId ? (
             <div>
               <label className="mb-1.5 block text-xs font-medium text-[var(--lm-text-secondary)]">
                 目标群聊
               </label>
-              <select
-                value={selectedConvId}
-                onChange={(e) => setSelectedConvId(e.target.value)}
-                className="h-9 w-full rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-3 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
-              >
-                {groups.map((g) => (
-                  <option key={g.group_id} value={g.conv_id}>
-                    {g.name}（{g.members.length} 人）
-                  </option>
-                ))}
-              </select>
+              {groups.length === 0 ? (
+                <div className="rounded-md border border-dashed border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 py-2.5 text-xs text-[var(--lm-text-muted)]">
+                  暂无可用群聊，请先创建一个群聊后再发起互动抓阄
+                </div>
+              ) : (
+                <select
+                  value={selectedConvId}
+                  onChange={(e) => setSelectedConvId(e.target.value)}
+                  className="h-9 w-full rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-3 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                >
+                  {groups.map((g) => (
+                    <option key={g.group_id} value={g.conv_id}>
+                      {g.name}（{g.members.length} 人）
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
           ) : null}
 
@@ -1506,10 +1613,8 @@ export function CreateRaffleModal({
                       type="number"
                       min={1}
                       max={64}
-                      value={drawCount}
-                      onChange={(e) =>
-                        setDrawCount(Math.max(1, Number(e.target.value) || 1))
-                      }
+                      value={drawCountDraft}
+                      onChange={(e) => setDrawCountDraft(e.target.value)}
                       className="h-7 w-16 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2 text-center text-xs tabular-nums text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
                     />
                     <span className="text-xs text-[var(--lm-text-muted)]">人</span>
@@ -1525,10 +1630,8 @@ export function CreateRaffleModal({
                       type="number"
                       min={2}
                       max={32}
-                      value={groupCount}
-                      onChange={(e) =>
-                        setGroupCount(Math.max(2, Number(e.target.value) || 2))
-                      }
+                      value={groupCountDraft}
+                      onChange={(e) => setGroupCountDraft(e.target.value)}
                       className="h-7 w-16 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2 text-center text-xs tabular-nums text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
                     />
                     <span className="text-xs text-[var(--lm-text-muted)]">组</span>
@@ -1552,12 +1655,8 @@ export function CreateRaffleModal({
                       type="number"
                       min={2}
                       max={256}
-                      value={maxParticipants}
-                      onChange={(e) =>
-                        setMaxParticipants(
-                          Math.max(2, Number(e.target.value) || 2),
-                        )
-                      }
+                      value={maxCapDraft}
+                      onChange={(e) => setMaxCapDraft(e.target.value)}
                       className="h-7 w-16 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2 text-center text-xs tabular-nums text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
                     />
                     <span className="text-xs text-[var(--lm-text-muted)]">人</span>
@@ -1565,14 +1664,14 @@ export function CreateRaffleModal({
                 ) : null}
               </div>
 
-              {useMaxCap && !signupCapValid ? (
-                <p className="text-[11px] text-[#D83931]">
-                  人数上限不能小于{subMode === "draw" ? "中签人数" : "分组数量"}
+              {signupError ? (
+                <p className="text-[11px] text-[#D83931] dark:text-[#FF827D]">
+                  {signupError}
                 </p>
               ) : null}
 
               <p className="rounded-lg bg-[var(--lm-surface)] px-3 py-2 text-[11.5px] leading-relaxed text-[var(--lm-text-secondary)]">
-                发布后群成员实时点击参与，由全员共同生成随机顺序，所有成员端算出完全一致且可核验的结果。
+                发布后群成员实时点击参与，由全员共同生成随机顺序，所有人的结果保持一致且可随时查看记录。
               </p>
             </div>
           ) : (
@@ -1610,10 +1709,16 @@ export function CreateRaffleModal({
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
                   <label className="text-xs font-medium text-[var(--lm-text-secondary)]">
-                    签池内容（每行一签，至少 2 签）
+                    签池内容（每行一签，2–64 签）
                   </label>
-                  <span className="text-[11px] text-[var(--lm-text-muted)] tabular-nums">
-                    {poolItems.length}/64 签
+                  <span
+                    className={`text-[11px] tabular-nums ${
+                      poolTooMany
+                        ? "font-medium text-[#D83931] dark:text-[#FF827D]"
+                        : "text-[var(--lm-text-muted)]"
+                    }`}
+                  >
+                    {rawPoolItems.length}/64 签
                   </span>
                 </div>
                 <textarea
@@ -1623,10 +1728,19 @@ export function CreateRaffleModal({
                   placeholder={"每行填写一个签项，例如：\n周一值班\n周二值班\n周三值班"}
                   className="w-full resize-none rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] p-2.5 text-xs leading-relaxed text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:border-[var(--lm-brand)] focus:outline-none"
                 />
+                {poolTooMany ? (
+                  <p className="mt-1 text-[11px] text-[#D83931] dark:text-[#FF827D]">
+                    最多支持 64 个签项，当前已输入 {rawPoolItems.length} 项，请精简后再发布
+                  </p>
+                ) : poolItemTooLong ? (
+                  <p className="mt-1 text-[11px] text-[#D83931] dark:text-[#FF827D]">
+                    单个签项最多 80 个字符，请精简超长行后再发布
+                  </p>
+                ) : null}
               </div>
 
               <p className="rounded-lg bg-[var(--lm-surface)] px-3 py-2 text-[11.5px] leading-relaxed text-[var(--lm-text-secondary)]">
-                发布时自动封存签筒顺序，每人限抽一签不放回，全部抽完后自动公开凭证供全员核验。
+                发布时自动封存签筒顺序，每人限抽一签不放回，全部抽完后自动公开封签号与开奖码供大家核对。
               </p>
             </div>
           )}
@@ -1634,13 +1748,26 @@ export function CreateRaffleModal({
 
         <div className="flex h-13 shrink-0 items-center justify-between gap-2 border-t border-[var(--lm-border)] px-5">
           <span className="min-w-0 truncate text-[11px] text-[var(--lm-text-muted)]">
-            发往「{resolvedTargetTitle}」
+            {!targetConvId
+              ? "请先选择目标群聊"
+              : !title.trim()
+                ? "请先填写抽签主题"
+                : mode === "blind_box" && rawPoolItems.length < 2
+                  ? "签池至少填写 2 签"
+                  : mode === "blind_box" && poolTooMany
+                    ? "签项超出 64 项上限"
+                    : mode === "blind_box" && poolItemTooLong
+                      ? "存在超长签项（最多 80 字）"
+                      : mode === "signup" && signupError
+                        ? signupError
+                        : `发往「${resolvedTargetTitle}」`}
           </span>
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
+              disabled={submitting}
               onClick={onClose}
-              className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+              className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] disabled:opacity-40"
             >
               取消
             </button>
@@ -1648,7 +1775,7 @@ export function CreateRaffleModal({
               type="button"
               disabled={!canSubmit}
               onClick={() => void handleConfirm()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
             >
               <Send size={12} strokeWidth={1.75} />
               {submitting ? "发布中..." : "立即发布"}
@@ -1656,6 +1783,7 @@ export function CreateRaffleModal({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

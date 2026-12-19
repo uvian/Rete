@@ -144,11 +144,11 @@ function fileCategoryIcon(category: FileCategoryFilter) {
 function fileCategoryBadgeClass(category: FileCategoryFilter): string {
   switch (category) {
     case "doc":
-      return "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]";
+      return "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]";
     case "sheet":
-      return "bg-[#E6F7F0] text-[#00A870] dark:bg-[#17362A] dark:text-[#3DD69C]";
+      return "bg-[#E6F7F0] text-[#047857] dark:bg-[#17362A] dark:text-[#3DD69C]";
     case "archive":
-      return "bg-[#FFF3E5] text-[#E37318] dark:bg-[#3F2E1A] dark:text-[#FFB156]";
+      return "bg-[#FFF3E5] text-[#B45309] dark:bg-[#3F2E1A] dark:text-[#FFB156]";
     default:
       return "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)]";
   }
@@ -167,7 +167,7 @@ function highlightText(text: string, query: string) {
     <>
       {prefix}
       {slice.slice(0, relIdx)}
-      <mark className="rounded bg-[var(--lm-brand-soft)] px-0.5 font-medium text-[var(--lm-brand)]">
+      <mark className="rounded bg-[var(--lm-brand-soft)] px-0.5 font-medium text-[var(--lm-brand-text)]">
         {slice.slice(relIdx, relIdx + q.length)}
       </mark>
       {slice.slice(relIdx + q.length)}
@@ -254,8 +254,17 @@ export function UnifiedSearchModal({
   const [jumpingDay, setJumpingDay] = useState(false);
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const searchSeqRef = useRef(0);
+  const mediaSeqRef = useRef(0);
+  const calSeqRef = useRef(0);
+  const daySeqRef = useRef(0);
 
   const scopeConvId = scope === "current" ? activeConvId : null;
+
+  useEffect(() => {
+    setScope(initialScope === "current" && activeConvId ? "current" : "all");
+    setTab(initialTab);
+  }, [initialScope, initialTab, activeConvId]);
 
   const avatarHashByUserId = useMemo(() => {
     const map = new Map<string, string | null>();
@@ -285,18 +294,20 @@ export function UnifiedSearchModal({
 
   useEffect(() => {
     inputRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (lightboxIndex !== null) {
-          setLightboxIndex(null);
-        } else {
-          onClose();
-        }
+      if (e.key !== "Escape" || e.defaultPrevented || photoMenu !== null) return;
+      if (lightboxIndex !== null) {
+        setLightboxIndex(null);
+      } else {
+        onClose();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [lightboxIndex, onClose]);
+  }, [lightboxIndex, photoMenu, onClose]);
 
   // Helper: Browser preview fallback for media items
   const buildPreviewMedia = useCallback(
@@ -479,18 +490,31 @@ export function UnifiedSearchModal({
         return;
       }
 
+      const seq = ++searchSeqRef.current;
       setSearchLoading(true);
       void limesApi
         .globalSearch(trimmed, scopeConvId, 60, {
           startTsMs: dateRange?.startMs ?? null,
           endTsMsExclusive: dateRange?.endMsExclusive ?? null,
         })
-        .then((res) => setSearchResult(res))
-        .catch(() => setSearchResult(null))
-        .finally(() => setSearchLoading(false));
+        .then((res) => {
+          if (seq !== searchSeqRef.current) return;
+          setSearchResult(res);
+        })
+        .catch((err) => {
+          if (seq !== searchSeqRef.current) return;
+          setSearchResult(null);
+          onNotify(`搜索失败：${String(err)}`, "error");
+        })
+        .finally(() => {
+          if (seq === searchSeqRef.current) setSearchLoading(false);
+        });
     }, 150);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      searchSeqRef.current += 1;
+      window.clearTimeout(timer);
+    };
   }, [
     tab,
     query,
@@ -500,6 +524,7 @@ export function UnifiedSearchModal({
     groups,
     messagesByConv,
     conversations,
+    onNotify,
   ]);
 
   // 2) Fetch media wall (images or files) — works immediately even with empty query!
@@ -507,6 +532,7 @@ export function UnifiedSearchModal({
     if (tab !== "images" && tab !== "files") return;
     const kind = tab;
     const senderFilter = kind === "files" ? selectedSenderUid : "";
+    let active = true;
 
     const timer = window.setTimeout(() => {
       if (!isTauriRuntime()) {
@@ -517,7 +543,7 @@ export function UnifiedSearchModal({
         return;
       }
 
-      let active = true;
+      const seq = ++mediaSeqRef.current;
       setMediaLoading(true);
       void limesApi
         .queryMediaWall({
@@ -531,26 +557,27 @@ export function UnifiedSearchModal({
           offset: 0,
         })
         .then((res) => {
-          if (!active) return;
+          if (!active || seq !== mediaSeqRef.current) return;
           setMediaItems(res.items);
           setMediaSenders(res.senders);
           setMediaHasMore(res.has_more);
         })
-        .catch(() => {
-          if (!active) return;
+        .catch((err) => {
+          if (!active || seq !== mediaSeqRef.current) return;
           setMediaItems([]);
           setMediaHasMore(false);
+          onNotify(`加载媒体列表失败：${String(err)}`, "error");
         })
         .finally(() => {
-          if (active) setMediaLoading(false);
+          if (active && seq === mediaSeqRef.current) setMediaLoading(false);
         });
-
-      return () => {
-        active = false;
-      };
     }, 120);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      active = false;
+      mediaSeqRef.current += 1;
+      window.clearTimeout(timer);
+    };
   }, [
     tab,
     scopeConvId,
@@ -558,11 +585,13 @@ export function UnifiedSearchModal({
     selectedSenderUid,
     dateRange,
     buildPreviewMedia,
+    onNotify,
   ]);
 
   const handleLoadMoreMedia = async () => {
     if (tab !== "images" && tab !== "files") return;
     if (!isTauriRuntime() || mediaLoadingMore || !mediaHasMore) return;
+    const seq = mediaSeqRef.current;
     setMediaLoadingMore(true);
     try {
       const res = await limesApi.queryMediaWall({
@@ -575,12 +604,17 @@ export function UnifiedSearchModal({
         limit: 60,
         offset: mediaItems.length,
       });
+      if (seq !== mediaSeqRef.current) return;
       setMediaItems((prev) => {
         const seen = new Set(prev.map((i) => i.transfer_id));
         const next = res.items.filter((i) => !seen.has(i.transfer_id));
         return [...prev, ...next];
       });
       setMediaHasMore(res.has_more);
+    } catch (err) {
+      if (seq === mediaSeqRef.current) {
+        onNotify(`加载更多失败：${String(err)}`, "error");
+      }
     } finally {
       setMediaLoadingMore(false);
     }
@@ -605,22 +639,27 @@ export function UnifiedSearchModal({
     }
 
     let active = true;
+    const seq = ++calSeqRef.current;
     setCalLoading(true);
     void limesApi
       .listActiveDatesInMonth(scopeConvId, calYear, calMonth)
       .then((days) => {
-        if (active) setActiveDays(new Set(days));
+        if (active && seq === calSeqRef.current) setActiveDays(new Set(days));
       })
-      .catch(() => {
-        if (active) setActiveDays(new Set());
+      .catch((err) => {
+        if (active && seq === calSeqRef.current) {
+          setActiveDays(new Set());
+          onNotify(`加载日历活跃日期失败：${String(err)}`, "error");
+        }
       })
       .finally(() => {
-        if (active) setCalLoading(false);
+        if (active && seq === calSeqRef.current) setCalLoading(false);
       });
     return () => {
       active = false;
+      calSeqRef.current += 1;
     };
-  }, [tab, scopeConvId, calYear, calMonth, messagesByConv]);
+  }, [tab, scopeConvId, calYear, calMonth, messagesByConv, onNotify]);
 
   // 4) Load preview messages for the selected calendar day (in Date tab)
   useEffect(() => {
@@ -662,6 +701,7 @@ export function UnifiedSearchModal({
     }
 
     let active = true;
+    const seq = ++daySeqRef.current;
     setDayMessagesLoading(true);
     void limesApi
       .globalSearch(query.trim(), scopeConvId, 60, {
@@ -669,18 +709,22 @@ export function UnifiedSearchModal({
         endTsMsExclusive: endMs,
       })
       .then((res) => {
-        if (active) setDayMessages(res.messages);
+        if (active && seq === daySeqRef.current) setDayMessages(res.messages);
       })
-      .catch(() => {
-        if (active) setDayMessages([]);
+      .catch((err) => {
+        if (active && seq === daySeqRef.current) {
+          setDayMessages([]);
+          onNotify(`加载当天消息失败：${String(err)}`, "error");
+        }
       })
       .finally(() => {
-        if (active) setDayMessagesLoading(false);
+        if (active && seq === daySeqRef.current) setDayMessagesLoading(false);
       });
     return () => {
       active = false;
+      daySeqRef.current += 1;
     };
-  }, [tab, selectedDay, scopeConvId, query, messagesByConv, conversations]);
+  }, [tab, selectedDay, scopeConvId, query, messagesByConv, conversations, onNotify]);
 
   // Derived grouped photos by month
   const groupedPhotos = useMemo(() => {
@@ -701,7 +745,7 @@ export function UnifiedSearchModal({
   const lightboxItems = useMemo<LightboxImageItem[]>(() => {
     if (tab !== "images") return [];
     return mediaItems
-      .filter((i) => i.local_path)
+      .filter((i) => i.local_path && (i.state === "done" || i.direction === "send"))
       .map((i) => ({
         id: i.transfer_id,
         fileName: i.file_name,
@@ -842,11 +886,13 @@ export function UnifiedSearchModal({
   };
 
   const handleDirectJumpDay = async (year: number, month: number, day: number) => {
-    if (!scopeConvId) return;
+    if (!scopeConvId || jumpingDay) return;
     setJumpingDay(true);
     try {
       await onJumpToDate(scopeConvId, year, month, day);
       onClose();
+    } catch (err) {
+      onNotify(`跳转失败：${String(err)}`, "error");
     } finally {
       setJumpingDay(false);
     }
@@ -946,7 +992,7 @@ export function UnifiedSearchModal({
                   onClick={() => handleChangeScope("current")}
                   className={`max-w-32 truncate rounded-md px-2.5 py-1 font-medium transition ${
                     scope === "current"
-                      ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand)] shadow-2xs"
+                      ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand-text)] shadow-2xs"
                       : "text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
                   }`}
                 >
@@ -957,7 +1003,7 @@ export function UnifiedSearchModal({
                   onClick={() => handleChangeScope("all")}
                   className={`rounded-md px-2.5 py-1 font-medium transition ${
                     scope === "all"
-                      ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand)] shadow-2xs"
+                      ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand-text)] shadow-2xs"
                       : "text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
                   }`}
                 >
@@ -992,7 +1038,7 @@ export function UnifiedSearchModal({
             className="min-w-[140px] flex-1 bg-transparent text-[13px] text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:outline-none"
           />
           {dateRange ? (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--lm-brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--lm-brand)] tabular-nums">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--lm-brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--lm-brand-text)] tabular-nums">
               <Calendar size={11} strokeWidth={1.75} />
               {dateRange.startYmd === dateRange.endYmd
                 ? dateRange.startYmd
@@ -1034,7 +1080,7 @@ export function UnifiedSearchModal({
                 onClick={() => setTab(item.id)}
                 className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition ${
                   active
-                    ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                    ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                     : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
                 }`}
               >
@@ -1128,7 +1174,7 @@ export function UnifiedSearchModal({
                               }}
                               title="定位到原消息"
                               aria-label="定位到原消息"
-                              className="pointer-events-auto inline-flex h-5 w-5 shrink-0 items-center justify-center rounded bg-black/55 text-white hover:bg-[var(--lm-brand)]"
+                              className="pointer-events-auto inline-flex h-5 w-5 shrink-0 items-center justify-center rounded bg-black/55 text-white hover:bg-[var(--lm-brand)] hover:text-[var(--lm-brand-fg)]"
                             >
                               <LocateFixed size={11} strokeWidth={1.75} />
                             </button>
@@ -1174,7 +1220,7 @@ export function UnifiedSearchModal({
                       onClick={() => setFileCategory(cat.id)}
                       className={`inline-flex h-7 items-center rounded-md px-2.5 text-[11px] font-medium transition ${
                         fileCategory === cat.id
-                          ? "bg-[var(--lm-brand)] text-white"
+                          ? "bg-[var(--lm-brand)] text-[var(--lm-brand-fg)]"
                           : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                       }`}
                     >
@@ -1183,7 +1229,7 @@ export function UnifiedSearchModal({
                   ))}
                 </div>
 
-                {mediaSenders.length > 0 ? (
+                {mediaSenders.length > 0 || selectedSenderUid ? (
                   <select
                     value={selectedSenderUid}
                     onChange={(e) => setSelectedSenderUid(e.target.value)}
@@ -1191,6 +1237,10 @@ export function UnifiedSearchModal({
                     className="h-7 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2 text-[11px] text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
                   >
                     <option value="">全部发送者</option>
+                    {selectedSenderUid &&
+                    !mediaSenders.some((s) => s.user_id === selectedSenderUid) ? (
+                      <option value={selectedSenderUid}>已选发送者</option>
+                    ) : null}
                     {mediaSenders.map((s) => (
                       <option key={s.user_id} value={s.user_id}>
                         {s.display_name}
@@ -1291,7 +1341,7 @@ export function UnifiedSearchModal({
                               onJumpToConversation(item.conv_id, item.msg_id);
                               onClose();
                             }}
-                            className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand-soft)] px-2.5 text-[11px] font-medium text-[var(--lm-brand)] transition hover:bg-[var(--lm-brand)] hover:text-white"
+                            className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand-soft)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-brand)] hover:text-[var(--lm-brand-fg)]"
                           >
                             <LocateFixed size={12} strokeWidth={1.75} />
                             跳转消息
@@ -1300,21 +1350,21 @@ export function UnifiedSearchModal({
                       </div>
                     );
                   })}
-
-                  {mediaHasMore ? (
-                    <div className="flex justify-center pt-1">
-                      <button
-                        type="button"
-                        disabled={mediaLoadingMore}
-                        onClick={() => void handleLoadMoreMedia()}
-                        className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-4 text-xs text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)] disabled:opacity-50"
-                      >
-                        {mediaLoadingMore ? "加载中..." : "加载更多文件"}
-                      </button>
-                    </div>
-                  ) : null}
                 </div>
               )}
+
+              {!mediaLoading && mediaHasMore ? (
+                <div className="flex justify-center pt-1">
+                  <button
+                    type="button"
+                    disabled={mediaLoadingMore}
+                    onClick={() => void handleLoadMoreMedia()}
+                    className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-4 text-xs text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)] disabled:opacity-50"
+                  >
+                    {mediaLoadingMore ? "加载中..." : "加载更多文件"}
+                  </button>
+                </div>
+              ) : null}
             </div>
           ) : /* ---------------- INLINE CALENDAR & DATE RANGE ---------------- */
           tab === "date" ? (
@@ -1331,7 +1381,7 @@ export function UnifiedSearchModal({
                       }}
                       className={`rounded px-2 py-0.5 font-medium transition ${
                         calMode === "jump"
-                          ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand)] shadow-2xs"
+                          ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand-text)] shadow-2xs"
                           : "text-[var(--lm-text-secondary)]"
                       }`}
                     >
@@ -1342,7 +1392,7 @@ export function UnifiedSearchModal({
                       onClick={() => setCalMode("range")}
                       className={`rounded px-2 py-0.5 font-medium transition ${
                         calMode === "range"
-                          ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand)] shadow-2xs"
+                          ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-brand-text)] shadow-2xs"
                           : "text-[var(--lm-text-secondary)]"
                       }`}
                     >
@@ -1403,9 +1453,9 @@ export function UnifiedSearchModal({
                         onClick={() => handleClickCalendarDay(day)}
                         className={`relative flex h-8 flex-col items-center justify-center rounded-md text-xs tabular-nums transition ${
                           isPicked || inRange
-                            ? "bg-[var(--lm-brand)] font-semibold text-white"
+                            ? "bg-[var(--lm-brand)] font-semibold text-[var(--lm-brand-fg)]"
                             : hasMsg
-                              ? "bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand)] hover:bg-[var(--lm-brand)] hover:text-white"
+                              ? "bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand-text)] hover:bg-[var(--lm-brand)] hover:text-[var(--lm-brand-fg)]"
                               : calMode === "range"
                                 ? "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-surface)]"
                                 : "text-[var(--lm-text-muted)] opacity-45"
@@ -1464,7 +1514,7 @@ export function UnifiedSearchModal({
                     <Calendar
                       size={26}
                       strokeWidth={1.5}
-                      className="text-[var(--lm-brand)]"
+                      className="text-[var(--lm-brand-text)]"
                     />
                     {dateRange ? (
                       <>
@@ -1478,7 +1528,7 @@ export function UnifiedSearchModal({
                           <button
                             type="button"
                             onClick={() => setTab("all")}
-                            className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)]"
+                            className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)]"
                           >
                             查看聊天记录
                           </button>
@@ -1512,7 +1562,7 @@ export function UnifiedSearchModal({
                       className="text-[var(--lm-text-muted)] opacity-65"
                     />
                     <div className="text-xs text-[var(--lm-text-muted)]">
-                      点击左侧高亮日期查看当日聊天记录并一键跳转上下文
+                      点击左侧高亮日期查看当天聊天记录并定位消息
                     </div>
                   </div>
                 ) : (
@@ -1532,10 +1582,10 @@ export function UnifiedSearchModal({
                               selectedDay.day,
                             )
                           }
-                          className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
+                          className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
                         >
                           <LocateFixed size={12} strokeWidth={1.75} />
-                          {jumpingDay ? "跳转中..." : "跳转至当日上下文"}
+                          {jumpingDay ? "跳转中..." : "跳转至当天消息"}
                         </button>
                       ) : null}
                     </div>
@@ -1578,7 +1628,7 @@ export function UnifiedSearchModal({
                                   {formatShortTime(m.created_at)}
                                 </span>
                               </div>
-                              <div className="mt-0.5 line-clamp-2 text-xs text-[var(--lm-text-secondary)]">
+                              <div className="mt-0.5 line-clamp-2 text-xs [overflow-wrap:anywhere] text-[var(--lm-text-secondary)]">
                                 {highlightText(m.content, query)}
                               </div>
                             </div>
@@ -1678,7 +1728,7 @@ export function UnifiedSearchModal({
                     onClick={() => setTab("files")}
                     className="flex items-center gap-3 rounded-xl border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] p-3.5 text-left transition hover:border-[var(--lm-brand)]/45 hover:bg-[var(--lm-surface)]"
                   >
-                    <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+                    <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
                       <FileText size={17} strokeWidth={1.75} />
                     </span>
                     <div className="min-w-0">
@@ -1696,7 +1746,7 @@ export function UnifiedSearchModal({
                     onClick={() => setTab("images")}
                     className="flex items-center gap-3 rounded-xl border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] p-3.5 text-left transition hover:border-[var(--lm-brand)]/45 hover:bg-[var(--lm-surface)]"
                   >
-                    <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#E6F7F0] text-[#00A870] dark:bg-[#17362A] dark:text-[#3DD69C]">
+                    <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#E6F7F0] text-[#047857] dark:bg-[#17362A] dark:text-[#3DD69C]">
                       <ImageIcon size={17} strokeWidth={1.75} />
                     </span>
                     <div className="min-w-0">
@@ -1714,7 +1764,7 @@ export function UnifiedSearchModal({
                     onClick={() => setTab("date")}
                     className="flex items-center gap-3 rounded-xl border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] p-3.5 text-left transition hover:border-[var(--lm-brand)]/45 hover:bg-[var(--lm-surface)]"
                   >
-                    <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#FFF3E5] text-[#E37318] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+                    <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#FFF3E5] text-[#B45309] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
                       <Calendar size={17} strokeWidth={1.75} />
                     </span>
                     <div className="min-w-0">
@@ -1948,7 +1998,7 @@ export function UnifiedSearchModal({
                         }}
                         className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--lm-surface)]"
                       >
-                        <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+                        <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
                           {f.is_image ? (
                             <ImageIcon size={15} strokeWidth={1.75} />
                           ) : (
@@ -1959,7 +2009,7 @@ export function UnifiedSearchModal({
                           <div className="truncate text-xs font-medium text-[var(--lm-text-primary)]">
                             {highlightText(f.file_name, query)}
                           </div>
-                          <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[var(--lm-text-muted)] tabular-nums">
+                          <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--lm-text-muted)] tabular-nums">
                             {scope === "all" ? (
                               <>
                                 <span className="truncate">{f.conv_title}</span>

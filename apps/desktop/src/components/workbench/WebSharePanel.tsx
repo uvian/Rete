@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Clock,
@@ -40,52 +40,63 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
   const [ttlMinutes, setTtlMinutes] = useState(15);
   const [maxUploadMb, setMaxUploadMb] = useState(512);
   const [selectedIp, setSelectedIp] = useState<string>("");
+  const selectedIpRef = useRef("");
+  const [refreshing, setRefreshing] = useState(false);
+  const [addingFiles, setAddingFiles] = useState(false);
+  const [removingFileIds, setRemovingFileIds] = useState<Set<string>>(() => new Set());
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [localCountdown, setLocalCountdown] = useState(0);
 
-  const loadStatus = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      const previewIps = networkStatus.nics.map((n) => ({
-        nic_name: n.name,
-        ip: n.ip,
-        subnet: n.subnet,
-      }));
-      setStatus((prev) =>
-        prev ?? {
-          active: false,
-          url: null,
-          qr_svg: null,
-          selected_ip: previewIps[0]?.ip ?? null,
-          available_ips: previewIps,
-          port: null,
-          expires_at_ms: null,
-          remaining_secs: 0,
-          ttl_secs: 900,
-          max_upload_bytes: 512 * 1024 * 1024,
-          recv_dir: "D:\\LimesData\\RecvFiles",
-          shared_files: [],
-          received_files: [],
-        },
-      );
-      if (!selectedIp && previewIps[0]) {
-        setSelectedIp(previewIps[0].ip);
-      }
-      return;
-    }
+  useEffect(() => {
+    selectedIpRef.current = selectedIp;
+  }, [selectedIp]);
 
+  const loadStatus = useCallback(async (manual = false) => {
+    if (manual) setRefreshing(true);
     try {
+      if (!isTauriRuntime()) {
+        const previewIps = networkStatus.nics.map((n) => ({
+          nic_name: n.name,
+          ip: n.ip,
+          subnet: n.subnet,
+        }));
+        setStatus((prev) =>
+          prev ?? {
+            active: false,
+            url: null,
+            qr_svg: null,
+            selected_ip: previewIps[0]?.ip ?? null,
+            available_ips: previewIps,
+            port: null,
+            expires_at_ms: null,
+            remaining_secs: 0,
+            ttl_secs: 900,
+            max_upload_bytes: 512 * 1024 * 1024,
+            recv_dir: "D:\\LimesData\\RecvFiles",
+            shared_files: [],
+            received_files: [],
+          },
+        );
+        if (!selectedIpRef.current && previewIps[0]) {
+          setSelectedIp(previewIps[0].ip);
+        }
+        return;
+      }
+
       const next = await limesApi.getWebShareStatus();
       setStatus(next);
       setLocalCountdown(next.remaining_secs);
       if (next.selected_ip) {
         setSelectedIp(next.selected_ip);
-      } else if (!selectedIp && next.available_ips.length > 0) {
+      } else if (!selectedIpRef.current && next.available_ips.length > 0) {
         setSelectedIp(next.available_ips[0].ip);
       }
     } catch (err) {
       onNotify(`获取扫码传文件状态失败：${String(err)}`, "error");
+    } finally {
+      if (manual) setRefreshing(false);
     }
-  }, [networkStatus.nics, onNotify, selectedIp]);
+  }, [networkStatus.nics, onNotify]);
 
   useEffect(() => {
     void loadStatus();
@@ -200,10 +211,12 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
   };
 
   const handleAddFiles = async () => {
+    if (addingFiles) return;
     if (!isTauriRuntime()) {
       onNotify("选择本地文件需在桌面客户端中运行");
       return;
     }
+    setAddingFiles(true);
     try {
       const paths = await limesApi.pickFiles(true);
       if (paths.length === 0) return;
@@ -212,16 +225,41 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
       onNotify(`已添加 ${paths.length} 个文件供手机下载`);
     } catch (err) {
       onNotify(String(err), "error");
+    } finally {
+      setAddingFiles(false);
     }
   };
 
   const handleRemoveFile = async (fileId: string) => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || removingFileIds.has(fileId)) return;
+    setRemovingFileIds((prev) => new Set(prev).add(fileId));
     try {
       const next = await limesApi.webShareRemoveFile(fileId);
       setStatus(next);
     } catch (err) {
       onNotify(String(err), "error");
+    } finally {
+      setRemovingFileIds((prev) => {
+        const next = new Set(prev);
+        next.delete(fileId);
+        return next;
+      });
+    }
+  };
+
+  const handleOpenReceived = async (path: string) => {
+    try {
+      await limesApi.openLocalFile(path);
+    } catch (err) {
+      onNotify(`打开文件失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleRevealReceived = async (path: string) => {
+    try {
+      await limesApi.revealInExplorer(path);
+    } catch (err) {
+      onNotify(`定位文件失败：${String(err)}`, "error");
     }
   };
 
@@ -249,8 +287,8 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <h2 className="text-base font-semibold text-[var(--lm-text-primary)]">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <h2 className="min-w-0 truncate text-base font-semibold text-[var(--lm-text-primary)]">
               扫码传文件
             </h2>
             {isActive ? (
@@ -274,10 +312,15 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
             <>
               <button
                 type="button"
-                onClick={() => void loadStatus()}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-3 text-xs font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                disabled={refreshing}
+                onClick={() => void loadStatus(true)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-3 text-xs font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-50"
               >
-                <RefreshCw size={14} strokeWidth={1.75} />
+                <RefreshCw
+                  size={14}
+                  strokeWidth={1.75}
+                  className={refreshing ? "animate-spin" : ""}
+                />
                 刷新
               </button>
               <button
@@ -295,7 +338,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
               type="button"
               disabled={busy || availableIps.length === 0}
               onClick={() => void handleStart()}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
             >
               <QrCode size={15} strokeWidth={1.75} />
               开启扫码传文件
@@ -321,7 +364,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
                     onClick={() => setTtlMinutes(mins)}
                     className={`h-8 rounded-lg px-3 text-xs font-medium transition ${
                       ttlMinutes === mins
-                        ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)] ring-1 ring-[var(--lm-brand)]/35"
+                        ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)] ring-1 ring-[var(--lm-brand)]/35"
                         : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                     }`}
                   >
@@ -344,7 +387,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
                     onClick={() => setMaxUploadMb(mb)}
                     className={`h-8 rounded-lg px-3 text-xs font-medium transition ${
                       maxUploadMb === mb
-                        ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)] ring-1 ring-[var(--lm-brand)]/35"
+                        ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)] ring-1 ring-[var(--lm-brand)]/35"
                         : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                     }`}
                   >
@@ -376,7 +419,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
                       onClick={() => setSelectedIp(item.ip)}
                       className={`inline-flex h-8 items-center gap-2 rounded-lg px-3 text-xs transition ${
                         active
-                          ? "bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand)] ring-1 ring-[var(--lm-brand)]/35"
+                          ? "bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand-text)] ring-1 ring-[var(--lm-brand)]/35"
                           : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                       }`}
                     >
@@ -402,7 +445,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
           <section className="flex min-w-0 flex-col items-center gap-4 rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-5 lg:col-span-5">
             {status?.qr_svg ? (
               <div
-                className="h-52 w-52 shrink-0 overflow-hidden rounded-xl border border-slate-200 bg-white p-3 shadow-xs"
+                className="h-52 w-52 shrink-0 overflow-hidden rounded-xl border border-[var(--lm-border)] bg-white p-3 shadow-xs"
                 // SVG is generated locally by the Rust `qrcode` crate.
                 dangerouslySetInnerHTML={{ __html: status.qr_svg }}
               />
@@ -428,7 +471,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
                           onClick={() => void handleSelectIp(item.ip)}
                           className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[11px] transition ${
                             active
-                              ? "bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand)]"
+                              ? "bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand-text)]"
                               : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                           }`}
                         >
@@ -483,7 +526,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
                   <Laptop
                     size={16}
                     strokeWidth={1.75}
-                    className="shrink-0 text-[var(--lm-brand)]"
+                    className="shrink-0 text-[var(--lm-brand-text)]"
                   />
                   <h3 className="truncate text-[13px] font-semibold text-[var(--lm-text-primary)]">
                     电脑发给手机（供扫码下载）
@@ -491,11 +534,12 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
                 </div>
                 <button
                   type="button"
+                  disabled={addingFiles}
                   onClick={() => void handleAddFiles()}
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[var(--lm-brand)] px-3 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)]"
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[var(--lm-brand)] px-3 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
                 >
                   <Plus size={14} strokeWidth={1.75} />
-                  添加文件
+                  {addingFiles ? "添加中..." : "添加文件"}
                 </button>
               </div>
 
@@ -516,8 +560,9 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
                       </div>
                       <button
                         type="button"
+                        disabled={removingFileIds.has(file.file_id)}
                         onClick={() => void handleRemoveFile(file.file_id)}
-                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-muted)] transition hover:bg-rose-500/10 hover:text-rose-500"
+                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-muted)] transition hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-45"
                         aria-label={`移除 ${file.file_name}`}
                       >
                         <Trash2 size={14} strokeWidth={1.75} />
@@ -568,7 +613,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
                       <div className="flex shrink-0 items-center gap-1">
                         <button
                           type="button"
-                          onClick={() => void limesApi.openLocalFile(file.saved_path)}
+                          onClick={() => void handleOpenReceived(file.saved_path)}
                           className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                         >
                           <ExternalLink size={12} strokeWidth={1.75} />
@@ -576,7 +621,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
                         </button>
                         <button
                           type="button"
-                          onClick={() => void limesApi.revealInExplorer(file.saved_path)}
+                          onClick={() => void handleRevealReceived(file.saved_path)}
                           className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                         >
                           <FolderSearch size={12} strokeWidth={1.75} />

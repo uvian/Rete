@@ -251,6 +251,40 @@ export function saveCachedAppearance(input: AppearanceTokensInput) {
   }
 }
 
+function relativeLuminance(rgb: [number, number, number]): number {
+  const toLinear = (c: number) => {
+    const s = Math.max(0, Math.min(255, c)) / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLinear(rgb[0]) + 0.7152 * toLinear(rgb[1]) + 0.0722 * toLinear(rgb[2]);
+}
+
+function contrastRatio(
+  a: [number, number, number],
+  b: [number, number, number],
+): number {
+  const l1 = relativeLuminance(a);
+  const l2 = relativeLuminance(b);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+function ensureMinContrast(
+  fg: [number, number, number],
+  bg: [number, number, number],
+  target: [number, number, number],
+  minRatio: number,
+): [number, number, number] {
+  if (contrastRatio(fg, bg) >= minRatio) return fg;
+  let candidate = fg;
+  for (let step = 1; step <= 20; step += 1) {
+    candidate = mixRgb(fg, target, step / 20);
+    if (contrastRatio(candidate, bg) >= minRatio) return candidate;
+  }
+  return target;
+}
+
 /**
  * Applies theme mode, derived brand accent palette, font family, and chat font size
  * onto `document.documentElement` CSS variables so every component & popup updates live.
@@ -266,17 +300,34 @@ export function applyAppearanceToDocument(
   const baseRgb = parseHexRgb(appearance.accent_color);
   const white: [number, number, number] = [255, 255, 255];
   const black: [number, number, number] = [0, 0, 0];
+  const darkInk: [number, number, number] = [31, 35, 41];
+  const lightInk: [number, number, number] = [232, 234, 237];
   const darkCanvas: [number, number, number] = [25, 26, 29];
 
+  const pickForeground = (bg: [number, number, number]): string => {
+    const whiteContrast = contrastRatio(bg, white);
+    const darkContrast = contrastRatio(bg, darkInk);
+    return whiteContrast >= darkContrast ? "#ffffff" : "#1f2329";
+  };
+
   if (isDark) {
-    // Slightly brighten accent for crisp contrast on dark backgrounds
-    const brandRgb = mixRgb(baseRgb, white, 0.16);
-    const hoverRgb = mixRgb(baseRgb, white, 0.06);
+    // Keep accent clearly visible against dark canvas (e.g. near-black custom HEX).
+    const lifted = mixRgb(baseRgb, white, 0.16);
+    const brandRgb = ensureMinContrast(lifted, darkCanvas, white, 3.2);
+    const hoverRgb = ensureMinContrast(
+      mixRgb(brandRgb, white, 0.08),
+      darkCanvas,
+      white,
+      3.4,
+    );
+    const textRgb = ensureMinContrast(brandRgb, darkCanvas, lightInk, 4.5);
     const bubbleOutRgb = mixRgb(darkCanvas, baseRgb, 0.28);
     const activeRowRgb = mixRgb(darkCanvas, baseRgb, 0.22);
 
     root.style.setProperty("--lm-brand", rgbToHex(...brandRgb));
     root.style.setProperty("--lm-brand-hover", rgbToHex(...hoverRgb));
+    root.style.setProperty("--lm-brand-fg", pickForeground(brandRgb));
+    root.style.setProperty("--lm-brand-text", rgbToHex(...textRgb));
     root.style.setProperty(
       "--lm-brand-soft",
       `rgba(${Math.round(brandRgb[0])}, ${Math.round(brandRgb[1])}, ${Math.round(brandRgb[2])}, 0.18)`,
@@ -284,13 +335,21 @@ export function applyAppearanceToDocument(
     root.style.setProperty("--lm-active-row", rgbToHex(...activeRowRgb));
     root.style.setProperty("--lm-bubble-out", rgbToHex(...bubbleOutRgb));
   } else {
-    const hoverRgb = mixRgb(baseRgb, black, 0.14);
-    const softRgb = mixRgb(white, baseRgb, 0.1);
-    const activeRowRgb = mixRgb(white, baseRgb, 0.11);
-    const bubbleOutRgb = mixRgb(white, baseRgb, 0.15);
+    // Avoid invisible solid fills when a user picks near-white custom HEX.
+    const brandRgb =
+      contrastRatio(baseRgb, white) < 1.35
+        ? mixRgb(baseRgb, darkInk, 0.35)
+        : baseRgb;
+    const hoverRgb = mixRgb(brandRgb, black, 0.14);
+    const softRgb = mixRgb(white, brandRgb, 0.1);
+    const activeRowRgb = mixRgb(white, brandRgb, 0.11);
+    const bubbleOutRgb = mixRgb(white, brandRgb, 0.15);
+    const textRgb = ensureMinContrast(brandRgb, softRgb, darkInk, 4.5);
 
-    root.style.setProperty("--lm-brand", rgbToHex(...baseRgb));
+    root.style.setProperty("--lm-brand", rgbToHex(...brandRgb));
     root.style.setProperty("--lm-brand-hover", rgbToHex(...hoverRgb));
+    root.style.setProperty("--lm-brand-fg", pickForeground(brandRgb));
+    root.style.setProperty("--lm-brand-text", rgbToHex(...textRgb));
     root.style.setProperty("--lm-brand-soft", rgbToHex(...softRgb));
     root.style.setProperty("--lm-active-row", rgbToHex(...activeRowRgb));
     root.style.setProperty("--lm-bubble-out", rgbToHex(...bubbleOutRgb));

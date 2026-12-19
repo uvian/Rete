@@ -20,6 +20,8 @@
   --lm-brand: #3370ff;
   --lm-brand-hover: #245bdb;
   --lm-brand-soft: #ebf1ff;
+  --lm-brand-fg: #ffffff;
+  --lm-brand-text: #245bdb;
   --lm-bubble-out: #e1eaff;
   --lm-bubble-in: #f2f3f5;
   --lm-font-family:
@@ -46,6 +48,8 @@
   --lm-brand: #4c82ff;
   --lm-brand-hover: #3b71f2;
   --lm-brand-soft: rgba(76, 130, 255, 0.16);
+  --lm-brand-fg: #ffffff;
+  --lm-brand-text: #7aa3ff;
   --lm-bubble-out: #203a63;
   --lm-bubble-in: #27292e;
 }

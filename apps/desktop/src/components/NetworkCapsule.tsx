@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import {
   Activity,
   ChevronUp,
@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { formatBytes, formatSpeed } from "../lib/format";
 import type { NetworkStatusDto } from "../types/limes";
+import { AnchoredPopover } from "./ui/AnchoredPopover";
 
 interface NetworkCapsuleProps {
   status: NetworkStatusDto;
@@ -24,21 +25,7 @@ export function NetworkCapsule({
 }: NetworkCapsuleProps) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onOutside = (e: MouseEvent) => {
-      if (
-        containerRef.current &&
-        !containerRef.current.contains(e.target as Node)
-      ) {
-        setOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onOutside);
-    return () => window.removeEventListener("mousedown", onOutside);
-  }, [open]);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   const handleToggle = async () => {
     setBusy(true);
@@ -63,11 +50,9 @@ export function NetworkCapsule({
     : "中继已暂停";
 
   return (
-    <div
-      ref={containerRef}
-      className="relative border-t border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)] px-2.5 py-2"
-    >
+    <div className="relative border-t border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)] px-2.5 py-2">
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
         className="flex h-8 w-full items-center justify-between gap-2 rounded-md bg-[var(--lm-surface)] px-2.5 text-xs text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
@@ -91,14 +76,20 @@ export function NetworkCapsule({
         />
       </button>
 
-      {open ? (
-        <div className="absolute bottom-12 left-2.5 z-50 w-80 max-w-[calc(100vw-84px)] rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl">
+      <AnchoredPopover
+        open={open}
+        anchorRef={triggerRef}
+        onClose={() => setOpen(false)}
+        side="top"
+        align="start"
+        className="w-80 max-w-[calc(100vw-24px)] rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl"
+      >
           <div className="mb-3 flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <Network
                 size={16}
                 strokeWidth={1.75}
-                className="shrink-0 text-[var(--lm-brand)]"
+                className="shrink-0 text-[var(--lm-brand-text)]"
               />
               <span className="truncate text-[13px] font-semibold text-[var(--lm-text-primary)]">
                 局域网与中继状态
@@ -107,7 +98,7 @@ export function NetworkCapsule({
             <span
               className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ${
                 status.is_bridge
-                  ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                  ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                   : "bg-[var(--lm-surface)] text-[var(--lm-text-secondary)]"
               }`}
             >
@@ -150,7 +141,7 @@ export function NetworkCapsule({
                 <Activity
                   size={14}
                   strokeWidth={1.75}
-                  className="text-[var(--lm-brand)]"
+                  className="text-[var(--lm-brand-text)]"
                 />
                 加密中继转发
               </span>
@@ -158,11 +149,15 @@ export function NetworkCapsule({
                 {status.relay_active_streams}/{status.relay_max_streams} 流
               </span>
             </div>
-            <div className="grid grid-cols-2 gap-1.5 text-[11px] text-[var(--lm-text-secondary)] tabular-nums">
-              <div>实时带宽：{formatSpeed(status.relay_bytes_per_sec)}</div>
+            <div className="grid grid-cols-1 gap-1.5 text-[11px] text-[var(--lm-text-secondary)] tabular-nums sm:grid-cols-2">
+              <div>实时速率：{formatSpeed(status.relay_bytes_per_sec)}</div>
               <div>累计转发：{formatBytes(status.relay_total_bytes)}</div>
-              <div>传输端口：{status.quic_addr}</div>
-              <div>发现端口：{status.discovery_addr}</div>
+              <div className="min-w-0 [overflow-wrap:anywhere]">
+                传输地址：{status.quic_addr}
+              </div>
+              <div className="min-w-0 [overflow-wrap:anywhere]">
+                发现地址：{status.discovery_addr}
+              </div>
             </div>
           </div>
 
@@ -190,10 +185,10 @@ export function NetworkCapsule({
               type="button"
               disabled={busy}
               onClick={() => void handleToggle()}
-              className={`inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-white transition disabled:opacity-50 ${
+              className={`inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition disabled:opacity-50 ${
                 status.relay_enabled
-                  ? "bg-[#4E5969] hover:bg-[#3A4350]"
-                  : "bg-[var(--lm-brand)] hover:bg-[var(--lm-brand-hover)]"
+                  ? "bg-[#4E5969] text-white hover:bg-[#3A4350]"
+                  : "bg-[var(--lm-brand)] text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)]"
               }`}
             >
               {status.relay_enabled ? (
@@ -209,8 +204,7 @@ export function NetworkCapsule({
               )}
             </button>
           </div>
-        </div>
-      ) : null}
+      </AnchoredPopover>
     </div>
   );
 }

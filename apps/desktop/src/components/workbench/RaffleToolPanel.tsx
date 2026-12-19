@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -33,6 +33,7 @@ import {
   type CreateRaffleSubmitPayload,
 } from "../CollabCards";
 import { copyTextSafely } from "./ClipboardHistoryPanel";
+import { AnchoredPopover } from "../ui/AnchoredPopover";
 
 interface RaffleToolPanelProps {
   selfName: string;
@@ -55,20 +56,27 @@ export function RaffleToolPanel({
 }: RaffleToolPanelProps) {
   const [rawText, setRawText] = useState("");
   const [mode, setMode] = useState<RaffleMode>("draw");
-  const [drawCount, setDrawCount] = useState(1);
+  const [drawCountDraft, setDrawCountDraft] = useState("1");
   const [withReplacement, setWithReplacement] = useState(false);
-  const [groupCount, setGroupCount] = useState(2);
+  const [groupCountDraft, setGroupCountDraft] = useState("2");
   const [currentResult, setCurrentResult] = useState<RaffleHistoryItem | null>(
     null,
   );
   const [history, setHistory] = useState<RaffleHistoryItem[]>(loadRaffleHistory);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const groupMenuBtnRef = useRef<HTMLButtonElement>(null);
   const [forwardConvId, setForwardConvId] = useState<string>(
     conversations[0]?.conv_id ?? "self",
   );
   const [sendingForward, setSendingForward] = useState(false);
   const [justRolled, setJustRolled] = useState(false);
   const [groupRaffleModalOpen, setGroupRaffleModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (groups.length === 0 && groupMenuOpen) {
+      setGroupMenuOpen(false);
+    }
+  }, [groups.length, groupMenuOpen]);
 
   useEffect(() => {
     if (
@@ -127,9 +135,17 @@ export function RaffleToolPanel({
     const now = Date.now();
     let item: RaffleHistoryItem;
     if (mode === "draw") {
-      const safeCount = withReplacement
-        ? Math.max(1, Math.min(drawCount, 100))
-        : Math.max(1, Math.min(drawCount, candidates.length));
+      const rawDraw = Number(drawCountDraft);
+      const parsedDraw =
+        Number.isFinite(rawDraw) && rawDraw >= 1 ? Math.floor(rawDraw) : 1;
+      const maxDraw = withReplacement ? 100 : candidates.length;
+      const safeCount = Math.max(1, Math.min(parsedDraw, maxDraw));
+      if (safeCount !== parsedDraw || String(safeCount) !== drawCountDraft) {
+        setDrawCountDraft(String(safeCount));
+        if (parsedDraw > maxDraw) {
+          onNotify(`已自动调整抽取数量为 ${safeCount}（不超过上限）`);
+        }
+      }
       const winners = drawItems(candidates, safeCount, withReplacement);
       item = {
         id: `raffle-${now}`,
@@ -152,7 +168,16 @@ export function RaffleToolPanel({
         resultItems: ordered,
       };
     } else {
-      const safeGroups = Math.max(2, Math.min(groupCount, candidates.length));
+      const rawGroup = Number(groupCountDraft);
+      const parsedGroup =
+        Number.isFinite(rawGroup) && rawGroup >= 2 ? Math.floor(rawGroup) : 2;
+      const safeGroups = Math.max(2, Math.min(parsedGroup, candidates.length));
+      if (safeGroups !== parsedGroup || String(safeGroups) !== groupCountDraft) {
+        setGroupCountDraft(String(safeGroups));
+        if (parsedGroup > candidates.length) {
+          onNotify(`已自动调整分组数量为 ${safeGroups} 组（不超过候选数）`);
+        }
+      }
       const teams = partitionIntoGroups(candidates, safeGroups);
       item = {
         id: `raffle-${now}`,
@@ -224,7 +249,7 @@ export function RaffleToolPanel({
             }
             setGroupRaffleModalOpen(true);
           }}
-          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--lm-brand)]/40 bg-[var(--lm-brand-soft)] px-3 text-xs font-medium text-[var(--lm-brand)] transition hover:bg-[var(--lm-brand)] hover:text-white"
+          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--lm-brand)]/40 bg-[var(--lm-brand-soft)] px-3 text-xs font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-brand)] hover:text-[var(--lm-brand-fg)]"
         >
           <Users size={14} strokeWidth={1.75} />
           发起群互动抓阄
@@ -240,34 +265,38 @@ export function RaffleToolPanel({
               候选名单（共 {candidates.length} 项）
             </span>
             <div className="flex flex-wrap items-center gap-1.5">
-              <div className="relative">
-                <button
-                  type="button"
-                  disabled={groups.length === 0}
-                  onClick={() => setGroupMenuOpen((v) => !v)}
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2 text-[11px] font-medium text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-40"
-                >
-                  <Users size={12} strokeWidth={1.75} />
-                  导入群成员
-                </button>
-                {groupMenuOpen && groups.length > 0 ? (
-                  <div className="absolute right-0 z-30 mt-1 max-h-48 w-48 overflow-y-auto rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-1 shadow-lg">
-                    {groups.map((g) => (
-                      <button
-                        key={g.group_id}
-                        type="button"
-                        onClick={() => handleImportGroup(g)}
-                        className="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)]"
-                      >
-                        <span className="truncate">{g.name}</span>
-                        <span className="shrink-0 text-[10.5px] text-[var(--lm-text-muted)] tabular-nums">
-                          {g.members.length}人
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
+              <button
+                ref={groupMenuBtnRef}
+                type="button"
+                disabled={groups.length === 0}
+                onClick={() => setGroupMenuOpen((v) => !v)}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-2 text-[11px] font-medium text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-40"
+              >
+                <Users size={12} strokeWidth={1.75} />
+                导入群成员
+              </button>
+              <AnchoredPopover
+                open={groupMenuOpen && groups.length > 0}
+                anchorRef={groupMenuBtnRef}
+                onClose={() => setGroupMenuOpen(false)}
+                align="end"
+                side="bottom"
+                className="max-h-48 w-48 overflow-y-auto rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-1 shadow-lg"
+              >
+                {groups.map((g) => (
+                  <button
+                    key={g.group_id}
+                    type="button"
+                    onClick={() => handleImportGroup(g)}
+                    className="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)]"
+                  >
+                    <span className="truncate">{g.name}</span>
+                    <span className="shrink-0 text-[10.5px] text-[var(--lm-text-muted)] tabular-nums">
+                      {g.members.length}人
+                    </span>
+                  </button>
+                ))}
+              </AnchoredPopover>
 
               <button
                 type="button"
@@ -342,10 +371,8 @@ export function RaffleToolPanel({
                   type="number"
                   min={1}
                   max={withReplacement ? 100 : Math.max(1, candidates.length)}
-                  value={drawCount}
-                  onChange={(e) =>
-                    setDrawCount(Math.max(1, Number(e.target.value) || 1))
-                  }
+                  value={drawCountDraft}
+                  onChange={(e) => setDrawCountDraft(e.target.value)}
                   className="h-7 w-16 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2 text-center text-xs tabular-nums text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
                 />
                 <span className="text-[var(--lm-text-muted)]">人 / 项</span>
@@ -369,10 +396,8 @@ export function RaffleToolPanel({
                   type="number"
                   min={2}
                   max={Math.max(2, candidates.length)}
-                  value={groupCount}
-                  onChange={(e) =>
-                    setGroupCount(Math.max(2, Number(e.target.value) || 2))
-                  }
+                  value={groupCountDraft}
+                  onChange={(e) => setGroupCountDraft(e.target.value)}
                   className="h-7 w-16 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2 text-center text-xs tabular-nums text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
                 />
                 <span className="text-[var(--lm-text-muted)]">个小组</span>
@@ -392,7 +417,7 @@ export function RaffleToolPanel({
             type="button"
             disabled={candidates.length === 0}
             onClick={handleRun}
-            className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-[var(--lm-brand)] text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
+            className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-[var(--lm-brand)] text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
           >
             {mode === "order" ? (
               <Shuffle size={14} strokeWidth={1.75} />
@@ -422,7 +447,7 @@ export function RaffleToolPanel({
 
           {!currentResult ? (
             <div className="flex flex-1 flex-col items-center justify-center rounded-lg border border-dashed border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)]/50 p-6 text-center">
-              <span className="mb-2.5 inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+              <span className="mb-2.5 inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
                 <Dices size={18} strokeWidth={1.75} />
               </span>
               <p className="text-xs font-medium text-[var(--lm-text-primary)]">
@@ -446,7 +471,7 @@ export function RaffleToolPanel({
                         key={idx}
                         className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-2.5"
                       >
-                        <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-semibold text-[var(--lm-brand)]">
+                        <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-semibold text-[var(--lm-brand-text)]">
                           <span>第 {idx + 1} 组</span>
                           <span className="text-[10.5px] font-normal text-[var(--lm-text-muted)] tabular-nums">
                             {team.length} 项
@@ -456,7 +481,7 @@ export function RaffleToolPanel({
                           {team.map((member, mIdx) => (
                             <span
                               key={`${idx}-${mIdx}`}
-                              className="rounded bg-[var(--lm-surface)] px-2 py-0.5 text-xs text-[var(--lm-text-primary)]"
+                              className="max-w-full rounded bg-[var(--lm-surface)] px-2 py-0.5 text-xs [overflow-wrap:anywhere] text-[var(--lm-text-primary)]"
                             >
                               {member}
                             </span>
@@ -472,7 +497,7 @@ export function RaffleToolPanel({
                         key={`${idx}-${entry}`}
                         className="flex items-center gap-2.5 rounded-lg border border-[var(--lm-border-subtle)] bg-[var(--lm-surface-elevated)] px-3 py-2"
                       >
-                        <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--lm-brand-soft)] text-[11px] font-semibold text-[var(--lm-brand)] tabular-nums">
+                        <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--lm-brand-soft)] text-[11px] font-semibold text-[var(--lm-brand-text)] tabular-nums">
                           {idx + 1}
                         </span>
                         <span className="min-w-0 flex-1 text-[13px] font-medium [overflow-wrap:anywhere] text-[var(--lm-text-primary)]">
@@ -520,7 +545,7 @@ export function RaffleToolPanel({
                     type="button"
                     disabled={sendingForward || conversations.length === 0}
                     onClick={() => void handleForwardItem(currentResult)}
-                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--lm-brand)]/40 bg-[var(--lm-brand-soft)] px-3 text-xs font-medium text-[var(--lm-brand)] transition hover:bg-[var(--lm-brand)] hover:text-white disabled:opacity-40"
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--lm-brand)]/40 bg-[var(--lm-brand-soft)] px-3 text-xs font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-brand)] hover:text-[var(--lm-brand-fg)] disabled:opacity-40"
                   >
                     <Send size={13} strokeWidth={1.75} />
                     {sendingForward ? "发送中..." : "发到会话"}
@@ -591,7 +616,7 @@ export function RaffleToolPanel({
                       <span className="shrink-0 rounded bg-[var(--lm-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--lm-text-secondary)]">
                         {modeLabel}
                       </span>
-                      <span className="truncate font-medium text-[var(--lm-text-primary)]">
+                      <span className="min-w-0 truncate font-medium text-[var(--lm-text-primary)]">
                         {preview}
                       </span>
                     </div>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -48,6 +48,7 @@ export function ImageLightbox({
   const [scale, setScale] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [fullSrcMap, setFullSrcMap] = useState<Record<string, string>>({});
+  const requestedKeysRef = useRef<Set<string>>(new Set());
   const [localOcrTarget, setLocalOcrTarget] = useState<OcrTargetRequest | null>(
     null,
   );
@@ -66,7 +67,8 @@ export function ImageLightbox({
 
   useEffect(() => {
     if (!cacheKey || !isTauriRuntime()) return;
-    if (fullSrcMap[cacheKey]) return;
+    if (requestedKeysRef.current.has(cacheKey)) return;
+    requestedKeysRef.current.add(cacheKey);
     let active = true;
     const loader = currentCasHash
       ? limesApi.readCasMediaByHash(currentCasHash)
@@ -79,11 +81,13 @@ export function ImageLightbox({
           setFullSrcMap((prev) => ({ ...prev, [cacheKey]: dataUrl }));
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        requestedKeysRef.current.delete(cacheKey);
+      });
     return () => {
       active = false;
     };
-  }, [cacheKey, currentCasHash, currentPath, fullSrcMap]);
+  }, [cacheKey, currentCasHash, currentPath]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -110,7 +114,7 @@ export function ImageLightbox({
           path: current.localPath || null,
           casHash: current.casHash || null,
         });
-        onNotify("图片已复制到系统剪贴板（CF_DIB + PNG 无损双格式）");
+        onNotify("图片已复制到剪贴板");
         return;
       } catch (err) {
         onNotify(`复制图片失败：${String(err)}`, "error");
@@ -171,20 +175,20 @@ export function ImageLightbox({
     >
       {/* Top toolbar */}
       <div
-        className="flex h-13 shrink-0 items-center justify-between border-b border-white/10 bg-[#18191C]/95 px-4 text-[#E8EAED]"
+        className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#18191C]/95 px-3 text-[#E8EAED] sm:px-4"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex min-w-0 items-center gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
           <span className="truncate text-sm font-medium">{current.fileName}</span>
           <span className="shrink-0 rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-400 tabular-nums">
             {index + 1} / {items.length}
           </span>
-          <span className="shrink-0 text-xs text-slate-400 tabular-nums">
+          <span className="hidden shrink-0 text-xs text-slate-400 tabular-nums sm:inline">
             {Math.round(scale * 100)}%
           </span>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="no-scrollbar flex shrink-0 items-center gap-0.5 overflow-x-auto sm:gap-1">
           <Tooltip label="缩小" shortcut="-" side="bottom">
             <button
               type="button"

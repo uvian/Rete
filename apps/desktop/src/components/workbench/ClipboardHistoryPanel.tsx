@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ClipboardList,
   Copy,
@@ -22,6 +22,7 @@ import type {
   ClipboardMonitorStatusDto,
 } from "../../types/limes";
 import { Tooltip } from "../ui/Tooltip";
+import { AnchoredPopover } from "../ui/AnchoredPopover";
 
 interface ClipboardHistoryPanelProps {
   entries: ClipboardEntryDto[];
@@ -56,6 +57,27 @@ export function ClipboardHistoryPanel({
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<"all" | "text" | "image">("all");
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [busyAction, setBusyAction] = useState(false);
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const clearBtnRef = useRef<HTMLButtonElement>(null);
+
+  const withEntryBusy = async (id: string, fn: () => Promise<void>) => {
+    setBusyIds((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+    try {
+      await fn();
+    } finally {
+      setBusyIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }
+  };
 
   const runSearch = useCallback(
     async (q: string, k: "all" | "text" | "image") => {
@@ -91,7 +113,7 @@ export function ClipboardHistoryPanel({
             className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition ${
               status.paused
                 ? "border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
-                : "border-[var(--lm-brand)]/35 bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                : "border-[var(--lm-brand)]/35 bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
             }`}
           >
             {status.paused ? (
@@ -135,41 +157,49 @@ export function ClipboardHistoryPanel({
             </button>
           </Tooltip>
 
-          <div className="relative">
+          <button
+            ref={clearBtnRef}
+            type="button"
+            disabled={entries.length === 0 || busyAction}
+            onClick={() => setClearConfirmOpen((v) => !v)}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-2.5 text-xs text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[#D83931] disabled:opacity-40 dark:hover:text-[#FF827D]"
+          >
+            <Trash2 size={13} strokeWidth={1.75} />
+            清空
+          </button>
+          <AnchoredPopover
+            open={clearConfirmOpen}
+            anchorRef={clearBtnRef}
+            onClose={() => setClearConfirmOpen(false)}
+            align="end"
+            side="bottom"
+            className="w-44 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-1.5 shadow-lg"
+          >
             <button
               type="button"
-              disabled={entries.length === 0}
-              onClick={() => setClearConfirmOpen((v) => !v)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-2.5 text-xs text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[#D83931] disabled:opacity-40"
+              disabled={busyAction}
+              onClick={() => {
+                setClearConfirmOpen(false);
+                setBusyAction(true);
+                void onClearHistory(true).finally(() => setBusyAction(false));
+              }}
+              className="flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)] disabled:opacity-45"
             >
-              <Trash2 size={13} strokeWidth={1.75} />
-              清空
+              仅清空未置顶记录
             </button>
-            {clearConfirmOpen ? (
-              <div className="absolute right-0 z-30 mt-1.5 w-44 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-1.5 shadow-lg">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setClearConfirmOpen(false);
-                    void onClearHistory(true);
-                  }}
-                  className="flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)]"
-                >
-                  仅清空未置顶记录
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setClearConfirmOpen(false);
-                    void onClearHistory(false);
-                  }}
-                  className="flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-xs text-[#D83931] hover:bg-[#FEECEB] dark:text-[#FF827D] dark:hover:bg-[#422325]"
-                >
-                  全部清空（含置顶）
-                </button>
-              </div>
-            ) : null}
-          </div>
+            <button
+              type="button"
+              disabled={busyAction}
+              onClick={() => {
+                setClearConfirmOpen(false);
+                setBusyAction(true);
+                void onClearHistory(false).finally(() => setBusyAction(false));
+              }}
+              className="flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-xs text-[#D83931] hover:bg-[#FEECEB] disabled:opacity-45 dark:text-[#FF827D] dark:hover:bg-[#422325]"
+            >
+              全部清空（含置顶）
+            </button>
+          </AnchoredPopover>
         </div>
       </div>
 
@@ -203,7 +233,7 @@ export function ClipboardHistoryPanel({
               onClick={() => setKind(tab.id)}
               className={`h-7 rounded-md px-3 text-xs font-medium transition ${
                 kind === tab.id
-                  ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                  ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                   : "text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
               }`}
             >
@@ -216,7 +246,7 @@ export function ClipboardHistoryPanel({
       {/* History List */}
       {entries.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--lm-border)] bg-[var(--lm-surface-elevated)]/60 p-8 text-center">
-          <span className="mb-3 inline-flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+          <span className="mb-3 inline-flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
             <ClipboardList size={20} strokeWidth={1.75} />
           </span>
           <p className="text-sm font-medium text-[var(--lm-text-primary)]">
@@ -234,14 +264,25 @@ export function ClipboardHistoryPanel({
             <ClipboardEntryCard
               key={entry.entry_id}
               entry={entry}
+              busy={busyIds.has(entry.entry_id)}
               activeConvTitle={activeConvTitle}
               onCopy={() => void onCopyEntry(entry)}
               onInsertText={() => onInsertTextToChat(entry.text_content)}
-              onSendImage={() => void onSendImageToChat(entry.entry_id)}
-              onTogglePin={() =>
-                void onTogglePin(entry.entry_id, !entry.is_pinned)
+              onSendImage={() =>
+                void withEntryBusy(entry.entry_id, () =>
+                  onSendImageToChat(entry.entry_id),
+                )
               }
-              onDelete={() => void onDeleteEntry(entry.entry_id)}
+              onTogglePin={() =>
+                void withEntryBusy(entry.entry_id, () =>
+                  onTogglePin(entry.entry_id, !entry.is_pinned),
+                )
+              }
+              onDelete={() =>
+                void withEntryBusy(entry.entry_id, () =>
+                  onDeleteEntry(entry.entry_id),
+                )
+              }
             />
           ))}
         </div>
@@ -252,6 +293,7 @@ export function ClipboardHistoryPanel({
 
 function ClipboardEntryCard({
   entry,
+  busy,
   activeConvTitle,
   onCopy,
   onInsertText,
@@ -260,6 +302,7 @@ function ClipboardEntryCard({
   onDelete,
 }: {
   entry: ClipboardEntryDto;
+  busy: boolean;
   activeConvTitle: string | null;
   onCopy: () => void;
   onInsertText: () => void;
@@ -309,7 +352,7 @@ function ClipboardEntryCard({
         </p>
         <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--lm-text-muted)]">
           {entry.is_pinned ? (
-            <span className="inline-flex items-center gap-0.5 font-medium text-[var(--lm-brand)]">
+            <span className="inline-flex items-center gap-0.5 font-medium text-[var(--lm-brand-text)]">
               <Pin size={10} strokeWidth={2} />
               已置顶
             </span>
@@ -347,7 +390,7 @@ function ClipboardEntryCard({
             <button
               type="button"
               onClick={onInsertText}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-brand-soft)] hover:text-[var(--lm-brand)]"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-brand-soft)] hover:text-[var(--lm-brand-text)]"
               aria-label="插入到聊天"
             >
               <MessageSquarePlus size={14} strokeWidth={1.75} />
@@ -364,9 +407,9 @@ function ClipboardEntryCard({
           >
             <button
               type="button"
-              disabled={!activeConvTitle || !isTauriRuntime()}
+              disabled={busy || !activeConvTitle || !isTauriRuntime()}
               onClick={onSendImage}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-brand-soft)] hover:text-[var(--lm-brand)] disabled:opacity-40"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-brand-soft)] hover:text-[var(--lm-brand-text)] disabled:opacity-40"
               aria-label="发送到聊天"
             >
               <Send size={14} strokeWidth={1.75} />
@@ -377,10 +420,11 @@ function ClipboardEntryCard({
         <Tooltip label={entry.is_pinned ? "取消置顶" : "置顶"} side="top">
           <button
             type="button"
+            disabled={busy}
             onClick={onTogglePin}
-            className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition ${
+            className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition disabled:opacity-40 ${
               entry.is_pinned
-                ? "text-[var(--lm-brand)] hover:bg-[var(--lm-brand-soft)]"
+                ? "text-[var(--lm-brand-text)] hover:bg-[var(--lm-brand-soft)]"
                 : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
             }`}
             aria-label={entry.is_pinned ? "取消置顶" : "置顶"}
@@ -396,8 +440,9 @@ function ClipboardEntryCard({
         <Tooltip label="删除" side="top">
           <button
             type="button"
+            disabled={busy}
             onClick={onDelete}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-muted)] transition hover:bg-[#FEECEB] hover:text-[#D83931] dark:hover:bg-[#422325] dark:hover:text-[#FF827D]"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-muted)] transition hover:bg-[#FEECEB] hover:text-[#D83931] disabled:opacity-40 dark:hover:bg-[#422325] dark:hover:text-[#FF827D]"
             aria-label="删除"
           >
             <Trash2 size={14} strokeWidth={1.75} />

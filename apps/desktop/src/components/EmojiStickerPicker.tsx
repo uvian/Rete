@@ -61,6 +61,7 @@ const CATEGORY_ICONS: Record<EmojiCategoryId, typeof Smile> = {
 function StickerTile({
   sticker,
   manageMode,
+  busy,
   isFirst,
   isLast,
   onSelect,
@@ -70,6 +71,7 @@ function StickerTile({
 }: {
   sticker: CustomStickerDto;
   manageMode: boolean;
+  busy: boolean;
   isFirst: boolean;
   isLast: boolean;
   onSelect: () => void;
@@ -105,9 +107,10 @@ function StickerTile({
           <div className="flex w-full justify-end">
             <button
               type="button"
+              disabled={busy}
               onClick={onDelete}
               title="删除表情"
-              className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-[#D83931] text-white shadow-xs transition hover:bg-[#B82C25]"
+              className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-[#D83931] text-white shadow-xs transition hover:bg-[#B82C25] disabled:opacity-45"
             >
               <Trash2 size={11} strokeWidth={2} />
             </button>
@@ -115,7 +118,7 @@ function StickerTile({
           <div className="flex items-center gap-1">
             <button
               type="button"
-              disabled={isFirst}
+              disabled={busy || isFirst}
               onClick={onMoveLeft}
               title="前移"
               className="inline-flex h-5 w-5 items-center justify-center rounded bg-white/90 text-[#1F2329] shadow-xs transition hover:bg-white disabled:opacity-35"
@@ -124,7 +127,7 @@ function StickerTile({
             </button>
             <button
               type="button"
-              disabled={isLast}
+              disabled={busy || isLast}
               onClick={onMoveRight}
               title="后移"
               className="inline-flex h-5 w-5 items-center justify-center rounded bg-white/90 text-[#1F2329] shadow-xs transition hover:bg-white disabled:opacity-35"
@@ -165,6 +168,7 @@ export function EmojiStickerPicker({
     loadRecentEmojis(),
   );
   const [manageMode, setManageMode] = useState(false);
+  const [stickerBusy, setStickerBusy] = useState(false);
   const [pos, setPos] = useState<{ left: number; top: number; ready: boolean }>({
     left: 0,
     top: 0,
@@ -234,15 +238,16 @@ export function EmojiStickerPicker({
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
 
     window.addEventListener("mousedown", handleOutside, true);
-    window.addEventListener("keydown", handleKey);
+    window.addEventListener("keydown", handleKey, true);
     return () => {
       window.removeEventListener("mousedown", handleOutside, true);
-      window.removeEventListener("keydown", handleKey);
+      window.removeEventListener("keydown", handleKey, true);
     };
   }, [open, anchorRef, onClose]);
 
@@ -258,13 +263,29 @@ export function EmojiStickerPicker({
     onSelectEmoji(char);
   };
 
-  const handleMoveSticker = (index: number, delta: -1 | 1) => {
+  const handleMoveSticker = async (index: number, delta: -1 | 1) => {
+    if (stickerBusy) return;
     const nextIdx = index + delta;
     if (nextIdx < 0 || nextIdx >= stickers.length) return;
     const ids = stickers.map((s) => s.sticker_id);
     const [moved] = ids.splice(index, 1);
     ids.splice(nextIdx, 0, moved);
-    void onReorderStickers(ids);
+    setStickerBusy(true);
+    try {
+      await onReorderStickers(ids);
+    } finally {
+      setStickerBusy(false);
+    }
+  };
+
+  const handleDeleteSticker = async (stickerId: string) => {
+    if (stickerBusy) return;
+    setStickerBusy(true);
+    try {
+      await onDeleteSticker(stickerId);
+    } finally {
+      setStickerBusy(false);
+    }
   };
 
   if (!open || typeof document === "undefined") return null;
@@ -289,7 +310,7 @@ export function EmojiStickerPicker({
             onClick={() => setActiveTab("emoji")}
             className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition ${
               activeTab === "emoji"
-                ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                 : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
             }`}
           >
@@ -301,7 +322,7 @@ export function EmojiStickerPicker({
             onClick={() => setActiveTab("stickers")}
             className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition ${
               activeTab === "stickers"
-                ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                 : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
             }`}
           >
@@ -420,7 +441,7 @@ export function EmojiStickerPicker({
                     onClick={() => setActiveCategory(cat.id)}
                     className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
                       active
-                        ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                        ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                         : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                     }`}
                   >
@@ -440,7 +461,7 @@ export function EmojiStickerPicker({
               type="button"
               disabled={uploadingSticker}
               onClick={() => void onUploadSticker()}
-              className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-2.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
+              className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-2.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
             >
               <ImagePlus size={13} strokeWidth={1.75} />
               {uploadingSticker ? "添加中..." : "添加表情"}
@@ -452,7 +473,7 @@ export function EmojiStickerPicker({
                 onClick={() => setManageMode((v) => !v)}
                 className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium transition ${
                   manageMode
-                    ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                    ? "border-[var(--lm-brand)] bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                     : "border-[var(--lm-border)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                 }`}
               >
@@ -493,15 +514,16 @@ export function EmojiStickerPicker({
                     key={st.sticker_id}
                     sticker={st}
                     manageMode={manageMode}
+                    busy={stickerBusy}
                     isFirst={idx === 0}
                     isLast={idx === stickers.length - 1}
                     onSelect={() => {
                       onSelectSticker(st);
                       onClose();
                     }}
-                    onMoveLeft={() => handleMoveSticker(idx, -1)}
-                    onMoveRight={() => handleMoveSticker(idx, 1)}
-                    onDelete={() => void onDeleteSticker(st.sticker_id)}
+                    onMoveLeft={() => void handleMoveSticker(idx, -1)}
+                    onMoveRight={() => void handleMoveSticker(idx, 1)}
+                    onDelete={() => void handleDeleteSticker(st.sticker_id)}
                   />
                 ))}
               </div>

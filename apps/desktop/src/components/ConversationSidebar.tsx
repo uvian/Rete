@@ -156,7 +156,7 @@ export function ConversationSidebar({
     >
       {/* Feishu-style flat search bar + borderless ghost actions */}
       <div className="flex h-13 shrink-0 items-center gap-1.5 border-b border-[var(--lm-border-subtle)] px-3">
-        <div className="relative flex-1">
+        <div className="relative min-w-0 flex-1">
           <Search
             size={14}
             strokeWidth={1.75}
@@ -308,7 +308,7 @@ export function ConversationSidebar({
                     </div>
 
                     <div className="flex items-center justify-between gap-2">
-                      <p className="truncate text-xs text-[var(--lm-text-muted)]">
+                      <p className="min-w-0 flex-1 truncate text-xs text-[var(--lm-text-muted)]">
                         {conv.draft_content ? (
                           <>
                             <span className="mr-1 font-medium text-[#F54A45]">

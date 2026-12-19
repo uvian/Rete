@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertCircle,
@@ -41,14 +41,37 @@ export function OcrResultModal({
   const [editableText, setEditableText] = useState("");
   const [viewMode, setViewMode] = useState<"full" | "lines">("full");
   const [copiedAll, setCopiedAll] = useState(false);
+  const [openingModelDir, setOpeningModelDir] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+  const previewTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      requestSeqRef.current += 1;
+      if (previewTimerRef.current !== null) {
+        window.clearTimeout(previewTimerRef.current);
+      }
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
 
   const runOcr = useCallback(async (req: OcrTargetRequest) => {
+    const seq = ++requestSeqRef.current;
+    if (previewTimerRef.current !== null) {
+      window.clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
     setLoading(true);
     setCopiedAll(false);
 
     if (!isTauriRuntime()) {
-      window.setTimeout(() => {
+      previewTimerRef.current = window.setTimeout(() => {
+        previewTimerRef.current = null;
+        if (seq !== requestSeqRef.current) return;
         const mockText =
           "地下室配筋校审意见汇总\n1. 主楼负二层剪力墙配筋率需核对\n2. 消防水池顶板标高已按最新建筑图调整";
         setResult({
@@ -82,9 +105,11 @@ export function OcrResultModal({
         path: req.localPath ?? null,
         casHash: req.casHash ?? null,
       });
+      if (seq !== requestSeqRef.current) return;
       setResult(resp);
       setEditableText(resp.full_text);
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       setResult({
         status: "error",
         full_text: "",
@@ -98,7 +123,7 @@ export function OcrResultModal({
       });
       setEditableText("");
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -150,8 +175,11 @@ export function OcrResultModal({
 
   if (!target || typeof document === "undefined") return null;
 
-  const handleCopyText = async (text: string, label = "已复制全部识别文字") => {
-    if (!text.trim()) return;
+  const handleCopyText = async (
+    text: string,
+    label = "已复制全部识别文字",
+  ): Promise<boolean> => {
+    if (!text.trim()) return false;
     try {
       if (isTauriRuntime()) {
         await limesApi.copyPlainText(text);
@@ -159,27 +187,40 @@ export function OcrResultModal({
         await navigator.clipboard.writeText(text);
       }
       onNotify(label);
+      return true;
     } catch (err) {
       onNotify(`复制失败：${String(err)}`, "error");
+      return false;
     }
   };
 
   const handleCopyAll = async () => {
-    await handleCopyText(editableText, "已复制全部识别文字");
+    const ok = await handleCopyText(editableText, "已复制全部识别文字");
+    if (!ok) return;
     setCopiedAll(true);
-    window.setTimeout(() => setCopiedAll(false), 1800);
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null;
+      setCopiedAll(false);
+    }, 1800);
   };
 
   const handleOpenModelDir = async () => {
+    if (openingModelDir) return;
     if (!isTauriRuntime()) {
       onNotify("请在桌面客户端中打开本地目录");
       return;
     }
+    setOpeningModelDir(true);
     try {
       const dir = await limesApi.openOcrModelDir();
       onNotify(`已打开模型目录：${dir}`);
     } catch (err) {
       onNotify(`打开目录失败：${String(err)}`, "error");
+    } finally {
+      setOpeningModelDir(false);
     }
   };
 
@@ -200,7 +241,7 @@ export function OcrResultModal({
         {/* Header */}
         <header className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-[var(--lm-border)] px-4">
           <div className="flex min-w-0 items-center gap-2.5">
-            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
               <ScanText size={16} strokeWidth={1.75} />
             </span>
             <div className="min-w-0">
@@ -277,7 +318,7 @@ export function OcrResultModal({
                 <Loader2
                   size={22}
                   strokeWidth={1.75}
-                  className="animate-spin text-[var(--lm-brand)]"
+                  className="animate-spin text-[var(--lm-brand-text)]"
                 />
                 <div className="text-xs font-medium text-[var(--lm-text-primary)]">
                   正在识别图片中的文字...
@@ -334,8 +375,9 @@ export function OcrResultModal({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
+                    disabled={openingModelDir}
                     onClick={() => void handleOpenModelDir()}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)]"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
                   >
                     <FolderOpen size={14} strokeWidth={1.75} />
                     打开模型目录
@@ -452,7 +494,7 @@ export function OcrResultModal({
               type="button"
               disabled={!hasText || loading}
               onClick={() => void handleCopyAll()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
             >
               {copiedAll ? (
                 <>

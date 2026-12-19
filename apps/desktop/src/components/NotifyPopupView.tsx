@@ -130,6 +130,10 @@ export function NotifyPopupView() {
         setUpdateTick((t) => t + 1);
       })
       .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
         unlistenNotify = fn;
       })
       .catch(() => {});
@@ -145,6 +149,10 @@ export function NotifyPopupView() {
         );
       })
       .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
         unlistenSettings = fn;
       })
       .catch(() => {});
@@ -226,7 +234,7 @@ export function NotifyPopupView() {
                 {item.title}
               </span>
               {item.merged_count > 1 ? (
-                <span className="shrink-0 rounded-full bg-[var(--lm-brand-soft)] px-1.5 py-0 text-[10px] leading-4 font-medium text-[var(--lm-brand)] tabular-nums">
+                <span className="shrink-0 rounded-full bg-[var(--lm-brand-soft)] px-1.5 py-0 text-[10px] leading-4 font-medium text-[var(--lm-brand-text)] tabular-nums">
                   {item.merged_count} 条
                 </span>
               ) : null}

@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { QuickPhraseDto } from "../../types/limes";
 import { Tooltip } from "../ui/Tooltip";
+import { useEscapeClose } from "../../lib/useEscapeClose";
 import { copyTextSafely } from "./ClipboardHistoryPanel";
 
 interface QuickPhrasesPanelProps {
@@ -48,6 +49,10 @@ export function QuickPhrasesPanel({
   const [titleInput, setTitleInput] = useState("");
   const [contentInput, setContentInput] = useState("");
   const [saving, setSaving] = useState(false);
+  const [seeding, setSeeding] = useState(false);
+  const [deletingIds, setDeletingIds] = useState<Set<string>>(() => new Set());
+
+  useEscapeClose(editorOpen && !saving, () => setEditorOpen(false));
 
   const categories = useMemo(() => {
     const set = new Set<string>();
@@ -110,6 +115,30 @@ export function QuickPhrasesPanel({
     }
   };
 
+  const handleSeed = async () => {
+    if (seeding) return;
+    setSeeding(true);
+    try {
+      await onSeedDefaults();
+    } finally {
+      setSeeding(false);
+    }
+  };
+
+  const handleDelete = async (phraseId: string) => {
+    if (deletingIds.has(phraseId)) return;
+    setDeletingIds((prev) => new Set(prev).add(phraseId));
+    try {
+      await onDeletePhrase(phraseId);
+    } finally {
+      setDeletingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(phraseId);
+        return next;
+      });
+    }
+  };
+
   const handleCopy = async (content: string) => {
     try {
       await copyTextSafely(content);
@@ -135,7 +164,7 @@ export function QuickPhrasesPanel({
         <button
           type="button"
           onClick={openCreate}
-          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)]"
+          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)]"
         >
           <Plus size={14} strokeWidth={2} />
           新建短语
@@ -179,7 +208,7 @@ export function QuickPhrasesPanel({
                     onClick={() => setCategoryInput(cat)}
                     className={`rounded px-1.5 py-0.5 text-[10.5px] transition ${
                       categoryInput === cat
-                        ? "bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand)]"
+                        ? "bg-[var(--lm-brand-soft)] font-medium text-[var(--lm-brand-text)]"
                         : "bg-[var(--lm-surface)] text-[var(--lm-text-muted)] hover:text-[var(--lm-text-primary)]"
                     }`}
                   >
@@ -228,7 +257,7 @@ export function QuickPhrasesPanel({
               type="button"
               disabled={saving || !contentInput.trim()}
               onClick={() => void handleSubmit()}
-              className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
+              className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
             >
               {saving ? "保存中..." : "保存短语"}
             </button>
@@ -260,7 +289,7 @@ export function QuickPhrasesPanel({
               onClick={() => setSelectedCat(cat)}
               className={`h-8 rounded-lg px-3 text-xs font-medium transition ${
                 selectedCat === cat
-                  ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                  ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                   : "border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
               }`}
             >
@@ -273,7 +302,7 @@ export function QuickPhrasesPanel({
       {/* Phrase Cards */}
       {filtered.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--lm-border)] bg-[var(--lm-surface-elevated)]/60 p-8 text-center">
-          <span className="mb-3 inline-flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+          <span className="mb-3 inline-flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
             <BookMarked size={20} strokeWidth={1.75} />
           </span>
           <p className="text-sm font-medium text-[var(--lm-text-primary)]">
@@ -289,18 +318,19 @@ export function QuickPhrasesPanel({
               <button
                 type="button"
                 onClick={openCreate}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white hover:bg-[var(--lm-brand-hover)]"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)]"
               >
                 <Plus size={14} strokeWidth={2} />
                 新建第一条
               </button>
               <button
                 type="button"
-                onClick={() => void onSeedDefaults()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-3.5 text-xs font-medium text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                disabled={seeding}
+                onClick={() => void handleSeed()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-3.5 text-xs font-medium text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-45"
               >
                 <Sparkles size={13} strokeWidth={1.75} />
-                导入办公示例模板
+                {seeding ? "导入中..." : "导入办公示例模板"}
               </button>
             </div>
           ) : null}
@@ -352,7 +382,7 @@ export function QuickPhrasesPanel({
                     <button
                       type="button"
                       onClick={() => onUsePhrase(item)}
-                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-brand-soft)] hover:text-[var(--lm-brand)]"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-brand-soft)] hover:text-[var(--lm-brand-text)]"
                       aria-label="插入到聊天"
                     >
                       <MessageSquarePlus size={13} strokeWidth={1.75} />
@@ -371,8 +401,9 @@ export function QuickPhrasesPanel({
                   <Tooltip label="删除" side="top">
                     <button
                       type="button"
-                      onClick={() => void onDeletePhrase(item.phrase_id)}
-                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-muted)] hover:bg-[#FEECEB] hover:text-[#D83931] dark:hover:bg-[#422325] dark:hover:text-[#FF827D]"
+                      disabled={deletingIds.has(item.phrase_id)}
+                      onClick={() => void handleDelete(item.phrase_id)}
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-muted)] hover:bg-[#FEECEB] hover:text-[#D83931] disabled:opacity-40 dark:hover:bg-[#422325] dark:hover:text-[#FF827D]"
                       aria-label="删除"
                     >
                       <Trash2 size={13} strokeWidth={1.75} />

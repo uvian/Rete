@@ -44,10 +44,44 @@ export function ContactDetailPane({
 }: ContactDetailPaneProps) {
   const [remark, setRemark] = useState(peer?.remark ?? "");
   const [savingRemark, setSavingRemark] = useState(false);
+  const [togglingBlock, setTogglingBlock] = useState(false);
+  const [startingChat, setStartingChat] = useState(false);
 
   const [manualAddr, setManualAddr] = useState("");
   const [manualText, setManualText] = useState("");
   const [manualBusy, setManualBusy] = useState(false);
+
+  const isValidIpOrHostPort = (raw: string): boolean => {
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    let host = trimmed;
+    let portStr: string | null = null;
+    if (trimmed.startsWith("[")) {
+      const end = trimmed.indexOf("]");
+      if (end < 0) return false;
+      host = trimmed.slice(1, end);
+      const rest = trimmed.slice(end + 1);
+      if (rest) {
+        if (!rest.startsWith(":")) return false;
+        portStr = rest.slice(1);
+      }
+      if (!host.includes(":")) return false;
+    } else if (trimmed.includes(":")) {
+      const parts = trimmed.split(":");
+      if (parts.length !== 2) return false;
+      host = parts[0];
+      portStr = parts[1];
+    }
+    if (portStr !== null) {
+      if (!/^\d+$/.test(portStr)) return false;
+      const port = Number(portStr);
+      if (port < 1 || port > 65535) return false;
+    }
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+      return host.split(".").every((o) => Number(o) >= 0 && Number(o) <= 255);
+    }
+    return host.includes(":");
+  };
 
   useEffect(() => {
     setRemark(peer?.remark ?? "");
@@ -55,7 +89,11 @@ export function ContactDetailPane({
 
   if (manualIpMode) {
     const handleManualSendText = async () => {
-      if (!manualAddr.trim() || !manualText.trim()) return;
+      if (manualBusy || !manualAddr.trim() || !manualText.trim()) return;
+      if (!isValidIpOrHostPort(manualAddr)) {
+        onNotify("请输入有效的 IP 或 IP:端口（端口 1–65535）", "error");
+        return;
+      }
       setManualBusy(true);
       try {
         await limesApi.sendManualIpMessage(manualAddr.trim(), manualText.trim());
@@ -69,8 +107,13 @@ export function ContactDetailPane({
     };
 
     const handleManualSendFile = async () => {
+      if (manualBusy) return;
       if (!manualAddr.trim()) {
         onNotify("请先输入对端 IP 地址", "error");
+        return;
+      }
+      if (!isValidIpOrHostPort(manualAddr)) {
+        onNotify("请输入有效的 IP 或 IP:端口（端口 1–65535）", "error");
         return;
       }
       try {
@@ -119,7 +162,7 @@ export function ContactDetailPane({
             {!showBackButton ? (
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="flex min-w-0 items-center gap-3">
-                  <div className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+                  <div className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
                     <Globe size={18} strokeWidth={1.75} />
                   </div>
                   <div className="min-w-0">
@@ -189,7 +232,7 @@ export function ContactDetailPane({
                     type="button"
                     disabled={manualBusy || !manualAddr.trim() || !manualText.trim()}
                     onClick={() => void handleManualSendText()}
-                    className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
                   >
                     <Send size={14} strokeWidth={1.75} />
                     {manualBusy ? "发送中..." : "发送消息"}
@@ -295,7 +338,7 @@ export function ContactDetailPane({
                 </div>
 
                 {peer.status_text ? (
-                  <p className="mt-2 text-xs text-[var(--lm-text-secondary)]">
+                  <p className="mt-2 [overflow-wrap:anywhere] text-xs text-[var(--lm-text-secondary)]">
                     {peer.status_text}
                   </p>
                 ) : null}
@@ -305,10 +348,15 @@ export function ContactDetailPane({
             <div className="flex shrink-0 items-center gap-2">
               <button
                 type="button"
-                onClick={() =>
-                  void onToggleBlocked(peer.user_id, !peer.is_blocked)
-                }
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[var(--lm-border)] px-3 text-xs font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                disabled={togglingBlock}
+                onClick={() => {
+                  if (togglingBlock) return;
+                  setTogglingBlock(true);
+                  void onToggleBlocked(peer.user_id, !peer.is_blocked).finally(
+                    () => setTogglingBlock(false),
+                  );
+                }}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[var(--lm-border)] px-3 text-xs font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-45"
               >
                 {peer.is_blocked ? (
                   <>
@@ -325,9 +373,15 @@ export function ContactDetailPane({
 
               <button
                 type="button"
-                disabled={peer.is_blocked}
-                onClick={() => void onStartChat(peer.user_id)}
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                disabled={peer.is_blocked || startingChat}
+                onClick={() => {
+                  if (startingChat) return;
+                  setStartingChat(true);
+                  void onStartChat(peer.user_id).finally(() =>
+                    setStartingChat(false),
+                  );
+                }}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
               >
                 <MessageSquare size={14} strokeWidth={1.75} />
                 发消息
@@ -336,7 +390,7 @@ export function ContactDetailPane({
           </div>
 
           {peer.offline_notice ? (
-            <div className="mt-4 rounded-lg bg-[#FFF7EB] px-3 py-2 text-xs text-[#A85500] dark:bg-[#3A2B18] dark:text-[#FFBE73]">
+            <div className="mt-4 rounded-lg bg-[#FFF7EB] px-3 py-2 text-xs [overflow-wrap:anywhere] text-[#A85500] dark:bg-[#3A2B18] dark:text-[#FFBE73]">
               <span className="font-medium">离线留言：</span>
               {peer.offline_notice}
             </div>
@@ -354,7 +408,7 @@ export function ContactDetailPane({
               onChange={(e) => setRemark(e.target.value)}
               placeholder="设置本地备注名（如：王工-结构组）"
               maxLength={32}
-              className="h-8 flex-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
+              className="h-8 min-w-0 flex-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
             />
             <button
               type="button"

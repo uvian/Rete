@@ -28,7 +28,7 @@ export function QuickReactionCapsule({
   onToggleExpand,
 }: QuickReactionCapsuleProps) {
   const [searchQuery, setSearchQuery] = useState("");
-  const recent = useMemo(() => loadRecentEmojis(), []);
+  const recent = useMemo(() => (expanded ? loadRecentEmojis() : []), [expanded]);
 
   const expandedList = useMemo(() => {
     if (searchQuery.trim()) {
@@ -69,7 +69,7 @@ export function QuickReactionCapsule({
           onClick={onToggleExpand}
           title={expanded ? "收起更多表情" : "展开更多表情"}
           className={`ml-0.5 flex h-7 w-7 items-center justify-center rounded-full text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] ${
-            expanded ? "bg-[var(--lm-hover)] text-[var(--lm-brand)]" : ""
+            expanded ? "bg-[var(--lm-hover)] text-[var(--lm-brand-text)]" : ""
           }`}
           aria-label="展开更多表情评论"
         >
@@ -99,6 +99,7 @@ export function QuickReactionCapsule({
               <button
                 type="button"
                 onClick={() => setSearchQuery("")}
+                aria-label="清空搜索"
                 className="absolute right-1.5 text-[var(--lm-text-muted)] hover:text-[var(--lm-text-primary)]"
               >
                 <X size={11} strokeWidth={1.75} />

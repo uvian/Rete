@@ -82,7 +82,7 @@ export function ContactsSidebar({
     >
       {/* Search & borderless actions */}
       <div className="flex h-13 shrink-0 items-center gap-1.5 border-b border-[var(--lm-border-subtle)] px-3">
-        <div className="relative flex-1">
+        <div className="relative min-w-0 flex-1">
           <Search
             size={14}
             strokeWidth={1.75}
@@ -113,7 +113,7 @@ export function ContactsSidebar({
             onClick={onSelectManualIp}
             className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition ${
               manualIpSelected
-                ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                 : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
             }`}
             aria-label="指定 IP 直连"
@@ -124,7 +124,7 @@ export function ContactsSidebar({
       </div>
 
       {/* Clean segmented tabs */}
-      <div className="flex items-center gap-1 border-b border-[var(--lm-border-subtle)] px-3 py-2">
+      <div className="flex flex-wrap items-center gap-1 border-b border-[var(--lm-border-subtle)] px-3 py-2">
         {(
           [
             { id: "all", label: "全部" },
@@ -138,7 +138,7 @@ export function ContactsSidebar({
             onClick={() => setFilter(tab.id)}
             className={`inline-flex h-7 items-center justify-center rounded-md px-2.5 text-xs font-medium transition tabular-nums ${
               filter === tab.id
-                ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                 : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
             }`}
           >
@@ -158,7 +158,7 @@ export function ContactsSidebar({
               : "hover:bg-[var(--lm-surface)]"
           }`}
         >
-          <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+          <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
             <Globe size={16} strokeWidth={1.75} />
           </span>
           <div className="min-w-0 flex-1">

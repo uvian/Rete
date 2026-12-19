@@ -1161,7 +1161,7 @@ export const limesApi = {
     const selected = await open({
       multiple: false,
       directory: true,
-      title: "选择要流式发送的文件夹",
+      title: "选择要发送的文件夹",
     });
     if (!selected || Array.isArray(selected)) return null;
     return selected;

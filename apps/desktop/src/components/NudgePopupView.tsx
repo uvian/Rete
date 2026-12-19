@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import { BellRing, ExternalLink, Shield, X } from "lucide-react";
-import { applyAppearanceToDocument } from "../lib/appearance";
+import {
+  applyAppearanceToDocument,
+  loadCachedAppearance,
+} from "../lib/appearance";
 import { formatShortTime } from "../lib/format";
 import { isTauriRuntime, limesApi } from "../lib/ipc";
 import type { ActiveNudgeDto, ThemeMode } from "../types/limes";
@@ -28,7 +31,22 @@ export function NudgePopupView() {
   const [shakeTick, setShakeTick] = useState(0);
 
   useEffect(() => {
-    applyPopupAppearance();
+    const cached = loadCachedAppearance();
+    const savedTheme = (() => {
+      try {
+        const raw = localStorage.getItem("limes.desktop.theme");
+        if (raw === "light" || raw === "dark" || raw === "system") return raw;
+      } catch {
+        // ignore
+      }
+      return "system" as ThemeMode;
+    })();
+    applyPopupAppearance(
+      savedTheme,
+      cached.accent_color || "#3370ff",
+      cached.font_family || "system",
+      cached.font_size || "standard",
+    );
     if (!isTauriRuntime()) {
       setNudge({
         nudge_id: "preview",
@@ -74,6 +92,10 @@ export function NudgePopupView() {
         }
       })
       .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
         unlistenSettings = fn;
       })
       .catch(() => {});
@@ -95,6 +117,10 @@ export function NudgePopupView() {
         if (item.shake) setShakeTick((n) => n + 1);
       })
       .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
         unlisten = fn;
       })
       .catch(() => {});
@@ -109,13 +135,21 @@ export function NudgePopupView() {
   const handleOpen = async () => {
     if (!nudge) return;
     if (isTauriRuntime()) {
-      await limesApi.nudgeOpenConversation(nudge.conv_id);
+      try {
+        await limesApi.nudgeOpenConversation(nudge.conv_id);
+      } catch (err) {
+        console.error("Failed to open nudge conversation:", err);
+      }
     }
   };
 
   const handleDismiss = async () => {
     if (isTauriRuntime()) {
-      await limesApi.dismissNudgePopup();
+      try {
+        await limesApi.dismissNudgePopup();
+      } catch (err) {
+        console.error("Failed to dismiss nudge popup:", err);
+      }
     }
   };
 
@@ -141,7 +175,7 @@ export function NudgePopupView() {
         {/* Header */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
-            <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]">
+            <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
               <BellRing size={14} strokeWidth={1.75} />
             </span>
             <span className="text-xs font-semibold text-[var(--lm-text-primary)]">
@@ -194,7 +228,7 @@ export function NudgePopupView() {
           <button
             type="button"
             onClick={() => void handleOpen()}
-            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)]"
+            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)]"
           >
             <ExternalLink size={13} strokeWidth={1.75} />
             立即查看
