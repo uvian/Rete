@@ -121,6 +121,14 @@ pub type FilePolicyFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum FileOfferDecision {
     /// Proceed receiving the file (optionally overriding the target save path, e.g., "Save As...").
     Accept { custom_final_path: Option<PathBuf> },
+    /// Proceed receiving a non-chat system file (e.g., signed LAN update installer) directly into
+    /// `final_path` with `.part` chunk resumption backed by an optional sidecar bitmap file instead
+    /// of persisting into SQLite `messages`/`file_transfers`.
+    AcceptCustomNoDb {
+        final_path: PathBuf,
+        resume_bitmap: Vec<u8>,
+        bitmap_sidecar_path: Option<PathBuf>,
+    },
     /// Reject the offer with a typed wire reason and human-readable detail.
     Reject {
         reason: FileRejectReason,
@@ -596,6 +604,7 @@ where
     let blake3_hex = blake3::Hash::from(offer.blake3_file_hash)
         .to_hex()
         .to_string();
+    let is_system_update_offer = offer.msg_id.starts_with("__limes_update__:");
 
     // 1. Strict path sanitization before any disk or DB mutation.
     let fresh_target_path = match resolve_safe_recv_path(
@@ -619,7 +628,8 @@ where
     };
 
     // 2. Check verified instant-match in SQLite (must still exist on disk with exact size).
-    if let Some(storage) = &cfg.storage
+    if !is_system_update_offer
+        && let Some(storage) = &cfg.storage
         && let Some(existing) = storage
             .find_verified_instant_match(blake3_hex.clone(), offer.size)
             .await?
@@ -651,6 +661,19 @@ where
                         }
                         dst_path = custom;
                     }
+                }
+                FileOfferDecision::AcceptCustomNoDb { final_path, .. } => {
+                    let parent = final_path.parent().unwrap_or(&cfg.recv_root);
+                    if let Err(err) = precheck_disk_space(cfg, parent, offer.size) {
+                        return send_reject(
+                            &mut send,
+                            &offer.file_id,
+                            FileRejectReason::DiskFull,
+                            err.to_string(),
+                        )
+                        .await;
+                    }
+                    dst_path = final_path;
                 }
                 FileOfferDecision::Reject { reason, detail } => {
                     return send_reject(&mut send, &offer.file_id, reason, detail).await;
@@ -727,9 +750,9 @@ where
         });
     }
 
-    // 3. Check for an existing resumable `.part` transfer in SQLite.
-    let (active_transfer_id, active_final_path, existing_bitmap, resumed_record) =
-        if let Some(storage) = &cfg.storage {
+    // 3. Check for an existing resumable `.part` transfer in SQLite (chat files only).
+    let (active_transfer_id, active_final_path, mut existing_bitmap, resumed_record) =
+        if !is_system_update_offer && let Some(storage) = &cfg.storage {
             if let Some(prev) = storage
                 .find_resumable_transfer(blake3_hex.clone(), offer.size, offer.chunk_size)
                 .await?
@@ -759,21 +782,12 @@ where
             )
         };
 
-    // 4. Pre-check disk free space against remaining bytes + disk_free_reserve_mb.
-    let resumed_bytes = verified_bytes_from_bitmap(&existing_bitmap, offer.size, offer.chunk_size);
-    let remaining_bytes = offer.size.saturating_sub(resumed_bytes);
-    if let Err(err) = precheck_disk_space(cfg, &cfg.recv_root, remaining_bytes) {
-        return send_reject(
-            &mut send,
-            &offer.file_id,
-            FileRejectReason::DiskFull,
-            err.to_string(),
-        )
-        .await;
-    }
-
-    // 4b. Consult application FileOfferPolicy (desktop/Android large-file threshold confirmation).
+    // 4. Consult application FileOfferPolicy (desktop/Android large-file threshold confirmation
+    // or system update custom destination without chat DB storage).
     let mut active_final_path = active_final_path;
+    let mut skip_db_storage = is_system_update_offer;
+    let mut bitmap_sidecar_path: Option<PathBuf> = None;
+
     if let (Some(policy), Some(did)) = (&cfg.offer_policy, peer_device_id) {
         match policy
             .decide_offer(did, &offer, &active_final_path, resumed_record.is_some())
@@ -781,23 +795,37 @@ where
         {
             FileOfferDecision::Accept { custom_final_path } => {
                 if let Some(custom) = custom_final_path {
-                    let parent = custom.parent().unwrap_or(&cfg.recv_root);
-                    if let Err(err) = precheck_disk_space(cfg, parent, remaining_bytes) {
-                        return send_reject(
-                            &mut send,
-                            &offer.file_id,
-                            FileRejectReason::DiskFull,
-                            err.to_string(),
-                        )
-                        .await;
-                    }
                     active_final_path = custom;
                 }
+            }
+            FileOfferDecision::AcceptCustomNoDb {
+                final_path,
+                resume_bitmap,
+                bitmap_sidecar_path: sidecar,
+            } => {
+                active_final_path = final_path;
+                existing_bitmap = resume_bitmap;
+                bitmap_sidecar_path = sidecar;
+                skip_db_storage = true;
             }
             FileOfferDecision::Reject { reason, detail } => {
                 return send_reject(&mut send, &offer.file_id, reason, detail).await;
             }
         }
+    }
+
+    // 4b. Pre-check disk free space against remaining bytes + disk_free_reserve_mb on the resolved target volume.
+    let resumed_bytes = verified_bytes_from_bitmap(&existing_bitmap, offer.size, offer.chunk_size);
+    let remaining_bytes = offer.size.saturating_sub(resumed_bytes);
+    let space_check_dir = active_final_path.parent().unwrap_or(&cfg.recv_root);
+    if let Err(err) = precheck_disk_space(cfg, space_check_dir, remaining_bytes) {
+        return send_reject(
+            &mut send,
+            &offer.file_id,
+            FileRejectReason::DiskFull,
+            err.to_string(),
+        )
+        .await;
     }
 
     // 5. Open or resume `<final_path>.part` via `lm_storage::PartTransferWriter`.
@@ -849,7 +877,13 @@ where
     let initial_bitmap = writer.chunk_bitmap().to_vec();
     let total_chunks = writer.total_chunks();
 
-    if let Some(storage) = &cfg.storage {
+    let active_storage = if skip_db_storage {
+        None
+    } else {
+        cfg.storage.clone()
+    };
+
+    if let Some(storage) = &active_storage {
         if resumed_record.is_some() {
             storage
                 .update_transfer_progress(
@@ -963,16 +997,20 @@ where
             match ack_res {
                 Ok(committed) => {
                     latest_transferred = committed.transferred_bytes;
-                    if let (Some(storage), Some(bmp)) = (&cfg.storage, committed.bitmap_snapshot) {
-                        let _ = storage
-                            .update_transfer_progress(
-                                active_transfer_id.clone(),
-                                bmp,
-                                committed.transferred_bytes,
-                                TransferState::Transferring,
-                                now_unix_ms() as i64,
-                            )
-                            .await;
+                    if let Some(bmp) = committed.bitmap_snapshot {
+                        if let Some(storage) = &active_storage {
+                            let _ = storage
+                                .update_transfer_progress(
+                                    active_transfer_id.clone(),
+                                    bmp,
+                                    committed.transferred_bytes,
+                                    TransferState::Transferring,
+                                    now_unix_ms() as i64,
+                                )
+                                .await;
+                        } else if let Some(sidecar) = &bitmap_sidecar_path {
+                            let _ = std::fs::write(sidecar, &bmp);
+                        }
                     }
                     progress_cb(TransferProgress {
                         transfer_id: active_transfer_id.clone(),
@@ -1041,7 +1079,10 @@ where
                 let _ = cmd_tx.send(WriterCmd::Abort).await;
                 drop(cmd_tx);
                 let _ = writer_handle.await;
-                if let Some(storage) = &cfg.storage {
+                if let Some(sidecar) = &bitmap_sidecar_path {
+                    let _ = std::fs::remove_file(sidecar);
+                }
+                if let Some(storage) = &active_storage {
                     let _ = storage
                         .update_transfer_state(
                             active_transfer_id.clone(),
@@ -1081,7 +1122,14 @@ where
                 || !ct_eq_hash(&complete.blake3_file_hash, &offer.blake3_file_hash)
             {
                 drop(ack_rx);
-                pause_and_persist(&cmd_tx, writer_handle, &cfg.storage, &active_transfer_id).await;
+                pause_and_persist(
+                    &cmd_tx,
+                    writer_handle,
+                    &active_storage,
+                    bitmap_sidecar_path.as_deref(),
+                    &active_transfer_id,
+                )
+                .await;
                 return Err(NetError::TransferInterrupted {
                     transferred: latest_transferred,
                     reason: "FileComplete metadata did not match FileOffer".to_string(),
@@ -1151,7 +1199,10 @@ where
             };
             let _ = writer_handle.await;
 
-            if let Some(storage) = &cfg.storage {
+            if let Some(sidecar) = &bitmap_sidecar_path {
+                let _ = std::fs::remove_file(sidecar);
+            }
+            if let Some(storage) = &active_storage {
                 let final_str = final_path.to_string_lossy().into_owned();
                 storage
                     .update_transfer_state(
@@ -1196,7 +1247,14 @@ where
         }
         Err(err) => {
             drop(ack_rx);
-            pause_and_persist(&cmd_tx, writer_handle, &cfg.storage, &active_transfer_id).await;
+            pause_and_persist(
+                &cmd_tx,
+                writer_handle,
+                &active_storage,
+                bitmap_sidecar_path.as_deref(),
+                &active_transfer_id,
+            )
+            .await;
             Err(err)
         }
     }
@@ -1206,22 +1264,26 @@ async fn pause_and_persist(
     cmd_tx: &mpsc::Sender<WriterCmd>,
     writer_handle: tokio::task::JoinHandle<()>,
     storage: &Option<Storage>,
+    bitmap_sidecar_path: Option<&Path>,
     transfer_id: &str,
 ) {
     let (pause_tx, pause_rx) = oneshot::channel();
     if cmd_tx.send(WriterCmd::Pause(pause_tx)).await.is_ok()
         && let Ok(Ok((bitmap, transferred))) = pause_rx.await
-        && let Some(storage) = storage
     {
-        let _ = storage
-            .update_transfer_progress(
-                transfer_id.to_string(),
-                bitmap,
-                transferred,
-                TransferState::Paused,
-                now_unix_ms() as i64,
-            )
-            .await;
+        if let Some(storage) = storage {
+            let _ = storage
+                .update_transfer_progress(
+                    transfer_id.to_string(),
+                    bitmap,
+                    transferred,
+                    TransferState::Paused,
+                    now_unix_ms() as i64,
+                )
+                .await;
+        } else if let Some(sidecar) = bitmap_sidecar_path {
+            let _ = std::fs::write(sidecar, &bitmap);
+        }
     }
     let _ = writer_handle.await;
 }

@@ -14,14 +14,15 @@ use lm_crypto::{
 use lm_net::{
     ControlFuture, ControlHandshakeInfo, ControlStreamHandler, EphemeralFuture,
     EphemeralStreamHandler, FileOfferDecision, FileOfferPolicy, FilePolicyFuture, HandshakePolicy,
-    PairingFuture, PairingHandler, PeerCertIdentity,
+    PairingFuture, PairingHandler, PeerCertIdentity, SendFileRequest,
 };
 use lm_proto::{
     CAP_COLLAB_CARDS, CAP_INTERACTIVE_RAFFLE, CAP_REACTIONS, CardAction, ChatMessage, ControlFrame,
-    DeliveryAck, DeviceId, EphemeralFrame, FileOffer, FileRejectReason, HandshakeRejectReason,
-    MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus, PairingClientHello,
-    PairingRequest, PairingResponse, PairingServerHello, PresenceStatus, RaffleAction,
-    RaffleActionKind, SyncBatch, SyncScope, UserId, has_capability,
+    DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceId, EphemeralFrame, FileOffer, FileRejectReason,
+    HandshakeRejectReason, MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus,
+    PairingClientHello, PairingRequest, PairingResponse, PairingServerHello, PresenceStatus,
+    RaffleAction, RaffleActionKind, SyncBatch, SyncScope, UpdateAnnounce, UpdatePackageRequest,
+    UpdateQuery, UserId, has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeviceRecord, FileTransferRecord, GroupMemberRecord,
@@ -38,8 +39,8 @@ use crate::raffle::{
     extract_raffle_actions_since, merge_raffle_action_into_extra, next_unclaimed_blind_box_slot,
 };
 use crate::state::{
-    PendingTransferEntry, SharedCoreState, detect_avatar_mime, device_type_to_kind,
-    extract_card_actions_since, merge_card_action_into_extra,
+    PendingTransferEntry, SharedCoreState, device_type_to_kind, extract_card_actions_since,
+    merge_card_action_into_extra,
 };
 
 // ---------------------------------------------------------------------------
@@ -160,6 +161,17 @@ async fn handle_control_frame(
         }
         ControlFrame::RaffleAction(action) => {
             handle_incoming_raffle_action(state, peer, action).await
+        }
+        ControlFrame::UpdateAnnounce(ann) => {
+            handle_incoming_update_announce(state, peer, ann);
+            None
+        }
+        ControlFrame::UpdateQuery(query) => {
+            handle_incoming_update_query(state, query).map(ControlFrame::UpdateAnnounce)
+        }
+        ControlFrame::UpdatePackageRequest(req) => {
+            handle_incoming_update_package_request(state, peer, req).await;
+            None
         }
         ControlFrame::Hello(_)
         | ControlFrame::HelloAck(_)
@@ -473,67 +485,128 @@ async fn handle_incoming_profile_sync(
         warn!("dropped invalid or mismatched ProfileSync");
         return;
     }
-    let now_ms = now_unix_ms() as i64;
-    let mut avatar_hash_hex = profile.avatar_hash.map(|h| id_to_hex(&h));
-    let mut received_avatar_bytes = false;
-    if let Some(bytes) = &profile.avatar_bytes
-        && !bytes.is_empty()
-        && let Ok((cas_rec, _)) = state
-            .storage
-            .put_cas_object(
-                bytes.clone(),
-                detect_avatar_mime(bytes).to_string(),
-                true,
-                now_ms,
-            )
-            .await
-    {
-        avatar_hash_hex = Some(cas_rec.hash);
-        received_avatar_bytes = true;
-    }
 
-    // If the peer advertised an avatar_hash without bytes and we don't have it in local CAS yet,
-    // fetch it in the background so avatars stay synced across reconnects and partial pushes.
-    let should_fetch_avatar = !received_avatar_bytes
-        && avatar_hash_hex.as_deref().is_some_and(|hex| {
-            !lm_storage::cas_object_path(&state.storage.layout().cas_dir(), hex)
-                .map(|p| p.is_file())
-                .unwrap_or(false)
-        });
-
-    let uid_hex = id_to_hex(&profile.user_id);
-    if let Ok(updated) = state
-        .storage
-        .update_peer_profile(
-            uid_hex,
-            profile.display_name.clone(),
-            profile.department.clone(),
-            avatar_hash_hex,
-            profile.status_text.clone(),
-            profile.offline_notice.clone(),
-            profile.profile_version as i64,
-            now_ms,
-        )
-        .await
-        && updated
-    {
-        state.emit(CoreEvent::PeerProfileUpdated {
-            user_id: profile.user_id,
-            display_name: profile.display_name,
-            department: profile.department,
-            status_text: profile.status_text,
-            offline_notice: profile.offline_notice,
-            profile_version: profile.profile_version,
-        });
+    match state.apply_incoming_profile_sync(&profile).await {
+        Ok(outcome) => {
+            if outcome.should_fetch_avatar {
+                let st = Arc::clone(state);
+                let peer_did = peer.peer_device_id;
+                tokio::spawn(async move {
+                    let _ = crate::engine::pull_peer_profile_inner(&st, peer_did, true).await;
+                });
+            }
+        }
+        Err(err) => {
+            warn!(%err, "failed applying incoming ProfileSync");
+        }
     }
+}
 
-    if should_fetch_avatar {
-        let st = Arc::clone(state);
-        let peer_did = peer.peer_device_id;
-        tokio::spawn(async move {
-            let _ = crate::engine::pull_peer_profile_inner(&st, peer_did, true).await;
-        });
+fn handle_incoming_update_announce(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    ann: UpdateAnnounce,
+) {
+    let Some(manifest) = ann.manifest else {
+        return;
+    };
+    let result = {
+        let mut mgr = match state.update_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        mgr.record_discovered_manifest(manifest, peer.peer_device_id)
+    };
+    match result {
+        Ok(Some((verified_manifest, seeder_count))) => {
+            info!(
+                version = %verified_manifest.version,
+                seeder_count,
+                "discovered verified higher-version LAN release"
+            );
+            state.emit(CoreEvent::UpdateAvailable {
+                manifest: verified_manifest,
+                seeder_count,
+            });
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!(%err, "rejected untrusted or invalid LAN UpdateAnnounce");
+        }
     }
+}
+
+fn handle_incoming_update_query(
+    state: &Arc<SharedCoreState>,
+    query: UpdateQuery,
+) -> Option<UpdateAnnounce> {
+    if query.validate().is_err() {
+        return None;
+    }
+    let manifest = {
+        let mgr = match state.update_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        mgr.manifest_for_query(&query.target_platform, &query.current_version)
+    };
+    Some(UpdateAnnounce { manifest })
+}
+
+async fn handle_incoming_update_package_request(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    req: UpdatePackageRequest,
+) {
+    if req.validate().is_err() {
+        warn!("dropped invalid UpdatePackageRequest");
+        return;
+    }
+    let shareable = {
+        let mgr = match state.update_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        mgr.find_shareable_package(&req.version, &req.blake3_hash)
+            .cloned()
+    };
+    let Some(release) = shareable else {
+        debug!(version = %req.version, "no matching verified release package to seed");
+        return;
+    };
+
+    let Ok(net) = state.net() else {
+        return;
+    };
+    let target_did = peer.peer_device_id;
+    let send_req = SendFileRequest {
+        source_path: release.package_path,
+        transfer_id: req.transfer_id.clone(),
+        msg_id: format!("__limes_update__:{}", release.manifest.version),
+        file_id: req.transfer_id,
+        file_name: release.manifest.file_name,
+        rel_path: String::new(),
+        chunk_size: DEFAULT_CHUNK_SIZE,
+        is_cas_media: false,
+        mime_type: "application/x-limes-update".to_string(),
+    };
+    let version_log = release.manifest.version.clone();
+    tokio::spawn(async move {
+        match net.send_file_to_peer(target_did, send_req, |_| {}).await {
+            Ok(res) => {
+                info!(
+                    version = %version_log,
+                    size = res.total_size,
+                    sent = res.bytes_sent,
+                    resumed = res.resumed_bytes,
+                    "completed P2P LAN update package seeding over Stream 0x02"
+                );
+            }
+            Err(err) => {
+                debug!(version = %version_log, %err, "P2P LAN update package seeding ended with error");
+            }
+        }
+    });
 }
 
 async fn handle_incoming_group_meta(
@@ -1554,6 +1627,14 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
         let default_path = default_final_path.to_path_buf();
 
         Box::pin(async move {
+            if offer.msg_id.starts_with("__limes_update__:") {
+                let mgr = match state.update_manager.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                return mgr.decide_incoming_update_offer(peer_device_id, &offer);
+            }
+
             if is_resumed {
                 return FileOfferDecision::Accept {
                     custom_final_path: None,

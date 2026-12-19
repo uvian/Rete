@@ -351,5 +351,8 @@ fn frame_variant_name(frame: &ControlFrame) -> &'static str {
         ControlFrame::MessageReaction(_) => "MessageReaction",
         ControlFrame::CardAction(_) => "CardAction",
         ControlFrame::RaffleAction(_) => "RaffleAction",
+        ControlFrame::UpdateAnnounce(_) => "UpdateAnnounce",
+        ControlFrame::UpdateQuery(_) => "UpdateQuery",
+        ControlFrame::UpdatePackageRequest(_) => "UpdatePackageRequest",
     }
 }

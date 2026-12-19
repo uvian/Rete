@@ -2652,3 +2652,515 @@ async fn fix6_core_transfer_record_delete_and_clear_scopes() {
 
     core.shutdown().await;
 }
+
+// ===========================================================================
+// Task 1: Same-Account Multi-Device Live Bidirectional Profile Sync + LWW
+// ===========================================================================
+
+#[tokio::test]
+async fn same_account_profile_live_bidirectional_sync_and_lww() {
+    let dir_pc = TempDir::new("prof-sync-pc");
+    let dir_phone = TempDir::new("prof-sync-phone");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_pc.path(),
+            "林工",
+            "Office-PC",
+            DeviceType::Desktop,
+            Box::new(|cfg| {
+                cfg.department = "规划一所".to_string();
+            }),
+        ),
+        (
+            dir_phone.path(),
+            "未配对手机",
+            "Android-Phone",
+            DeviceType::Android,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+
+    let phone = nodes.pop().unwrap();
+    let pc = nodes.pop().unwrap();
+
+    wait_for_peer(&pc, phone.device_id(), Duration::from_secs(6)).await;
+    wait_for_peer(&phone, pc.device_id(), Duration::from_secs(6)).await;
+
+    // Pair phone to PC's account.
+    let qr = pc.create_pairing_qr().await.expect("create qr");
+    phone.pair_with_qr(&qr).await.expect("pair phone");
+    assert_eq!(phone.user_id(), pc.user_id());
+
+    // Wait for discovery routes under the new shared user_id to converge.
+    let ok_pc = wait_until(Duration::from_secs(6), || {
+        pc.online_devices_for_user(pc.user_id())
+            .contains(&phone.device_id())
+    })
+    .await;
+    assert!(ok_pc, "pc should see paired phone under same user_id");
+    let ok_phone = wait_until(Duration::from_secs(6), || {
+        phone
+            .online_devices_for_user(phone.user_id())
+            .contains(&pc.device_id())
+    })
+    .await;
+    assert!(ok_phone, "phone should see pc under same user_id");
+
+    let mut pc_ev = pc.subscribe();
+    let mut phone_ev = phone.subscribe();
+
+    // 1. Desktop PC updates display_name, department, status_text, offline_notice, and custom avatar.
+    let avatar_v1 = b"\x89PNG\r\n\x1a\navatar-desktop-v1-bytes".to_vec();
+    let avatar_v1_hash_hex = id_to_hex(&blake3_hash(&avatar_v1));
+    pc.update_profile(
+        Some("林工（总图）".to_string()),
+        Some("总图设计院".to_string()),
+        Some("正在出图审校".to_string()),
+        Some("下午两点评审，急事留言".to_string()),
+        Some(avatar_v1.clone()),
+    )
+    .await
+    .expect("pc update_profile");
+
+    // Phone must receive live `SelfProfileUpdated` and hot-update memory, CAS, SQLite & identity.key!
+    let phone_synced = wait_event(&mut phone_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::SelfProfileUpdated {
+            display_name,
+            department,
+            avatar_hash,
+            status_text,
+            offline_notice,
+            profile_version,
+            ..
+        } if display_name == "林工（总图）" => Some((
+            display_name,
+            department,
+            avatar_hash,
+            status_text,
+            offline_notice,
+            profile_version,
+        )),
+        _ => None,
+    })
+    .await;
+    assert_eq!(phone_synced.1, "总图设计院");
+    assert_eq!(phone_synced.2.as_deref(), Some(avatar_v1_hash_hex.as_str()));
+    assert_eq!(phone_synced.3, "正在出图审校");
+    assert_eq!(phone_synced.4, "下午两点评审，急事留言");
+
+    let (p_name, p_dept, p_status, p_offline, _) = phone.local_profile();
+    assert_eq!(p_name, "林工（总图）");
+    assert_eq!(p_dept, "总图设计院");
+    assert_eq!(p_status, "正在出图审校");
+    assert_eq!(p_offline, "下午两点评审，急事留言");
+    assert_eq!(
+        phone.local_avatar_hash().as_deref(),
+        Some(avatar_v1_hash_hex.as_str())
+    );
+    assert!(
+        lm_storage::cas_object_path(&dir_phone.path().join("cas"), &avatar_v1_hash_hex)
+            .unwrap()
+            .is_file()
+    );
+
+    // Verify phone's SQLite peers table & identity.key were updated too.
+    let phone_self_peer = phone
+        .storage()
+        .get_peer(id_to_hex(&phone.user_id()))
+        .await
+        .unwrap()
+        .expect("phone self peer row");
+    assert_eq!(phone_self_peer.display_name, "林工（总图）");
+    assert_eq!(phone_self_peer.department, "总图设计院");
+    assert_eq!(phone_self_peer.offline_notice, "下午两点评审，急事留言");
+
+    let phone_id_reloaded = lm_core::CoreIdentity::load_or_create(
+        &dir_phone.path().join("identity.key"),
+        "",
+        "",
+        "",
+        DeviceType::Android,
+    )
+    .expect("reload phone identity.key");
+    assert_eq!(phone_id_reloaded.display_name(), "林工（总图）");
+    assert_eq!(phone_id_reloaded.department(), "总图设计院");
+
+    // 2. Reverse direction: Phone modifies nickname, status_text, offline_notice & a new avatar ->
+    //    Desktop PC must receive `SelfProfileUpdated` and hot-update immediately!
+    let avatar_v2 = b"\x89PNG\r\n\x1a\navatar-phone-v2-bytes-updated".to_vec();
+    let avatar_v2_hash_hex = id_to_hex(&blake3_hash(&avatar_v2));
+    phone
+        .update_profile(
+            Some("林工（外业）".to_string()),
+            Some("市政交通所".to_string()),
+            Some("现场踏勘中".to_string()),
+            Some("外业中，回院后处理".to_string()),
+            Some(avatar_v2.clone()),
+        )
+        .await
+        .expect("phone update_profile");
+
+    let pc_synced = wait_event(&mut pc_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::SelfProfileUpdated {
+            display_name,
+            department,
+            avatar_hash,
+            status_text,
+            offline_notice,
+            ..
+        } if display_name == "林工（外业）" => Some((
+            display_name,
+            department,
+            avatar_hash,
+            status_text,
+            offline_notice,
+        )),
+        _ => None,
+    })
+    .await;
+    assert_eq!(pc_synced.1, "市政交通所");
+    assert_eq!(pc_synced.2.as_deref(), Some(avatar_v2_hash_hex.as_str()));
+    assert_eq!(pc_synced.3, "现场踏勘中");
+    assert_eq!(pc_synced.4, "外业中，回院后处理");
+
+    let (c_name, c_dept, c_status, c_offline, _) = pc.local_profile();
+    assert_eq!(c_name, "林工（外业）");
+    assert_eq!(c_dept, "市政交通所");
+    assert_eq!(c_status, "现场踏勘中");
+    assert_eq!(c_offline, "外业中，回院后处理");
+    assert_eq!(
+        pc.local_avatar_hash().as_deref(),
+        Some(avatar_v2_hash_hex.as_str())
+    );
+    assert!(
+        lm_storage::cas_object_path(&dir_pc.path().join("cas"), &avatar_v2_hash_hex)
+            .unwrap()
+            .is_file()
+    );
+
+    let pc_id_reloaded = lm_core::CoreIdentity::load_or_create(
+        &dir_pc.path().join("identity.key"),
+        "",
+        "",
+        "",
+        DeviceType::Desktop,
+    )
+    .expect("reload pc identity.key");
+    assert_eq!(pc_id_reloaded.display_name(), "林工（外业）");
+    assert_eq!(pc_id_reloaded.department(), "市政交通所");
+
+    // 3. Verify offline same-version LWW conflict resolution:
+    //    Shutdown phone, let PC stay at current version, restart phone on same data_dir,
+    //    both bump profile_version by +1 while disconnected (same version, different updated_at_ms);
+    //    when reconnected, the later updated_at_ms wins deterministically on BOTH devices!
+    let phone_quic_dir = dir_phone.path().to_path_buf();
+    phone.shutdown().await;
+    sleep(Duration::from_millis(80)).await;
+
+    // PC updates first (smaller updated_at_ms).
+    let pc_offline_sync = pc
+        .update_profile(
+            Some("林工-早改版本".to_string()),
+            None,
+            Some("早改状态".to_string()),
+            None,
+            None,
+        )
+        .await
+        .expect("pc offline edit");
+    let target_ver = pc_offline_sync.profile_version;
+
+    // Wait a tiny bit so phone's later edit strictly gets a higher `updated_at_ms`.
+    sleep(Duration::from_millis(40)).await;
+
+    // Start phone back on a different isolated UDP port first so it edits offline at the SAME profile_version.
+    let isolated_port = reserve_free_udp_ports(1)[0];
+    let iso_sub = SimulatedSubnet::with_port(
+        "lan-iso",
+        Ipv4Addr::new(192, 168, 99, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        isolated_port,
+    );
+    let phone_iso_cfg = fast_loopback_config(
+        &phone_quic_dir,
+        "ignored",
+        "Android-Phone",
+        DeviceType::Android,
+        iso_sub,
+    );
+    let phone_iso = LimesCore::start(phone_iso_cfg)
+        .await
+        .expect("start isolated phone");
+    let phone_offline_sync = phone_iso
+        .update_profile(
+            Some("林工-晚改胜出".to_string()),
+            None,
+            Some("晚改状态胜出".to_string()),
+            None,
+            None,
+        )
+        .await
+        .expect("phone offline edit");
+    assert_eq!(phone_offline_sync.profile_version, target_ver);
+    assert!(phone_offline_sync.updated_at_ms > pc_offline_sync.updated_at_ms);
+
+    // Re-connect phone directly to PC's simulated subnet UDP address so PC receives its updated beacon.
+    let pc_sim_udp_addr = SocketAddr::new(
+        IpAddr::V4(test_bind_ip()),
+        pc.simulated_subnet_addrs()[0].2.port(),
+    );
+    phone_iso.shutdown().await;
+    let reconn_port = reserve_free_udp_ports(1)[0];
+    let reconn_sub = SimulatedSubnet::with_port(
+        "lan1",
+        Ipv4Addr::new(192, 168, 20, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        reconn_port,
+    )
+    .with_targets(vec![pc_sim_udp_addr]);
+    let mut phone_reconn_cfg = fast_loopback_config(
+        &phone_quic_dir,
+        "ignored",
+        "Android-Phone",
+        DeviceType::Android,
+        reconn_sub,
+    );
+    phone_reconn_cfg.static_peers = vec![pc.quic_addr()];
+    let phone_reconn = LimesCore::start(phone_reconn_cfg)
+        .await
+        .expect("restart phone reconnected");
+
+    // PC must adopt "林工-晚改胜出" via LWW tie-breaking even though profile_version is identical!
+    let pc_lww_ok = wait_until(Duration::from_secs(6), || {
+        pc.local_profile().0 == "林工-晚改胜出"
+    })
+    .await;
+    assert!(
+        pc_lww_ok,
+        "PC should adopt same-version ProfileSync with higher updated_at_ms (got '{}')",
+        pc.local_profile().0
+    );
+    assert_eq!(phone_reconn.local_profile().0, "林工-晚改胜出");
+
+    pc.shutdown().await;
+    phone_reconn.shutdown().await;
+}
+
+// ===========================================================================
+// Task 2: V1.1-A LAN P2P Ed25519 Signed Auto-Update E2E & Security Guards
+// ===========================================================================
+
+#[tokio::test]
+async fn v11a_signed_lan_p2p_auto_update_e2e_and_security_guards() {
+    use lm_crypto::ReleasePublisherKeypair;
+    use lm_proto::{ReleaseManifest, current_target_platform};
+
+    let publisher = ReleasePublisherKeypair::generate();
+    let forged_publisher = ReleasePublisherKeypair::generate();
+    let trusted_pks = vec![publisher.public_key()];
+    let platform = current_target_platform().to_string();
+
+    let dir_seeder = TempDir::new("upd-seeder");
+    let dir_client = TempDir::new("upd-client");
+    let dir_newer = TempDir::new("upd-newer");
+    let dir_staging = TempDir::new("upd-staging");
+
+    let trusted_a = trusted_pks.clone();
+    let trusted_b = trusted_pks.clone();
+    let trusted_c = trusted_pks.clone();
+    let plat_a = platform.clone();
+    let plat_b = platform.clone();
+    let plat_c = platform.clone();
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_seeder.path(),
+            "发布者节点",
+            "Publisher-PC",
+            DeviceType::Desktop,
+            Box::new(move |cfg| {
+                cfg.app_version = "0.2.0".to_string();
+                cfg.trusted_release_pks = trusted_a;
+                cfg.update_target_platform = Some(plat_a);
+            }),
+        ),
+        (
+            dir_client.path(),
+            "旧版本同事",
+            "Colleague-PC",
+            DeviceType::Desktop,
+            Box::new(move |cfg| {
+                cfg.app_version = "0.1.0".to_string();
+                cfg.trusted_release_pks = trusted_b;
+                cfg.update_target_platform = Some(plat_b);
+            }),
+        ),
+        (
+            dir_newer.path(),
+            "高版本同事",
+            "Newer-PC",
+            DeviceType::Desktop,
+            Box::new(move |cfg| {
+                cfg.app_version = "0.3.0".to_string();
+                cfg.trusted_release_pks = trusted_c;
+                cfg.update_target_platform = Some(plat_c);
+            }),
+        ),
+    ])
+    .await;
+
+    let newer = nodes.pop().unwrap();
+    let client = nodes.pop().unwrap();
+    let seeder = nodes.pop().unwrap();
+
+    wait_for_peer(&seeder, client.device_id(), Duration::from_secs(6)).await;
+    wait_for_peer(&client, seeder.device_id(), Duration::from_secs(6)).await;
+    wait_for_peer(&newer, seeder.device_id(), Duration::from_secs(6)).await;
+
+    // Build a multi-chunk (~200 KiB with 64 KiB chunks) dummy installer.
+    let installer_bytes: Vec<u8> = (0..204_800u32).map(|i| ((i * 31) % 251) as u8).collect();
+    let valid_installer = dir_staging.path().join("Limes_0.2.0_x64-setup.exe");
+    std::fs::write(&valid_installer, &installer_bytes).unwrap();
+
+    let valid_manifest: ReleaseManifest = publisher
+        .sign_release_file(
+            &valid_installer,
+            "0.2.0".to_string(),
+            "0.1.0".to_string(),
+            platform.clone(),
+            "1. 支持局域网安全自动更新\n2. 多端资料实时双向同步".to_string(),
+            1_766_000_000_000,
+        )
+        .expect("sign valid installer");
+    let valid_manifest_path = dir_staging.path().join("Limes_0.2.0.limes-release.json");
+    std::fs::write(
+        &valid_manifest_path,
+        serde_json::to_string_pretty(&valid_manifest.to_json_model()).unwrap(),
+    )
+    .unwrap();
+
+    // Guard 1: Tampered installer must be rejected by import_signed_release and never shared.
+    let mut tampered_bytes = installer_bytes.clone();
+    tampered_bytes[12_345] ^= 0xAA;
+    let tampered_installer = dir_staging.path().join("Limes_0.2.0_tampered.exe");
+    std::fs::write(&tampered_installer, &tampered_bytes).unwrap();
+    assert!(
+        seeder
+            .import_signed_release(tampered_installer, valid_manifest_path.clone())
+            .await
+            .is_err(),
+        "tampered installer MUST be rejected before sharing"
+    );
+    assert!(seeder.update_status().shared_release.is_none());
+
+    // Guard 2: Forged publisher keypair must be rejected by import_signed_release.
+    let forged_manifest = forged_publisher
+        .sign_release_file(
+            &valid_installer,
+            "0.2.0".to_string(),
+            "0.1.0".to_string(),
+            platform.clone(),
+            "forged".to_string(),
+            1_766_000_000_000,
+        )
+        .expect("sign with forged key");
+    let forged_manifest_path = dir_staging.path().join("forged.limes-release.json");
+    std::fs::write(
+        &forged_manifest_path,
+        serde_json::to_string_pretty(&forged_manifest.to_json_model()).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        seeder
+            .import_signed_release(valid_installer.clone(), forged_manifest_path)
+            .await
+            .is_err(),
+        "forged publisher key MUST be rejected before sharing"
+    );
+    assert!(seeder.update_status().shared_release.is_none());
+
+    // Subscribe to client events before importing the genuine signed release.
+    let mut client_ev = client.subscribe();
+
+    // Step 3: Import genuine signed release on Publisher Node -> broadcasts UpdateAnnounce.
+    let imported = seeder
+        .import_signed_release(valid_installer, valid_manifest_path)
+        .await
+        .expect("import genuine signed release");
+    assert_eq!(imported.version, "0.2.0");
+    assert!(seeder.update_status().shared_release.is_some());
+
+    // Step 4: Colleague Node (v0.1.0) discovers v0.2.0 via LAN UpdateAnnounce.
+    let announced = wait_event(&mut client_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::UpdateAvailable { manifest, .. } if manifest.version == "0.2.0" => {
+            Some(manifest)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(announced.blake3_hash, valid_manifest.blake3_hash);
+
+    // Step 5: Colleague Node pulls installer over QUIC Stream 0x02 (.part -> atomic rename -> dual verify).
+    client
+        .download_available_update()
+        .await
+        .expect("start P2P update download");
+
+    let (ready_manifest, pkg_path) =
+        wait_event(&mut client_ev, Duration::from_secs(10), |ev| match ev {
+            CoreEvent::UpdateReadyToInstall {
+                manifest,
+                package_path,
+            } => Some((manifest, package_path)),
+            CoreEvent::UpdateDownloadFailed { reason, .. } => {
+                panic!("update download failed unexpectedly: {reason}")
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(ready_manifest.version, "0.2.0");
+    assert!(pkg_path.is_file());
+    assert_eq!(std::fs::read(&pkg_path).unwrap(), installer_bytes);
+
+    // Final pre-install verification passes.
+    let (verified_m, verified_path) = client
+        .verify_ready_update_package()
+        .await
+        .expect("final verify_ready_update_package");
+    assert_eq!(verified_m.version, "0.2.0");
+    assert_eq!(verified_path, pkg_path);
+    assert_eq!(
+        client.update_status().download_phase,
+        lm_core::UpdateDownloadPhase::ReadyToInstall
+    );
+
+    // Verify P2P update download did NOT pollute chat messages or file_transfers DB tables!
+    let client_transfers = client
+        .storage()
+        .list_all_file_transfers_with_conv()
+        .await
+        .expect("list transfers");
+    assert!(
+        client_transfers.is_empty(),
+        "update package transfer must not create chat file_transfers rows"
+    );
+
+    // Step 6: Downgrade protection — Newer Node (v0.3.0) MUST ignore v0.2.0 even after explicit check.
+    let _ = newer.check_lan_updates().await;
+    sleep(Duration::from_millis(350)).await;
+    assert!(
+        newer.update_status().available_update.is_none(),
+        "v0.3.0 node must reject downgrade to v0.2.0"
+    );
+
+    // Step 7: Safe exit handoff executes SQLite WAL checkpoint cleanly.
+    client
+        .prepare_for_exit()
+        .await
+        .expect("prepare_for_exit WAL checkpoint");
+
+    seeder.shutdown().await;
+    newer.shutdown().await;
+}

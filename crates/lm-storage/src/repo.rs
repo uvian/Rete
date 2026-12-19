@@ -308,7 +308,7 @@ pub fn update_peer_profile(
             offline_notice = ?5,
             profile_version = ?6,
             updated_at = ?7
-         WHERE user_id = ?8 AND profile_version <= ?6",
+         WHERE user_id = ?8 AND (profile_version < ?6 OR (profile_version = ?6 AND updated_at <= ?7))",
         params![
             display_name,
             department,

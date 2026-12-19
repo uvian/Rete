@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use lm_crypto::{derive_network_hash, generate_pairing_secret, verify_device_cert};
+use lm_crypto::{
+    derive_network_hash, generate_pairing_secret, verify_device_cert, verify_release_package_file,
+};
 use lm_net::{
     DirectNetNode, DiscoveryConfig, DiscoveryEvent, FileOfferDecision, FileReceiveConfig,
     FileSendResult, LocalControlProfile, NetError, NetEvent, NetNodeConfig, NicSnapshot, PeerRoute,
@@ -15,14 +17,15 @@ use lm_net::{
 };
 use lm_proto::{
     CAP_ALLOW_RELAY, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP,
-    CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_REACTIONS, CardAction, CardActionKind, ChatMessage,
-    ClipboardPayload, ClipboardSync, ControlFrame, DeliveryAck, DeviceCert, DeviceId,
-    DeviceRevocation, DeviceType, EphemeralFrame, FileRejectReason, GroupAnnouncement,
-    GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS, MAX_RAFFLE_PARTICIPANTS,
-    MAX_REACTION_EMOJI_BYTES, MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeFrame,
-    PROTO_VERSION, PairingQrPayload, PairingRequest, PairingResponse, PresenceStatus,
-    ProfileRequest, ProfileSync, PublicKeyBytes, RaffleAction, RaffleActionKind, ReadReceipt,
-    SYNC_OVERLAP_WINDOW_MS, SyncRequest, SyncScope, TypingIndicator, UserId,
+    CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_REACTIONS, CAP_SIGNED_UPDATE, CAP_UPDATE_SEEDER,
+    CardAction, CardActionKind, ChatMessage, ClipboardPayload, ClipboardSync, ControlFrame,
+    DeliveryAck, DeviceCert, DeviceId, DeviceRevocation, DeviceType, EphemeralFrame,
+    FileRejectReason, GroupAnnouncement, GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS,
+    MAX_RAFFLE_PARTICIPANTS, MAX_REACTION_EMOJI_BYTES, MessageKind, MessageReaction, MessageRecall,
+    NudgeAck, NudgeFrame, PROTO_VERSION, PairingQrPayload, PairingRequest, PairingResponse,
+    PresenceStatus, ProfileRequest, ProfileSync, PublicKeyBytes, RaffleAction, RaffleActionKind,
+    ReadReceipt, ReleaseManifest, SYNC_OVERLAP_WINDOW_MS, SyncRequest, SyncScope, TypingIndicator,
+    UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId, has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceRecord, FileTransferRecord,
@@ -60,6 +63,11 @@ use crate::state::{
     PollCardExtra, PollMode, PollOptionItem, QueuedSendJob, SharedCoreState, StickerExtra,
     StickerWireEnvelope, detect_avatar_mime, device_type_to_kind, encode_base64,
     merge_card_action_into_extra,
+};
+use crate::update::{
+    ActiveUpdateDownload, UpdateDownloadPhase, UpdateManagerState, UpdateStatusSnapshot,
+    VerifiedLocalRelease, download_paths_for_manifest, load_persisted_verified_releases_sync,
+    stage_verified_release_sync, write_verified_manifest_alongside,
 };
 
 const OUTBOX_MAX_BACKOFF_MS: i64 = 30_000;
@@ -139,6 +147,7 @@ impl LimesCore {
                 status_text: p.status_text,
                 offline_notice: p.offline_notice,
                 profile_version: p.profile_version.max(1) as u64,
+                updated_at_ms: p.updated_at.max(1) as u64,
             },
             None => {
                 let initial = LocalProfileState {
@@ -149,6 +158,7 @@ impl LimesCore {
                     status_text: String::new(),
                     offline_notice: String::new(),
                     profile_version: 1,
+                    updated_at_ms: now_ms.max(1) as u64,
                 };
                 storage
                     .upsert_peer(PeerRecord {
@@ -211,6 +221,34 @@ impl LimesCore {
         let initial_device_type = identity.device_type();
         let initial_device_name = identity.device_name().to_string();
 
+        let mut update_mgr = UpdateManagerState::new(
+            config.app_version.clone(),
+            config.update_target_platform.clone(),
+            &config.trusted_release_pks,
+        );
+        let updates_dir = storage.layout().updates_dir();
+        let cur_ver_for_scan = update_mgr.current_version.clone();
+        let plat_for_scan = update_mgr.target_platform.clone();
+        let pks_for_scan = update_mgr.trusted_publisher_pks.clone();
+        if let Ok((persisted_shared, persisted_ready)) = tokio::task::spawn_blocking(move || {
+            load_persisted_verified_releases_sync(
+                &updates_dir,
+                &cur_ver_for_scan,
+                &plat_for_scan,
+                &pks_for_scan,
+            )
+        })
+        .await
+        {
+            update_mgr.shared_release = persisted_shared;
+            if let Some(ready) = persisted_ready {
+                update_mgr.available_update = Some(ready.manifest.clone());
+                update_mgr.ready_to_install = Some(ready);
+                update_mgr.download_phase = UpdateDownloadPhase::ReadyToInstall;
+            }
+        }
+        let has_initial_shared_release = update_mgr.shared_release.is_some();
+
         let state = Arc::new(SharedCoreState {
             auto_reply_cfg: RwLock::new(config.auto_reply.clone()),
             file_policy: RwLock::new(config.file_policy.clone()),
@@ -234,6 +272,7 @@ impl LimesCore {
             pending_transfers: Mutex::new(HashMap::new()),
             canceled_transfers: Mutex::new(HashSet::new()),
             raffle_lock: tokio::sync::Mutex::new(()),
+            update_manager: Mutex::new(update_mgr),
             app_locked: AtomicBool::new(app_lock_enabled && config.lock_on_startup),
             events_tx,
             outbox_wake_tx,
@@ -253,6 +292,9 @@ impl LimesCore {
         if !config.allow_nudge {
             capability_flags &= !CAP_NUDGE;
         }
+        if has_initial_shared_release {
+            capability_flags |= CAP_UPDATE_SEEDER;
+        }
 
         // Build `lm-net` configuration wired to `lm-core` handlers & policies.
         let mut discovery_cfg = DiscoveryConfig::new(
@@ -262,6 +304,7 @@ impl LimesCore {
             config.quic_port,
             network_hash,
         );
+        discovery_cfg.app_version = config.app_version.clone();
         discovery_cfg.department = profile_state.department.clone();
         discovery_cfg.device_type = initial_device_type;
         discovery_cfg.presence = profile_state.presence;
@@ -281,7 +324,7 @@ impl LimesCore {
         discovery_cfg.gossip_peer_timeout = config.gossip_peer_timeout;
 
         let local_control_profile = LocalControlProfile {
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_version: config.app_version.clone(),
             network_hash,
             device_cert: cert,
             capability_flags,
@@ -676,6 +719,8 @@ impl LimesCore {
             prof.display_name = response.display_name.clone();
             prof.department = response.department.clone();
             prof.avatar_hash = response.avatar_hash;
+            prof.profile_version = 0;
+            prof.updated_at_ms = 0;
         }
 
         let now_ms = now_unix_ms() as i64;
@@ -691,10 +736,10 @@ impl LimesCore {
                 remark: String::new(),
                 status_text: String::new(),
                 offline_notice: String::new(),
-                profile_version: 1,
+                profile_version: 0,
                 is_blocked: false,
                 is_self: true,
-                updated_at: now_ms,
+                updated_at: 0,
             })
             .await?;
 
@@ -729,11 +774,11 @@ impl LimesCore {
             device_type: response.device_cert.device_type,
         });
 
-        // Immediately catch up history from the desktop we just paired with.
+        // Immediately catch up history & full profile from the desktop we just paired with.
         if let Err(err) = sync_with_own_device_inner(&self.state, qr.device_id).await {
             debug!(%err, "route-based post-pairing sync unavailable yet; trying direct QR addr");
-            for addr in direct_addrs {
-                if sync_with_own_device_at_inner(&self.state, addr, Some(qr.dev_pk), qr.device_id)
+            for addr in &direct_addrs {
+                if sync_with_own_device_at_inner(&self.state, *addr, Some(qr.dev_pk), qr.device_id)
                     .await
                     .is_ok()
                 {
@@ -741,6 +786,7 @@ impl LimesCore {
                 }
             }
         }
+        let _ = pull_peer_profile_inner(&self.state, qr.device_id, true).await;
 
         Ok(response)
     }
@@ -4065,6 +4111,7 @@ impl LimesCore {
                 prof.avatar_hash = next_hash;
             }
             prof.profile_version = prof.profile_version.saturating_add(1);
+            prof.updated_at_ms = (now_ms.max(1) as u64).max(prof.updated_at_ms.saturating_add(1));
             prof.clone()
         };
 
@@ -4083,7 +4130,7 @@ impl LimesCore {
                 updated_snap.status_text.clone(),
                 updated_snap.offline_notice.clone(),
                 updated_snap.profile_version as i64,
-                now_ms,
+                updated_snap.updated_at_ms as i64,
             )
             .await?;
 
@@ -4106,6 +4153,16 @@ impl LimesCore {
                 p.profile_version = updated_snap.profile_version;
             });
         }
+
+        self.state.emit(CoreEvent::SelfProfileUpdated {
+            display_name: updated_snap.display_name,
+            department: updated_snap.department,
+            avatar_hash: updated_snap.avatar_hash.map(|h| id_to_hex(&h)),
+            status_text: updated_snap.status_text,
+            offline_notice: updated_snap.offline_notice,
+            profile_version: updated_snap.profile_version,
+            updated_at_ms: updated_snap.updated_at_ms,
+        });
 
         push_profile_to_online_peers(&self.state, include_avatar_bytes).await;
         Ok(sync_frame)
@@ -4304,8 +4361,318 @@ impl LimesCore {
     }
 
     // -----------------------------------------------------------------------
-    // Graceful Shutdown
+    // 11. V1.1-A LAN P2P Ed25519 Signed Auto-Update
     // -----------------------------------------------------------------------
+
+    /// Returns a snapshot of the current LAN signed auto-update state (shared release, discovered
+    /// higher version, active download progress, or ready-to-install package).
+    pub fn update_status(&self) -> UpdateStatusSnapshot {
+        let mgr = match self.state.update_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        mgr.snapshot()
+    }
+
+    /// Imports and cryptographically verifies an installer package + `.limes-release.json` manifest
+    /// (Ed25519 publisher signature + full-file BLAKE3). Only after both checks pass is the release
+    /// staged locally and broadcast to capable LAN peers.
+    pub async fn import_signed_release(
+        &self,
+        package_path: PathBuf,
+        manifest_path: PathBuf,
+    ) -> Result<ReleaseManifest, CoreError> {
+        let updates_dir = self.state.storage.layout().updates_dir();
+        let trusted_pks = {
+            let mgr = match self.state.update_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            mgr.trusted_publisher_pks.clone()
+        };
+
+        let verified = tokio::task::spawn_blocking(move || {
+            stage_verified_release_sync(&updates_dir, &package_path, &manifest_path, &trusted_pks)
+        })
+        .await
+        .map_err(|e| CoreError::TaskJoin(e.to_string()))??;
+
+        let manifest = verified.manifest.clone();
+        {
+            let mut mgr = match self.state.update_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            mgr.shared_release = Some(verified);
+        }
+
+        set_update_seeder_capability(&self.state, true);
+        broadcast_update_announce(&self.state, manifest.clone()).await;
+        self.state.emit(CoreEvent::UpdateStatusChanged);
+        Ok(manifest)
+    }
+
+    /// Stops sharing the currently staged LAN release package and removes its staged files.
+    pub async fn clear_shared_release(&self) -> Result<(), CoreError> {
+        let prev = {
+            let mut mgr = match self.state.update_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            mgr.shared_release.take()
+        };
+        if let Some(rel) = prev {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(&rel.package_path);
+                let _ = std::fs::remove_file(&rel.manifest_path);
+            })
+            .await;
+        }
+        let still_seeding = {
+            let mgr = match self.state.update_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            mgr.ready_to_install.is_some()
+        };
+        set_update_seeder_capability(&self.state, still_seeding);
+        self.state.emit(CoreEvent::UpdateStatusChanged);
+        Ok(())
+    }
+
+    /// Actively queries all online capable (`CAP_SIGNED_UPDATE`) LAN peers for newer signed releases.
+    pub async fn check_lan_updates(&self) -> Result<UpdateStatusSnapshot, CoreError> {
+        if let Ok(net) = self.state.net() {
+            let local_did = self.device_id();
+            for route in net.routes() {
+                if route.device_id == local_did
+                    || self.state.is_user_blocked(&route.user_id)
+                    || self.state.is_device_revoked(&route.device_id)
+                {
+                    continue;
+                }
+                let _ = query_peer_for_update(&self.state, route.device_id).await;
+            }
+        }
+        Ok(self.update_status())
+    }
+
+    /// Requests the discovered verified update package from an online LAN seeder over QUIC Stream
+    /// `0x02` (supporting direct LAN transfer, Stream `0x03` E2EE relay, and `.part` resume).
+    pub async fn download_available_update(&self) -> Result<String, CoreError> {
+        let (manifest, seeders, trusted_pks) = {
+            let mgr = match self.state.update_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(active) = &mgr.active_download {
+                return Ok(active.transfer_id.clone());
+            }
+            if let Some(ready) = &mgr.ready_to_install
+                && ready.package_path.is_file()
+            {
+                return Ok("already_ready".to_string());
+            }
+            let Some(m) = mgr.available_update.clone() else {
+                return Err(CoreError::InvalidArgument(
+                    "当前未发现可获取的新版本".to_string(),
+                ));
+            };
+            (
+                m,
+                mgr.available_seeders.iter().copied().collect::<Vec<_>>(),
+                mgr.trusted_publisher_pks.clone(),
+            )
+        };
+
+        let updates_dir = self.state.storage.layout().updates_dir();
+        let (final_path, bitmap_path) = download_paths_for_manifest(&updates_dir, &manifest);
+
+        // Fast path: if the final installer already exists on disk and passes full dual verification, mark ready!
+        if final_path.is_file() {
+            let m_check = manifest.clone();
+            let p_check = final_path.clone();
+            let pks_check = trusted_pks.clone();
+            let verified_ok = tokio::task::spawn_blocking(move || {
+                verify_release_package_file(&m_check, &p_check, &pks_check)
+            })
+            .await
+            .map_err(|e| CoreError::TaskJoin(e.to_string()))?;
+            if verified_ok.is_ok() {
+                let manifest_path = write_verified_manifest_alongside(&final_path, &manifest)?;
+                let rel = VerifiedLocalRelease {
+                    manifest: manifest.clone(),
+                    package_path: final_path.clone(),
+                    manifest_path,
+                    imported_at_ms: now_unix_ms(),
+                };
+                {
+                    let mut mgr = match self.state.update_manager.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    mgr.ready_to_install = Some(rel.clone());
+                    mgr.shared_release = Some(rel);
+                    mgr.download_phase = UpdateDownloadPhase::ReadyToInstall;
+                    mgr.last_error = None;
+                }
+                set_update_seeder_capability(&self.state, true);
+                self.state.emit(CoreEvent::UpdateReadyToInstall {
+                    manifest,
+                    package_path: final_path,
+                });
+                return Ok("already_ready".to_string());
+            } else {
+                let _ = std::fs::remove_file(&final_path);
+            }
+        }
+
+        // Choose the best currently reachable seeder (preferring Direct routes over Relayed).
+        let net = self.state.net()?;
+        let routes = net.routes();
+        let mut best_seeder: Option<(u8, DeviceId)> = None;
+        for did in &seeders {
+            if let Some(route) = routes.iter().find(|r| r.device_id == *did) {
+                let rank = match route.route {
+                    Route::Direct(_) => 0u8,
+                    Route::Relayed { .. } => 1u8,
+                };
+                if best_seeder.is_none_or(|(best_rank, _)| rank < best_rank) {
+                    best_seeder = Some((rank, *did));
+                }
+            }
+        }
+        let Some((_, seeder_did)) = best_seeder else {
+            return Err(CoreError::InvalidArgument(
+                "提供更新包的局域网设备当前不在线，请稍后重试".to_string(),
+            ));
+        };
+
+        let transfer_id = format!("upd-{}", ulid::Ulid::new());
+        {
+            let mut mgr = match self.state.update_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            mgr.active_download = Some(ActiveUpdateDownload {
+                manifest: manifest.clone(),
+                seeder_device_id: seeder_did,
+                transfer_id: transfer_id.clone(),
+                final_path,
+                bitmap_path,
+                downloaded_bytes: 0,
+                total_bytes: manifest.file_size,
+                resumed_bytes: 0,
+            });
+            mgr.download_phase = UpdateDownloadPhase::Downloading;
+            mgr.last_error = None;
+        }
+        self.state.emit(CoreEvent::UpdateStatusChanged);
+
+        let req = UpdatePackageRequest {
+            version: manifest.version.clone(),
+            blake3_hash: manifest.blake3_hash,
+            transfer_id: transfer_id.clone(),
+        };
+        if let Err(err) = net
+            .send_control_frame_to_peer_if_capable(
+                seeder_did,
+                CAP_SIGNED_UPDATE,
+                ControlFrame::UpdatePackageRequest(req),
+                false,
+            )
+            .await
+        {
+            let reason = format!("连接更新来源设备失败：{err}");
+            {
+                let mut mgr = match self.state.update_manager.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                mgr.active_download = None;
+                mgr.download_phase = UpdateDownloadPhase::Failed;
+                mgr.last_error = Some(reason.clone());
+            }
+            self.state.emit(CoreEvent::UpdateDownloadFailed {
+                version: manifest.version,
+                reason: reason.clone(),
+            });
+            return Err(CoreError::InvalidArgument(reason));
+        }
+
+        Ok(transfer_id)
+    }
+
+    /// Cancels tracking of an in-flight update download (retaining any `.part` chunks for resume).
+    pub fn cancel_update_download(&self) {
+        {
+            let mut mgr = match self.state.update_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            mgr.active_download = None;
+            if mgr.ready_to_install.is_none() {
+                mgr.download_phase = UpdateDownloadPhase::Idle;
+            }
+        }
+        self.state.emit(CoreEvent::UpdateStatusChanged);
+    }
+
+    /// Re-verifies the downloaded ready-to-install package (Ed25519 signature + full-file BLAKE3)
+    /// immediately prior to shutting down `lm-core` and launching the installer.
+    pub async fn verify_ready_update_package(
+        &self,
+    ) -> Result<(ReleaseManifest, PathBuf), CoreError> {
+        let (manifest, package_path, trusted_pks) = {
+            let mgr = match self.state.update_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let Some(ready) = mgr.ready_to_install.clone() else {
+                return Err(CoreError::InvalidArgument(
+                    "尚未准备好已校验的安装包".to_string(),
+                ));
+            };
+            (
+                ready.manifest,
+                ready.package_path,
+                mgr.trusted_publisher_pks.clone(),
+            )
+        };
+
+        let m_check = manifest.clone();
+        let p_check = package_path.clone();
+        tokio::task::spawn_blocking(move || {
+            verify_release_package_file(&m_check, &p_check, &trusted_pks)
+        })
+        .await
+        .map_err(|e| CoreError::TaskJoin(e.to_string()))??;
+
+        Ok((manifest, package_path))
+    }
+
+    // -----------------------------------------------------------------------
+    // Graceful Shutdown & Safe Installer Handoff
+    // -----------------------------------------------------------------------
+
+    /// Non-consuming safe shutdown for process exit / auto-update installer handoff:
+    /// stops background workers & network sockets, then executes SQLite
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` so `limes.db` is completely flushed before exiting.
+    pub async fn prepare_for_exit(&self) -> Result<(), CoreError> {
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut pending) = self.state.pending_transfers.lock() {
+            pending.clear();
+        }
+        let net_arc = self.state.net.write().ok().and_then(|mut g| g.take());
+        if let Some(net) = net_arc {
+            net.stop();
+        }
+        let db = self.state.storage.db().clone();
+        tokio::task::spawn_blocking(move || db.checkpoint_wal_truncate())
+            .await
+            .map_err(|e| CoreError::TaskJoin(e.to_string()))??;
+        Ok(())
+    }
 
     /// Gracefully stops background tasks and shuts down `lm-net` (`DirectNetNode`).
     pub async fn shutdown(mut self) {
@@ -4424,13 +4791,24 @@ async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent) {
                 return;
             }
             let uid_hex = id_to_hex(&peer.user_id);
-            let need_pull = state
-                .storage
-                .get_peer(uid_hex)
-                .await
-                .ok()
-                .flatten()
-                .is_none_or(|rec| (peer.profile_version as i64) > rec.profile_version);
+            let is_same_account =
+                peer.user_id == state.local_user_id() && peer.device_id != state.local_device_id();
+            let need_pull = if is_same_account {
+                let snap = state.local_profile_snapshot();
+                peer.profile_version > snap.profile_version
+                    || (peer.profile_version == snap.profile_version
+                        && (peer.display_name != snap.display_name
+                            || peer.department != snap.department
+                            || peer.status_text != snap.status_text))
+            } else {
+                state
+                    .storage
+                    .get_peer(uid_hex)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none_or(|rec| (peer.profile_version as i64) > rec.profile_version)
+            };
 
             state.emit(CoreEvent::PeerUpdated {
                 user_id: peer.user_id,
@@ -4446,6 +4824,20 @@ async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent) {
                 tokio::spawn(async move {
                     let _ = pull_peer_profile_inner(&st, peer.device_id, false).await;
                 });
+            }
+
+            if has_capability(peer.capability_flags, CAP_UPDATE_SEEDER) {
+                let already_tracked = state
+                    .update_manager
+                    .lock()
+                    .map(|m| m.available_seeders.contains(&peer.device_id))
+                    .unwrap_or(false);
+                if !already_tracked {
+                    let st = Arc::clone(state);
+                    tokio::spawn(async move {
+                        let _ = query_peer_for_update(&st, peer.device_id).await;
+                    });
+                }
             }
         }
         NetEvent::Discovery(DiscoveryEvent::PeerOffline {
@@ -4538,28 +4930,104 @@ async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent) {
             });
         }
         NetEvent::FileProgress(prog) => {
-            state.emit(CoreEvent::FileTransferProgress(prog));
+            let update_prog = {
+                let mut mgr = match state.update_manager.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if let Some(dl) = &mut mgr.active_download
+                    && dl.transfer_id == prog.transfer_id
+                {
+                    dl.downloaded_bytes = prog.transferred_bytes;
+                    dl.total_bytes = prog.total_bytes;
+                    dl.resumed_bytes = prog.resumed_bytes;
+                    Some((
+                        dl.manifest.version.clone(),
+                        prog.transferred_bytes,
+                        prog.total_bytes,
+                        prog.resumed_bytes,
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some((version, downloaded_bytes, total_bytes, resumed_bytes)) = update_prog {
+                state.emit(CoreEvent::UpdateDownloadProgress {
+                    version,
+                    downloaded_bytes,
+                    total_bytes,
+                    resumed_bytes,
+                });
+            } else {
+                state.emit(CoreEvent::FileTransferProgress(prog));
+            }
         }
         NetEvent::FileReceived { result, .. } => {
-            state.emit(CoreEvent::FileTransferCompleted {
-                transfer_id: result.transfer_id,
-                direction: TransferDirection::Recv,
-                file_name: result.file_name,
-                rel_path: String::new(),
-                total_size: result.total_size,
-                local_path: result.final_path,
-                instant_matched: result.instant_matched,
-            });
+            let matched_update = {
+                let mut mgr = match state.update_manager.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if mgr
+                    .active_download
+                    .as_ref()
+                    .is_some_and(|dl| dl.transfer_id == result.transfer_id)
+                {
+                    mgr.download_phase = UpdateDownloadPhase::Verifying;
+                    mgr.active_download.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(dl) = matched_update {
+                let st = Arc::clone(state);
+                let final_path = result.final_path;
+                tokio::spawn(async move {
+                    finalize_downloaded_update(st, dl, final_path).await;
+                });
+            } else {
+                state.emit(CoreEvent::FileTransferCompleted {
+                    transfer_id: result.transfer_id,
+                    direction: TransferDirection::Recv,
+                    file_name: result.file_name,
+                    rel_path: String::new(),
+                    total_size: result.total_size,
+                    local_path: result.final_path,
+                    instant_matched: result.instant_matched,
+                });
+            }
         }
         NetEvent::FileFailed {
             peer_device_id,
             reason,
         } => {
-            state.emit(CoreEvent::FileTransferFailed {
-                transfer_id: None,
-                peer_device_id,
-                reason,
-            });
+            let matched_update_ver = {
+                let mut mgr = match state.update_manager.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if mgr
+                    .active_download
+                    .as_ref()
+                    .is_some_and(|dl| dl.seeder_device_id == peer_device_id)
+                {
+                    let dl = mgr.active_download.take();
+                    mgr.download_phase = UpdateDownloadPhase::Failed;
+                    mgr.last_error = Some(reason.clone());
+                    dl.map(|d| d.manifest.version)
+                } else {
+                    None
+                }
+            };
+            if let Some(version) = matched_update_ver {
+                state.emit(CoreEvent::UpdateDownloadFailed { version, reason });
+            } else {
+                state.emit(CoreEvent::FileTransferFailed {
+                    transfer_id: None,
+                    peer_device_id,
+                    reason,
+                });
+            }
         }
         NetEvent::ChatReceived { .. } | NetEvent::ControlFrameReceived { .. } => {
             // Handled directly by `CoreControlHandler` on the active Stream 0x01.
@@ -4576,7 +5044,7 @@ fn on_peer_device_online(
     // 1. Immediately wake Outbox worker for this colleague.
     let _ = state.outbox_wake_tx.try_send(Some(peer_uid));
 
-    // 2. Pull updated profile (status_text + offline_notice) if newer.
+    // 2. Pull updated profile (status_text + offline_notice) if newer (for colleagues).
     if pull_profile && peer_uid != state.local_user_id() {
         let st = Arc::clone(state);
         tokio::spawn(async move {
@@ -4584,10 +5052,39 @@ fn on_peer_device_online(
         });
     }
 
-    // 3. Same-account device came online -> trigger automatic incremental sync!
+    // 2b. V1.1-A LAN P2P signed update discovery: push our verified shared release (if any) and
+    // query capable peers for any newer signed release.
+    {
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            let shared_manifest = st
+                .update_manager
+                .lock()
+                .ok()
+                .and_then(|m| m.shared_release.as_ref().map(|r| r.manifest.clone()));
+            if let Some(manifest) = shared_manifest
+                && let Ok(net) = st.net()
+            {
+                let _ = net
+                    .send_control_frame_to_peer_if_capable(
+                        peer_did,
+                        CAP_SIGNED_UPDATE,
+                        ControlFrame::UpdateAnnounce(UpdateAnnounce {
+                            manifest: Some(manifest),
+                        }),
+                        false,
+                    )
+                    .await;
+            }
+            let _ = query_peer_for_update(&st, peer_did).await;
+        });
+    }
+
+    // 3. Same-account device came online -> trigger automatic incremental history & profile sync!
     if peer_uid == state.local_user_id() && peer_did != state.local_device_id() {
         let st = Arc::clone(state);
         tokio::spawn(async move {
+            let _ = pull_peer_profile_inner(&st, peer_did, false).await;
             let _ = sync_with_own_device_inner(&st, peer_did).await;
         });
         return;
@@ -5113,67 +5610,223 @@ pub(crate) async fn pull_peer_profile_inner(
         }
     }
 
-    let now_ms = now_unix_ms() as i64;
-    let mut avatar_hash_hex = profile.avatar_hash.map(|h| id_to_hex(&h));
-    if let Some(bytes) = &profile.avatar_bytes
-        && !bytes.is_empty()
-        && let Ok((cas_rec, _)) = state
-            .storage
-            .put_cas_object(
-                bytes.clone(),
-                detect_avatar_mime(bytes).to_string(),
-                true,
-                now_ms,
-            )
-            .await
-    {
-        avatar_hash_hex = Some(cas_rec.hash);
-    }
+    let outcome = state.apply_incoming_profile_sync(&profile).await?;
 
-    let uid_hex = id_to_hex(&profile.user_id);
-    if state.storage.get_peer(uid_hex.clone()).await?.is_none() {
-        state
-            .storage
-            .upsert_peer(PeerRecord {
-                user_id: uid_hex,
-                display_name: profile.display_name.clone(),
-                department: profile.department.clone(),
-                avatar_hash: avatar_hash_hex,
-                remark: String::new(),
-                status_text: profile.status_text.clone(),
-                offline_notice: profile.offline_notice.clone(),
-                profile_version: profile.profile_version as i64,
-                is_blocked: state.is_user_blocked(&profile.user_id),
-                is_self: profile.user_id == state.local_user_id(),
-                updated_at: now_ms,
-            })
-            .await?;
-    } else {
-        let _ = state
-            .storage
-            .update_peer_profile(
-                uid_hex,
-                profile.display_name.clone(),
-                profile.department.clone(),
-                avatar_hash_hex,
-                profile.status_text.clone(),
-                profile.offline_notice.clone(),
-                profile.profile_version as i64,
-                now_ms,
+    // If we pulled from another own device and our local profile is strictly newer under LWW,
+    // push our authoritative profile back so both devices converge automatically.
+    if outcome.should_push_local_newer {
+        let include_avatar = state.local_profile_snapshot().avatar_hash.is_some();
+        let local_sync = state.build_profile_sync(include_avatar).await;
+        let _ = net
+            .send_control_frame_to_peer(
+                peer_device_id,
+                ControlFrame::ProfileSync(local_sync),
+                false,
             )
-            .await?;
+            .await;
     }
-
-    state.emit(CoreEvent::PeerProfileUpdated {
-        user_id: profile.user_id,
-        display_name: profile.display_name.clone(),
-        department: profile.department.clone(),
-        status_text: profile.status_text.clone(),
-        offline_notice: profile.offline_notice.clone(),
-        profile_version: profile.profile_version,
-    });
 
     Ok(profile)
+}
+
+fn set_update_seeder_capability(state: &Arc<SharedCoreState>, seeding: bool) {
+    if let Ok(net) = state.net() {
+        net.update_local_profile(|p| {
+            if seeding {
+                p.capability_flags |= CAP_UPDATE_SEEDER;
+            } else {
+                p.capability_flags &= !CAP_UPDATE_SEEDER;
+            }
+        });
+        net.update_discovery_profile(|p| {
+            if seeding {
+                p.capability_flags |= CAP_UPDATE_SEEDER;
+            } else {
+                p.capability_flags &= !CAP_UPDATE_SEEDER;
+            }
+        });
+    }
+}
+
+async fn broadcast_update_announce(state: &Arc<SharedCoreState>, manifest: ReleaseManifest) {
+    let Ok(net) = state.net() else {
+        return;
+    };
+    let local_did = state.local_device_id();
+    let frame = ControlFrame::UpdateAnnounce(UpdateAnnounce {
+        manifest: Some(manifest),
+    });
+    for route in net.routes() {
+        if route.device_id == local_did
+            || state.is_user_blocked(&route.user_id)
+            || state.is_device_revoked(&route.device_id)
+        {
+            continue;
+        }
+        let _ = net
+            .send_control_frame_to_peer_if_capable(
+                route.device_id,
+                CAP_SIGNED_UPDATE,
+                frame.clone(),
+                false,
+            )
+            .await;
+    }
+}
+
+async fn query_peer_for_update(
+    state: &Arc<SharedCoreState>,
+    peer_device_id: DeviceId,
+) -> Result<(), CoreError> {
+    let (target_platform, current_version) = {
+        let mgr = match state.update_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        (mgr.target_platform.clone(), mgr.current_version.clone())
+    };
+    let net = state.net()?;
+    let reply = net
+        .send_control_frame_to_peer_if_capable(
+            peer_device_id,
+            CAP_SIGNED_UPDATE,
+            ControlFrame::UpdateQuery(UpdateQuery {
+                target_platform,
+                current_version,
+            }),
+            true,
+        )
+        .await?;
+    if let Some(ControlFrame::UpdateAnnounce(UpdateAnnounce {
+        manifest: Some(manifest),
+    })) = reply
+    {
+        let res = {
+            let mut mgr = match state.update_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            mgr.record_discovered_manifest(manifest, peer_device_id)
+        };
+        if let Ok(Some((verified_manifest, seeder_count))) = res {
+            state.emit(CoreEvent::UpdateAvailable {
+                manifest: verified_manifest,
+                seeder_count,
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn finalize_downloaded_update(
+    state: Arc<SharedCoreState>,
+    dl: ActiveUpdateDownload,
+    final_path: PathBuf,
+) {
+    let trusted_pks = {
+        let mgr = match state.update_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        mgr.trusted_publisher_pks.clone()
+    };
+
+    let m_check = dl.manifest.clone();
+    let p_check = final_path.clone();
+    let verify_res = tokio::task::spawn_blocking(move || {
+        verify_release_package_file(&m_check, &p_check, &trusted_pks)
+    })
+    .await;
+
+    match verify_res {
+        Ok(Ok(())) => {
+            let manifest_path = match write_verified_manifest_alongside(&final_path, &dl.manifest) {
+                Ok(p) => p,
+                Err(err) => {
+                    let reason = format!("保存更新清单失败：{err}");
+                    {
+                        let mut mgr = match state.update_manager.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        mgr.download_phase = UpdateDownloadPhase::Failed;
+                        mgr.last_error = Some(reason.clone());
+                    }
+                    state.emit(CoreEvent::UpdateDownloadFailed {
+                        version: dl.manifest.version,
+                        reason,
+                    });
+                    return;
+                }
+            };
+
+            let verified = VerifiedLocalRelease {
+                manifest: dl.manifest.clone(),
+                package_path: final_path.clone(),
+                manifest_path,
+                imported_at_ms: now_unix_ms(),
+            };
+            {
+                let mut mgr = match state.update_manager.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                mgr.ready_to_install = Some(verified.clone());
+                // Also become a verified seeder on the LAN once downloaded & doubly verified!
+                let replace_shared = match &mgr.shared_release {
+                    None => true,
+                    Some(prev) => lm_proto::compare_versions(
+                        &verified.manifest.version,
+                        &prev.manifest.version,
+                    )
+                    .map(|ord| ord != std::cmp::Ordering::Less)
+                    .unwrap_or(true),
+                };
+                if replace_shared {
+                    mgr.shared_release = Some(verified);
+                }
+                mgr.download_phase = UpdateDownloadPhase::ReadyToInstall;
+                mgr.last_error = None;
+            }
+            set_update_seeder_capability(&state, true);
+            broadcast_update_announce(&state, dl.manifest.clone()).await;
+            state.emit(CoreEvent::UpdateReadyToInstall {
+                manifest: dl.manifest,
+                package_path: final_path,
+            });
+        }
+        Ok(Err(err)) => {
+            let _ = std::fs::remove_file(&final_path);
+            let reason = format!("安装包未通过安全校验，已自动拦截并清理：{err}");
+            {
+                let mut mgr = match state.update_manager.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                mgr.download_phase = UpdateDownloadPhase::Failed;
+                mgr.last_error = Some(reason.clone());
+            }
+            state.emit(CoreEvent::UpdateDownloadFailed {
+                version: dl.manifest.version,
+                reason,
+            });
+        }
+        Err(err) => {
+            let reason = format!("安装包校验任务异常：{err}");
+            {
+                let mut mgr = match state.update_manager.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                mgr.download_phase = UpdateDownloadPhase::Failed;
+                mgr.last_error = Some(reason.clone());
+            }
+            state.emit(CoreEvent::UpdateDownloadFailed {
+                version: dl.manifest.version,
+                reason,
+            });
+        }
+    }
 }
 
 async fn push_profile_to_online_peers(state: &Arc<SharedCoreState>, include_avatar: bool) {

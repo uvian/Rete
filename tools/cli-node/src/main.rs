@@ -11,20 +11,22 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use lm_core::{
     AutoReplyConfig, CoreConfig, CoreEvent, LimesCore, dm_conv_id, hex_to_id, id_to_hex,
     short_id_hex,
 };
+use lm_crypto::{ReleasePublisherKeypair, verify_release_package_file};
 use lm_net::{
     DEFAULT_MAX_RELAY_MB_PER_SEC, DEFAULT_MAX_RELAY_STREAMS, NicFilterConfig, PeerRoute,
     RelayConfig, Route, SimulatedSubnet,
 };
 use lm_proto::{
     DEFAULT_CHUNK_SIZE, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT, DeviceId, DeviceType,
-    PairingQrPayload, PresenceStatus, UserId,
+    PairingQrPayload, PresenceStatus, ReleaseManifest, ReleaseManifestJson, UserId,
+    current_target_platform,
 };
 use lm_storage::{DEFAULT_DESKTOP_AUTO_ACCEPT_MAX_MB, DEFAULT_DISK_FREE_RESERVE_MB};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -101,7 +103,17 @@ enum ResolvedTarget {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = match parse_args(std::env::args().skip(1))? {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = raw_args.first().map(String::as_str) {
+        if first == "sign-release" {
+            return run_sign_release_subcommand(&raw_args[1..]);
+        }
+        if first == "keygen-release" {
+            return run_keygen_release_subcommand(&raw_args[1..]);
+        }
+    }
+
+    let args = match parse_args(raw_args.into_iter())? {
         Some(a) => a,
         None => return Ok(()),
     };
@@ -319,6 +331,18 @@ fn print_core_event(ev: CoreEvent, last_pct: &AtomicU64, started: Instant) {
                 short_id_hex(&user_id)
             );
         }
+        CoreEvent::SelfProfileUpdated {
+            display_name,
+            department,
+            status_text,
+            offline_notice,
+            profile_version,
+            ..
+        } => {
+            println!(
+                "[SELF-PROFILE] ~ {display_name} ({department}) v{profile_version} status='{status_text}' offline_notice='{offline_notice}'"
+            );
+        }
         CoreEvent::PresenceChanged { presence } => {
             println!("[PRESENCE] local presence -> {presence:?}");
         }
@@ -530,6 +554,37 @@ fn print_core_event(ev: CoreEvent, last_pct: &AtomicU64, started: Instant) {
         } => {
             println!("[HEAL] nics={nic_count} is_bridge={is_bridge}");
         }
+        CoreEvent::UpdateAvailable {
+            manifest,
+            seeder_count,
+        } => {
+            println!(
+                "[UPDATE] available v{} ({} B, seeders={seeder_count})",
+                manifest.version, manifest.file_size
+            );
+        }
+        CoreEvent::UpdateDownloadProgress {
+            version,
+            downloaded_bytes,
+            total_bytes,
+            ..
+        } => {
+            println!("[UPDATE] downloading v{version}: {downloaded_bytes}/{total_bytes} B");
+        }
+        CoreEvent::UpdateReadyToInstall {
+            manifest,
+            package_path,
+        } => {
+            println!(
+                "[UPDATE] verified & ready v{} at {}",
+                manifest.version,
+                package_path.display()
+            );
+        }
+        CoreEvent::UpdateDownloadFailed { version, reason } => {
+            println!("[UPDATE] failed v{version}: {reason}");
+        }
+        CoreEvent::UpdateStatusChanged => {}
     }
 }
 
@@ -1284,6 +1339,169 @@ fn print_usage() {
     println!("  --chunk-size <BYTES>           File transfer chunk size (default: 1048576)");
     println!("  --oneshot-msg <IP:PORT> <TEXT> Send a single Stream 0x01 text message and exit");
     println!("  --oneshot-file <IP:PORT> <FILE> Send a single Stream 0x02 resumable file and exit");
+    println!();
+    println!("Subcommands (V1.1-A Signed Release Tooling):");
+    println!("  cli-node keygen-release [--out <KEY_JSON_PATH>]");
+    println!(
+        "  cli-node sign-release --key <HEX_OR_FILE> --file <INSTALLER> --version <X.Y.Z> [--min-version <X.Y.Z>] [--platform <PLATFORM>] [--changelog <TEXT|@FILE>] [--out <MANIFEST.limes-release.json>]"
+    );
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ReleaseKeyFile {
+    publisher_pk_hex: String,
+    publisher_sk_hex: String,
+}
+
+fn run_keygen_release_subcommand(args: &[String]) -> Result<()> {
+    let mut out_path: Option<PathBuf> = None;
+    let mut iter = args.iter().cloned();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "-h" | "--help" => {
+                println!("Usage: cli-node keygen-release [--out <KEY_JSON_PATH>]");
+                return Ok(());
+            }
+            "--out" => {
+                out_path = Some(PathBuf::from(next_val(&mut iter, "--out")?));
+            }
+            other => bail!("unknown keygen-release argument: {other}"),
+        }
+    }
+
+    let kp = ReleasePublisherKeypair::generate();
+    let pk_hex = kp.public_key_hex();
+    let sk_hex = kp.secret_hex();
+    if let Some(path) = out_path {
+        let model = ReleaseKeyFile {
+            publisher_pk_hex: pk_hex.clone(),
+            publisher_sk_hex: (*sk_hex).clone(),
+        };
+        let content = serde_json::to_string_pretty(&model)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, content)?;
+        println!("[RELEASE-KEY] saved keypair to {}", path.display());
+        println!("[RELEASE-KEY] public_key  = {pk_hex}");
+    } else {
+        println!("publisher_pk_hex = {pk_hex}");
+        println!("publisher_sk_hex = {}", *sk_hex);
+    }
+    Ok(())
+}
+
+fn load_publisher_keypair(key_arg: &str) -> Result<ReleasePublisherKeypair> {
+    let trimmed = key_arg.trim();
+    if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(ReleasePublisherKeypair::from_secret_hex(trimmed)?);
+    }
+    let path = Path::new(trimmed);
+    if !path.is_file() {
+        bail!("--key must be a 64-char hex Ed25519 secret seed or an existing key file path");
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let content = raw.trim();
+    if content.starts_with('{') {
+        let parsed: ReleaseKeyFile = serde_json::from_str(content)?;
+        return Ok(ReleasePublisherKeypair::from_secret_hex(
+            &parsed.publisher_sk_hex,
+        )?);
+    }
+    Ok(ReleasePublisherKeypair::from_secret_hex(content)?)
+}
+
+fn run_sign_release_subcommand(args: &[String]) -> Result<()> {
+    let mut key_arg: Option<String> = None;
+    let mut file_path: Option<PathBuf> = None;
+    let mut version: Option<String> = None;
+    let mut min_version = "0.1.0".to_string();
+    let mut platform = current_target_platform().to_string();
+    let mut changelog = String::new();
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut iter = args.iter().cloned();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: cli-node sign-release --key <HEX_OR_FILE> --file <INSTALLER> --version <X.Y.Z> [--min-version <X.Y.Z>] [--platform <PLATFORM>] [--changelog <TEXT|@FILE>] [--out <MANIFEST.limes-release.json>]"
+                );
+                return Ok(());
+            }
+            "--key" => key_arg = Some(next_val(&mut iter, "--key")?),
+            "--file" => file_path = Some(PathBuf::from(next_val(&mut iter, "--file")?)),
+            "--version" => version = Some(next_val(&mut iter, "--version")?),
+            "--min-version" => min_version = next_val(&mut iter, "--min-version")?,
+            "--platform" => platform = next_val(&mut iter, "--platform")?,
+            "--changelog" => {
+                let raw = next_val(&mut iter, "--changelog")?;
+                if let Some(p) = raw.strip_prefix('@') {
+                    changelog = std::fs::read_to_string(p)?;
+                } else {
+                    changelog = raw;
+                }
+            }
+            "--out" => out_path = Some(PathBuf::from(next_val(&mut iter, "--out")?)),
+            other => bail!("unknown sign-release argument: {other}"),
+        }
+    }
+
+    let key_arg = key_arg.ok_or_else(|| anyhow::anyhow!("missing required --key"))?;
+    let file_path = file_path.ok_or_else(|| anyhow::anyhow!("missing required --file"))?;
+    let version = version.ok_or_else(|| anyhow::anyhow!("missing required --version"))?;
+    if !file_path.is_file() {
+        bail!("installer file does not exist: {}", file_path.display());
+    }
+
+    let kp = load_publisher_keypair(&key_arg)?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let manifest = kp.sign_release_file(
+        &file_path,
+        version,
+        min_version,
+        platform,
+        changelog,
+        now_ms,
+    )?;
+
+    let target_out = out_path.unwrap_or_else(|| {
+        let stem = file_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("release");
+        file_path.with_file_name(format!("{stem}.limes-release.json"))
+    });
+    if let Some(parent) = target_out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let json_model = manifest.to_json_model();
+    let json_text = serde_json::to_string_pretty(&json_model)?;
+    std::fs::write(&target_out, &json_text)?;
+
+    // Self-verify roundtrip immediately.
+    let reparsed_model: ReleaseManifestJson = serde_json::from_str(&json_text)?;
+    let reparsed = ReleaseManifest::from_json_model(reparsed_model)?;
+    verify_release_package_file(&reparsed, &file_path, &[kp.public_key()])?;
+
+    println!("[SIGN-RELEASE] signed & verified successfully:");
+    println!("  version      = {}", reparsed.version);
+    println!("  platform     = {}", reparsed.target_platform);
+    println!("  file_name    = {}", reparsed.file_name);
+    println!("  file_size    = {} B", reparsed.file_size);
+    println!("  blake3_hash  = {}", id_to_hex(&reparsed.blake3_hash));
+    println!("  publisher_pk = {}", id_to_hex(&reparsed.publisher_pk));
+    println!("  manifest_out = {}", target_out.display());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1320,5 +1538,57 @@ mod tests {
         assert_eq!(parsed.max_relay_streams, 32);
         assert_eq!(parsed.auto_accept_max_mb, 50);
         assert!(parsed.relay_enabled);
+    }
+
+    #[test]
+    fn keygen_and_sign_release_subcommands_produce_verifiable_manifest() {
+        let base = if Path::new("D:\\").exists() {
+            PathBuf::from("D:\\Cache\\limes\\test-tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!("cli-sign-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let key_path = dir.join("publisher-key.json");
+        let installer_path = dir.join("Limes_0.2.0_x64-setup.exe");
+        let manifest_path = dir.join("Limes_0.2.0_x64-setup.limes-release.json");
+        std::fs::write(&installer_path, b"FAKE-LIMES-INSTALLER-PAYLOAD-V0.2.0").unwrap();
+
+        run_keygen_release_subcommand(&[
+            "--out".to_string(),
+            key_path.to_string_lossy().into_owned(),
+        ])
+        .expect("keygen-release");
+        assert!(key_path.is_file());
+
+        run_sign_release_subcommand(&[
+            "--key".to_string(),
+            key_path.to_string_lossy().into_owned(),
+            "--file".to_string(),
+            installer_path.to_string_lossy().into_owned(),
+            "--version".to_string(),
+            "0.2.0".to_string(),
+            "--min-version".to_string(),
+            "0.1.0".to_string(),
+            "--platform".to_string(),
+            "windows-x86_64".to_string(),
+            "--changelog".to_string(),
+            "新增局域网离线更新".to_string(),
+            "--out".to_string(),
+            manifest_path.to_string_lossy().into_owned(),
+        ])
+        .expect("sign-release");
+        assert!(manifest_path.is_file());
+
+        let kp = load_publisher_keypair(key_path.to_str().unwrap()).unwrap();
+        let raw = std::fs::read_to_string(&manifest_path).unwrap();
+        let model: ReleaseManifestJson = serde_json::from_str(&raw).unwrap();
+        let manifest = ReleaseManifest::from_json_model(model).unwrap();
+        verify_release_package_file(&manifest, &installer_path, &[kp.public_key()])
+            .expect("verify generated manifest");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

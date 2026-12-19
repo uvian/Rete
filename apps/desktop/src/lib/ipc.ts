@@ -46,6 +46,7 @@ import type {
   UiCoreEvent,
   UiPresence,
   UpdateAppSettingsPatch,
+  UpdateStatusDto,
   WebShareStatusDto,
   WorkbenchSnapshotDto,
 } from "../types/limes";
@@ -994,6 +995,64 @@ export const limesApi = {
 
   restartApp(): Promise<void> {
     return invoke<void>("restart_app");
+  },
+
+  // --- V1.1-A: LAN P2P Signed Auto-Update ---
+
+  getUpdateStatus(): Promise<UpdateStatusDto> {
+    return invoke<UpdateStatusDto>("get_update_status");
+  },
+
+  checkLanUpdates(): Promise<UpdateStatusDto> {
+    return invoke<UpdateStatusDto>("check_lan_updates");
+  },
+
+  importSignedRelease(
+    packagePath: string,
+    manifestPath: string,
+  ): Promise<UpdateStatusDto> {
+    return invoke<UpdateStatusDto>("import_signed_release", {
+      packagePath,
+      manifestPath,
+    });
+  },
+
+  clearSharedRelease(): Promise<UpdateStatusDto> {
+    return invoke<UpdateStatusDto>("clear_shared_release");
+  },
+
+  downloadAvailableUpdate(): Promise<UpdateStatusDto> {
+    return invoke<UpdateStatusDto>("download_available_update");
+  },
+
+  cancelUpdateDownload(): Promise<UpdateStatusDto> {
+    return invoke<UpdateStatusDto>("cancel_update_download");
+  },
+
+  applyVerifiedUpdate(): Promise<void> {
+    return invoke<void>("apply_verified_update");
+  },
+
+  async pickUpdateInstallerFile(): Promise<string | null> {
+    const selected = await open({
+      multiple: false,
+      directory: false,
+      title: "选择新版本安装包 (.exe / .msi)",
+      filters: [{ name: "Windows 安装包", extensions: ["exe", "msi"] }],
+    });
+    if (!selected || Array.isArray(selected)) return null;
+    return selected;
+  },
+
+  async pickUpdateManifestFile(): Promise<string | null> {
+    const selected = await open({
+      multiple: false,
+      directory: false,
+      title: "选择签名更新清单 (.limes-release.json)",
+      filters: [{ name: "更新清单", extensions: ["json"] }],
+    });
+    if (!selected || Array.isArray(selected)) return null;
+    return selected;
   },
 
   diagnoseWindowsNetwork(): Promise<NetworkDiagnosticReportDto> {

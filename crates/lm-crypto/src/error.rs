@@ -17,6 +17,14 @@ pub enum CryptoError {
     #[error("invalid cryptographic signature")]
     InvalidSignature,
 
+    /// Release manifest was signed by a public key not in the trusted publisher list.
+    #[error("untrusted release publisher key")]
+    UntrustedPublisher,
+
+    /// Release installer file failed size or whole-file BLAKE3 integrity check.
+    #[error("release package integrity mismatch: {reason}")]
+    ReleaseIntegrityMismatch { reason: String },
+
     /// Keyed authentication MAC verification failed (e.g., wrong pairing secret).
     #[error("invalid authentication MAC")]
     InvalidAuthMac,

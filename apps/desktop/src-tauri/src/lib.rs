@@ -4,6 +4,7 @@ mod commands_6b;
 mod commands_7a;
 mod commands_7b;
 mod commands_fix5;
+mod commands_update;
 mod diag_zip;
 mod dto;
 mod events;
@@ -127,7 +128,13 @@ pub fn run() {
         LimesConfig::default()
     });
 
+    let display_name = if !persisted_cfg.profile.display_name.trim().is_empty() {
+        persisted_cfg.profile.display_name.clone()
+    } else {
+        display_name
+    };
     let mut cfg = CoreConfig::desktop(data_dir.clone(), display_name, device_name);
+    cfg.department = persisted_cfg.profile.department.clone();
     cfg.network_id = persisted_cfg.network.network_id.clone();
     cfg.relay.enabled = persisted_cfg.network.relay_enabled;
     cfg.allow_nudge = persisted_cfg.notifications.allow_nudge;
@@ -138,6 +145,12 @@ pub fn run() {
     cfg.file_policy.desktop_auto_accept_max_mb = persisted_cfg.storage.desktop_auto_accept_max_mb;
     cfg.file_policy.desktop_auto_accept_all = persisted_cfg.storage.desktop_auto_accept_all;
     cfg.tz_offset_minutes = persisted_cfg.general.tz_offset_minutes;
+    cfg.trusted_release_pks = persisted_cfg
+        .update
+        .trusted_publisher_pks
+        .iter()
+        .filter_map(|hex| lm_core::hex_to_id(hex).ok())
+        .collect();
 
     let core = match tauri::async_runtime::block_on(LimesCore::start(cfg)) {
         Ok(core) => Arc::new(core),
@@ -310,6 +323,14 @@ pub fn run() {
             commands_7b::copy_image_to_clipboard,
             commands_7b::take_pending_ocr_target,
             commands_7b::get_active_pin_count,
+            // V1.1-A commands (LAN P2P Signed Auto-Update)
+            commands_update::get_update_status,
+            commands_update::check_lan_updates,
+            commands_update::import_signed_release,
+            commands_update::clear_shared_release,
+            commands_update::download_available_update,
+            commands_update::cancel_update_download,
+            commands_update::apply_verified_update,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();

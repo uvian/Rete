@@ -711,3 +711,106 @@ fn length_prefixed_codec_enforces_bounds_and_truncation() {
         })
     ));
 }
+
+#[test]
+fn signed_update_manifest_frames_semver_and_validation() {
+    use lm_proto::{
+        CAP_SIGNED_UPDATE, CAP_UPDATE_SEEDER, ReleaseManifest, ReleaseManifestJson, UpdateAnnounce,
+        UpdatePackageRequest, UpdateQuery, compare_versions, is_version_compatible,
+        is_version_newer, parse_semver, platform_matches,
+    };
+
+    assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_SIGNED_UPDATE));
+    assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_SIGNED_UPDATE));
+    assert!(!has_capability(CAP_DEFAULT_DESKTOP, CAP_UPDATE_SEEDER));
+
+    // SemVer parsing and ordering.
+    assert!(parse_semver("0.2.0").is_ok());
+    assert!(parse_semver("v1.2.3-rc.1").is_ok());
+    assert!(parse_semver("not-a-ver").is_err());
+    assert_eq!(
+        compare_versions("0.2.0", "0.1.0").unwrap(),
+        std::cmp::Ordering::Greater
+    );
+    assert_eq!(
+        compare_versions("0.10.0", "0.2.0").unwrap(),
+        std::cmp::Ordering::Greater
+    );
+    assert_eq!(
+        compare_versions("1.0.0", "1.0.0-rc.1").unwrap(),
+        std::cmp::Ordering::Greater
+    );
+    assert!(is_version_newer("0.2.0", "0.1.0").unwrap());
+    assert!(!is_version_newer("0.1.0", "0.2.0").unwrap());
+    assert!(!is_version_newer("0.2.0", "0.2.0").unwrap());
+    assert!(is_version_compatible("0.1.5", "0.1.0").unwrap());
+    assert!(!is_version_compatible("0.0.9", "0.1.0").unwrap());
+    assert!(platform_matches("windows-x86_64", "windows-x86_64"));
+    assert!(platform_matches("any", "windows-x86_64"));
+    assert!(!platform_matches("linux-x86_64", "windows-x86_64"));
+
+    let manifest = ReleaseManifest {
+        version: "0.2.0".to_string(),
+        min_compatible_version: "0.1.0".to_string(),
+        target_platform: "windows-x86_64".to_string(),
+        file_name: "Limes_0.2.0_x64-setup.exe".to_string(),
+        file_size: 48_000_000,
+        blake3_hash: [0x3C; 32],
+        changelog: "1. 支持局域网自动更新\n2. 优化多端资料同步".to_string(),
+        published_at_ms: 1_766_000_000_000,
+        publisher_pk: [0x1A; 32],
+        signature: [0x9F; 64],
+    };
+    manifest.validate().unwrap();
+
+    // JSON model round-trip.
+    let json_model: ReleaseManifestJson = manifest.to_json_model();
+    let restored = ReleaseManifest::from_json_model(json_model).unwrap();
+    assert_eq!(restored, manifest);
+
+    // ControlFrame trailing update variants wire round-trip.
+    let update_frames = vec![
+        ControlFrame::UpdateAnnounce(UpdateAnnounce {
+            manifest: Some(manifest.clone()),
+        }),
+        ControlFrame::UpdateAnnounce(UpdateAnnounce { manifest: None }),
+        ControlFrame::UpdateQuery(UpdateQuery {
+            current_version: "0.1.0".to_string(),
+            target_platform: "windows-x86_64".to_string(),
+        }),
+        ControlFrame::UpdatePackageRequest(UpdatePackageRequest {
+            version: "0.2.0".to_string(),
+            blake3_hash: [0x3C; 32],
+            transfer_id: "__limes_update__:01JFUPD01".to_string(),
+        }),
+    ];
+    for frame in update_frames {
+        let wire = encode_length_prefixed(&frame, MAX_CONTROL_FRAME_BYTES).unwrap();
+        let (decoded, consumed): (ControlFrame, usize) =
+            decode_length_prefixed(&wire, MAX_CONTROL_FRAME_BYTES).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert_eq!(decoded, frame);
+    }
+
+    // Reject path traversal & invalid file names.
+    for bad_name in [
+        "../evil.exe",
+        "dir/installer.exe",
+        "dir\\installer.exe",
+        "",
+        "..",
+    ] {
+        let mut bad = manifest.clone();
+        bad.file_name = bad_name.to_string();
+        assert!(bad.validate().is_err(), "expected error for '{bad_name}'");
+    }
+
+    // Reject zero file_size and non-semver version.
+    let mut zero_size = manifest.clone();
+    zero_size.file_size = 0;
+    assert!(zero_size.validate().is_err());
+
+    let mut bad_ver = manifest.clone();
+    bad_ver.version = "latest".to_string();
+    assert!(bad_ver.validate().is_err());
+}

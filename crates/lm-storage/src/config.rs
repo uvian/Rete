@@ -79,13 +79,18 @@ impl DataDirLayout {
         self.root.join("wallpapers")
     }
 
-    /// Creates `<DataDir>` and all standard subdirectories (`cas/`, `RecvFiles/`, `logs/`, `wallpapers/`).
+    pub fn updates_dir(&self) -> PathBuf {
+        self.root.join("updates")
+    }
+
+    /// Creates `<DataDir>` and all standard subdirectories (`cas/`, `RecvFiles/`, `logs/`, `wallpapers/`, `updates/`).
     pub fn ensure_dirs(&self) -> Result<(), StorageError> {
         std::fs::create_dir_all(&self.root)?;
         std::fs::create_dir_all(self.cas_dir())?;
         std::fs::create_dir_all(self.default_recv_files_dir())?;
         std::fs::create_dir_all(self.logs_dir())?;
         std::fs::create_dir_all(self.wallpapers_dir())?;
+        std::fs::create_dir_all(self.updates_dir())?;
         Ok(())
     }
 }
@@ -372,10 +377,33 @@ impl Default for OcrSettingsConfig {
     }
 }
 
+/// `[profile]` section persisted in `<DataDir>/limes.toml` (synchronized across own devices).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileConfig {
+    pub display_name: String,
+    pub department: String,
+    pub avatar_hash: Option<String>,
+    pub status_text: String,
+    pub offline_notice: String,
+    pub profile_version: u64,
+    pub updated_at_ms: u64,
+}
+
+/// `[update]` section persisted in `<DataDir>/limes.toml` (V1.1-A LAN P2P signed auto-update).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettingsConfig {
+    /// Optional hex-encoded Ed25519 publisher public keys overriding the built-in trusted key
+    /// (for intranet self-hosted release signing or development testing).
+    pub trusted_publisher_pks: Vec<String>,
+}
+
 /// Root configuration stored in `<DataDir>/limes.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LimesConfig {
+    pub profile: ProfileConfig,
     pub storage: StorageConfig,
     pub general: GeneralConfig,
     pub appearance: AppearanceConfig,
@@ -385,6 +413,7 @@ pub struct LimesConfig {
     pub network: NetworkSettingsConfig,
     pub shortcuts: ShortcutsConfig,
     pub ocr: OcrSettingsConfig,
+    pub update: UpdateSettingsConfig,
 }
 
 impl LimesConfig {
@@ -558,6 +587,47 @@ hide_preview = true
         cfg.save_atomic(&layout.config_path()).expect("save config");
         let reloaded = LimesConfig::load_or_default(&layout.config_path()).expect("reload config");
         assert_eq!(reloaded.appearance, cfg.appearance);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_and_update_config_roundtrip_and_legacy_defaults() {
+        let legacy_toml = "[general]\ntheme_mode = \"light\"\n";
+        let legacy: LimesConfig = toml::from_str(legacy_toml).expect("parse legacy");
+        assert_eq!(legacy.profile, ProfileConfig::default());
+        assert_eq!(legacy.update, UpdateSettingsConfig::default());
+
+        let base = if Path::new("D:\\").exists() {
+            PathBuf::from("D:\\Cache\\limes\\test-tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!("limes-cfg-prof-upd-{}", ulid::Ulid::new()));
+        let layout = DataDirLayout::new(&dir);
+        layout.ensure_dirs().expect("ensure dirs");
+        assert!(layout.updates_dir().is_dir());
+
+        let cfg = LimesConfig {
+            profile: ProfileConfig {
+                display_name: "林工".to_string(),
+                department: "总图规划室".to_string(),
+                avatar_hash: Some("a".repeat(64)),
+                status_text: "评审中".to_string(),
+                offline_notice: "外出踏勘".to_string(),
+                profile_version: 5,
+                updated_at_ms: 1_766_000_001_000,
+            },
+            update: UpdateSettingsConfig {
+                trusted_publisher_pks: vec!["b".repeat(64)],
+            },
+            ..Default::default()
+        };
+
+        cfg.save_atomic(&layout.config_path()).expect("save config");
+        let reloaded = LimesConfig::load_or_default(&layout.config_path()).expect("reload config");
+        assert_eq!(reloaded.profile, cfg.profile);
+        assert_eq!(reloaded.update, cfg.update);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

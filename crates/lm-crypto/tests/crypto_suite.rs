@@ -600,3 +600,98 @@ fn blake3_10mb_virtual_file_streaming_chunk_hashing() {
         Err(CryptoError::InvalidChunkSize(0))
     ));
 }
+
+#[test]
+fn signed_release_manifest_verification_tamper_and_forged_key_rejection() {
+    use lm_crypto::{
+        OFFICIAL_RELEASE_PUBLISHER_PK, ReleasePublisherKeypair, effective_trusted_publisher_pks,
+        verify_release_manifest, verify_release_package_file,
+    };
+
+    // Built-in official publisher PK is a valid Ed25519 verifying key.
+    let default_trusted = effective_trusted_publisher_pks(&[]);
+    assert_eq!(default_trusted.len(), 1);
+    assert_eq!(default_trusted[0], OFFICIAL_RELEASE_PUBLISHER_PK);
+
+    let publisher = ReleasePublisherKeypair::generate();
+    let restored = ReleasePublisherKeypair::from_secret_hex(&publisher.secret_hex()).unwrap();
+    assert_eq!(restored.public_key(), publisher.public_key());
+
+    let forged_publisher = ReleasePublisherKeypair::generate();
+    let trusted = vec![publisher.public_key()];
+
+    let tmp_dir = if std::path::Path::new("D:\\").exists() {
+        std::path::PathBuf::from("D:\\Cache\\limes\\test-tmp")
+    } else {
+        std::env::temp_dir().join("limes-crypto-tests")
+    };
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let pkg_path = tmp_dir.join(format!("Limes_0.2.0_test_{}.exe", std::process::id()));
+    let payload: Vec<u8> = (0..131_072u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&pkg_path, &payload).unwrap();
+
+    // 1. Valid signature + unmodified installer passes full verification.
+    let manifest = publisher
+        .sign_release_file(
+            &pkg_path,
+            "0.2.0".to_string(),
+            "0.1.0".to_string(),
+            "windows-x86_64".to_string(),
+            "修复若干问题并优化局域网传输".to_string(),
+            1_766_000_000_000,
+        )
+        .unwrap();
+    verify_release_manifest(&manifest, &trusted).unwrap();
+    verify_release_package_file(&manifest, &pkg_path, &trusted).unwrap();
+
+    // 2. Tampering with any signed manifest field fails signature verification.
+    let mut tampered_manifest = manifest.clone();
+    tampered_manifest.changelog.push_str(" [injected]");
+    assert!(matches!(
+        verify_release_manifest(&tampered_manifest, &trusted),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    // 3. Forged publisher key (not in trusted allowlist) is rejected as UntrustedPublisher.
+    let forged_manifest = forged_publisher
+        .sign_release_file(
+            &pkg_path,
+            "0.2.0".to_string(),
+            "0.1.0".to_string(),
+            "windows-x86_64".to_string(),
+            "forged".to_string(),
+            1_766_000_000_000,
+        )
+        .unwrap();
+    assert!(matches!(
+        verify_release_manifest(&forged_manifest, &trusted),
+        Err(CryptoError::UntrustedPublisher)
+    ));
+    assert!(matches!(
+        verify_release_package_file(&forged_manifest, &pkg_path, &trusted),
+        Err(CryptoError::UntrustedPublisher)
+    ));
+
+    // 4. Tampering 1 byte of the installer package fails BLAKE3 integrity verification.
+    let mut tampered_bytes = payload.clone();
+    tampered_bytes[4096] ^= 0xFF;
+    let tampered_pkg_path =
+        tmp_dir.join(format!("Limes_0.2.0_tampered_{}.exe", std::process::id()));
+    std::fs::write(&tampered_pkg_path, &tampered_bytes).unwrap();
+    assert!(matches!(
+        verify_release_package_file(&manifest, &tampered_pkg_path, &trusted),
+        Err(CryptoError::ReleaseIntegrityMismatch { .. })
+    ));
+
+    // 5. Truncated installer package fails size check.
+    let truncated_pkg_path = tmp_dir.join(format!("Limes_0.2.0_trunc_{}.exe", std::process::id()));
+    std::fs::write(&truncated_pkg_path, &payload[..1024]).unwrap();
+    assert!(matches!(
+        verify_release_package_file(&manifest, &truncated_pkg_path, &trusted),
+        Err(CryptoError::ReleaseIntegrityMismatch { .. })
+    ));
+
+    let _ = std::fs::remove_file(&pkg_path);
+    let _ = std::fs::remove_file(&tampered_pkg_path);
+    let _ = std::fs::remove_file(&truncated_pkg_path);
+}

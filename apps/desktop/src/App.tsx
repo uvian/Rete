@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, CheckCircle2, X } from "lucide-react";
+import { AlertCircle, ArrowUpCircle, CheckCircle2, X } from "lucide-react";
 import { AppLockScreen } from "./components/AppLockScreen";
 import { AvatarCropModal } from "./components/AvatarCropModal";
 import { ChatPane } from "./components/ChatPane";
@@ -55,6 +55,7 @@ import type {
   UiCoreEvent,
   UiPresence,
   UpdateAppSettingsPatch,
+  UpdateStatusDto,
   WorkbenchSnapshotDto,
 } from "./types/limes";
 
@@ -868,6 +869,10 @@ export function App() {
     useState<OcrTargetRequest | null>(null);
   const [initialSettingsCategory, setInitialSettingsCategory] =
     useState<SettingsCategory | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusDto | null>(null);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<
+    string | null
+  >(null);
   const [clipboardEntries, setClipboardEntries] = useState<ClipboardEntryDto[]>(
     [],
   );
@@ -1300,10 +1305,37 @@ export function App() {
     [loadingOlderByConv, messagesByConv, notify],
   );
 
+  const refreshUpdateStatus = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      setUpdateStatus((prev) =>
+        prev ?? {
+          current_version: "0.1.0",
+          target_platform: "windows-x86_64",
+          shared_release: null,
+          available_update: null,
+          available_seeder_count: 0,
+          download_phase: "idle",
+          downloaded_bytes: 0,
+          total_bytes: 0,
+          ready_package_path: null,
+          last_error: null,
+        },
+      );
+      return;
+    }
+    try {
+      const st = await limesApi.getUpdateStatus();
+      setUpdateStatus(st);
+    } catch {
+      // Ignore transient update status error
+    }
+  }, []);
+
   useEffect(() => {
     void refreshSnapshot();
     void loadAppSettings();
-  }, [refreshSnapshot, loadAppSettings]);
+    void refreshUpdateStatus();
+  }, [refreshSnapshot, loadAppSettings, refreshUpdateStatus]);
 
   // Handle pending navigation from Nudge popup (including after tray WebView2 rebuild)
   useEffect(() => {
@@ -1516,6 +1548,66 @@ export function App() {
           void refreshClipboardHistory();
           break;
         }
+        case "self_profile_updated": {
+          setSnapshot((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  self_profile: {
+                    ...prev.self_profile,
+                    display_name: ev.display_name,
+                    department: ev.department,
+                    avatar_hash: ev.avatar_hash,
+                    status_text: ev.status_text,
+                    offline_notice: ev.offline_notice,
+                  },
+                }
+              : prev,
+          );
+          void refreshSnapshot();
+          break;
+        }
+        case "update_available": {
+          setDismissedUpdateVersion((prev) =>
+            prev === ev.version ? prev : null,
+          );
+          void refreshUpdateStatus();
+          break;
+        }
+        case "update_download_progress": {
+          setUpdateStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  download_phase: "downloading",
+                  downloaded_bytes: ev.downloaded_bytes,
+                  total_bytes: ev.total_bytes,
+                }
+              : prev,
+          );
+          break;
+        }
+        case "update_ready_to_install": {
+          setDismissedUpdateVersion(null);
+          notify(`新版本 v${ev.version} 已下载并通过安全校验`, "info", {
+            label: "立即重启更新",
+            onClick: () => {
+              setInitialSettingsCategory("about");
+              setActiveTab("settings");
+            },
+          });
+          void refreshUpdateStatus();
+          break;
+        }
+        case "update_download_failed": {
+          notify(`获取新版本 v${ev.version} 失败：${ev.reason}`, "error");
+          void refreshUpdateStatus();
+          break;
+        }
+        case "update_status_changed": {
+          void refreshUpdateStatus();
+          break;
+        }
         case "peer_discovered":
         case "peer_updated":
         case "peer_offline":
@@ -1549,7 +1641,13 @@ export function App() {
       active = false;
       unlisten?.();
     };
-  }, [loadConversationMessages, notify, refreshClipboardHistory, refreshSnapshot]);
+  }, [
+    loadConversationMessages,
+    notify,
+    refreshClipboardHistory,
+    refreshSnapshot,
+    refreshUpdateStatus,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -2807,14 +2905,197 @@ export function App() {
     ? groupsById.get(groupManageState.groupId) ?? null
     : null;
 
+  const handleCheckUpdates = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      notify("当前已是最新版本");
+      return;
+    }
+    try {
+      const st = await limesApi.checkLanUpdates();
+      setUpdateStatus(st);
+      if (st.available_update) {
+        setDismissedUpdateVersion(null);
+        notify(`发现局域网新版本 v${st.available_update.version}`);
+      } else {
+        notify("未发现更新版本，当前已是最新");
+      }
+    } catch (err) {
+      notify(`检查更新失败：${String(err)}`, "error");
+    }
+  }, [notify]);
+
+  const handleDownloadUpdate = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      notify("获取更新需在桌面客户端中运行");
+      return;
+    }
+    try {
+      const st = await limesApi.downloadAvailableUpdate();
+      setUpdateStatus(st);
+      if (st.download_phase === "ready_to_install") {
+        notify("安装包已就绪并通过安全校验，可立即重启更新");
+      }
+    } catch (err) {
+      notify(`获取更新失败：${String(err)}`, "error");
+      void refreshUpdateStatus();
+    }
+  }, [notify, refreshUpdateStatus]);
+
+  const handleCancelUpdateDownload = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const st = await limesApi.cancelUpdateDownload();
+      setUpdateStatus(st);
+      notify("已暂停获取更新，后续可继续断点续传");
+    } catch (err) {
+      notify(`暂停失败：${String(err)}`, "error");
+    }
+  }, [notify]);
+
+  const handleApplyUpdate = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      notify("重启更新需在桌面客户端中运行");
+      return;
+    }
+    try {
+      await limesApi.applyVerifiedUpdate();
+    } catch (err) {
+      notify(`启动安装程序失败：${String(err)}`, "error");
+      void refreshUpdateStatus();
+    }
+  }, [notify, refreshUpdateStatus]);
+
+  const handleImportRelease = useCallback(
+    async (packagePath: string, manifestPath: string) => {
+      if (!isTauriRuntime()) {
+        notify("导入安装包需在桌面客户端中运行");
+        return;
+      }
+      try {
+        const st = await limesApi.importSignedRelease(packagePath, manifestPath);
+        setUpdateStatus(st);
+        notify(
+          st.shared_release
+            ? `v${st.shared_release.version} 已通过安全校验并开启局域网分享`
+            : "已通过安全校验并开启分享",
+        );
+      } catch (err) {
+        notify(String(err), "error");
+      }
+    },
+    [notify],
+  );
+
+  const handleClearSharedRelease = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const st = await limesApi.clearSharedRelease();
+      setUpdateStatus(st);
+      notify("已停止局域网安装包分享");
+    } catch (err) {
+      notify(`停止分享失败：${String(err)}`, "error");
+    }
+  }, [notify]);
+
+  const activeUpdateBanner =
+    updateStatus?.available_update &&
+    dismissedUpdateVersion !== updateStatus.available_update.version
+      ? updateStatus.available_update
+      : null;
+
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--lm-canvas-bg)] text-[var(--lm-text-primary)]">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--lm-canvas-bg)] text-[var(--lm-text-primary)]">
+      {activeUpdateBanner ? (
+        <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--lm-border)] bg-[var(--lm-brand-soft)] px-3 text-xs">
+          <div className="flex min-w-0 items-center gap-2">
+            <ArrowUpCircle
+              size={14}
+              strokeWidth={1.75}
+              className="shrink-0 text-[var(--lm-brand)]"
+            />
+            <span className="truncate font-medium text-[var(--lm-text-primary)]">
+              {updateStatus?.download_phase === "ready_to_install"
+                ? `新版本 v${activeUpdateBanner.version} 已通过安全校验，可立即更新`
+                : updateStatus?.download_phase === "downloading"
+                  ? `正在获取新版本 v${activeUpdateBanner.version}（${
+                      updateStatus.total_bytes > 0
+                        ? Math.min(
+                            100,
+                            Math.round(
+                              (updateStatus.downloaded_bytes /
+                                updateStatus.total_bytes) *
+                                100,
+                            ),
+                          )
+                        : 0
+                    }%）`
+                  : `发现新版本 v${activeUpdateBanner.version}`}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {updateStatus?.download_phase === "ready_to_install" ? (
+              <button
+                type="button"
+                onClick={() => void handleApplyUpdate()}
+                className="inline-flex h-6 items-center rounded bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-white transition hover:bg-[var(--lm-brand-hover)]"
+              >
+                立即重启更新
+              </button>
+            ) : updateStatus?.download_phase === "downloading" ||
+              updateStatus?.download_phase === "verifying" ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setInitialSettingsCategory("about");
+                  setActiveTab("settings");
+                }}
+                className="inline-flex h-6 items-center rounded bg-[var(--lm-surface-elevated)] px-2.5 text-[11px] font-medium text-[var(--lm-brand)] transition hover:bg-[var(--lm-surface)]"
+              >
+                查看进度
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInitialSettingsCategory("about");
+                    setActiveTab("settings");
+                  }}
+                  className="inline-flex h-6 items-center rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
+                >
+                  查看详情
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadUpdate()}
+                  className="inline-flex h-6 items-center rounded bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-white transition hover:bg-[var(--lm-brand-hover)]"
+                >
+                  获取更新
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() =>
+                setDismissedUpdateVersion(activeUpdateBanner.version)
+              }
+              className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
+              aria-label="暂时忽略更新提示"
+            >
+              <X size={13} strokeWidth={1.75} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
       <NavRail
         activeTab={activeTab}
         onSelectTab={handleSelectNavTab}
         selfProfile={snapshot.self_profile}
         unreadTotal={unreadTotal}
         activeTransferCount={activeTransferCount}
+        hasUpdateAvailable={Boolean(updateStatus?.available_update)}
         themeMode={themeMode}
         onCycleTheme={cycleTheme}
         onChangePresence={handleChangePresence}
@@ -3661,6 +3942,13 @@ export function App() {
           themeMode={themeMode}
           sendMode={sendMode}
           networkStatus={snapshot.network_status}
+          updateStatus={updateStatus}
+          onCheckUpdates={handleCheckUpdates}
+          onDownloadUpdate={handleDownloadUpdate}
+          onCancelUpdateDownload={handleCancelUpdateDownload}
+          onApplyUpdate={handleApplyUpdate}
+          onImportRelease={handleImportRelease}
+          onClearSharedRelease={handleClearSharedRelease}
           initialCategory={initialSettingsCategory}
           onConsumeInitialCategory={() => setInitialSettingsCategory(null)}
           initialOpenAppLock={openAppLockOnSettings}
@@ -3678,6 +3966,7 @@ export function App() {
           onNotify={notify}
         />
       )}
+      </div>
 
       {broadcastOpen ? (
         <BroadcastModal

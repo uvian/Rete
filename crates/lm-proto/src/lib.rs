@@ -10,6 +10,7 @@ pub mod file;
 pub mod identity;
 pub mod pairing;
 pub mod relay;
+pub mod update;
 
 pub use codec::{
     decode_length_prefixed, decode_postcard, decode_udp_datagram, encode_length_prefixed,
@@ -37,6 +38,11 @@ pub use pairing::{
 pub use relay::{
     E2eeHello, E2eeHelloAck, RelayAck, RelayHeader, RelayRejectReason, StreamTag,
     e2ee_hello_ack_signing_bytes, e2ee_hello_signing_bytes,
+};
+pub use update::{
+    ReleaseManifest, ReleaseManifestJson, SemVer, UpdateAnnounce, UpdatePackageRequest,
+    UpdateQuery, compare_versions, current_target_platform, is_version_compatible,
+    is_version_newer, parse_semver, platform_matches,
 };
 
 /// 32-byte account master identity (`BLAKE3(user_pk)`).
@@ -101,6 +107,11 @@ pub const MAX_POLL_OPTIONS: usize = 20;
 pub const MAX_RAFFLE_POOL_ITEMS: usize = 64;
 pub const MAX_RAFFLE_PARTICIPANTS: usize = 256;
 pub const MAX_RAFFLE_ITEM_CHARS: usize = 80;
+pub const MAX_RELEASE_VERSION_BYTES: usize = 32;
+pub const MAX_RELEASE_PLATFORM_BYTES: usize = 64;
+pub const MAX_RELEASE_FILE_NAME_BYTES: usize = 255;
+pub const MAX_RELEASE_CHANGELOG_BYTES: usize = 16 * 1024;
+pub const MAX_RELEASE_PACKAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Protocol timing defaults from the frozen specification.
 pub const NUDGE_COOLDOWN_SECS: u64 = 15;
@@ -116,6 +127,9 @@ pub const CAP_NUDGE: u32 = 1 << 3;
 pub const CAP_REACTIONS: u32 = 1 << 4;
 pub const CAP_COLLAB_CARDS: u32 = 1 << 5;
 pub const CAP_INTERACTIVE_RAFFLE: u32 = 1 << 6;
+pub const CAP_SIGNED_UPDATE: u32 = 1 << 7;
+/// Dynamic capability bit advertised when this node holds a verified, shareable update package.
+pub const CAP_UPDATE_SEEDER: u32 = 1 << 8;
 
 /// Default capability set for desktop clients.
 pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
@@ -124,14 +138,16 @@ pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
     | CAP_NUDGE
     | CAP_REACTIONS
     | CAP_COLLAB_CARDS
-    | CAP_INTERACTIVE_RAFFLE;
+    | CAP_INTERACTIVE_RAFFLE
+    | CAP_SIGNED_UPDATE;
 /// Default capability set for Android clients.
 pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
     | CAP_CLIPBOARD
     | CAP_NUDGE
     | CAP_REACTIONS
     | CAP_COLLAB_CARDS
-    | CAP_INTERACTIVE_RAFFLE;
+    | CAP_INTERACTIVE_RAFFLE
+    | CAP_SIGNED_UPDATE;
 
 /// Checks whether all bits in `flag` are set in `capability_flags`.
 pub const fn has_capability(capability_flags: u32, flag: u32) -> bool {
@@ -148,6 +164,7 @@ pub const DOMAIN_E2EE_V1: &[u8] = b"limes-e2ee-v1";
 pub const DOMAIN_GROUP_MEMBERS_V1: &[u8] = b"limes-group-members-v1";
 pub const DOMAIN_PAIRING_CLIENT_MAC_V1: &[u8] = b"limes-pairing-client-v1";
 pub const DOMAIN_PAIRING_SERVER_MAC_V1: &[u8] = b"limes-pairing-server-v1";
+pub const DOMAIN_RELEASE_MANIFEST_V1: &[u8] = b"limes-release-manifest-v1";
 
 pub const HKDF_INFO_A2C: &[u8] = b"limes-a2c";
 pub const HKDF_INFO_C2A: &[u8] = b"limes-c2a";

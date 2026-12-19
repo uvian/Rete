@@ -8,7 +8,7 @@ use crate::{
     MAX_DISPLAY_NAME_BYTES, MAX_NUDGE_MESSAGE_CHARS, MAX_OFFLINE_NOTICE_BYTES, MAX_POLL_OPTIONS,
     MAX_RAFFLE_ITEM_CHARS, MAX_RAFFLE_PARTICIPANTS, MAX_RAFFLE_POOL_ITEMS,
     MAX_REACTION_EMOJI_BYTES, MAX_STATUS_TEXT_BYTES, PresenceStatus, ProtoError, SignatureBytes,
-    UserId,
+    UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId,
 };
 
 /// Top-level enum for all frames exchanged over Stream `0x01` (Control & Chat).
@@ -35,6 +35,12 @@ pub enum ControlFrame {
     CardAction(CardAction),
     /// Appended at end for backward compatibility (gated by `CAP_INTERACTIVE_RAFFLE`).
     RaffleAction(RaffleAction),
+    /// Appended at end for backward compatibility (gated by `CAP_SIGNED_UPDATE`).
+    UpdateAnnounce(UpdateAnnounce),
+    /// Appended at end for backward compatibility (gated by `CAP_SIGNED_UPDATE`).
+    UpdateQuery(UpdateQuery),
+    /// Appended at end for backward compatibility (gated by `CAP_SIGNED_UPDATE`).
+    UpdatePackageRequest(UpdatePackageRequest),
 }
 
 /// Initial control handshake carrying `network_hash` isolation and `DeviceCert`.

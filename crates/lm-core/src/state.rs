@@ -29,6 +29,7 @@ use crate::identity::{
     CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms,
 };
 use crate::raffle::{RaffleCardExtra, merge_raffle_action_into_extra, merge_raffle_extra_states};
+use crate::update::UpdateManagerState;
 
 /// Mutable local user profile broadcast via UDP beacons and Stream `0x01` `ProfileSync`.
 #[derive(Debug, Clone)]
@@ -40,6 +41,14 @@ pub struct LocalProfileState {
     pub status_text: String,
     pub offline_notice: String,
     pub profile_version: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Outcome of applying an incoming or pulled `ProfileSync` with deterministic LWW conflict resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileApplyOutcome {
+    pub should_fetch_avatar: bool,
+    pub should_push_local_newer: bool,
 }
 
 /// Active one-time Stream `0x05` QR pairing secret held on the primary desktop device.
@@ -97,6 +106,7 @@ pub struct SharedCoreState {
     pub pending_transfers: Mutex<HashMap<String, PendingTransferEntry>>,
     pub canceled_transfers: Mutex<HashSet<String>>,
     pub raffle_lock: tokio::sync::Mutex<()>,
+    pub update_manager: Mutex<UpdateManagerState>,
     pub app_locked: AtomicBool,
     pub events_tx: broadcast::Sender<CoreEvent>,
     pub outbox_wake_tx: mpsc::Sender<Option<UserId>>,
@@ -157,6 +167,7 @@ impl SharedCoreState {
                 status_text: String::new(),
                 offline_notice: String::new(),
                 profile_version: 1,
+                updated_at_ms: 0,
             })
     }
 
@@ -386,8 +397,243 @@ impl SharedCoreState {
             presence: snap.presence,
             status_text: snap.status_text,
             offline_notice: snap.offline_notice,
-            updated_at_ms: now_unix_ms(),
+            updated_at_ms: snap.updated_at_ms,
         }
+    }
+
+    /// Applies an incoming or pulled `ProfileSync` with deterministic LWW conflict resolution
+    /// (`profile_version`, then `updated_at_ms`), pinning any received avatar bytes into CAS.
+    ///
+    /// When `profile.user_id == local_user_id()`, also hot-updates in-memory `profile`, persisted
+    /// `identity.key` (`display_name` / `department`), live QUIC/UDP beacon metadata, and emits
+    /// `CoreEvent::SelfProfileUpdated`.
+    pub async fn apply_incoming_profile_sync(
+        &self,
+        profile: &ProfileSync,
+    ) -> Result<ProfileApplyOutcome, CoreError> {
+        let now_ms = now_unix_ms() as i64;
+        let mut avatar_hash_hex = profile.avatar_hash.map(|h| id_to_hex(&h));
+        let mut received_avatar_bytes = false;
+
+        if let Some(bytes) = &profile.avatar_bytes
+            && !bytes.is_empty()
+            && bytes.len() <= 512 * 1024
+            && let Ok((cas_rec, _)) = self
+                .storage
+                .put_cas_object(
+                    bytes.clone(),
+                    detect_avatar_mime(bytes).to_string(),
+                    true,
+                    now_ms,
+                )
+                .await
+        {
+            avatar_hash_hex = Some(cas_rec.hash);
+            received_avatar_bytes = true;
+        }
+
+        let should_fetch_avatar = !received_avatar_bytes
+            && avatar_hash_hex.as_deref().is_some_and(|hex| {
+                !lm_storage::cas_object_path(&self.storage.layout().cas_dir(), hex)
+                    .map(|p| p.is_file())
+                    .unwrap_or(false)
+            });
+
+        let local_uid = self.local_user_id();
+        let uid_hex = id_to_hex(&profile.user_id);
+        let incoming_ts = profile.updated_at_ms.max(1);
+
+        if profile.user_id == local_uid {
+            let local_snap = self.local_profile_snapshot();
+            let incoming_wins = profile.profile_version > local_snap.profile_version
+                || (profile.profile_version == local_snap.profile_version
+                    && incoming_ts > local_snap.updated_at_ms);
+            let local_is_newer = local_snap.profile_version > profile.profile_version
+                || (local_snap.profile_version == profile.profile_version
+                    && local_snap.updated_at_ms > incoming_ts);
+
+            if incoming_wins {
+                let parsed_avatar_hash = avatar_hash_hex.as_deref().and_then(|h| hex_to_id(h).ok());
+
+                if self.storage.get_peer(uid_hex.clone()).await?.is_none() {
+                    self.storage
+                        .upsert_peer(PeerRecord {
+                            user_id: uid_hex,
+                            display_name: profile.display_name.clone(),
+                            department: profile.department.clone(),
+                            avatar_hash: avatar_hash_hex.clone(),
+                            remark: String::new(),
+                            status_text: profile.status_text.clone(),
+                            offline_notice: profile.offline_notice.clone(),
+                            profile_version: profile.profile_version as i64,
+                            is_blocked: false,
+                            is_self: true,
+                            updated_at: incoming_ts as i64,
+                        })
+                        .await?;
+                } else {
+                    let _ = self
+                        .storage
+                        .update_peer_profile(
+                            uid_hex,
+                            profile.display_name.clone(),
+                            profile.department.clone(),
+                            avatar_hash_hex.clone(),
+                            profile.status_text.clone(),
+                            profile.offline_notice.clone(),
+                            profile.profile_version as i64,
+                            incoming_ts as i64,
+                        )
+                        .await?;
+                }
+
+                // Hot-update in-memory local profile (preserving this device's own presence).
+                if let Ok(mut prof) = self.profile.write() {
+                    prof.display_name = profile.display_name.clone();
+                    prof.department = profile.department.clone();
+                    prof.avatar_hash = parsed_avatar_hash;
+                    prof.status_text = profile.status_text.clone();
+                    prof.offline_notice = profile.offline_notice.clone();
+                    prof.profile_version = profile.profile_version;
+                    prof.updated_at_ms = incoming_ts;
+                }
+
+                // Hot-update identity.key (display_name / department) atomically.
+                if let Ok(mut id) = self.identity.write() {
+                    id.update_profile_names(
+                        profile.display_name.clone(),
+                        profile.department.clone(),
+                    );
+                    let _ = id.save_atomic(&self.storage.layout().identity_key_path());
+                }
+
+                // Hot-update live QUIC Stream 0x01 profile & UDP DiscoveryBeacon parameters.
+                if let Ok(net) = self.net() {
+                    net.update_local_profile(|p| {
+                        p.profile_version = profile.profile_version;
+                    });
+                    net.update_discovery_profile(|p| {
+                        p.display_name = profile.display_name.clone();
+                        p.department = profile.department.clone();
+                        p.status_text = profile.status_text.clone();
+                        p.profile_version = profile.profile_version;
+                    });
+                }
+
+                self.emit(CoreEvent::SelfProfileUpdated {
+                    display_name: profile.display_name.clone(),
+                    department: profile.department.clone(),
+                    avatar_hash: avatar_hash_hex,
+                    status_text: profile.status_text.clone(),
+                    offline_notice: profile.offline_notice.clone(),
+                    profile_version: profile.profile_version,
+                    updated_at_ms: incoming_ts,
+                });
+                self.emit(CoreEvent::PeerProfileUpdated {
+                    user_id: profile.user_id,
+                    display_name: profile.display_name.clone(),
+                    department: profile.department.clone(),
+                    status_text: profile.status_text.clone(),
+                    offline_notice: profile.offline_notice.clone(),
+                    profile_version: profile.profile_version,
+                });
+            } else if received_avatar_bytes
+                && profile.profile_version == local_snap.profile_version
+                && avatar_hash_hex == local_snap.avatar_hash.map(|h| id_to_hex(&h))
+            {
+                // Same version follow-up avatar bytes arrived into CAS: refresh UI immediately.
+                self.emit(CoreEvent::SelfProfileUpdated {
+                    display_name: local_snap.display_name,
+                    department: local_snap.department,
+                    avatar_hash: avatar_hash_hex,
+                    status_text: local_snap.status_text,
+                    offline_notice: local_snap.offline_notice,
+                    profile_version: local_snap.profile_version,
+                    updated_at_ms: local_snap.updated_at_ms,
+                });
+            }
+
+            return Ok(ProfileApplyOutcome {
+                should_fetch_avatar: should_fetch_avatar && !local_is_newer,
+                should_push_local_newer: local_is_newer,
+            });
+        }
+
+        // Colleague profile sync (deterministic LWW by profile_version, then updated_at_ms).
+        let existing = self.storage.get_peer(uid_hex.clone()).await?;
+        let should_update = match &existing {
+            None => true,
+            Some(rec) => {
+                let ex_ver = rec.profile_version.max(0) as u64;
+                let ex_ts = rec.updated_at.max(0) as u64;
+                profile.profile_version > ex_ver
+                    || (profile.profile_version == ex_ver && incoming_ts > ex_ts)
+            }
+        };
+
+        if existing.is_none() {
+            self.storage
+                .upsert_peer(PeerRecord {
+                    user_id: uid_hex,
+                    display_name: profile.display_name.clone(),
+                    department: profile.department.clone(),
+                    avatar_hash: avatar_hash_hex,
+                    remark: String::new(),
+                    status_text: profile.status_text.clone(),
+                    offline_notice: profile.offline_notice.clone(),
+                    profile_version: profile.profile_version as i64,
+                    is_blocked: self.is_user_blocked(&profile.user_id),
+                    is_self: false,
+                    updated_at: incoming_ts as i64,
+                })
+                .await?;
+            self.emit(CoreEvent::PeerProfileUpdated {
+                user_id: profile.user_id,
+                display_name: profile.display_name.clone(),
+                department: profile.department.clone(),
+                status_text: profile.status_text.clone(),
+                offline_notice: profile.offline_notice.clone(),
+                profile_version: profile.profile_version,
+            });
+        } else if should_update {
+            if self
+                .storage
+                .update_peer_profile(
+                    uid_hex,
+                    profile.display_name.clone(),
+                    profile.department.clone(),
+                    avatar_hash_hex,
+                    profile.status_text.clone(),
+                    profile.offline_notice.clone(),
+                    profile.profile_version as i64,
+                    incoming_ts as i64,
+                )
+                .await?
+            {
+                self.emit(CoreEvent::PeerProfileUpdated {
+                    user_id: profile.user_id,
+                    display_name: profile.display_name.clone(),
+                    department: profile.department.clone(),
+                    status_text: profile.status_text.clone(),
+                    offline_notice: profile.offline_notice.clone(),
+                    profile_version: profile.profile_version,
+                });
+            }
+        } else if received_avatar_bytes {
+            self.emit(CoreEvent::PeerProfileUpdated {
+                user_id: profile.user_id,
+                display_name: profile.display_name.clone(),
+                department: profile.department.clone(),
+                status_text: profile.status_text.clone(),
+                offline_notice: profile.offline_notice.clone(),
+                profile_version: profile.profile_version,
+            });
+        }
+
+        Ok(ProfileApplyOutcome {
+            should_fetch_avatar,
+            should_push_local_newer: false,
+        })
     }
 
     /// Persists a cryptographically verified peer `DeviceCert` into `peers` & `devices` tables

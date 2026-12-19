@@ -1,6 +1,9 @@
 use lm_core::{CoreEvent, SELF_CONV_ID, id_to_hex};
 use lm_net::Route;
-use lm_storage::{ConversationType, MessageRecord, MessageStatus, MessageType, TransferDirection};
+use lm_storage::{
+    ConversationType, DataDirLayout, MessageRecord, MessageStatus, MessageType, ProfileConfig,
+    TransferDirection,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::broadcast;
@@ -44,6 +47,14 @@ pub enum UiCoreEvent {
         user_id: String,
         display_name: String,
         department: String,
+        status_text: String,
+        offline_notice: String,
+        profile_version: u64,
+    },
+    SelfProfileUpdated {
+        display_name: String,
+        department: String,
+        avatar_hash: Option<String>,
         status_text: String,
         offline_notice: String,
         profile_version: u64,
@@ -189,6 +200,32 @@ pub enum UiCoreEvent {
         file_name: String,
         local_path: String,
     },
+    UpdateAvailable {
+        version: String,
+        file_name: String,
+        file_size: u64,
+        changelog: String,
+        published_at_ms: u64,
+        seeder_count: usize,
+    },
+    UpdateDownloadProgress {
+        version: String,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        resumed_bytes: u64,
+    },
+    UpdateReadyToInstall {
+        version: String,
+        file_name: String,
+        file_size: u64,
+        changelog: String,
+        package_path: String,
+    },
+    UpdateDownloadFailed {
+        version: String,
+        reason: String,
+    },
+    UpdateStatusChanged,
 }
 
 fn route_summary(route: &Route) -> (UiConnectionKind, String) {
@@ -260,6 +297,22 @@ fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
             user_id: id_to_hex(&user_id),
             display_name,
             department,
+            status_text,
+            offline_notice,
+            profile_version,
+        }),
+        CoreEvent::SelfProfileUpdated {
+            display_name,
+            department,
+            avatar_hash,
+            status_text,
+            offline_notice,
+            profile_version,
+            ..
+        } => Some(UiCoreEvent::SelfProfileUpdated {
+            display_name,
+            department,
+            avatar_hash,
             status_text,
             offline_notice,
             profile_version,
@@ -479,6 +532,42 @@ fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
             user_id: id_to_hex(&user_id),
             device_id: id_to_hex(&device_id),
         }),
+        CoreEvent::UpdateAvailable {
+            manifest,
+            seeder_count,
+        } => Some(UiCoreEvent::UpdateAvailable {
+            version: manifest.version,
+            file_name: manifest.file_name,
+            file_size: manifest.file_size,
+            changelog: manifest.changelog,
+            published_at_ms: manifest.published_at_ms,
+            seeder_count,
+        }),
+        CoreEvent::UpdateDownloadProgress {
+            version,
+            downloaded_bytes,
+            total_bytes,
+            resumed_bytes,
+        } => Some(UiCoreEvent::UpdateDownloadProgress {
+            version,
+            downloaded_bytes,
+            total_bytes,
+            resumed_bytes,
+        }),
+        CoreEvent::UpdateReadyToInstall {
+            manifest,
+            package_path,
+        } => Some(UiCoreEvent::UpdateReadyToInstall {
+            version: manifest.version,
+            file_name: manifest.file_name,
+            file_size: manifest.file_size,
+            changelog: manifest.changelog,
+            package_path: package_path.to_string_lossy().into_owned(),
+        }),
+        CoreEvent::UpdateDownloadFailed { version, reason } => {
+            Some(UiCoreEvent::UpdateDownloadFailed { version, reason })
+        }
+        CoreEvent::UpdateStatusChanged => Some(UiCoreEvent::UpdateStatusChanged),
         CoreEvent::NudgeAcked { .. } | CoreEvent::ClipboardReceived { .. } => None,
     }
 }
@@ -510,6 +599,31 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
     let cfg = state.config_snapshot();
 
     match ev {
+        CoreEvent::SelfProfileUpdated {
+            display_name,
+            department,
+            avatar_hash,
+            status_text,
+            offline_notice,
+            profile_version,
+            updated_at_ms,
+        } => {
+            let mut next_cfg = cfg;
+            next_cfg.profile = ProfileConfig {
+                display_name: display_name.clone(),
+                department: department.clone(),
+                avatar_hash: avatar_hash.clone(),
+                status_text: status_text.clone(),
+                offline_notice: offline_notice.clone(),
+                profile_version: *profile_version,
+                updated_at_ms: *updated_at_ms,
+            };
+            state.replace_config(next_cfg.clone());
+            let config_path = DataDirLayout::new(&state.data_dir).config_path();
+            if let Err(err) = next_cfg.save_atomic(&config_path) {
+                debug!(%err, "failed persisting synced [profile] to limes.toml");
+            }
+        }
         CoreEvent::NudgeReceived {
             nudge_id,
             conv_id,

@@ -485,6 +485,15 @@ export type UiCoreEvent =
       profile_version: number;
     }
   | {
+      type: "self_profile_updated";
+      display_name: string;
+      department: string;
+      avatar_hash: string | null;
+      status_text: string;
+      offline_notice: string;
+      profile_version: number;
+    }
+  | {
       type: "presence_changed";
       presence: UiPresence;
     }
@@ -661,7 +670,72 @@ export type UiCoreEvent =
       type: "open_ocr_result";
       file_name: string;
       local_path: string;
+    }
+  | {
+      type: "update_available";
+      version: string;
+      file_name: string;
+      file_size: number;
+      changelog: string;
+      published_at_ms: number;
+      seeder_count: number;
+    }
+  | {
+      type: "update_download_progress";
+      version: string;
+      downloaded_bytes: number;
+      total_bytes: number;
+      resumed_bytes: number;
+    }
+  | {
+      type: "update_ready_to_install";
+      version: string;
+      file_name: string;
+      file_size: number;
+      changelog: string;
+      package_path: string;
+    }
+  | {
+      type: "update_download_failed";
+      version: string;
+      reason: string;
+    }
+  | {
+      type: "update_status_changed";
     };
+
+export type UpdateDownloadPhase =
+  | "idle"
+  | "downloading"
+  | "verifying"
+  | "ready_to_install"
+  | "failed";
+
+export interface ReleaseManifestDto {
+  version: string;
+  min_compatible_version: string;
+  target_platform: string;
+  file_name: string;
+  file_size: number;
+  blake3_hash: string;
+  changelog: string;
+  published_at_ms: number;
+  publisher_pk: string;
+  signature: string;
+}
+
+export interface UpdateStatusDto {
+  current_version: string;
+  target_platform: string;
+  shared_release: ReleaseManifestDto | null;
+  available_update: ReleaseManifestDto | null;
+  available_seeder_count: number;
+  download_phase: UpdateDownloadPhase;
+  downloaded_bytes: number;
+  total_bytes: number;
+  ready_package_path: string | null;
+  last_error: string | null;
+}
 
 // ---------------------------------------------------------------------------
 // Session 6B DTOs

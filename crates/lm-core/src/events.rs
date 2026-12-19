@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use lm_net::{Route, TransferProgress};
 use lm_proto::{
     ClipboardPayload, DeviceId, DeviceType, FileRejectReason, NudgeAckStatus, PresenceStatus,
-    SyncScope, UserId,
+    ReleaseManifest, SyncScope, UserId,
 };
 use lm_storage::{GroupRecord, MessageRecord, MessageStatus, TransferDirection};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,16 @@ pub enum CoreEvent {
         status_text: String,
         offline_notice: String,
         profile_version: u64,
+    },
+    /// Emitted when our own account profile changes (locally or synced from another own device).
+    SelfProfileUpdated {
+        display_name: String,
+        department: String,
+        avatar_hash: Option<String>,
+        status_text: String,
+        offline_notice: String,
+        profile_version: u64,
+        updated_at_ms: u64,
     },
     PresenceChanged {
         presence: PresenceStatus,
@@ -182,6 +192,30 @@ pub enum CoreEvent {
         is_bridge: bool,
         nic_count: usize,
     },
+    /// Emitted when a verified, higher-version signed release is discovered on the LAN.
+    UpdateAvailable {
+        manifest: ReleaseManifest,
+        seeder_count: usize,
+    },
+    /// Emitted while downloading a verified release package over Stream `0x02`.
+    UpdateDownloadProgress {
+        version: String,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        resumed_bytes: u64,
+    },
+    /// Emitted after a downloaded release package passes Ed25519 + full-file BLAKE3 verification.
+    UpdateReadyToInstall {
+        manifest: ReleaseManifest,
+        package_path: PathBuf,
+    },
+    /// Emitted if downloading or verifying a release package failed.
+    UpdateDownloadFailed {
+        version: String,
+        reason: String,
+    },
+    /// Emitted when local release sharing state changes (imported / cleared).
+    UpdateStatusChanged,
 }
 
 /// Outcome of sending a direct message (including offline outbox & pre-synced notice info).

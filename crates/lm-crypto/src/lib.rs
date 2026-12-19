@@ -12,6 +12,7 @@ pub mod hash;
 pub mod identity;
 pub mod kdf;
 pub mod pairing;
+pub mod update;
 
 pub use e2ee::{
     AEAD_TAG_LEN, E2eeInitiator, E2eeReceiver, E2eeResponder, E2eeSender, E2eeSession, NONCE_LEN,
@@ -33,3 +34,8 @@ pub use kdf::{
     hash_secret_argon2id, normalize_recovery_code, verify_recovery_code, verify_secret_argon2id,
 };
 pub use pairing::{PairingClientHandshake, PairingServerHandshake, generate_pairing_secret};
+pub use update::{
+    OFFICIAL_RELEASE_PUBLISHER_PK, OFFICIAL_RELEASE_PUBLISHER_PK_HEX, ReleasePublisherKeypair,
+    effective_trusted_publisher_pks, parse_hex_32, verify_release_manifest,
+    verify_release_package_file,
+};

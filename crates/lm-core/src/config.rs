@@ -11,7 +11,7 @@ use lm_net::{
 };
 use lm_proto::{
     AUTO_REPLY_COOLDOWN_SECS, DEFAULT_CHUNK_SIZE, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT,
-    DeviceType, NUDGE_COOLDOWN_SECS, PAIRING_TTL_SECS, PresenceStatus,
+    DeviceType, NUDGE_COOLDOWN_SECS, PAIRING_TTL_SECS, PresenceStatus, PublicKeyBytes,
 };
 use lm_storage::{
     DEFAULT_ANDROID_AUTO_ACCEPT_MAX_MB, DEFAULT_DESKTOP_AUTO_ACCEPT_MAX_MB,
@@ -126,6 +126,12 @@ pub struct CoreConfig {
     pub pairing_ttl_secs: u64,
     /// Local timezone offset in minutes for `<YYYY-MM>` receive folder organization.
     pub tz_offset_minutes: i32,
+    /// Running client SemVer string (defaults to `CARGO_PKG_VERSION`; overridable in tests).
+    pub app_version: String,
+    /// Optional trusted Ed25519 release publisher public keys overriding the built-in official key.
+    pub trusted_release_pks: Vec<PublicKeyBytes>,
+    /// Optional target platform override for tests (`None` = `current_target_platform()`).
+    pub update_target_platform: Option<String>,
 }
 
 impl CoreConfig {
@@ -166,6 +172,9 @@ impl CoreConfig {
             outbox_sweep_interval: Duration::from_secs(2),
             pairing_ttl_secs: PAIRING_TTL_SECS,
             tz_offset_minutes: 0,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            trusted_release_pks: Vec::new(),
+            update_target_platform: None,
         }
     }
 

@@ -28,6 +28,7 @@ interface NavRailProps {
   selfProfile: SelfProfileDto;
   unreadTotal: number;
   activeTransferCount: number;
+  hasUpdateAvailable?: boolean;
   themeMode: ThemeMode;
   onCycleTheme: () => void;
   onChangePresence: (presence: UiPresence) => Promise<void>;
@@ -56,6 +57,7 @@ export function NavRail({
   selfProfile,
   unreadTotal,
   activeTransferCount,
+  hasUpdateAvailable = false,
   themeMode,
   onCycleTheme,
   onChangePresence,
@@ -416,11 +418,16 @@ export function NavRail({
           </button>
         </Tooltip>
 
-        <Tooltip label="设置" shortcut="Alt+5" side="right" className="w-full">
+        <Tooltip
+          label={hasUpdateAvailable ? "设置（发现新版本）" : "设置"}
+          shortcut="Alt+5"
+          side="right"
+          className="w-full"
+        >
           <button
             type="button"
             onClick={() => onSelectTab("settings")}
-            className={`mx-auto inline-flex h-9 w-9 items-center justify-center rounded-lg transition ${
+            className={`relative mx-auto inline-flex h-9 w-9 items-center justify-center rounded-lg transition ${
               activeTab === "settings"
                 ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
                 : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
@@ -429,6 +436,12 @@ export function NavRail({
             aria-current={activeTab === "settings" ? "page" : undefined}
           >
             <Settings size={18} strokeWidth={1.75} />
+            {hasUpdateAvailable ? (
+              <span
+                aria-hidden="true"
+                className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[var(--lm-brand)] ring-2 ring-[var(--lm-rail-bg)]"
+              />
+            ) : null}
           </button>
         </Tooltip>
       </div>

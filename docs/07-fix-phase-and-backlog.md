@@ -20,7 +20,7 @@
 | **Fix-5** | 重构「工作台」（剪贴板历史 / 常用短语 / 抓阄）与强回执/投票卡片 | `lm-storage`、`lm-proto`、`lm-core`、`apps/desktop` | 复用 v2 表与 `extra_json` | ✅ 已完成 | `feat(desktop,core): redesign workbench with clipboard history, quick phrases, and ack/poll cards` |
 | **Fix-5B** | 群聊实时互动抓阄 / 盲盒抽签卡片（可复验公平性 & 离线同步补偿） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 无（复用 v2 `messages.extra_json`） | ✅ 已完成 | `feat(desktop,core): add live interactive group raffle cards with verifiable fairness` |
 | **Fix-6** | 全链路「直达文件所在位置」、传输中心检索/清理/消息溯源与离线无黑边 Emoji | `lm-storage`、`lm-core`、`apps/desktop` | 无 | ✅ 已完成 | `fix(desktop,storage): add transfer history search/cleanup, reliable file reveal, and clean offline emoji` |
-| **V1.1-A** | 局域网 P2P Ed25519 签名自动更新（最高优先级） | `lm-proto`、`lm-crypto`、`lm-net`、`lm-core`、`apps/desktop` | 无 | 🗓️ Backlog | - |
+| **V1.1-A** | 局域网 P2P Ed25519 签名自动更新 & 同账号多端资料实时双向同步 | `lm-proto`、`lm-crypto`、`lm-storage`、`lm-net`、`lm-core`、`tools/cli-node`、`apps/desktop` | 无 | ✅ 已完成 | `feat(core,desktop): add signed lan p2p auto-update and same-account profile live sync` |
 | **V1.1-B** | 局域网“临时共享柜”（替代 Windows SMB 共享） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 按需增量 v3 | 🗓️ Backlog | - |
 | **V1.1-C** | 纯内网低延迟“看屏幕 + 画笔标注”（依赖 Session 7B 捕获底座） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 无 | 🗓️ Backlog | - |
 
@@ -230,11 +230,13 @@
 
 严格遵守 **Headless Core + Thin UI**、**纯离线可用** 与 **低常驻内存（≤25MB）** 红线，按优先级与依赖关系排期如下：
 
-### V1.1-A：局域网 P2P 签名自动更新（最高优先级）
-- **定位**：可优先在 Fix-5 完成后或 Session 7 发版前单独开对话落地，解决断外网办公室内手动催同事升级的痛点。
-- **核心设计**：
-  - 客户端内置发布者 Ed25519 公钥；作者在本地导入经私钥签名的安装包（`.exe` / `.msi`）及签名清单（版本号、BLAKE3、更新日志、签名）后开启广播。
-  - `DiscoveryBeacon` 携带最新版本摘要；同事节点发现新版后通过 QUIC Stream `0x02` 从作者或已更新同事节点 P2P 拉取，本地校验 Ed25519 签名与 BLAKE3 通过后，弹出“一键重启静默更新”。
+### V1.1-A：局域网 P2P 签名自动更新 & 同账号多端资料实时双向同步（✅ 已完成）
+- **定位**：解决断外网办公室内手动催同事升级的痛点，并补齐同账号多端个人资料（昵称、部门、头像、个性签名、离线提示语）确定性 LWW 实时双向热同步。
+- **已落地实现**：
+  - **密码学与签发工具**：`lm-proto` 定义 `ReleaseManifest`、`ReleaseManifestJson`、SemVer 比较、`CAP_SIGNED_UPDATE` / `CAP_UPDATE_SEEDER` 与 `ControlFrame` 尾部更新帧；`lm-crypto` 内置受信任发布者 Ed25519 公钥（支持 `limes.toml` `[update]` 配置覆盖）及签名 + 全文件 BLAKE3 验真；`tools/cli-node` 提供 `keygen-release` 与 `sign-release` 子命令生成 `.limes-release.json`。
+  - **局域网 P2P 分发与安全交接**：发布者或已更新同事在设置页「关于与更新」导入安装包 + 签名清单并通过双重校验后自动向局域网广播；同事端发现新版后经 QUIC Stream `0x02`（支持跨网段 Stream `0x03` 跃点中继与 `.part` 断点续传，不污染聊天记录）拉取，下载完成二次验真后先执行 SQLite `PRAGMA wal_checkpoint(TRUNCATE)` 并有序关闭 `lm-core`，再安全拉起安装包并退出进程。
+  - **同账号多端资料热同步**：`lm-core` 统一基于 `(profile_version, updated_at_ms)` LWW 合并并热更新内存 `local_profile`、`identity.key`、UDP `DiscoveryBeacon` 与 `SelfProfileUpdated` 事件；桌面端同步原子落盘 `limes.toml` `[profile]` 并即时刷新左上角头像与资料展示。
+  - **验收 Commit**：`feat(core,desktop): add signed lan p2p auto-update and same-account profile live sync`。
 
 ### V1.1-B：局域网“临时共享柜”（替代 Windows SMB 共享）
 - **定位**：零系统权限配置、跨有线/Wi-Fi 网段可用的只读文件共享。
