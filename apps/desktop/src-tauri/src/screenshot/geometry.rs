@@ -331,7 +331,7 @@ impl ToolbarAction {
             ToolbarAction::ToolMosaic => "马赛克 (M)",
             ToolbarAction::Undo => "撤销 (Ctrl+Z)",
             ToolbarAction::Redo => "重做 (Ctrl+Y)",
-            ToolbarAction::ScrollCapture => "滚动长截屏（Session 7C 即将上线）",
+            ToolbarAction::ScrollCapture => "滚动长截屏 (L)",
             ToolbarAction::Ocr => "识别文字 OCR",
             ToolbarAction::Pin => "桌面贴图 (Ctrl+T)",
             ToolbarAction::SendToChat => "发送到当前聊天",

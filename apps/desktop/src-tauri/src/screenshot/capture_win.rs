@@ -12,8 +12,8 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC,
-    HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HBITMAP,
+    HDC, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
@@ -314,6 +314,145 @@ pub fn copy_pixmap_rgba_to_bgra(pixmap: &Pixmap, dst_bgra: &mut [u8]) {
         d[1] = s[1];
         d[2] = s[0];
         d[3] = s[3];
+    }
+}
+
+/// Reusable zero-leak GDI region capturer for high-frequency scrolling screenshot sampling.
+///
+/// Allocates a single memory DC + 32bpp top-down DIB section matching `rect` once, then performs
+/// fast `BitBlt` snapshots into a caller-owned straight RGBA8 buffer without per-frame GDI churn.
+pub struct RegionCapturer {
+    rect: ScreenRect,
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_bmp: *mut std::ffi::c_void,
+    bits: *const u8,
+    byte_len: usize,
+}
+
+impl RegionCapturer {
+    pub fn new(rect: ScreenRect) -> Result<Self, String> {
+        let w = rect.width();
+        let h = rect.height();
+        if w <= 0 || h <= 0 {
+            return Err("选区尺寸无效，无法初始化滚动抓帧器".to_string());
+        }
+
+        // SAFETY: Standard Win32 compatible DC + 32bpp top-down DIB section allocation.
+        unsafe {
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err("获取屏幕设备上下文失败".to_string());
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return Err("创建兼容内存 DC 失败".to_string());
+            }
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [std::mem::zeroed(); 1],
+            };
+
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hbmp = CreateDIBSection(
+                screen_dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+            if hbmp.is_null() || bits.is_null() {
+                DeleteDC(mem_dc);
+                return Err("创建滚动抓帧 DIB 失败".to_string());
+            }
+
+            let old_bmp = SelectObject(mem_dc, hbmp as _);
+            Ok(Self {
+                rect,
+                mem_dc,
+                hbmp,
+                old_bmp,
+                bits: bits as *const u8,
+                byte_len: (w as usize) * (h as usize) * 4,
+            })
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.rect.width() as u32
+    }
+
+    pub fn height(&self) -> u32 {
+        self.rect.height() as u32
+    }
+
+    /// Captures the current screen pixels inside `self.rect` into `dst_rgba` (straight RGBA8, opaque).
+    pub fn capture_into(&self, dst_rgba: &mut Vec<u8>) -> Result<(), String> {
+        dst_rgba.resize(self.byte_len, 255);
+        // SAFETY: Acquires fresh screen DC, BitBlts into our owned DIB section, converts BGRA -> RGBA8.
+        unsafe {
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err("获取屏幕上下文失败".to_string());
+            }
+            let ok = BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                self.rect.width(),
+                self.rect.height(),
+                screen_dc,
+                self.rect.left,
+                self.rect.top,
+                SRCCOPY | CAPTUREBLT,
+            );
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            if ok == 0 {
+                return Err("滚动抓帧失败 (BitBlt)".to_string());
+            }
+
+            let src = std::slice::from_raw_parts(self.bits, self.byte_len);
+            for (s, d) in src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_rgba.as_chunks_mut::<4>().0.iter_mut())
+            {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RegionCapturer {
+    fn drop(&mut self) {
+        // SAFETY: Restores original bitmap and frees owned GDI handles cleanly.
+        unsafe {
+            SelectObject(self.mem_dc, self.old_bmp);
+            DeleteObject(self.hbmp as _);
+            DeleteDC(self.mem_dc);
+        }
     }
 }
 

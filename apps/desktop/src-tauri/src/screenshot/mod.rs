@@ -16,6 +16,9 @@ pub mod icons;
 pub mod overlay_win;
 #[cfg(target_os = "windows")]
 pub mod pin_win;
+pub mod scrolling_stitch;
+#[cfg(target_os = "windows")]
+pub mod scrolling_win;
 pub mod text_gdi;
 
 use std::path::PathBuf;
@@ -112,7 +115,7 @@ pub fn start_screenshot_session(app: AppHandle, hide_main: bool) -> Result<(), S
                     }
                 };
 
-                let outcome = match overlay_win::run_screenshot_overlay(capture) {
+                let mut outcome = match overlay_win::run_screenshot_overlay(capture) {
                     Ok(o) => o,
                     Err(err) => {
                         warn!(%err, "screenshot overlay loop failed");
@@ -120,6 +123,39 @@ pub fn start_screenshot_session(app: AppHandle, hide_main: bool) -> Result<(), S
                         overlay_win::OverlayOutcome::Cancelled
                     }
                 };
+
+                // Session 7C: Seamlessly transition into real-time scrolling capture & stitched review
+                // whenever the user triggers "滚动长截屏" from the screenshot toolbar.
+                if let overlay_win::OverlayOutcome::StartScrollCapture { selection, monitor } =
+                    outcome
+                {
+                    outcome = match scrolling_win::run_scrolling_capture(selection, monitor) {
+                        Ok(scrolling_win::ScrollingOutcome::Completed {
+                            rgba,
+                            width,
+                            height,
+                            monitor: rev_mon,
+                            note,
+                        }) => match overlay_win::run_stitched_review_overlay(
+                            rgba, width, height, rev_mon, note,
+                        ) {
+                            Ok(o) => o,
+                            Err(err) => {
+                                warn!(%err, "stitched long-screenshot review overlay failed");
+                                emit_notice(&app, format!("长图预览异常：{err}"), "error");
+                                overlay_win::OverlayOutcome::Cancelled
+                            }
+                        },
+                        Ok(scrolling_win::ScrollingOutcome::Cancelled) => {
+                            overlay_win::OverlayOutcome::Cancelled
+                        }
+                        Err(err) => {
+                            warn!(%err, "scrolling capture session failed");
+                            emit_notice(&app, format!("滚动长截屏失败：{err}"), "error");
+                            overlay_win::OverlayOutcome::Cancelled
+                        }
+                    };
+                }
 
                 // Restore main window if we temporarily hid it for capture (unless outcome opens it explicitly).
                 let outcome_wants_main = matches!(
@@ -240,6 +276,7 @@ fn handle_overlay_outcome(app: &AppHandle, outcome: overlay_win::OverlayOutcome)
         overlay_win::OverlayOutcome::SavedFile { path } => {
             emit_notice(app, format!("截图已保存至 {}", path.display()), "info");
         }
+        overlay_win::OverlayOutcome::StartScrollCapture { .. } => {}
     }
 }
 

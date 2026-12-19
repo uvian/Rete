@@ -20,7 +20,7 @@ use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, SI
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush,
-    SelectObject,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -691,6 +691,54 @@ unsafe extern "system" fn pin_wnd_proc(
     }
 }
 
+/// Computes a comfortable initial display scale and clamped screen origin for a new pin window,
+/// ensuring very tall scrolling screenshots fit neatly inside the active monitor work area.
+fn compute_initial_pin_placement(
+    orig_w: u32,
+    orig_h: u32,
+    screen_x: i32,
+    screen_y: i32,
+) -> (f32, i32, i32) {
+    // SAFETY: Standard Win32 monitor work-area query for `(screen_x, screen_y)`.
+    let (wl, wt, wr, wb) = unsafe {
+        let hmon = MonitorFromPoint(
+            POINT {
+                x: screen_x,
+                y: screen_y,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+            (
+                mi.rcWork.left,
+                mi.rcWork.top,
+                mi.rcWork.right,
+                mi.rcWork.bottom,
+            )
+        } else {
+            (0, 0, 1920, 1040)
+        }
+    };
+
+    let max_w = ((wr - wl) as f32 * 0.85).max(120.0);
+    let max_h = ((wb - wt) as f32 * 0.85).max(120.0);
+    let scale = if (orig_w as f32) > max_w || (orig_h as f32) > max_h {
+        (max_w / (orig_w.max(1) as f32))
+            .min(max_h / (orig_h.max(1) as f32))
+            .clamp(MIN_SCALE, 1.0)
+    } else {
+        1.0
+    };
+
+    let disp_w = ((orig_w as f32) * scale).round() as i32;
+    let disp_h = ((orig_h as f32) * scale).round() as i32;
+    let clamped_x = screen_x.clamp(wl + 16, (wr - 16 - disp_w).max(wl + 16));
+    let clamped_y = screen_y.clamp(wt + 16, (wb - 16 - disp_h).max(wt + 16));
+    (scale, clamped_x, clamped_y)
+}
+
 fn create_pin_window_on_thread(req: PinCreateRequest) {
     let class_w: Vec<u16> = PIN_CLASS_NAME
         .encode_utf16()
@@ -716,19 +764,26 @@ fn create_pin_window_on_thread(req: PinCreateRequest) {
         RegisterClassW(&wc);
     });
 
+    let (init_scale, init_x, init_y) =
+        compute_initial_pin_placement(req.width, req.height, req.screen_x, req.screen_y);
+
     let mut boxed = Box::new(PinWindowState {
         hwnd: std::ptr::null_mut(),
         rgba: req.rgba,
         orig_w: req.width,
         orig_h: req.height,
-        pos_x: req.screen_x - SHADOW_PAD,
-        pos_y: req.screen_y - SHADOW_PAD,
-        scale: 1.0,
+        pos_x: init_x - SHADOW_PAD,
+        pos_y: init_y - SHADOW_PAD,
+        scale: init_scale,
         opacity: 1.0,
         dragging: false,
         drag_start_cursor: POINT { x: 0, y: 0 },
         drag_start_pos: (0, 0),
-        hud_label: None,
+        hud_label: if init_scale < 0.99 {
+            Some(format!("{}%", (init_scale * 100.0).round() as i32))
+        } else {
+            None
+        },
         callback: req.callback,
     });
 

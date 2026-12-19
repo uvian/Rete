@@ -21,7 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -32,8 +32,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     WM_CHAR, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
-    WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE,
 };
 
 use super::annotation::{
@@ -92,6 +93,10 @@ pub enum OverlayOutcome {
     SavedFile {
         path: PathBuf,
     },
+    StartScrollCapture {
+        selection: ScreenRect,
+        monitor: MonitorInfo,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -122,9 +127,12 @@ struct InlineTextEditor {
     hwnd: HWND,
     hfont: HFONT,
     hbrush: HBRUSH,
-    /// Virtual desktop coordinates of the text origin.
+    /// Virtual desktop coordinates of the text editor box on screen.
     origin_x: i32,
     origin_y: i32,
+    /// Annotation-space coordinates (equals virtual coords in desktop mode, image coords in stitched review).
+    ann_origin: (f32, f32),
+    ann_font_size: f32,
     width: i32,
     height: i32,
     color: RgbaColor,
@@ -244,9 +252,21 @@ impl Drop for BackBuffer {
     }
 }
 
+struct StitchedView {
+    /// Full-resolution stitched image stored as premultiplied RGBA8.
+    pixmap: Pixmap,
+    /// Display scale factor (`<= 1.0`, fitting cleanly inside monitor width).
+    view_scale: f32,
+    /// Current vertical scroll offset in full-resolution image pixels.
+    scroll_y: f32,
+    /// Maximum vertical scroll offset in full-resolution image pixels.
+    max_scroll_y: f32,
+}
+
 struct OverlayState {
     hwnd: HWND,
     capture: DesktopCapture,
+    stitched_view: Option<StitchedView>,
     frame_pixmap: Pixmap,
     backbuffer: BackBuffer,
     mode: InteractionMode,
@@ -260,6 +280,7 @@ struct OverlayState {
     mosaic_mode: MosaicMode,
     history: AnnotationHistory,
     active_draft: Option<Annotation>,
+    rect_anchor_ann: (f32, f32),
     inline_text: Option<InlineTextEditor>,
     toolbar_layout: Option<ToolbarLayout>,
     subbar_layout: Option<SubBarLayout>,
@@ -294,6 +315,7 @@ impl OverlayState {
         Ok(Self {
             hwnd: std::ptr::null_mut(),
             capture,
+            stitched_view: None,
             frame_pixmap,
             backbuffer,
             mode: InteractionMode::Hover,
@@ -307,6 +329,7 @@ impl OverlayState {
             mosaic_mode: MosaicMode::Pixelate,
             history: AnnotationHistory::new(),
             active_draft: None,
+            rect_anchor_ann: (0.0, 0.0),
             inline_text: None,
             toolbar_layout: None,
             subbar_layout: None,
@@ -316,6 +339,157 @@ impl OverlayState {
             dirty: true,
             outcome: None,
         })
+    }
+
+    /// Initializes the overlay directly in scrollable Long-Image Review & Annotation mode for a
+    /// finished scrolling screenshot, reusing the full 7B annotation/pin/copy/save/send/OCR suite.
+    fn new_stitched_review(
+        rgba: Vec<u8>,
+        img_w: u32,
+        img_h: u32,
+        monitor: MonitorInfo,
+        initial_toast: Option<String>,
+    ) -> Result<Self, String> {
+        if img_w == 0 || img_h == 0 {
+            return Err("拼接成品尺寸无效".to_string());
+        }
+        let expected = (img_w as usize)
+            .checked_mul(img_h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "拼接成品尺寸溢出".to_string())?;
+        if rgba.len() != expected {
+            return Err("拼接成品像素缓冲长度不匹配".to_string());
+        }
+
+        let mut stitched_pixmap =
+            Pixmap::new(img_w, img_h).ok_or_else(|| "分配长图预览画布失败".to_string())?;
+        // Input from ScrollingStitcher is opaque straight RGBA8 (alpha = 255 -> identical to premultiplied).
+        stitched_pixmap.data_mut().copy_from_slice(&rgba);
+
+        let bounds = monitor.bounds;
+        let vw = bounds.width();
+        let vh = bounds.height();
+        let mut dimmed_pixmap =
+            Pixmap::new(vw as u32, vh as u32).ok_or_else(|| "分配长图背景画布失败".to_string())?;
+        dimmed_pixmap.fill(Color::from_rgba8(18, 24, 38, 255));
+        let base_pixmap = Pixmap::new(1, 1).ok_or_else(|| "分配占位画布失败".to_string())?;
+
+        let capture = DesktopCapture {
+            virtual_bounds: bounds,
+            base_pixmap,
+            dimmed_pixmap,
+            monitors: vec![monitor],
+            window_rects: Vec::new(),
+        };
+
+        let s = monitor.scale();
+        let top_reserve = (48.0 * s).round() as i32;
+        let bottom_reserve = (116.0 * s).round() as i32;
+        let side_reserve = (48.0 * s).round() as i32;
+        let avail_w = (vw - side_reserve * 2).max(200);
+        let avail_h = (vh - top_reserve - bottom_reserve).max(160);
+
+        let scale_w = (avail_w as f32) / (img_w as f32);
+        let scale_h = (avail_h as f32) / (img_h as f32);
+        // Keep 1:1 readability on tall long screenshots (fit width only); shrink only when wider than screen.
+        let view_scale = if (img_h as f32) <= (avail_h as f32) {
+            scale_w.min(scale_h).min(1.0)
+        } else {
+            scale_w.min(1.0)
+        };
+        let disp_w = ((img_w as f32) * view_scale)
+            .round()
+            .clamp(40.0, avail_w as f32) as i32;
+        let disp_h = (((img_h as f32) * view_scale).round() as i32)
+            .min(avail_h)
+            .max(40);
+
+        let vp_left = bounds.left + (vw - disp_w) / 2;
+        let vp_top = bounds.top + top_reserve + ((avail_h - disp_h) / 2).max(0);
+        let viewport = ScreenRect::new(vp_left, vp_top, vp_left + disp_w, vp_top + disp_h);
+        let visible_img_h = (disp_h as f32) / view_scale;
+        let max_scroll_y = ((img_h as f32) - visible_img_h).max(0.0);
+
+        let frame_pixmap =
+            Pixmap::new(vw as u32, vh as u32).ok_or_else(|| "创建渲染帧缓冲失败".to_string())?;
+        let backbuffer = BackBuffer::new(vw, vh)?;
+
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut pt);
+        }
+
+        let mut state = Self {
+            hwnd: std::ptr::null_mut(),
+            capture,
+            stitched_view: Some(StitchedView {
+                pixmap: stitched_pixmap,
+                view_scale,
+                scroll_y: 0.0,
+                max_scroll_y,
+            }),
+            frame_pixmap,
+            backbuffer,
+            mode: InteractionMode::Ready,
+            cursor_x: pt.x,
+            cursor_y: pt.y,
+            hover_snap_rect: viewport,
+            selection: Some(viewport),
+            active_tool: None,
+            color_idx: 0,
+            size_preset: SizePreset::Medium,
+            mosaic_mode: MosaicMode::Pixelate,
+            history: AnnotationHistory::new(),
+            active_draft: None,
+            rect_anchor_ann: (0.0, 0.0),
+            inline_text: None,
+            toolbar_layout: None,
+            subbar_layout: None,
+            hovered_action: None,
+            hovered_subbar: None,
+            toast_message: initial_toast.map(|m| (m, Instant::now() + Duration::from_millis(2600))),
+            dirty: true,
+            outcome: None,
+        };
+        state.recompute_bars();
+        Ok(state)
+    }
+
+    fn is_stitched_review(&self) -> bool {
+        self.stitched_view.is_some()
+    }
+
+    /// Converts virtual desktop cursor coordinates `(vx, vy)` into annotation coordinate space
+    /// (virtual desktop pixels in normal capture; full-resolution image pixels in stitched review).
+    fn screen_to_ann_point(&self, vx: i32, vy: i32) -> (f32, f32) {
+        if let (Some(sv), Some(vp)) = (&self.stitched_view, self.selection) {
+            (
+                (vx - vp.left) as f32 / sv.view_scale,
+                (vy - vp.top) as f32 / sv.view_scale + sv.scroll_y,
+            )
+        } else {
+            (vx as f32, vy as f32)
+        }
+    }
+
+    fn ann_scale_factor(&self) -> f32 {
+        self.stitched_view
+            .as_ref()
+            .map_or(1.0, |sv| 1.0 / sv.view_scale.max(0.05))
+    }
+
+    fn scroll_stitched_by(&mut self, delta_img_px: f32) {
+        if self.stitched_view.is_none() {
+            return;
+        }
+        self.commit_inline_text();
+        if let Some(sv) = &mut self.stitched_view {
+            let next = (sv.scroll_y + delta_img_px).clamp(0.0, sv.max_scroll_y);
+            if (next - sv.scroll_y).abs() > 0.25 {
+                sv.scroll_y = next;
+                self.request_redraw();
+            }
+        }
     }
 
     fn current_color(&self) -> RgbaColor {
@@ -380,9 +554,9 @@ impl OverlayState {
     fn commit_inline_text(&mut self) {
         if let Some(editor) = self.inline_text.take() {
             let text = editor.read_text();
-            let origin = (editor.origin_x as f32, editor.origin_y as f32);
+            let origin = editor.ann_origin;
             let color = editor.color;
-            let font_size = editor.font_size;
+            let font_size = editor.ann_font_size;
             editor.destroy();
             if !text.trim().is_empty() {
                 self.history.push(Annotation::Text {
@@ -490,12 +664,17 @@ impl OverlayState {
             SetWindowLongPtrW(edit_hwnd, GWLP_USERDATA, prev_proc);
             SetFocus(edit_hwnd);
 
+            let ann_origin = self.screen_to_ann_point(vx, vy);
+            let ann_font_size = font_size * self.ann_scale_factor();
+
             self.inline_text = Some(InlineTextEditor {
                 hwnd: edit_hwnd,
                 hfont,
                 hbrush,
                 origin_x: vx,
                 origin_y: vy,
+                ann_origin,
+                ann_font_size,
                 width: init_w,
                 height: init_h,
                 color,
@@ -508,6 +687,31 @@ impl OverlayState {
     fn export_current_selection(&mut self) -> Option<(Vec<u8>, u32, u32, ScreenRect)> {
         self.commit_inline_text();
         let sel = self.selection?;
+        if let Some(sv) = &self.stitched_view {
+            let w = sv.pixmap.width();
+            let h = sv.pixmap.height();
+            let mut out = sv.pixmap.clone();
+            for ann in self.history.items() {
+                render_annotation(&mut out, ann, 0, 0, None);
+            }
+            let src = out.data();
+            let mut rgba = Vec::with_capacity(src.len());
+            for px in src.as_chunks::<4>().0 {
+                let a = px[3];
+                if a == 255 {
+                    rgba.extend_from_slice(px);
+                } else if a == 0 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    let af = f32::from(a) / 255.0;
+                    rgba.push(((f32::from(px[0]) / af).round().clamp(0.0, 255.0)) as u8);
+                    rgba.push(((f32::from(px[1]) / af).round().clamp(0.0, 255.0)) as u8);
+                    rgba.push(((f32::from(px[2]) / af).round().clamp(0.0, 255.0)) as u8);
+                    rgba.push(a);
+                }
+            }
+            return Some((rgba, w, h, sel));
+        }
         match render_final_cropped_rgba(
             &self.capture.base_pixmap,
             self.capture.virtual_bounds.left,
@@ -551,7 +755,20 @@ impl OverlayState {
                 }
             }
             ToolbarAction::ScrollCapture => {
-                self.show_toast("滚动长截屏拼接引擎将在 Session 7C 上线");
+                if self.is_stitched_review() {
+                    return;
+                }
+                if let Some(sel) = self.selection {
+                    if sel.width() < 48 || sel.height() < 80 {
+                        self.show_toast("请框选更大的区域以进行滚动长截屏");
+                        return;
+                    }
+                    let monitor = self.active_monitor_for_selection();
+                    self.finish_with(OverlayOutcome::StartScrollCapture {
+                        selection: sel,
+                        monitor,
+                    });
+                }
             }
             ToolbarAction::Ocr => {
                 if let Some((rgba, width, height, _)) = self.export_current_selection() {
@@ -721,23 +938,112 @@ impl OverlayState {
                 .offset_by(-ox, -oy)
                 .clamp_to(ScreenRect::new(0, 0, vw, vh));
             if !local.is_empty() {
-                // Copy crisp undimmed pixels for the selected region.
-                let base_data = self.capture.base_pixmap.data();
-                let dst_data = self.frame_pixmap.data_mut();
-                let stride = (vw as usize) * 4;
-                let row_len = (local.width() as usize) * 4;
-                for y in local.top..local.bottom {
-                    let off = (y as usize) * stride + (local.left as usize) * 4;
-                    dst_data[off..off + row_len].copy_from_slice(&base_data[off..off + row_len]);
-                }
+                if let Some(sv) = &self.stitched_view {
+                    // Render the currently visible vertical slice of the stitched long image + annotations.
+                    let img_w = sv.pixmap.width();
+                    let img_h = sv.pixmap.height() as i32;
+                    let vis_y0 = (sv.scroll_y.floor() as i32).clamp(0, (img_h - 1).max(0));
+                    let vis_h_f = (local.height() as f32 / sv.view_scale).ceil() as i32 + 1;
+                    let vis_y1 = (vis_y0 + vis_h_f).min(img_h);
+                    let vis_h = (vis_y1 - vis_y0).max(1) as u32;
 
-                // 3. Render committed + in-progress annotations clipped cleanly to selection.
-                if self.selection.is_some() {
-                    for ann in self.history.items() {
-                        render_annotation(&mut self.frame_pixmap, ann, ox, oy, Some(sel));
+                    if let Some(mut slice) = Pixmap::new(img_w, vis_h) {
+                        let row_bytes = (img_w as usize) * 4;
+                        let src_off = (vis_y0 as usize) * row_bytes;
+                        let copy_bytes = (vis_h as usize) * row_bytes;
+                        slice
+                            .data_mut()
+                            .copy_from_slice(&sv.pixmap.data()[src_off..src_off + copy_bytes]);
+
+                        for ann in self.history.items() {
+                            render_annotation(&mut slice, ann, 0, vis_y0, None);
+                        }
+                        if let Some(draft) = &self.active_draft {
+                            render_annotation(&mut slice, draft, 0, vis_y0, None);
+                        }
+
+                        // Blit visible slice into `frame_pixmap` inside `local`.
+                        let dst_data = self.frame_pixmap.data_mut();
+                        let dst_w = vw as usize;
+                        let slice_data = slice.data();
+                        let sw = img_w as usize;
+                        let sh = vis_h as usize;
+                        let frac_y = sv.scroll_y - (vis_y0 as f32);
+
+                        if (sv.view_scale - 1.0).abs() < 1e-3 && frac_y.abs() < 0.5 {
+                            let copy_w = (local.width() as usize).min(sw);
+                            let copy_row = copy_w * 4;
+                            let max_dy = (local.height() as usize).min(sh);
+                            for dy in 0..max_dy {
+                                let d_off =
+                                    ((local.top as usize + dy) * dst_w + (local.left as usize)) * 4;
+                                let s_off = dy * sw * 4;
+                                dst_data[d_off..d_off + copy_row]
+                                    .copy_from_slice(&slice_data[s_off..s_off + copy_row]);
+                            }
+                        } else {
+                            let inv_s = 1.0 / sv.view_scale;
+                            for dy in 0..local.height() {
+                                let sy = (((dy as f32) * inv_s + frac_y).round() as isize)
+                                    .clamp(0, (sh - 1) as isize)
+                                    as usize;
+                                let s_row = sy * sw;
+                                let d_row = (local.top + dy) as usize * dst_w + local.left as usize;
+                                for dx in 0..local.width() {
+                                    let sx = (((dx as f32) * inv_s).round() as isize)
+                                        .clamp(0, (sw - 1) as isize)
+                                        as usize;
+                                    let si = (s_row + sx) * 4;
+                                    let di = (d_row + dx as usize) * 4;
+                                    dst_data[di..di + 4].copy_from_slice(&slice_data[si..si + 4]);
+                                }
+                            }
+                        }
                     }
-                    if let Some(draft) = &self.active_draft {
-                        render_annotation(&mut self.frame_pixmap, draft, ox, oy, Some(sel));
+
+                    // Sleek vertical scrollbar thumb when stitched image is taller than viewport.
+                    if sv.max_scroll_y > 0.5 {
+                        let s = self.active_monitor_for_selection().scale();
+                        let track_w = (6.0 * s).round().max(4.0);
+                        let track_pad = (4.0 * s).round();
+                        let track_h = (local.height() as f32 - track_pad * 2.0).max(24.0);
+                        let visible_frac = ((local.height() as f32 / sv.view_scale)
+                            / (sv.pixmap.height() as f32))
+                            .clamp(0.08, 1.0);
+                        let thumb_h = (track_h * visible_frac).max(28.0 * s).min(track_h);
+                        let progress = (sv.scroll_y / sv.max_scroll_y).clamp(0.0, 1.0);
+                        let thumb_y = local.top as f32 + track_pad + (track_h - thumb_h) * progress;
+                        let thumb_x = local.right as f32 - track_pad - track_w;
+                        fill_rounded_rect(
+                            &mut self.frame_pixmap,
+                            thumb_x,
+                            thumb_y,
+                            track_w,
+                            thumb_h,
+                            track_w * 0.5,
+                            Color::from_rgba8(15, 23, 42, 130),
+                        );
+                    }
+                } else {
+                    // Copy crisp undimmed pixels for the selected region.
+                    let base_data = self.capture.base_pixmap.data();
+                    let dst_data = self.frame_pixmap.data_mut();
+                    let stride = (vw as usize) * 4;
+                    let row_len = (local.width() as usize) * 4;
+                    for y in local.top..local.bottom {
+                        let off = (y as usize) * stride + (local.left as usize) * 4;
+                        dst_data[off..off + row_len]
+                            .copy_from_slice(&base_data[off..off + row_len]);
+                    }
+
+                    // 3. Render committed + in-progress annotations clipped cleanly to selection.
+                    if self.selection.is_some() {
+                        for ann in self.history.items() {
+                            render_annotation(&mut self.frame_pixmap, ann, ox, oy, Some(sel));
+                        }
+                        if let Some(draft) = &self.active_draft {
+                            render_annotation(&mut self.frame_pixmap, draft, ox, oy, Some(sel));
+                        }
                     }
                 }
 
@@ -772,8 +1078,9 @@ impl OverlayState {
                     );
                 }
 
-                // 5. 8-direction resize handles when selection is committed.
-                if self.selection.is_some()
+                // 5. 8-direction resize handles when selection is committed (desktop capture mode only).
+                if !self.is_stitched_review()
+                    && self.selection.is_some()
                     && !matches!(
                         self.mode,
                         InteractionMode::Hover | InteractionMode::DraggingSelection { .. }
@@ -868,7 +1175,19 @@ impl OverlayState {
         let oy = self.capture.virtual_bounds.top;
         let s = mon.scale();
         let font_px = (12.0 * s).round() as i32;
-        let label = format!("{} × {}", sel.width(), sel.height());
+        let label = if let Some(sv) = &self.stitched_view {
+            if sv.max_scroll_y > 0.5 {
+                format!(
+                    "滚动长图  {} × {}  ·  滚轮上下浏览与标注",
+                    sv.pixmap.width(),
+                    sv.pixmap.height()
+                )
+            } else {
+                format!("滚动长图  {} × {}", sv.pixmap.width(), sv.pixmap.height())
+            }
+        } else {
+            format!("{} × {}", sel.width(), sel.height())
+        };
         let (tw, th) = measure_text(&label, font_px, false, None);
         let pad_x = (8.0 * s).round() as i32;
         let pad_y = (3.0 * s).round() as i32;
@@ -972,6 +1291,7 @@ impl OverlayState {
             let is_disabled = match btn.action {
                 ToolbarAction::Undo => !self.history.can_undo(),
                 ToolbarAction::Redo => !self.history.can_redo(),
+                ToolbarAction::ScrollCapture => self.is_stitched_review(),
                 _ => false,
             };
 
@@ -1023,8 +1343,6 @@ impl OverlayState {
                     Color::from_rgba8(51, 112, 255, 255)
                 } else if btn.action == ToolbarAction::Cancel && is_hovered {
                     Color::from_rgba8(220, 38, 38, 255)
-                } else if btn.action == ToolbarAction::ScrollCapture {
-                    Color::from_rgba8(100, 116, 139, 220)
                 } else {
                     Color::from_rgba8(51, 65, 85, 255)
                 };
@@ -1483,9 +1801,21 @@ impl OverlayState {
         let pad_y = (8.0 * s).round() as i32;
         let w = tw + pad_x * 2;
         let h = th + pad_y * 2;
-        let cx = mon.bounds.left + mon.bounds.width() / 2;
+        let cx = if let Some(sel) = self.selection
+            && self.is_stitched_review()
+        {
+            sel.left + sel.width() / 2
+        } else {
+            mon.bounds.left + mon.bounds.width() / 2
+        };
         let left = cx - w / 2;
-        let top = mon.bounds.top + (28.0 * s).round() as i32;
+        let top = if let Some(sel) = self.selection
+            && self.is_stitched_review()
+        {
+            sel.top + (14.0 * s).round() as i32
+        } else {
+            mon.bounds.top + (28.0 * s).round() as i32
+        };
 
         draw_floating_shadow(
             &mut self.frame_pixmap,
@@ -1530,7 +1860,9 @@ impl OverlayState {
         } else if let Some(sel) = self.selection {
             let mon = self.active_monitor_for_selection();
             let hit_r = (7.0 * mon.scale()).round() as i32;
-            if let Some(h) = hit_test_resize_handle(sel, self.cursor_x, self.cursor_y, hit_r) {
+            if !self.is_stitched_review()
+                && let Some(h) = hit_test_resize_handle(sel, self.cursor_x, self.cursor_y, hit_r)
+            {
                 match h {
                     ResizeHandle::NorthWest | ResizeHandle::SouthEast => IDC_SIZENWSE,
                     ResizeHandle::NorthEast | ResizeHandle::SouthWest => IDC_SIZENESW,
@@ -1539,7 +1871,13 @@ impl OverlayState {
                 }
             } else if sel.contains(self.cursor_x, self.cursor_y) {
                 match self.active_tool {
-                    None => IDC_SIZEALL,
+                    None => {
+                        if self.is_stitched_review() {
+                            IDC_ARROW
+                        } else {
+                            IDC_SIZEALL
+                        }
+                    }
                     Some(AnnotationTool::Text) => IDC_IBEAM,
                     Some(_) => IDC_CROSS,
                 }
@@ -1783,45 +2121,45 @@ unsafe extern "system" fn overlay_wnd_proc(
                     state.request_redraw();
                 }
                 InteractionMode::DrawingAnnotation => {
+                    let (ax, ay) = state.screen_to_ann_point(vx, vy);
+                    let anchor_x = state.rect_anchor_ann.0;
+                    let anchor_y = state.rect_anchor_ann.1;
                     if let Some(draft) = &mut state.active_draft {
                         match draft {
                             Annotation::Rect { rect, .. } => {
-                                let (sx, sy) = (rect.left, rect.top);
-                                // Keep anchor via active_draft start trick? Store anchor in draft properly:
-                                let _ = (sx, sy);
+                                let (mut ex, mut ey) = (ax, ay);
+                                if is_key_down(VK_SHIFT as i32) {
+                                    let dx = ex - anchor_x;
+                                    let dy = ey - anchor_y;
+                                    let side = dx.abs().max(dy.abs());
+                                    ex = anchor_x + if dx >= 0.0 { side } else { -side };
+                                    ey = anchor_y + if dy >= 0.0 { side } else { -side };
+                                }
+                                *rect = ScreenRect::from_points(
+                                    anchor_x.round() as i32,
+                                    anchor_y.round() as i32,
+                                    ex.round() as i32,
+                                    ey.round() as i32,
+                                );
                             }
                             Annotation::Arrow { end, .. } => {
-                                *end = (vx as f32, vy as f32);
+                                *end = (ax, ay);
                             }
                             Annotation::Mosaic { points, .. } => {
                                 let should_push = points
                                     .last()
                                     .map(|&(px, py)| {
-                                        let dx = vx as f32 - px;
-                                        let dy = vy as f32 - py;
+                                        let dx = ax - px;
+                                        let dy = ay - py;
                                         dx * dx + dy * dy >= 9.0
                                     })
                                     .unwrap_or(true);
                                 if should_push {
-                                    points.push((vx as f32, vy as f32));
+                                    points.push((ax, ay));
                                 }
                             }
                             _ => {}
                         }
-                    }
-                    // For Rect tool, compute live rect using `hover_snap_rect` as start anchor storage.
-                    if let Some(Annotation::Rect { rect, .. }) = &mut state.active_draft {
-                        let anchor_x = state.hover_snap_rect.left;
-                        let anchor_y = state.hover_snap_rect.top;
-                        let (mut ex, mut ey) = (vx, vy);
-                        if is_key_down(VK_SHIFT as i32) {
-                            let dx = ex - anchor_x;
-                            let dy = ey - anchor_y;
-                            let side = dx.abs().max(dy.abs());
-                            ex = anchor_x + if dx >= 0 { side } else { -side };
-                            ey = anchor_y + if dy >= 0 { side } else { -side };
-                        }
-                        *rect = ScreenRect::from_points(anchor_x, anchor_y, ex, ey);
                     }
                     state.request_redraw();
                 }
@@ -1830,10 +2168,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                     offset_x,
                     offset_y,
                 } => {
+                    let (ax, ay) = state.screen_to_ann_point(vx, vy);
                     if let Some(Annotation::NumberBadge { center, .. }) =
                         state.history.items_mut().get_mut(index)
                     {
-                        *center = (vx as f32 - offset_x, vy as f32 - offset_y);
+                        *center = (ax - offset_x, ay - offset_y);
                         state.request_redraw();
                     }
                 }
@@ -1903,7 +2242,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                     if let Some(sel) = state.selection {
                         let mon = state.active_monitor_for_selection();
                         let hit_r = (7.0 * mon.scale()).round() as i32;
-                        if let Some(handle) = hit_test_resize_handle(sel, vx, vy, hit_r) {
+                        if !state.is_stitched_review()
+                            && let Some(handle) = hit_test_resize_handle(sel, vx, vy, hit_r)
+                        {
                             state.mode = InteractionMode::ResizingSelection {
                                 handle,
                                 orig_rect: sel,
@@ -1916,14 +2257,16 @@ unsafe extern "system" fn overlay_wnd_proc(
 
                         if sel.contains(vx, vy) {
                             if let Some(tool) = state.active_tool {
-                                let s = mon.scale();
+                                let s = mon.scale() * state.ann_scale_factor();
                                 let color = state.current_color();
+                                let (ax, ay) = state.screen_to_ann_point(vx, vy);
                                 match tool {
                                     AnnotationTool::Rect => {
-                                        // Store drag start anchor in hover_snap_rect.left/top.
-                                        state.hover_snap_rect = ScreenRect::new(vx, vy, vx, vy);
+                                        state.rect_anchor_ann = (ax, ay);
+                                        let ix = ax.round() as i32;
+                                        let iy = ay.round() as i32;
                                         state.active_draft = Some(Annotation::Rect {
-                                            rect: ScreenRect::new(vx, vy, vx, vy),
+                                            rect: ScreenRect::new(ix, iy, ix, iy),
                                             color,
                                             stroke_width: state.size_preset.stroke_width(s),
                                         });
@@ -1934,8 +2277,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                                     }
                                     AnnotationTool::Arrow => {
                                         state.active_draft = Some(Annotation::Arrow {
-                                            start: (vx as f32, vy as f32),
-                                            end: (vx as f32, vy as f32),
+                                            start: (ax, ay),
+                                            end: (ax, ay),
                                             color,
                                             stroke_width: state.size_preset.stroke_width(s),
                                         });
@@ -1949,7 +2292,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                                             mode: state.mosaic_mode,
                                             brush_radius: state.size_preset.mosaic_brush_radius(s),
                                             block_size: state.size_preset.mosaic_block_size(s),
-                                            points: vec![(vx as f32, vy as f32)],
+                                            points: vec![(ax, ay)],
                                         });
                                         state.mode = InteractionMode::DrawingAnnotation;
                                         unsafe {
@@ -1957,17 +2300,15 @@ unsafe extern "system" fn overlay_wnd_proc(
                                         }
                                     }
                                     AnnotationTool::Number => {
-                                        if let Some(idx) =
-                                            state.history.hit_test_badge(vx as f32, vy as f32)
-                                        {
+                                        if let Some(idx) = state.history.hit_test_badge(ax, ay) {
                                             if let Some(Annotation::NumberBadge {
                                                 center, ..
                                             }) = state.history.items().get(idx)
                                             {
                                                 state.mode = InteractionMode::DraggingBadge {
                                                     index: idx,
-                                                    offset_x: vx as f32 - center.0,
-                                                    offset_y: vy as f32 - center.1,
+                                                    offset_x: ax - center.0,
+                                                    offset_y: ay - center.1,
                                                 };
                                                 unsafe {
                                                     SetCapture(hwnd);
@@ -1976,7 +2317,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                                         } else {
                                             let num = state.history.next_badge_number();
                                             state.history.push(Annotation::NumberBadge {
-                                                center: (vx as f32, vy as f32),
+                                                center: (ax, ay),
                                                 number: num,
                                                 color,
                                                 radius: state.size_preset.badge_radius(s),
@@ -1988,7 +2329,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                                         state.spawn_inline_text_at(vx, vy);
                                     }
                                 }
-                            } else {
+                            } else if !state.is_stitched_review() {
                                 state.mode = InteractionMode::MovingSelection {
                                     last_x: vx,
                                     last_y: vy,
@@ -2083,9 +2424,26 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             0
         }
+        WM_MOUSEWHEEL => {
+            if state.is_stitched_review() {
+                let delta = ((wparam >> 16) as u16 as i16) as f32;
+                let step = -(delta / 120.0) * 120.0;
+                state.scroll_stitched_by(step);
+            }
+            0
+        }
         WM_RBUTTONUP => {
             if state.inline_text.is_some() {
                 state.cancel_inline_text();
+                return 0;
+            }
+            if state.is_stitched_review() {
+                // In stitched long-image review, right-click safely deactivates the active tool without discarding the stitched image.
+                if state.active_tool.is_some() {
+                    state.active_tool = None;
+                    state.recompute_bars();
+                    state.request_redraw();
+                }
                 return 0;
             }
             // Snipaste UX: first right-click clears active selection back to window-snap hover;
@@ -2158,7 +2516,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return 0;
             }
 
-            // Single-key tool switching & pixel nudging when selection is ready.
+            // Single-key tool switching & pixel nudging (or vertical scrolling in stitched review).
             if state.selection.is_some() && state.inline_text.is_none() {
                 let step = if shift { 10 } else { 1 };
                 match vk {
@@ -2167,7 +2525,16 @@ unsafe extern "system" fn overlay_wnd_proc(
                     x if x == 'N' as i32 => state.execute_action(ToolbarAction::ToolNumber),
                     x if x == 'T' as i32 => state.execute_action(ToolbarAction::ToolText),
                     x if x == 'M' as i32 => state.execute_action(ToolbarAction::ToolMosaic),
-                    x if x == VK_LEFT as i32 => {
+                    x if x == 'L' as i32 && !state.is_stitched_review() => {
+                        state.execute_action(ToolbarAction::ScrollCapture)
+                    }
+                    x if x == VK_PRIOR as i32 && state.is_stitched_review() => {
+                        state.scroll_stitched_by(-360.0);
+                    }
+                    x if x == VK_NEXT as i32 && state.is_stitched_review() => {
+                        state.scroll_stitched_by(360.0);
+                    }
+                    x if x == VK_LEFT as i32 && !state.is_stitched_review() => {
                         if let Some(sel) = state.selection {
                             state.selection =
                                 Some(sel.move_clamped(-step, 0, state.capture.virtual_bounds));
@@ -2175,7 +2542,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                             state.request_redraw();
                         }
                     }
-                    x if x == VK_RIGHT as i32 => {
+                    x if x == VK_RIGHT as i32 && !state.is_stitched_review() => {
                         if let Some(sel) = state.selection {
                             state.selection =
                                 Some(sel.move_clamped(step, 0, state.capture.virtual_bounds));
@@ -2184,7 +2551,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                         }
                     }
                     x if x == VK_UP as i32 => {
-                        if let Some(sel) = state.selection {
+                        if state.is_stitched_review() {
+                            state.scroll_stitched_by(-96.0);
+                        } else if let Some(sel) = state.selection {
                             state.selection =
                                 Some(sel.move_clamped(0, -step, state.capture.virtual_bounds));
                             state.recompute_bars();
@@ -2192,7 +2561,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                         }
                     }
                     x if x == VK_DOWN as i32 => {
-                        if let Some(sel) = state.selection {
+                        if state.is_stitched_review() {
+                            state.scroll_stitched_by(96.0);
+                        } else if let Some(sel) = state.selection {
                             state.selection =
                                 Some(sel.move_clamped(0, step, state.capture.virtual_bounds));
                             state.recompute_bars();
@@ -2218,12 +2589,43 @@ unsafe extern "system" fn overlay_wnd_proc(
 /// the user's chosen `OverlayOutcome`.
 pub fn run_screenshot_overlay(capture: DesktopCapture) -> Result<OverlayOutcome, String> {
     enable_per_monitor_v2_for_thread();
+    let vbounds = capture.virtual_bounds;
+    let state = Box::new(OverlayState::new(capture)?);
+    run_overlay_state_loop(state, vbounds, "Limes Screenshot\0")
+}
 
+/// Runs the blocking native Win32 scrollable Long-Image Review & Annotation overlay for a
+/// completed scrolling screenshot, seamlessly reusing all 7B annotation, Pin, Copy, Save,
+/// Send-to-Chat, and offline OCR workflows.
+pub fn run_stitched_review_overlay(
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    monitor: MonitorInfo,
+    initial_toast: Option<String>,
+) -> Result<OverlayOutcome, String> {
+    enable_per_monitor_v2_for_thread();
+    let bounds = monitor.bounds;
+    let state = Box::new(OverlayState::new_stitched_review(
+        rgba,
+        width,
+        height,
+        monitor,
+        initial_toast,
+    )?);
+    run_overlay_state_loop(state, bounds, "Limes Scrolling Screenshot\0")
+}
+
+fn run_overlay_state_loop(
+    mut state: Box<OverlayState>,
+    vbounds: ScreenRect,
+    title: &str,
+) -> Result<OverlayOutcome, String> {
     let class_w: Vec<u16> = OVERLAY_CLASS_NAME
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let title_w: Vec<u16> = "Limes Screenshot\0".encode_utf16().collect();
+    let title_w: Vec<u16> = title.encode_utf16().collect();
 
     // SAFETY: Registers the overlay window class once per process.
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -2243,11 +2645,9 @@ pub fn run_screenshot_overlay(capture: DesktopCapture) -> Result<OverlayOutcome,
         RegisterClassW(&wc);
     });
 
-    let vbounds = capture.virtual_bounds;
-    let mut state = Box::new(OverlayState::new(capture)?);
     let state_ptr = (&mut *state) as *mut OverlayState;
 
-    // SAFETY: Creates borderless topmost native popup covering the full multi-monitor virtual desktop.
+    // SAFETY: Creates borderless topmost native popup covering the target screen bounds.
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -2272,6 +2672,9 @@ pub fn run_screenshot_overlay(capture: DesktopCapture) -> Result<OverlayOutcome,
     // SAFETY: Stores raw pointer to `state` (which outlives `hwnd` in this function) in GWLP_USERDATA.
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        if state.toast_message.is_some() {
+            SetTimer(hwnd, TIMER_TOAST_CLEAR, 2650, None);
+        }
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -2446,5 +2849,82 @@ mod tests {
                 std::fs::write(&out_path, png).expect("write visual png");
             }
         }
+    }
+
+    #[test]
+    fn stitched_review_renders_scrolls_annotates_and_exports_full_resolution() {
+        let img_w = 560u32;
+        let img_h = 1600u32;
+        let mut rgba = vec![255u8; (img_w as usize) * (img_h as usize) * 4];
+        for y in 0..img_h {
+            let band = y / 60;
+            for x in 0..img_w {
+                let idx = ((y * img_w + x) * 4) as usize;
+                let (r, g, b) = if y < 48 {
+                    (30, 41, 59)
+                } else if band % 2 == 0 {
+                    (250, 251, 253)
+                } else {
+                    (241, 245, 249)
+                };
+                rgba[idx] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = 255;
+            }
+        }
+
+        let mon = MonitorInfo {
+            bounds: ScreenRect::new(0, 0, 1280, 760),
+            work_area: ScreenRect::new(0, 0, 1280, 720),
+            dpi: 96,
+        };
+        let mut state = OverlayState::new_stitched_review(
+            rgba,
+            img_w,
+            img_h,
+            mon,
+            Some("已自动滚动至页面底部".to_string()),
+        )
+        .expect("stitched review state");
+
+        assert!(state.is_stitched_review());
+        let vp = state.selection.expect("viewport");
+        assert!(vp.width() > 0 && vp.height() > 0);
+        assert!(state.stitched_view.as_ref().unwrap().max_scroll_y > 500.0);
+
+        // Scroll down and place a badge + rect in image coordinates.
+        state.scroll_stitched_by(420.0);
+        let (ax, ay) = state.screen_to_ann_point(vp.left + 120, vp.top + 80);
+        assert!(ay > 450.0);
+        state.history.push(Annotation::Rect {
+            rect: ScreenRect::new(80, 480, 320, 580),
+            color: ANNOTATION_PALETTE[0],
+            stroke_width: 3.6,
+        });
+        state.history.push(Annotation::NumberBadge {
+            center: (ax, ay),
+            number: 1,
+            color: ANNOTATION_PALETTE[3],
+            radius: 14.0,
+        });
+
+        state.dirty = true;
+        state.render_frame();
+
+        if let Ok(dir) = std::env::var("LIMES_DUMP_VISUAL_CHECK_DIR") {
+            let out_path = PathBuf::from(dir).join("visual_stitched_review_100dpi.png");
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let png = encode_rgba_to_png(state.frame_pixmap.data(), 1280, 760).expect("png");
+            std::fs::write(&out_path, png).expect("write stitched review png");
+        }
+
+        let (exported, ew, eh, _) = state
+            .export_current_selection()
+            .expect("export full stitched");
+        assert_eq!((ew, eh), (img_w, img_h));
+        assert_eq!(exported.len(), (img_w as usize) * (img_h as usize) * 4);
     }
 }

@@ -1,10 +1,7 @@
-import { useState } from "react";
 import {
   Activity,
   ArrowRight,
   BookMarked,
-  ChevronDown,
-  ChevronRight,
   ClipboardList,
   Dices,
   LayoutGrid,
@@ -87,15 +84,6 @@ interface ToolsPaneProps {
   onNotify: (msg: string, tone?: "info" | "error") => void;
 }
 
-const UPCOMING_TOOLS = [
-  {
-    icon: Scissors,
-    title: "滚动长截屏（Session 7C）",
-    desc: "支持自动/手动滚轮采集、固定顶栏智能剔除与无缝 NCC 长图拼接",
-    shortcut: "即将上线",
-  },
-];
-
 export function ToolsPane({
   isCompact,
   activeSection,
@@ -133,8 +121,6 @@ export function ToolsPane({
   onPinLocalImage,
   onNotify,
 }: ToolsPaneProps) {
-  const [upcomingOpen, setUpcomingOpen] = useState(false);
-
   const navItems: Array<{
     id: WorkbenchSection;
     label: string;
@@ -173,8 +159,8 @@ export function ToolsPane({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <ToolCard
           icon={Scissors}
-          title="屏幕截图"
-          desc="多屏窗口智能吸附、像素放大镜、5 种矢量标注、一键复制与识别文字。"
+          title="屏幕截图与滚动长截屏"
+          desc="多屏窗口智能吸附、滚动长图无缝拼接、5 种矢量标注、一键复制与识别文字。"
           meta="全局热键 Ctrl+Alt+A"
           onClick={() => onStartScreenshot(false)}
         />
@@ -256,73 +242,6 @@ export function ToolsPane({
           }
           onClick={onOpenNetworkDiagnostic}
         />
-      </div>
-
-      {/* Quiet Collapsible Upcoming Tools Section */}
-      <div className="rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)]/80">
-        <button
-          type="button"
-          onClick={() => setUpcomingOpen((v) => !v)}
-          className="flex w-full items-center justify-between px-4 py-3 text-left transition hover:bg-[var(--lm-hover)]/50"
-        >
-          <div className="flex items-center gap-2">
-            {upcomingOpen ? (
-              <ChevronDown
-                size={15}
-                strokeWidth={1.75}
-                className="text-[var(--lm-text-muted)]"
-              />
-            ) : (
-              <ChevronRight
-                size={15}
-                strokeWidth={1.75}
-                className="text-[var(--lm-text-muted)]"
-              />
-            )}
-            <span className="text-xs font-medium text-[var(--lm-text-secondary)]">
-              更多计划中工具
-            </span>
-            <span className="rounded-full bg-[var(--lm-surface)] px-2 py-0.5 text-[10.5px] text-[var(--lm-text-muted)] tabular-nums">
-              {UPCOMING_TOOLS.length}
-            </span>
-          </div>
-          <span className="text-[11px] text-[var(--lm-text-muted)]">
-            {upcomingOpen ? "收起" : "展开查看"}
-          </span>
-        </button>
-
-        {upcomingOpen ? (
-          <div className="grid grid-cols-1 gap-2 border-t border-[var(--lm-border-subtle)] p-3 sm:grid-cols-2">
-            {UPCOMING_TOOLS.map((item) => {
-              const Icon = item.icon;
-              return (
-                <div
-                  key={item.title}
-                  className="flex items-start gap-2.5 rounded-lg bg-[var(--lm-surface)]/70 px-3 py-2.5"
-                >
-                  <span className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[var(--lm-surface-elevated)] text-[var(--lm-text-muted)]">
-                    <Icon size={15} strokeWidth={1.75} />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-xs font-medium text-[var(--lm-text-secondary)]">
-                        {item.title}
-                      </span>
-                      {item.shortcut ? (
-                        <kbd className="rounded bg-[var(--lm-surface-elevated)] px-1 py-0.5 font-mono text-[9.5px] text-[var(--lm-text-muted)]">
-                          {item.shortcut}
-                        </kbd>
-                      ) : null}
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-[var(--lm-text-muted)]">
-                      {item.desc}
-                    </p>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        ) : null}
       </div>
     </div>
   );
