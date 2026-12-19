@@ -730,7 +730,6 @@ export function ChatPane({
   });
 
   const remeasureVisibleRows = useCallback(() => {
-    virtualizer.measure();
     const syncMounted = () => {
       const container = scrollParentRef.current;
       if (!container) return;
@@ -748,17 +747,21 @@ export function ChatPane({
     requestAnimationFrame(syncMounted);
   }, [virtualizer]);
 
-  // Automatically re-measure virtualized row heights when container width changes
+  // Automatically re-measure virtualized row heights when the container's outer layout width
+  // changes (using border-box/offsetWidth so vertical scrollbar appearance never triggers a
+  // width-change oscillation loop).
   useEffect(() => {
     const el = scrollParentRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    let lastWidth = Math.round(el.clientWidth);
+    let lastWidth = Math.round(el.offsetWidth);
     let rafId: number | null = null;
 
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
-      const nextWidth = Math.round(entry.contentRect.width);
+      const nextWidth = Math.round(
+        entry.borderBoxSize?.[0]?.inlineSize ?? el.offsetWidth,
+      );
       if (nextWidth > 0 && nextWidth !== lastWidth) {
         lastWidth = nextWidth;
         if (rafId !== null) cancelAnimationFrame(rafId);
@@ -1890,7 +1893,7 @@ export function ChatPane({
           <div
             ref={scrollParentRef}
             onScroll={handleStreamScroll}
-            className="relative z-10 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 py-4 sm:px-5"
+            className="relative z-10 min-w-0 flex-1 overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable] px-3 py-4 sm:px-5"
           >
             {messages.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center text-center">
