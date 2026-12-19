@@ -13,7 +13,7 @@ use lm_proto::PresenceStatus;
 use lm_storage::ShortcutsConfig;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::state::DesktopAppState;
@@ -185,7 +185,9 @@ pub fn spawn_idle_monitor(app: AppHandle) {
                     limit_min = cfg.privacy.auto_lock_minutes,
                     "Idle threshold reached: auto-locking Limes UI"
                 );
-                let _ = state.core.lock_app();
+                if let Err(err) = state.core.lock_app() {
+                    warn!(%err, "auto-lock failed");
+                }
             }
 
             // 2. Auto-away when Online and idle >= auto_away_minutes; auto-restore when active again.
@@ -203,11 +205,15 @@ pub fn spawn_idle_monitor(app: AppHandle) {
                             "Idle threshold reached: switched presence to Away"
                         );
                     }
-                } else if auto_away_engaged && idle_ms < 5_000 {
+                } else if auto_away_engaged {
+                    // Any user input that drops idle_ms below away_threshold_ms should restore Online,
+                    // avoiding getting stuck in Away if the user returned between 5s poll ticks.
                     auto_away_engaged = false;
                     if current_presence == PresenceStatus::Away {
-                        let _ = state.core.set_presence(PresenceStatus::Online).await;
-                        info!("User input resumed: restored presence to Online");
+                        match state.core.set_presence(PresenceStatus::Online).await {
+                            Ok(()) => info!("User input resumed: restored presence to Online"),
+                            Err(err) => warn!(%err, "failed restoring presence to Online"),
+                        }
                     }
                 }
             } else {
@@ -297,43 +303,65 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Formats the HKCU Run command string with normalized path separators and proper quoting,
+/// stripping extended `\\?\` prefixes that confuse Windows Startup UI / shell launching.
+pub fn format_autostart_command(exe_path: &str, silent_to_tray: bool) -> String {
+    let normalized = crate::commands::normalize_windows_shell_path_str(exe_path);
+    let safe = normalized.replace('"', "");
+    if silent_to_tray {
+        format!("\"{safe}\" --silent")
+    } else {
+        format!("\"{safe}\"")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn humanize_registry_error(action: &str, code: u32) -> String {
+    if code == 5 {
+        format!("{action}失败：系统策略或安全软件阻止修改开机启动项")
+    } else {
+        format!("{action}失败（系统错误码 {code}）")
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn set_windows_autostart(enabled: bool, silent_to_tray: bool) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
+        RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
     };
 
     let subkey = to_wide_null(RUN_KEY_PATH);
     let value_name = to_wide_null(RUN_VALUE_NAME);
     let mut hkey: HKEY = std::ptr::null_mut();
 
-    // SAFETY: Valid null-terminated UTF-16 subkey path and out-pointer for `HKEY`.
-    let rc = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            std::ptr::null_mut(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
-            std::ptr::null(),
-            &mut hkey,
-            std::ptr::null_mut(),
-        )
-    };
-    if rc != 0 {
-        return Err(format!("无法打开 HKCU 启动项注册表键（错误码 {rc}）"));
-    }
-
     let result = if enabled {
-        let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
-        let exe_str = exe.to_string_lossy();
-        let cmd = if silent_to_tray {
-            format!("\"{exe_str}\" --silent")
-        } else {
-            format!("\"{exe_str}\"")
+        // SAFETY: Valid null-terminated UTF-16 subkey path and out-pointer for `HKEY`.
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
         };
+        if rc != 0 {
+            return Err(humanize_registry_error("开启开机自启", rc));
+        }
+
+        let exe = std::env::current_exe().map_err(|err| {
+            unsafe {
+                RegCloseKey(hkey);
+            }
+            warn!(%err, "failed resolving current_exe for autostart");
+            "无法获取当前程序路径，开启开机自启失败".to_string()
+        })?;
+        let cmd = format_autostart_command(&exe.to_string_lossy(), silent_to_tray);
         let wide_cmd = to_wide_null(&cmd);
         let byte_len = (wide_cmd.len() * std::mem::size_of::<u16>()) as u32;
         // SAFETY: `hkey` is a valid opened HKCU handle and `wide_cmd` is null-terminated UTF-16.
@@ -350,15 +378,24 @@ pub fn set_windows_autostart(enabled: bool, silent_to_tray: bool) -> Result<(), 
         if set_rc == 0 {
             Ok(())
         } else {
-            Err(format!("写入开机自启注册表失败（错误码 {set_rc}）"))
+            Err(humanize_registry_error("开启开机自启", set_rc))
         }
     } else {
+        // SAFETY: Opening existing Run key avoids creating an unnecessary key when disabling.
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey) };
+        if rc == 2 {
+            return Ok(());
+        }
+        if rc != 0 {
+            return Err(humanize_registry_error("关闭开机自启", rc));
+        }
         // SAFETY: `hkey` is valid; `ERROR_FILE_NOT_FOUND` (2) is treated as already disabled.
         let del_rc = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
         if del_rc == 0 || del_rc == 2 {
             Ok(())
         } else {
-            Err(format!("移除开机自启注册表失败（错误码 {del_rc}）"))
+            Err(humanize_registry_error("关闭开机自启", del_rc))
         }
     };
 
@@ -450,16 +487,33 @@ impl GlobalHotkeyManager {
         {
             let shared_bg = Arc::clone(&shared);
             let tid_bg = Arc::clone(&thread_id);
-            let _ = std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("limes-win32-hotkeys".to_string())
-                .spawn(move || run_win32_hotkey_loop(app, shared_bg, tid_bg));
-
-            // Wait briefly for initial hotkey registration statuses.
-            let (lock, cvar) = &*shared;
-            if let Ok(guard) = lock.lock() {
-                let _ = cvar.wait_timeout_while(guard, Duration::from_millis(500), |s| {
-                    s.applied_generation < 1
-                });
+                .spawn(move || run_win32_hotkey_loop(app, shared_bg, tid_bg))
+            {
+                Ok(_) => {
+                    // Wait briefly for initial hotkey registration statuses.
+                    let (lock, cvar) = &*shared;
+                    if let Ok(guard) = lock.lock() {
+                        let _ = cvar.wait_timeout_while(guard, Duration::from_millis(500), |s| {
+                            s.applied_generation < 1
+                        });
+                    }
+                }
+                Err(err) => {
+                    error!(%err, "failed spawning Win32 global hotkey thread");
+                    if let Ok(mut guard) = shared.0.lock() {
+                        guard.statuses = vec![ShortcutStatusDto {
+                            id: "quick_lock".to_string(),
+                            label: "一键安全锁屏".to_string(),
+                            shortcut: guard.desired.quick_lock.clone(),
+                            registered: false,
+                            conflict_reason: Some("全局快捷键服务启动失败".to_string()),
+                            upcoming: false,
+                        }];
+                        guard.applied_generation = 1;
+                    }
+                }
             }
         }
 
@@ -529,6 +583,22 @@ impl GlobalHotkeyManager {
                 return guard.statuses.clone();
             }
             Vec::new()
+        }
+    }
+
+    /// Signals the dedicated Win32 hotkey message loop to unregister all hotkeys and exit.
+    pub fn shutdown(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+            if let Ok(mut tid_guard) = self.thread_id.lock()
+                && let Some(tid) = tid_guard.take()
+            {
+                // SAFETY: Posting WM_QUIT to our own Win32 message thread causes GetMessageW to return 0.
+                unsafe {
+                    PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                }
+            }
         }
     }
 }
@@ -686,18 +756,25 @@ fn run_win32_hotkey_loop(
                             upcoming,
                         });
                     } else {
+                        // SAFETY: Immediately read Win32 thread-local last error after RegisterHotKey returned 0.
+                        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                        let reason = match code {
+                            1409 => "已被系统或其他软件占用，请更换组合键",
+                            5 => "当前系统策略或权限不允许注册该快捷键",
+                            _ => "快捷键注册失败，请尝试其他组合键",
+                        };
                         warn!(
                             shortcut = shortcut_raw,
-                            label, "global hotkey registration conflict"
+                            label,
+                            win32_error = code,
+                            "global hotkey registration failed"
                         );
                         results.push(ShortcutStatusDto {
                             id: id_str.to_string(),
                             label: label.to_string(),
                             shortcut: shortcut_raw.to_string(),
                             registered: false,
-                            conflict_reason: Some(
-                                "已被系统或其他软件占用，请更换组合键".to_string(),
-                            ),
+                            conflict_reason: Some(reason.to_string()),
                             upcoming,
                         });
                     }
@@ -761,6 +838,13 @@ fn run_win32_hotkey_loop(
                             crate::screenshot::start_screenshot_session(app.clone(), false)
                         {
                             warn!(%err, "failed to launch native screenshot via hotkey");
+                            let _ = app.emit(
+                                CORE_EVENT_CHANNEL,
+                                UiCoreEvent::SystemNotice {
+                                    message: crate::errors::humanize_error_msg(err),
+                                    tone: "error".to_string(),
+                                },
+                            );
                         }
                     }
                     HOTKEY_ID_HIDE_SCREENSHOT => {
@@ -769,12 +853,32 @@ fn run_win32_hotkey_loop(
                             crate::screenshot::start_screenshot_session(app.clone(), true)
                         {
                             warn!(%err, "failed to launch hide-main screenshot via hotkey");
+                            let _ = app.emit(
+                                CORE_EVENT_CHANNEL,
+                                UiCoreEvent::SystemNotice {
+                                    message: crate::errors::humanize_error_msg(err),
+                                    tone: "error".to_string(),
+                                },
+                            );
                         }
                     }
                     _ => {}
                 }
             }
             _ => {}
+        }
+    }
+
+    // Ensure all registered global hotkeys are released cleanly when the loop terminates.
+    for id in [
+        HOTKEY_ID_QUICK_LOCK,
+        HOTKEY_ID_SHOW_MAIN,
+        HOTKEY_ID_SCREENSHOT,
+        HOTKEY_ID_HIDE_SCREENSHOT,
+    ] {
+        // SAFETY: Thread-local unregistration for our known hotkey IDs.
+        unsafe {
+            UnregisterHotKey(std::ptr::null_mut(), id);
         }
     }
 }
@@ -1053,5 +1157,21 @@ mod tests {
         assert!(parse_shortcut_combo("L").is_err()); // missing modifier
         assert!(parse_shortcut_combo("Ctrl+Alt").is_err()); // missing primary key
         assert!(parse_shortcut_combo("Ctrl+A+B").is_err()); // duplicate primary keys
+    }
+
+    #[test]
+    fn autostart_command_normalizes_and_quotes_spaces_and_cjk() {
+        assert_eq!(
+            format_autostart_command(r"\\?\D:\Program Files\Limes 办公\limes-desktop.exe", true),
+            "\"D:\\Program Files\\Limes 办公\\limes-desktop.exe\" --silent"
+        );
+        assert_eq!(
+            format_autostart_command(r"D:\Limes\limes-desktop.exe", false),
+            "\"D:\\Limes\\limes-desktop.exe\""
+        );
+        assert_eq!(
+            format_autostart_command(r"\\?\UNC\server\share\Limes App\limes.exe", true),
+            "\"\\\\server\\share\\Limes App\\limes.exe\" --silent"
+        );
     }
 }

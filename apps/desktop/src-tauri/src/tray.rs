@@ -61,6 +61,15 @@ fn build_tray_blink_icon(base: &tauri::image::Image<'_>) -> tauri::image::Image<
     tauri::image::Image::new_owned(rgba, width, height)
 }
 
+pub fn format_tray_shortcut_label(base: &str, shortcut: &str) -> String {
+    let trimmed = shortcut.trim();
+    if trimmed.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} ({trimmed})")
+    }
+}
+
 /// Starts periodic gentle system tray icon blinking until `stop_tray_blink` is called
 /// (when the user clicks the tray icon or opens/focuses the main window).
 pub fn start_tray_blink(app: &AppHandle) {
@@ -81,34 +90,53 @@ pub fn start_tray_blink(app: &AppHandle) {
 
     tauri::async_runtime::spawn(async move {
         let normal_icon = app_handle.default_window_icon().map(|i| i.to_owned());
-        let alt_icon = normal_icon.as_ref().map(build_tray_blink_icon);
+        let Some(normal_icon) = normal_icon else {
+            warn!("default window icon unavailable; skipping tray blink animation");
+            running.store(false, Ordering::Release);
+            return;
+        };
+        let alt_icon = build_tray_blink_icon(&normal_icon);
 
-        let mut show_alt = true;
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(650));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let mut show_alt = true;
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(650));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        while blinking.load(Ordering::Acquire) {
-            ticker.tick().await;
-            if !blinking.load(Ordering::Acquire) {
-                break;
+            while blinking.load(Ordering::Acquire) {
+                ticker.tick().await;
+                if !blinking.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
+                    let target = if show_alt {
+                        alt_icon.clone()
+                    } else {
+                        normal_icon.clone()
+                    };
+                    if let Err(err) = tray.set_icon(Some(target)) {
+                        warn!(%err, "failed updating blinking tray icon");
+                    }
+                }
+                show_alt = !show_alt;
             }
-            if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
-                let target = if show_alt {
-                    alt_icon.clone()
-                } else {
-                    normal_icon.clone()
-                };
-                let _ = tray.set_icon(target);
-            }
-            show_alt = !show_alt;
-        }
 
-        if let Some(tray) = app_handle.tray_by_id(TRAY_ID)
-            && let Some(icon) = normal_icon
-        {
-            let _ = tray.set_icon(Some(icon));
+            if let Some(tray) = app_handle.tray_by_id(TRAY_ID)
+                && let Err(err) = tray.set_icon(Some(normal_icon.clone()))
+            {
+                warn!(%err, "failed restoring normal tray icon");
+            }
+
+            running.store(false, Ordering::Release);
+            // Re-check after clearing `running` so a concurrent `start_tray_blink` never loses wakeup.
+            if blinking.load(Ordering::Acquire)
+                && running
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                continue;
+            }
+            break;
         }
-        running.store(false, Ordering::Release);
     });
 }
 
@@ -119,8 +147,9 @@ pub fn stop_tray_blink(app: &AppHandle) {
 
     if let Some(tray) = app.tray_by_id(TRAY_ID)
         && let Some(icon) = app.default_window_icon().cloned()
+        && let Err(err) = tray.set_icon(Some(icon))
     {
-        let _ = tray.set_icon(Some(icon));
+        warn!(%err, "failed restoring tray icon on stop_tray_blink");
     }
 
     if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
@@ -172,9 +201,19 @@ pub fn attach_close_to_tray_handler(window: &WebviewWindow) {
     window.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
+            win_clone
+                .app_handle()
+                .state::<DesktopAppState>()
+                .set_active_conv_id(None);
             info!("Main window close requested: destroying WebView2 to release RAM while keeping lm-core in tray");
             if let Err(err) = win_clone.destroy() {
                 warn!(%err, "failed to destroy main WebView2 window on close");
+            }
+        }
+        WindowEvent::Destroyed => {
+            let app = win_clone.app_handle();
+            if app.get_webview_window(MAIN_WINDOW_LABEL).is_none() {
+                app.state::<DesktopAppState>().set_active_conv_id(None);
             }
         }
         WindowEvent::Focused(true) => {
@@ -183,6 +222,19 @@ pub fn attach_close_to_tray_handler(window: &WebviewWindow) {
         }
         _ => {}
     });
+}
+
+fn focus_existing_main_window(window: &WebviewWindow, theme_mode: &str) {
+    apply_theme_to_window(window, theme_mode);
+    if let Err(err) = window.unminimize() {
+        warn!(%err, "failed to unminimize main window");
+    }
+    if let Err(err) = window.show() {
+        warn!(%err, "failed to show main window");
+    }
+    if let Err(err) = window.set_focus() {
+        warn!(%err, "failed to focus main window");
+    }
 }
 
 /// Focuses the existing `main` window or rebuilds a fresh WebView2 window on demand.
@@ -199,15 +251,12 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         .theme_mode;
 
     if let Some(existing) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        apply_theme_to_window(&existing, &theme_mode);
-        let _ = existing.unminimize();
-        let _ = existing.show();
-        let _ = existing.set_focus();
+        focus_existing_main_window(&existing, &theme_mode);
         return Ok(existing);
     }
 
     info!("Rebuilding main WebView2 window from tray / single-instance activation");
-    let window =
+    let build_res =
         WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
             .title("Limes")
             .inner_size(1200.0, 760.0)
@@ -215,13 +264,29 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
             .center()
             .resizable(true)
             .theme(resolve_tauri_theme(&theme_mode))
-            .build()
-            .map_err(|err| format!("failed to rebuild main window: {err}"))?;
+            .build();
+
+    let window = match build_res {
+        Ok(win) => win,
+        Err(err) => {
+            // Handle concurrent rebuild race (e.g. rapid tray click + hotkey + single-instance).
+            if let Some(existing) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                focus_existing_main_window(&existing, &theme_mode);
+                return Ok(existing);
+            }
+            warn!(%err, "failed to rebuild main window");
+            return Err("无法打开主窗口，请稍后重试".to_string());
+        }
+    };
 
     apply_theme_to_window(&window, &theme_mode);
     attach_close_to_tray_handler(&window);
-    let _ = window.show();
-    let _ = window.set_focus();
+    if let Err(err) = window.show() {
+        warn!(%err, "failed to show rebuilt main window");
+    }
+    if let Err(err) = window.set_focus() {
+        warn!(%err, "failed to focus rebuilt main window");
+    }
     Ok(window)
 }
 
@@ -234,12 +299,15 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
         "恢复中继转发"
     };
 
+    let shortcuts = state.config_snapshot().shortcuts;
+    let screenshot_label = format_tray_shortcut_label("屏幕截图", &shortcuts.screenshot);
+    let hide_screenshot_label =
+        format_tray_shortcut_label("隐藏主窗截图", &shortcuts.hide_screenshot);
+
     let show_item = MenuItemBuilder::with_id(MENU_SHOW, "显示 Limes 主窗口").build(app)?;
-    let screenshot_item =
-        MenuItemBuilder::with_id(MENU_SCREENSHOT, "屏幕截图 (Ctrl+Alt+A)").build(app)?;
+    let screenshot_item = MenuItemBuilder::with_id(MENU_SCREENSHOT, screenshot_label).build(app)?;
     let hide_screenshot_item =
-        MenuItemBuilder::with_id(MENU_HIDE_SCREENSHOT, "隐藏主窗截图 (Ctrl+Alt+Shift+A)")
-            .build(app)?;
+        MenuItemBuilder::with_id(MENU_HIDE_SCREENSHOT, hide_screenshot_label).build(app)?;
     let sep0 = PredefinedMenuItem::separator(app)?;
     let lock_item = MenuItemBuilder::with_id(MENU_LOCK, "立即锁屏").build(app)?;
     let relay_item = MenuItemBuilder::with_id(MENU_TOGGLE_RELAY, relay_label).build(app)?;
@@ -249,6 +317,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
     let quit_item = MenuItemBuilder::with_id(MENU_QUIT, "彻底退出 Limes").build(app)?;
 
     state.set_relay_menu_item(relay_item.clone());
+    state.set_shortcut_menu_items(screenshot_item.clone(), hide_screenshot_item.clone());
 
     let menu = MenuBuilder::new(app)
         .items(&[
@@ -317,12 +386,34 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
                     state.core.trigger_gossip();
                 }
                 MENU_QUIT => {
+                    if state
+                        .exiting
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        return;
+                    }
                     info!("Tray quit requested: shutting down Limes cleanly");
-                    crate::screenshot::close_all_pins();
-                    let _ = state.web_share.stop();
-                    let _ = state.ocr_engine.unload_now();
-                    state.allow_exit.store(true, Ordering::Release);
-                    app.exit(0);
+                    state.shutdown_host_resources();
+                    let app_clone = app.clone();
+                    let core = std::sync::Arc::clone(&state.core);
+                    let allow_exit = std::sync::Arc::clone(&state.allow_exit);
+                    tauri::async_runtime::spawn(async move {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            core.prepare_for_exit(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => info!("SQLite WAL checkpoint completed before tray exit"),
+                            Ok(Err(err)) => {
+                                warn!(%err, "failed checkpointing database before tray exit")
+                            }
+                            Err(_) => warn!("timed out waiting for prepare_for_exit on tray quit"),
+                        }
+                        allow_exit.store(true, Ordering::Release);
+                        app_clone.exit(0);
+                    });
                 }
                 _ => {}
             }
@@ -347,4 +438,21 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
 
     tray_builder.build(app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_shortcut_label_omits_empty_parens() {
+        assert_eq!(
+            format_tray_shortcut_label("屏幕截图", "Ctrl+Alt+A"),
+            "屏幕截图 (Ctrl+Alt+A)"
+        );
+        assert_eq!(format_tray_shortcut_label("屏幕截图", "   "), "屏幕截图");
+        assert_eq!(resolve_tauri_theme("dark"), Some(Theme::Dark));
+        assert_eq!(resolve_tauri_theme("light"), Some(Theme::Light));
+        assert_eq!(resolve_tauri_theme("system"), None);
+    }
 }

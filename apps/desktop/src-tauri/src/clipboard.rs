@@ -7,12 +7,13 @@
 //! - Persists deduplicated text & PNG-compressed CAS images via `lm-storage` (`clipboard_history` +
 //!   SQLite FTS5 `clipboard_history_fts`), capped at 100 non-pinned items.
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lm_storage::{ClipboardContentKind, ClipboardHistoryRecord, DEFAULT_CLIPBOARD_HISTORY_LIMIT};
 use tauri::{AppHandle, Emitter, Manager};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::state::DesktopAppState;
@@ -94,7 +95,7 @@ mod win_impl {
     use std::io::Cursor;
 
     use image::ImageEncoder;
-    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
         IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -161,7 +162,7 @@ mod win_impl {
                         let size = unsafe { GlobalSize(handle) };
                         let excluded = if size >= 4 {
                             // SAFETY: Verified `size >= 4` and locked pointer is valid.
-                            let flag = unsafe { *(ptr as *const u32) };
+                            let flag = unsafe { std::ptr::read_unaligned(ptr as *const u32) };
                             flag == 0
                         } else {
                             false
@@ -186,6 +187,14 @@ mod win_impl {
         let header_size =
             u32::from_le_bytes([dib_bytes[0], dib_bytes[1], dib_bytes[2], dib_bytes[3]]);
         if header_size < 40 || (header_size as usize) > dib_bytes.len() {
+            return None;
+        }
+        let raw_w = i32::from_le_bytes([dib_bytes[4], dib_bytes[5], dib_bytes[6], dib_bytes[7]]);
+        let raw_h = i32::from_le_bytes([dib_bytes[8], dib_bytes[9], dib_bytes[10], dib_bytes[11]]);
+        let abs_w = raw_w.unsigned_abs();
+        let abs_h = raw_h.unsigned_abs();
+        // Guard against malformed or RLE-compressed BMP decompression bombs.
+        if abs_w == 0 || abs_h == 0 || abs_w > 16_384 || abs_h > 16_384 {
             return None;
         }
         let bit_count = u16::from_le_bytes([dib_bytes[14], dib_bytes[15]]);
@@ -314,11 +323,13 @@ mod win_impl {
             }
             let ptr = GlobalLock(hmem);
             if ptr.is_null() {
+                GlobalFree(hmem);
                 return Err("锁定剪贴板内存失败".to_string());
             }
             std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, byte_len);
             GlobalUnlock(hmem);
             if SetClipboardData(u32::from(CF_UNICODETEXT), hmem as HANDLE).is_null() {
+                GlobalFree(hmem);
                 return Err("写入剪贴板文本失败".to_string());
             }
         }
@@ -357,17 +368,24 @@ mod win_impl {
 }
 
 pub fn write_text_to_system_clipboard(state: &DesktopAppState, text: &str) -> Result<(), String> {
+    write_text_to_system_clipboard_with_seq(&state.clipboard_self_seq, text)
+}
+
+pub fn write_text_to_system_clipboard_with_seq(
+    self_seq: &Arc<AtomicU32>,
+    text: &str,
+) -> Result<(), String> {
     let seq = win_impl::write_text(text)?;
-    state.clipboard_self_seq.store(seq, Ordering::Release);
+    self_seq.store(seq, Ordering::Release);
     Ok(())
 }
 
-pub fn write_png_to_system_clipboard(
-    state: &DesktopAppState,
+pub fn write_png_to_system_clipboard_with_seq(
+    self_seq: &Arc<AtomicU32>,
     png_bytes: &[u8],
 ) -> Result<(), String> {
     let seq = win_impl::write_png_as_dib(png_bytes)?;
-    state.clipboard_self_seq.store(seq, Ordering::Release);
+    self_seq.store(seq, Ordering::Release);
     Ok(())
 }
 
@@ -418,7 +436,7 @@ pub fn spawn_clipboard_monitor(app: AppHandle) {
                     }
                     let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
                     let byte_size = text.len() as u64;
-                    state
+                    match state
                         .core
                         .storage()
                         .upsert_clipboard_entry(
@@ -436,7 +454,13 @@ pub fn spawn_clipboard_monitor(app: AppHandle) {
                             DEFAULT_CLIPBOARD_HISTORY_LIMIT,
                         )
                         .await
-                        .is_ok()
+                    {
+                        Ok(_) => true,
+                        Err(err) => {
+                            warn!(%err, "failed persisting clipboard text history");
+                            false
+                        }
+                    }
                 }
                 CapturedClipboard::ImagePng {
                     png_bytes,
@@ -450,7 +474,7 @@ pub fn spawn_clipboard_monitor(app: AppHandle) {
                         .put_cas_object(png_bytes, "image/png".to_string(), false, now_ms)
                         .await
                     {
-                        Ok((cas_rec, _)) => state
+                        Ok((cas_rec, _)) => match state
                             .core
                             .storage()
                             .upsert_clipboard_entry(
@@ -468,14 +492,25 @@ pub fn spawn_clipboard_monitor(app: AppHandle) {
                                 DEFAULT_CLIPBOARD_HISTORY_LIMIT,
                             )
                             .await
-                            .is_ok(),
-                        Err(_) => false,
+                        {
+                            Ok(_) => true,
+                            Err(err) => {
+                                warn!(%err, "failed persisting clipboard image history");
+                                false
+                            }
+                        },
+                        Err(err) => {
+                            warn!(%err, "failed caching clipboard image in CAS");
+                            false
+                        }
                     }
                 }
             };
 
-            if stored {
-                let _ = app.emit(CORE_EVENT_CHANNEL, UiCoreEvent::ClipboardHistoryUpdated);
+            if stored
+                && let Err(err) = app.emit(CORE_EVENT_CHANNEL, UiCoreEvent::ClipboardHistoryUpdated)
+            {
+                warn!(%err, "failed emitting ClipboardHistoryUpdated");
             }
         }
     });

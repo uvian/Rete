@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use lm_core::UpdateStatusSnapshot;
 use tauri::{AppHandle, State};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::state::DesktopAppState;
 
@@ -23,7 +23,7 @@ fn humanize_update_error(err: impl std::fmt::Display) -> String {
     if lower.contains("semver") || lower.contains("version") {
         return "更新清单中的版本号格式无效".to_string();
     }
-    raw
+    crate::errors::humanize_error_msg(raw)
 }
 
 #[tauri::command]
@@ -137,15 +137,28 @@ pub async fn apply_verified_update(
         "applying verified LAN update: flushing database and stopping core before launching installer"
     );
 
-    // 1. Stop optional web-share server and prepare lm-core for exit (stops sockets + WAL checkpoint).
-    state.web_share.stop();
+    if state
+        .exiting
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("正在准备重启并安装更新，请稍候".to_string());
+    }
+
+    // 1. Release native host resources (pins, web-share, OCR, hotkeys) and prepare lm-core
+    //    for exit (stops sockets + PRAGMA wal_checkpoint(TRUNCATE) so ldb files are never locked).
+    state.shutdown_host_resources();
     if let Err(err) = state.core.prepare_for_exit().await {
+        state.exiting.store(false, Ordering::Release);
         warn!(%err, "failed cleanly checkpointing database before update install");
         return Err("保存本地数据失败，请稍后重试重启更新".to_string());
     }
 
     // 2. Launch verified installer as a detached child process so it survives our exit.
-    launch_installer_detached(&package_path)?;
+    if let Err(err_msg) = launch_installer_detached(&package_path) {
+        error!(path = %package_path.display(), "failed launching detached update installer after core shutdown");
+        return Err(err_msg);
+    }
 
     // 3. Permit clean application exit and terminate current process.
     state.allow_exit.store(true, Ordering::Release);
@@ -154,12 +167,18 @@ pub async fn apply_verified_update(
 }
 
 fn launch_installer_detached(package_path: &std::path::Path) -> Result<(), String> {
+    use std::process::Stdio;
+
+    let display_path =
+        crate::commands::normalize_windows_shell_path_str(&package_path.to_string_lossy());
+    let clean_path = std::path::PathBuf::from(&display_path);
+
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-        let ext = package_path
+        let ext = clean_path
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("")
@@ -167,23 +186,35 @@ fn launch_installer_detached(package_path: &std::path::Path) -> Result<(), Strin
 
         let mut cmd = if ext == "msi" {
             let mut c = Command::new("msiexec");
-            c.arg("/i").arg(package_path);
+            c.arg("/i").arg(&clean_path);
             c
         } else {
-            Command::new(package_path)
+            Command::new(&clean_path)
         };
 
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP)
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
             .spawn()
-            .map_err(|e| format!("无法启动安装程序：{e}"))?;
+            .map_err(|err| {
+                warn!(%err, path = %clean_path.display(), "spawn installer failed");
+                "本地数据已安全保存，但未能拉起安装程序（可能被安全软件拦截），请重启 Limes 或手动运行已下载的安装包".to_string()
+            })?;
         Ok(())
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        Command::new(package_path)
+        Command::new(&clean_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("无法启动安装程序：{e}"))?;
+            .map_err(|err| {
+                warn!(%err, path = %clean_path.display(), "spawn installer failed");
+                "本地数据已安全保存，但未能拉起安装程序，请手动运行已下载的安装包".to_string()
+            })?;
         Ok(())
     }
 }

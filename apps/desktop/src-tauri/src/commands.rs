@@ -16,7 +16,7 @@ use lm_storage::{
     sanitize_file_name,
 };
 use tauri::{AppHandle, Emitter, State};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::dto::{
     AckMemberDto, AckNoticeCardDto, AppLockStatusDto, BroadcastOutcomeDto, BroadcastResultDto,
@@ -40,11 +40,11 @@ fn now_unix_ms() -> i64 {
 }
 
 fn err_str(err: impl std::fmt::Display) -> String {
-    err.to_string()
+    crate::errors::humanize_error_msg(err)
 }
 
 fn parse_user_id(hex: &str) -> Result<UserId, String> {
-    hex_to_id(hex).map_err(err_str)
+    hex_to_id(hex).map_err(|_| "无效的联系人标识".to_string())
 }
 
 fn best_peer_display_name(peer: &PeerRecord) -> String {
@@ -1198,11 +1198,14 @@ pub async fn send_dm_message(
         .send_direct_message(uid, text, reply_to_id)
         .await
         .map_err(err_str)?;
-    let _ = state
+    if let Err(err) = state
         .core
         .storage()
         .delete_draft(report.conv_id.clone())
-        .await;
+        .await
+    {
+        debug!(%err, "failed clearing draft after send_dm_message");
+    }
     Ok(report)
 }
 
@@ -1217,11 +1220,14 @@ pub async fn send_self_note(
         .send_self_note(text, reply_to_id)
         .await
         .map_err(err_str)?;
-    let _ = state
+    if let Err(err) = state
         .core
         .storage()
         .delete_draft(SELF_CONV_ID.to_string())
-        .await;
+        .await
+    {
+        debug!(%err, "failed clearing draft after send_self_note");
+    }
     Ok(report)
 }
 
@@ -1245,11 +1251,14 @@ pub async fn send_group_message(
         .send_group_message(group_id, text, reply_to_id, mention_uids, mention_all)
         .await
         .map_err(err_str)?;
-    let _ = state
+    if let Err(err) = state
         .core
         .storage()
         .delete_draft(report.conv_id.clone())
-        .await;
+        .await
+    {
+        debug!(%err, "failed clearing draft after send_group_message");
+    }
     Ok(report)
 }
 
@@ -1264,11 +1273,17 @@ pub async fn retry_message(
         .get_message(msg_id.clone())
         .await
         .map_err(err_str)?
-        .ok_or_else(|| format!("message not found: {msg_id}"))?;
+        .ok_or_else(|| "未找到原消息，可能已被删除".to_string())?;
 
     if let Some(uid_hex) = msg.conv_id.strip_prefix("dm:") {
         let uid = parse_user_id(uid_hex)?;
-        let flushed = core.flush_outbox_for_user(Some(uid)).await.unwrap_or(0);
+        let flushed = match core.flush_outbox_for_user(Some(uid)).await {
+            Ok(n) => n,
+            Err(err) => {
+                warn!(%err, "flush_outbox_for_user failed during retry_message");
+                0
+            }
+        };
         if flushed > 0 {
             return Ok(SendMessageReport {
                 msg_id,
@@ -1329,13 +1344,16 @@ pub async fn forward_message(
     msg_id: String,
     target_conv_ids: Vec<String>,
 ) -> Result<usize, String> {
+    if target_conv_ids.is_empty() {
+        return Err("请至少选择一个转发会话".to_string());
+    }
     let core = &state.core;
     let msg = core
         .storage()
         .get_message(msg_id.clone())
         .await
         .map_err(err_str)?
-        .ok_or_else(|| format!("message not found: {msg_id}"))?;
+        .ok_or_else(|| "未找到原消息，可能已被删除".to_string())?;
 
     let transfers = core
         .storage()
@@ -1353,57 +1371,72 @@ pub async fn forward_message(
         .and_then(lm_core::StickerExtra::parse);
 
     let mut sent = 0usize;
+    let mut failed = 0usize;
+    let mut last_err: Option<String> = None;
+
     for target in target_conv_ids {
-        if let Some(ref st) = sticker_extra {
-            if core
-                .send_sticker_message(
-                    target,
-                    st.cas_hash.clone(),
-                    st.name.clone(),
-                    st.mime_type.clone(),
-                    st.width,
-                    st.height,
-                    None,
-                )
-                .await
-                .is_ok()
-            {
-                sent += 1;
-            }
+        let res: Result<(), String> = if let Some(ref st) = sticker_extra {
+            core.send_sticker_message(
+                target.clone(),
+                st.cas_hash.clone(),
+                st.name.clone(),
+                st.mime_type.clone(),
+                st.width,
+                st.height,
+                None,
+            )
+            .await
+            .map(|_| ())
+            .map_err(err_str)
         } else if let Some(ref file_path) = local_file {
-            if send_single_path_to_conv(core, &target, file_path.clone())
-                .await
-                .is_ok()
-            {
-                sent += 1;
-            }
+            send_single_path_to_conv(core, &target, file_path.clone()).await
         } else if target == SELF_CONV_ID {
-            if core.send_self_note(msg.content.clone(), None).await.is_ok() {
-                sent += 1;
-            }
+            core.send_self_note(msg.content.clone(), None)
+                .await
+                .map(|_| ())
+                .map_err(err_str)
         } else if let Some(uid_hex) = target.strip_prefix("dm:") {
-            if let Ok(uid) = parse_user_id(uid_hex)
-                && core
+            match parse_user_id(uid_hex) {
+                Ok(uid) => core
                     .send_direct_message(uid, msg.content.clone(), None)
                     .await
-                    .is_ok()
-            {
-                sent += 1;
+                    .map(|_| ())
+                    .map_err(err_str),
+                Err(e) => Err(e),
             }
-        } else if let Some(gid) = target.strip_prefix("grp:")
-            && core
-                .send_group_message(
-                    gid.to_string(),
-                    msg.content.clone(),
-                    None,
-                    Vec::new(),
-                    false,
-                )
-                .await
-                .is_ok()
-        {
-            sent += 1;
+        } else if let Some(gid) = target.strip_prefix("grp:") {
+            core.send_group_message(
+                gid.to_string(),
+                msg.content.clone(),
+                None,
+                Vec::new(),
+                false,
+            )
+            .await
+            .map(|_| ())
+            .map_err(err_str)
+        } else {
+            Err("目标会话无效".to_string())
+        };
+
+        match res {
+            Ok(()) => sent += 1,
+            Err(err) => {
+                failed += 1;
+                warn!(conv_id = %target, %err, "forward_message target failed");
+                last_err = Some(err);
+            }
         }
+    }
+
+    if sent == 0 {
+        return Err(format!(
+            "转发失败：{}",
+            last_err.unwrap_or_else(|| "无法发送到所选会话".to_string())
+        ));
+    }
+    if failed > 0 {
+        warn!(sent, failed, "forward_message succeeded partially");
     }
     Ok(sent)
 }
@@ -1735,6 +1768,8 @@ pub(crate) async fn send_single_path_to_conv(
             .map_err(err_str)?;
         let local_uid_hex = id_to_hex(&core.user_id());
         let mut dispatched = 0usize;
+        let mut online_attempted = 0usize;
+        let mut last_err: Option<String> = None;
         for m in members {
             if m.user_id == local_uid_hex {
                 continue;
@@ -1742,6 +1777,7 @@ pub(crate) async fn send_single_path_to_conv(
             if let Ok(uid) = parse_user_id(&m.user_id) {
                 let devices = core.online_devices_for_user(uid);
                 if let Some(&did) = devices.first() {
+                    online_attempted += 1;
                     let res = if is_dir {
                         core.enqueue_folder_send_to_device(
                             did,
@@ -1759,13 +1795,22 @@ pub(crate) async fn send_single_path_to_conv(
                         .await
                         .map(|_| ())
                     };
-                    if res.is_ok() {
-                        dispatched += 1;
+                    match res {
+                        Ok(()) => dispatched += 1,
+                        Err(err) => {
+                            warn!(%err, peer = %m.user_id, "group file send enqueue failed");
+                            last_err = Some(err_str(err));
+                        }
                     }
                 }
             }
         }
         if dispatched == 0 {
+            if online_attempted > 0 {
+                return Err(
+                    last_err.unwrap_or_else(|| "向群成员发送文件失败，请稍后重试".to_string())
+                );
+            }
             return Err("当前群聊中没有在线成员可接收文件".to_string());
         }
         return Ok(());
@@ -1940,6 +1985,42 @@ pub(crate) fn normalize_windows_shell_path_str(raw: &str) -> String {
     normalized
 }
 
+pub(crate) fn is_windows_drive_root(path_str: &str) -> bool {
+    let bytes = path_str.as_bytes();
+    bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+}
+
+fn to_extended_long_path_candidate(normalized: &str) -> Option<String> {
+    if normalized.starts_with(r"\\?\") || normalized.encode_utf16().count() < 248 {
+        return None;
+    }
+    if let Some(unc_rest) = normalized.strip_prefix(r"\\") {
+        Some(format!(r"\\?\UNC\{unc_rest}"))
+    } else if normalized.len() >= 3
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':'
+    {
+        Some(format!(r"\\?\{normalized}"))
+    } else {
+        None
+    }
+}
+
+fn resolve_input_path(raw: &str) -> PathBuf {
+    let cleaned = normalize_windows_shell_path_str(raw);
+    let base = PathBuf::from(&cleaned);
+    if base.exists() {
+        return base;
+    }
+    if let Some(extended) = to_extended_long_path_candidate(&cleaned) {
+        let ext_path = PathBuf::from(extended);
+        if ext_path.exists() {
+            return ext_path;
+        }
+    }
+    base
+}
+
 fn normalize_existing_path(path: &Path) -> String {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     normalize_windows_shell_path_str(&resolved.to_string_lossy())
@@ -1965,6 +2046,11 @@ fn reveal_path_windows_blocking(display_path: &str) -> Result<(), String> {
     };
     use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
 
+    // Drive roots (e.g. `D:\`) have no parent folder to select inside; open directly instead.
+    if is_windows_drive_root(display_path) {
+        return open_path_windows_blocking(display_path);
+    }
+
     let wide: Vec<u16> = display_path
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -1972,25 +2058,46 @@ fn reveal_path_windows_blocking(display_path: &str) -> Result<(), String> {
 
     // Primary: Win32 native `SHOpenFolderAndSelectItems` (exact selection regardless of spaces,
     // CJK characters, commas, or parentheses, and reuses existing Explorer windows cleanly).
-    let native_ok = unsafe {
+    let (native_ok, fail_reason) = unsafe {
         let hr_init = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         let need_uninit = hr_init == 0 || hr_init == 1;
         let pidl = ILCreateFromPathW(wide.as_ptr());
-        let ok = if !pidl.is_null() {
+        let outcome = if !pidl.is_null() {
             let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
             ILFree(pidl);
-            hr >= 0
+            if hr >= 0 {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some(format!("SHOpenFolderAndSelectItems hr=0x{:08X}", hr as u32)),
+                )
+            }
         } else {
-            false
+            (
+                false,
+                Some(format!(
+                    "ILCreateFromPathW returned null (coinit=0x{:08X})",
+                    hr_init as u32
+                )),
+            )
         };
         if need_uninit {
             CoUninitialize();
         }
-        ok
+        outcome
     };
 
     if native_ok {
         return Ok(());
+    }
+
+    if let Some(reason) = fail_reason {
+        warn!(
+            path_utf16_len = wide.len().saturating_sub(1),
+            %reason,
+            "native shell reveal failed; falling back to explorer.exe /select"
+        );
     }
 
     // Fallback: `explorer.exe /select,"<path>"` passed with `raw_arg` so `/select,` is never
@@ -1999,7 +2106,10 @@ fn reveal_path_windows_blocking(display_path: &str) -> Result<(), String> {
     std::process::Command::new("explorer.exe")
         .raw_arg(format!("/select,\"{safe_path}\""))
         .spawn()
-        .map_err(|e| format!("无法启动资源管理器: {e}"))?;
+        .map_err(|err| {
+            warn!(%err, "explorer.exe /select fallback failed");
+            "无法启动资源管理器定位文件，请稍后重试".to_string()
+        })?;
     Ok(())
 }
 
@@ -2029,10 +2139,17 @@ fn open_path_windows_blocking(display_path: &str) -> Result<(), String> {
         return Ok(());
     }
 
+    warn!(
+        code = ret as isize,
+        "ShellExecuteW failed; falling back to explorer.exe"
+    );
     std::process::Command::new("explorer.exe")
         .arg(display_path)
         .spawn()
-        .map_err(|e| format!("无法打开目标路径: {e}"))?;
+        .map_err(|err| {
+            warn!(%err, "explorer.exe open fallback failed");
+            "无法打开目标文件或目录，请检查系统默认打开方式".to_string()
+        })?;
     Ok(())
 }
 
@@ -2048,7 +2165,7 @@ pub async fn reveal_in_explorer(
     let open_parent = open_parent_if_missing.unwrap_or(false);
 
     tokio::task::spawn_blocking(move || -> Result<RevealFileResultDto, String> {
-        let target = PathBuf::from(&trimmed);
+        let target = resolve_input_path(&trimmed);
         let file_label = target
             .file_name()
             .and_then(|s| s.to_str())
@@ -2118,7 +2235,7 @@ pub async fn open_local_file(path: String) -> Result<(), String> {
     }
 
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let target = PathBuf::from(&trimmed);
+        let target = resolve_input_path(&trimmed);
         if !target.exists() {
             let label = target
                 .file_name()
@@ -2341,11 +2458,21 @@ pub async fn read_avatar_by_hash(
 
 #[tauri::command]
 pub async fn save_image_copy(source_path: String, dest_path: String) -> Result<(), String> {
-    let src = PathBuf::from(&source_path);
-    if !src.is_file() {
-        return Err(format!("源文件不存在: {source_path}"));
+    let dest_trimmed = dest_path.trim().to_string();
+    if dest_trimmed.is_empty() {
+        return Err("请选择保存位置".to_string());
     }
-    tokio::fs::copy(&src, &dest_path)
+    let src = resolve_input_path(&source_path);
+    if !src.is_file() {
+        return Err("原图片文件不存在，可能已被移动或删除".to_string());
+    }
+    let dest = PathBuf::from(&dest_trimmed);
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent).await.map_err(err_str)?;
+    }
+    tokio::fs::copy(&src, &dest)
         .await
         .map(|_| ())
         .map_err(err_str)
@@ -2711,7 +2838,7 @@ pub async fn send_nudge(
         .await
         .map_err(|err| {
             warn!(%err, "send_nudge failed");
-            err.to_string()
+            crate::errors::humanize_core_error(&err)
         })?;
     Ok(format!("{:?}", ack.status))
 }
@@ -2975,7 +3102,9 @@ pub async fn send_custom_sticker(
         )
         .await
         .map_err(err_str)?;
-    let _ = core.storage().delete_draft(report.conv_id.clone()).await;
+    if let Err(err) = core.storage().delete_draft(report.conv_id.clone()).await {
+        debug!(%err, "failed clearing draft after send_custom_sticker");
+    }
     Ok(report)
 }
 
@@ -3048,5 +3177,24 @@ mod tests {
             r"D:\RecvFiles\2026-12\报告.docx"
         );
         assert_eq!(normalize_windows_shell_path_str(r"\\?\D:\"), r"D:\");
+        assert!(is_windows_drive_root(r"D:\"));
+        assert!(!is_windows_drive_root(r"D:\RecvFiles"));
+    }
+
+    #[test]
+    fn extended_long_path_candidate_adds_prefix_for_long_paths_only() {
+        assert!(to_extended_long_path_candidate(r"D:\short\a.pdf").is_none());
+        let long_local = format!(r"D:\{}", "中文目录\\".repeat(60));
+        assert!(
+            to_extended_long_path_candidate(&long_local)
+                .as_deref()
+                .is_some_and(|p| p.starts_with(r"\\?\D:\"))
+        );
+        let long_unc = format!(r"\\server\share\{}", "dir\\".repeat(70));
+        assert!(
+            to_extended_long_path_candidate(&long_unc)
+                .as_deref()
+                .is_some_and(|p| p.starts_with(r"\\?\UNC\server\share\"))
+        );
     }
 }

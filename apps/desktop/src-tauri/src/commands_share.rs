@@ -139,13 +139,14 @@ fn map_error_code(code: ShareErrorCode) -> (String, String, Option<u16>) {
 }
 
 fn sync_config_snapshot(state: &DesktopAppState) {
-    if let Ok(reloaded) = state.core.storage().load_config() {
-        state.replace_config(reloaded);
+    match state.core.storage().load_config() {
+        Ok(reloaded) => state.replace_config(reloaded),
+        Err(err) => tracing::warn!(%err, "failed reloading limes.toml after share cabinet update"),
     }
 }
 
 fn err_str(err: impl std::fmt::Display) -> String {
-    err.to_string()
+    crate::errors::humanize_error_msg(err)
 }
 
 #[tauri::command]

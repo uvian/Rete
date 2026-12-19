@@ -7,7 +7,7 @@ use lm_storage::{
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::broadcast;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::dto::{UiConnectionKind, UiDeviceType, UiPresence, is_image_file_name};
 use crate::notify::{NotificationDispatchInput, dispatch_desktop_notification};
@@ -585,8 +585,10 @@ pub fn spawn_core_event_bridge(app: AppHandle, mut rx: broadcast::Receiver<CoreE
             match rx.recv().await {
                 Ok(ev) => {
                     handle_background_side_effects(&app, &ev).await;
-                    if let Some(dto) = map_core_event(ev) {
-                        let _ = app.emit(CORE_EVENT_CHANNEL, dto);
+                    if let Some(dto) = map_core_event(ev)
+                        && let Err(err) = app.emit(CORE_EVENT_CHANNEL, dto)
+                    {
+                        warn!(%err, "failed emitting core event to frontend");
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -628,11 +630,16 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                 debug!(%err, "failed persisting synced [profile] to limes.toml");
             }
         }
-        CoreEvent::ShareCabinetsChanged => {
-            if let Ok(reloaded) = state.core.storage().load_config() {
-                state.replace_config(reloaded);
-            }
+        CoreEvent::AppLockChanged { locked: true, .. } => {
+            // Immediately destroy any visible notification/nudge popup and clear cached DTOs
+            // so plaintext previews can never linger on screen after locking.
+            crate::notify::dismiss_notify_popup_inner(app);
+            crate::nudge::dismiss_nudge_popup_inner(app);
         }
+        CoreEvent::ShareCabinetsChanged => match state.core.storage().load_config() {
+            Ok(reloaded) => state.replace_config(reloaded),
+            Err(err) => warn!(%err, "failed reloading limes.toml after ShareCabinetsChanged"),
+        },
         CoreEvent::NudgeReceived {
             nudge_id,
             conv_id,

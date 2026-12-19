@@ -3,6 +3,7 @@
 //! - Quick Phrases Library (CRUD, categories, usage counter, starter templates)
 //! - Collaborative Micro-App Cards (Strong-Ack Notice, Poll, Jielong)
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,8 +11,11 @@ use lm_core::{BlindBoxRevealMode, PollMode, RaffleSubMode, SendMessageReport};
 use lm_proto::CardActionKind;
 use lm_storage::{ClipboardContentKind, ClipboardHistoryRecord, QuickPhraseRecord};
 use tauri::{AppHandle, Emitter, State};
+use tracing::debug;
 
-use crate::clipboard::{write_png_to_system_clipboard, write_text_to_system_clipboard};
+use crate::clipboard::{
+    write_png_to_system_clipboard_with_seq, write_text_to_system_clipboard_with_seq,
+};
 use crate::commands::send_single_path_to_conv;
 use crate::dto::{ClipboardEntryDto, ClipboardMonitorStatusDto, QuickPhraseDto};
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
@@ -25,7 +29,7 @@ fn now_unix_ms() -> i64 {
 }
 
 fn err_str(err: impl std::fmt::Display) -> String {
-    err.to_string()
+    crate::errors::humanize_error_msg(err)
 }
 
 fn clip_record_to_dto(rec: ClipboardHistoryRecord) -> ClipboardEntryDto {
@@ -174,7 +178,12 @@ pub async fn copy_clipboard_entry(
     match entry.content_kind {
         ClipboardContentKind::Text => {
             let text = entry.text_content;
-            write_text_to_system_clipboard(&state, &text)
+            let self_seq = Arc::clone(&state.clipboard_self_seq);
+            tokio::task::spawn_blocking(move || {
+                write_text_to_system_clipboard_with_seq(&self_seq, &text)
+            })
+            .await
+            .map_err(err_str)?
         }
         ClipboardContentKind::Image => {
             let Some(hash) = entry.cas_hash else {
@@ -189,7 +198,12 @@ pub async fn copy_clipboard_entry(
             else {
                 return Err("图片缓存文件不存在".to_string());
             };
-            write_png_to_system_clipboard(&state, &bytes)
+            let self_seq = Arc::clone(&state.clipboard_self_seq);
+            tokio::task::spawn_blocking(move || {
+                write_png_to_system_clipboard_with_seq(&self_seq, &bytes)
+            })
+            .await
+            .map_err(err_str)?
         }
     }
 }
@@ -199,7 +213,10 @@ pub async fn copy_plain_text(
     state: State<'_, DesktopAppState>,
     text: String,
 ) -> Result<(), String> {
-    write_text_to_system_clipboard(&state, &text)
+    let self_seq = Arc::clone(&state.clipboard_self_seq);
+    tokio::task::spawn_blocking(move || write_text_to_system_clipboard_with_seq(&self_seq, &text))
+        .await
+        .map_err(err_str)?
 }
 
 #[tauri::command]
@@ -388,7 +405,7 @@ pub async fn seed_default_quick_phrases(
         ),
     ];
     for (idx, (cat, title, content)) in templates.iter().enumerate() {
-        let _ = state
+        state
             .core
             .storage()
             .upsert_quick_phrase(QuickPhraseRecord {
@@ -401,7 +418,8 @@ pub async fn seed_default_quick_phrases(
                 created_at: now_ms + idx as i64,
                 updated_at: now_ms + idx as i64,
             })
-            .await;
+            .await
+            .map_err(err_str)?;
     }
     list_quick_phrases(state, None, None).await
 }
@@ -423,11 +441,14 @@ pub async fn send_ack_notice(
         .send_ack_notice(conv_id, title, body, reply_to_id)
         .await
         .map_err(err_str)?;
-    let _ = state
+    if let Err(err) = state
         .core
         .storage()
         .delete_draft(report.conv_id.clone())
-        .await;
+        .await
+    {
+        debug!(%err, "failed clearing draft after sending ack notice");
+    }
     Ok(report)
 }
 
@@ -459,11 +480,14 @@ pub async fn send_poll_card(
         )
         .await
         .map_err(err_str)?;
-    let _ = state
+    if let Err(err) = state
         .core
         .storage()
         .delete_draft(report.conv_id.clone())
-        .await;
+        .await
+    {
+        debug!(%err, "failed clearing draft after sending poll card");
+    }
     Ok(report)
 }
 
@@ -554,11 +578,14 @@ pub async fn send_signup_raffle_card(
         )
         .await
         .map_err(err_str)?;
-    let _ = state
+    if let Err(err) = state
         .core
         .storage()
         .delete_draft(report.conv_id.clone())
-        .await;
+        .await
+    {
+        debug!(%err, "failed clearing draft after sending signup raffle");
+    }
     Ok(report)
 }
 
@@ -589,11 +616,14 @@ pub async fn send_blind_box_raffle_card(
         )
         .await
         .map_err(err_str)?;
-    let _ = state
+    if let Err(err) = state
         .core
         .storage()
         .delete_draft(report.conv_id.clone())
-        .await;
+        .await
+    {
+        debug!(%err, "failed clearing draft after sending blind-box raffle");
+    }
     Ok(report)
 }
 

@@ -53,7 +53,7 @@ use crate::system_win::{
 };
 
 fn err_str(err: impl std::fmt::Display) -> String {
-    err.to_string()
+    crate::errors::humanize_error_msg(err)
 }
 
 pub(crate) fn bootstrap_toml_path() -> Result<PathBuf, String> {
@@ -580,7 +580,7 @@ pub async fn list_messages_around(
         .await
         .map_err(err_str)?
     else {
-        return Err(format!("未找到消息：{msg_id}"));
+        return Err("未找到该消息，可能已被删除".to_string());
     };
 
     let surrounding = state
@@ -963,7 +963,7 @@ pub async fn revoke_device(
     state: State<'_, DesktopAppState>,
     device_id: String,
 ) -> Result<(), String> {
-    let did = hex_to_id(&device_id).map_err(err_str)?;
+    let did = hex_to_id(&device_id).map_err(|_| "无效的设备标识".to_string())?;
     if did == state.core.device_id() {
         return Err("不能吊销当前正在使用的本机设备".to_string());
     }
@@ -1263,16 +1263,46 @@ pub fn update_app_settings(
         cfg.appearance.wallpaper_dark_dim = dim;
     }
 
+    let prev_cfg = state.config_snapshot();
+    let prev_auto_start = prev_cfg.general.auto_start;
+    let prev_silent = prev_cfg.general.silent_start_to_tray;
+    let hide_preview_enabled_now =
+        patch.hide_preview == Some(true) && !prev_cfg.notifications.hide_preview;
+
+    // Apply HKCU autostart BEFORE persisting `limes.toml` so a policy/registry denial never
+    // leaves app config out of sync with actual OS startup state.
+    if autostart_changed {
+        set_windows_autostart(cfg.general.auto_start, cfg.general.silent_start_to_tray)?;
+    }
+
     // Persist atomically to `<DataDir>/limes.toml`
-    state.core.storage().save_config(&cfg).map_err(err_str)?;
+    if let Err(err) = state.core.storage().save_config(&cfg) {
+        if autostart_changed
+            && let Err(rb_err) = set_windows_autostart(prev_auto_start, prev_silent)
+        {
+            warn!(%rb_err, "failed rolling back autostart registry after config save error");
+        }
+        return Err(err_str(err));
+    }
     state.replace_config(cfg.clone());
+
+    if hide_preview_enabled_now {
+        if state.get_active_notification().is_some_and(|n| !n.masked) {
+            dismiss_notify_popup_inner(&app);
+        }
+        if state.get_active_nudge().is_some_and(|n| !n.masked) {
+            dismiss_nudge_popup_inner(&app);
+        }
+    }
 
     if theme_changed {
         crate::tray::sync_all_windows_theme(&app, &cfg.general.theme_mode);
     }
     if theme_changed || appearance_changed {
         let dto = settings_dto_from_config(&state.data_dir, &cfg, &state.core);
-        let _ = app.emit(SETTINGS_UPDATED_EVENT, dto);
+        if let Err(err) = app.emit(SETTINGS_UPDATED_EVENT, dto) {
+            warn!(%err, "failed emitting settings-updated event");
+        }
     }
 
     // Live sync into `LimesCore` & OS services
@@ -1292,21 +1322,22 @@ pub fn update_app_settings(
     if relay_changed {
         state.core.set_relay_enabled(cfg.network.relay_enabled);
         state.sync_relay_menu_label();
-        let _ = app.emit(
+        if let Err(err) = app.emit(
             CORE_EVENT_CHANNEL,
             UiCoreEvent::RelayToggled {
                 enabled: cfg.network.relay_enabled,
             },
-        );
+        ) {
+            warn!(%err, "failed emitting RelayToggled event");
+        }
     }
-    if autostart_changed {
-        set_windows_autostart(cfg.general.auto_start, cfg.general.silent_start_to_tray)?;
-    }
-    if shortcuts_changed
-        && let Ok(guard) = state.hotkeys.lock()
-        && let Some(mgr) = guard.as_ref()
-    {
-        mgr.update(cfg.shortcuts.clone());
+    if shortcuts_changed {
+        state.sync_shortcut_menu_labels();
+        if let Ok(guard) = state.hotkeys.lock()
+            && let Some(mgr) = guard.as_ref()
+        {
+            mgr.update(cfg.shortcuts.clone());
+        }
     }
 
     Ok(settings_dto_from_config(&state.data_dir, &cfg, &state.core))
@@ -1509,8 +1540,9 @@ pub async fn change_recv_dir(
     .map_err(err_str)?;
 
     // Reload config from disk (updated by `migrate_recv_dir`) and sync live `recv_root` in `lm-net`.
-    if let Ok(reloaded) = state.core.storage().load_config() {
-        state.replace_config(reloaded);
+    match state.core.storage().load_config() {
+        Ok(reloaded) => state.replace_config(reloaded),
+        Err(err) => warn!(%err, "failed reloading limes.toml after change_recv_dir"),
     }
     state.core.set_recv_root(report.new_recv_dir.clone());
 
@@ -1717,8 +1749,26 @@ pub async fn export_conversation_readable(
 }
 
 #[tauri::command]
-pub fn restart_app(app: AppHandle, state: State<'_, DesktopAppState>) -> Result<(), String> {
-    info!("Restart requested by user (e.g., after data directory migration)");
+pub async fn restart_app(app: AppHandle, state: State<'_, DesktopAppState>) -> Result<(), String> {
+    if state
+        .exiting
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(());
+    }
+    info!("Restart requested by user (flushing WAL and releasing sockets before relaunch)");
+    state.shutdown_host_resources();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        state.core.prepare_for_exit(),
+    )
+    .await
+    {
+        Ok(Ok(())) => info!("SQLite WAL checkpoint completed before restart"),
+        Ok(Err(err)) => warn!(%err, "failed checkpointing database before restart"),
+        Err(_) => warn!("timed out waiting for prepare_for_exit before restart"),
+    }
     state.allow_exit.store(true, Ordering::Release);
     app.restart();
 }

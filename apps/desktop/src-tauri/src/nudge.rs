@@ -29,11 +29,29 @@ pub struct ActiveNudgeDto {
     pub sound: bool,
 }
 
+/// Enforces App Lock / anti-peep masking on a nudge payload as defense in depth.
+pub fn mask_nudge_if_needed(payload: &mut ActiveNudgeDto, locked: bool, hide_preview: bool) {
+    if locked || hide_preview {
+        payload.masked = true;
+        payload.message = if locked {
+            "应用已锁定，点击立即查看并输入密码解锁".to_string()
+        } else {
+            "收到一条紧急提醒（已开启防窥屏隐藏正文）".to_string()
+        };
+    }
+}
+
 /// Shows or updates the always-on-top Nudge reminder popup window in the bottom-right corner
 /// of the primary monitor work area.
-pub fn show_nudge_popup(app: &AppHandle, payload: ActiveNudgeDto) {
+pub fn show_nudge_popup(app: &AppHandle, mut payload: ActiveNudgeDto) {
     let state = app.state::<DesktopAppState>();
-    let theme_mode = state.config_snapshot().general.theme_mode;
+    let cfg = state.config_snapshot();
+    let theme_mode = cfg.general.theme_mode;
+    mask_nudge_if_needed(
+        &mut payload,
+        state.core.app_lock_status().locked,
+        cfg.notifications.hide_preview,
+    );
     state.set_active_nudge(Some(payload.clone()));
 
     if payload.sound {
@@ -42,9 +60,15 @@ pub fn show_nudge_popup(app: &AppHandle, payload: ActiveNudgeDto) {
 
     if let Some(existing) = app.get_webview_window(NUDGE_WINDOW_LABEL) {
         apply_theme_to_window(&existing, &theme_mode);
-        let _ = existing.emit(NUDGE_UPDATED_EVENT, payload);
-        let _ = existing.show();
-        let _ = existing.set_focus();
+        if let Err(err) = existing.emit(NUDGE_UPDATED_EVENT, payload) {
+            warn!(%err, "failed emitting update to nudge popup");
+        }
+        if let Err(err) = existing.show() {
+            warn!(%err, "failed showing existing nudge popup");
+        }
+        if let Err(err) = existing.set_focus() {
+            warn!(%err, "failed focusing existing nudge popup");
+        }
         return;
     }
 
@@ -83,8 +107,11 @@ pub fn show_nudge_popup(app: &AppHandle, payload: ActiveNudgeDto) {
 
     match builder.build() {
         Ok(win) => {
+            apply_theme_to_window(&win, &theme_mode);
             info!(conv_id = %payload.conv_id, "Spawned always-on-top Nudge popup window");
-            let _ = win.show();
+            if let Err(err) = win.show() {
+                warn!(%err, "failed showing new Nudge popup window");
+            }
         }
         Err(err) => {
             warn!(%err, "failed to build Nudge popup window");
@@ -96,8 +123,10 @@ pub fn show_nudge_popup(app: &AppHandle, payload: ActiveNudgeDto) {
 pub fn dismiss_nudge_popup_inner(app: &AppHandle) {
     let state = app.state::<DesktopAppState>();
     state.set_active_nudge(None);
-    if let Some(win) = app.get_webview_window(NUDGE_WINDOW_LABEL) {
-        let _ = win.destroy();
+    if let Some(win) = app.get_webview_window(NUDGE_WINDOW_LABEL)
+        && let Err(err) = win.destroy()
+    {
+        warn!(%err, "failed destroying Nudge popup window");
     }
 }
 
@@ -112,8 +141,42 @@ pub fn open_conversation_from_nudge(app: &AppHandle, conv_id: String) -> Result<
         .get_webview_window(crate::tray::MAIN_WINDOW_LABEL)
         .is_some();
     let main_win = ensure_main_window(app)?;
-    if main_already_open {
-        let _ = main_win.emit(NAVIGATE_CONV_EVENT, conv_id);
+    if main_already_open && let Err(err) = main_win.emit(NAVIGATE_CONV_EVENT, conv_id) {
+        warn!(%err, "failed emitting navigate-conv from nudge popup");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_nudge_hides_body_when_locked_or_anti_peep() {
+        let mut nudge = ActiveNudgeDto {
+            nudge_id: "n1".to_string(),
+            conv_id: "dm:a".to_string(),
+            sender_uid: "u1".to_string(),
+            sender_name: "李四".to_string(),
+            message: "快来看标底密码 123456".to_string(),
+            masked: false,
+            sent_at_ms: 1000,
+            shake: true,
+            sound: false,
+        };
+        mask_nudge_if_needed(&mut nudge, true, false);
+        assert!(nudge.masked);
+        assert!(!nudge.message.contains("123456"));
+        assert!(nudge.message.contains("锁定"));
+
+        let mut anti_peep = ActiveNudgeDto {
+            message: "私人消息".to_string(),
+            masked: false,
+            ..nudge.clone()
+        };
+        mask_nudge_if_needed(&mut anti_peep, false, true);
+        assert!(anti_peep.masked);
+        assert!(!anti_peep.message.contains("私人消息"));
+        assert!(anti_peep.message.contains("防窥屏"));
+    }
 }

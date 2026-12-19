@@ -31,7 +31,10 @@ pub struct DesktopAppState {
     pub data_dir: PathBuf,
     pub config: RwLock<LimesConfig>,
     pub allow_exit: Arc<AtomicBool>,
+    pub exiting: Arc<AtomicBool>,
     pub relay_menu_item: Mutex<Option<MenuItem<Wry>>>,
+    pub screenshot_menu_item: Mutex<Option<MenuItem<Wry>>>,
+    pub hide_screenshot_menu_item: Mutex<Option<MenuItem<Wry>>>,
     pub active_nudge: Mutex<Option<ActiveNudgeDto>>,
     pub active_notification: Mutex<Option<DesktopNotificationDto>>,
     pub notify_generation: Arc<AtomicU64>,
@@ -103,7 +106,10 @@ impl DesktopAppState {
             data_dir,
             config: RwLock::new(config),
             allow_exit: Arc::new(AtomicBool::new(false)),
+            exiting: Arc::new(AtomicBool::new(false)),
             relay_menu_item: Mutex::new(None),
+            screenshot_menu_item: Mutex::new(None),
+            hide_screenshot_menu_item: Mutex::new(None),
             active_nudge: Mutex::new(None),
             active_notification: Mutex::new(None),
             notify_generation: Arc::new(AtomicU64::new(0)),
@@ -139,6 +145,19 @@ impl DesktopAppState {
         }
     }
 
+    pub fn set_shortcut_menu_items(
+        &self,
+        screenshot: MenuItem<Wry>,
+        hide_screenshot: MenuItem<Wry>,
+    ) {
+        if let Ok(mut guard) = self.screenshot_menu_item.lock() {
+            *guard = Some(screenshot);
+        }
+        if let Ok(mut guard) = self.hide_screenshot_menu_item.lock() {
+            *guard = Some(hide_screenshot);
+        }
+    }
+
     pub fn sync_relay_menu_label(&self) {
         let enabled = self.core.is_relay_enabled();
         let label = if enabled {
@@ -148,8 +167,46 @@ impl DesktopAppState {
         };
         if let Ok(guard) = self.relay_menu_item.lock()
             && let Some(item) = guard.as_ref()
+            && let Err(err) = item.set_text(label)
         {
-            let _ = item.set_text(label);
+            tracing::warn!(%err, "failed updating tray relay menu label");
+        }
+    }
+
+    pub fn sync_shortcut_menu_labels(&self) {
+        let shortcuts = self.config_snapshot().shortcuts;
+        let shot_label = crate::tray::format_tray_shortcut_label("屏幕截图", &shortcuts.screenshot);
+        let hide_label =
+            crate::tray::format_tray_shortcut_label("隐藏主窗截图", &shortcuts.hide_screenshot);
+        if let Ok(guard) = self.screenshot_menu_item.lock()
+            && let Some(item) = guard.as_ref()
+            && let Err(err) = item.set_text(&shot_label)
+        {
+            tracing::warn!(%err, "failed updating tray screenshot menu label");
+        }
+        if let Ok(guard) = self.hide_screenshot_menu_item.lock()
+            && let Some(item) = guard.as_ref()
+            && let Err(err) = item.set_text(&hide_label)
+        {
+            tracing::warn!(%err, "failed updating tray hide-screenshot menu label");
+        }
+    }
+
+    /// Idempotently releases non-core native host resources (pin windows, web-share HTTP
+    /// listener, lazy OCR sessions, and global Win32 hotkey thread). Non-blocking and safe
+    /// to invoke from either tray quit, updater handoff, restart, or `RunEvent::Exit`.
+    pub fn shutdown_host_resources(&self) {
+        crate::screenshot::close_all_pins();
+        let _ = self.web_share.stop();
+        let _ = self.ocr_engine.unload_now();
+        self.shutdown_hotkeys();
+    }
+
+    pub fn shutdown_hotkeys(&self) {
+        if let Ok(guard) = self.hotkeys.lock()
+            && let Some(mgr) = guard.as_ref()
+        {
+            mgr.shutdown();
         }
     }
 

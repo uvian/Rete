@@ -8,6 +8,7 @@ mod commands_share;
 mod commands_update;
 mod diag_zip;
 mod dto;
+mod errors;
 mod events;
 mod notify;
 mod nudge;
@@ -376,7 +377,10 @@ pub fn run() {
             if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
                 if silent_start {
                     info!("Silent startup to tray: tearing down initial main WebView2 immediately");
-                    let _ = main_win.destroy();
+                    app.state::<DesktopAppState>().set_active_conv_id(None);
+                    if let Err(err) = main_win.destroy() {
+                        warn!(%err, "failed destroying initial main window on silent start");
+                    }
                 } else {
                     let theme_mode = app
                         .state::<DesktopAppState>()
@@ -399,8 +403,8 @@ pub fn run() {
         }
     };
 
-    app.run(move |_app_handle, event| {
-        if let RunEvent::ExitRequested { api, .. } = event {
+    app.run(move |app_handle, event| match event {
+        RunEvent::ExitRequested { api, .. } => {
             if !allow_exit.load(Ordering::Acquire) {
                 // Keep Rust `lm-core` and tray alive after `main` WebView2 is destroyed.
                 api.prevent_exit();
@@ -408,5 +412,11 @@ pub fn run() {
                 info!("Exit permitted: tearing down Limes desktop process");
             }
         }
+        RunEvent::Exit => {
+            app_handle
+                .state::<DesktopAppState>()
+                .shutdown_host_resources();
+        }
+        _ => {}
     });
 }

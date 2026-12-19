@@ -172,10 +172,8 @@ pub async fn open_ocr_model_dir(state: State<'_, DesktopAppState>) -> Result<Str
     let dir = state.ocr_engine.config().model_dir.clone();
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建模型目录：{e}"))?;
     let canonical = dir.canonicalize().unwrap_or(dir);
-    let display_path = canonical
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_string();
+    let display_path =
+        crate::commands::normalize_windows_shell_path_str(&canonical.to_string_lossy());
 
     #[cfg(target_os = "windows")]
     {
