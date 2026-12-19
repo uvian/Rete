@@ -69,7 +69,7 @@ impl HandshakePolicy for CoreHandshakePolicy {
         user_id: &UserId,
         device_id: &DeviceId,
     ) -> Result<(), HandshakeRejectReason> {
-        if self.state.is_device_revoked(device_id) {
+        if self.state.is_device_revoked_for_user(user_id, device_id) {
             return Err(HandshakeRejectReason::RevokedDevice);
         }
         if self.state.is_user_blocked(user_id) {
@@ -117,7 +117,9 @@ async fn handle_control_frame(
         warn!(%err, "failed persisting verified peer DeviceCert");
     }
 
-    if state.is_user_blocked(&peer.peer_user_id) || state.is_device_revoked(&peer.peer_device_id) {
+    if state.is_user_blocked(&peer.peer_user_id)
+        || state.is_device_revoked_for_user(&peer.peer_user_id, &peer.peer_device_id)
+    {
         return None;
     }
 
@@ -700,27 +702,19 @@ async fn authorize_share_cabinet_request(
 
     if let Some(stored_hash) = cabinet_cfg.passcode_hash.as_deref() {
         let now = std::time::Instant::now();
-        {
-            let mut mgr = match state.share_manager.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            if let Some(retry_after_secs) =
-                mgr.rate_limiter.check_locked(peer_user_id, share_id, now)
-            {
-                return Err(ShareErrorCode::RateLimited { retry_after_secs });
-            }
+        // Hold the mutex across check -> constant-time verify -> record to prevent concurrent
+        // streams from bypassing SHARE_PASSCODE_MAX_FAILURES via a TOCTOU race.
+        let mut mgr = match state.share_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(retry_after_secs) = mgr.rate_limiter.check_locked(peer_user_id, share_id, now) {
+            return Err(ShareErrorCode::RateLimited { retry_after_secs });
         }
-
         let Some(candidate) = passcode.map(str::trim).filter(|s| !s.is_empty()) else {
             return Err(ShareErrorCode::AuthRequired);
         };
-
         if !verify_share_passcode(candidate, stored_hash) {
-            let mut mgr = match state.share_manager.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
             if let Some(retry_after_secs) =
                 mgr.rate_limiter.record_failure(peer_user_id, share_id, now)
             {
@@ -728,11 +722,6 @@ async fn authorize_share_cabinet_request(
             }
             return Err(ShareErrorCode::InvalidPasscode);
         }
-
-        let mut mgr = match state.share_manager.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
         mgr.rate_limiter.record_success(peer_user_id, share_id);
     }
 
@@ -1090,8 +1079,18 @@ async fn handle_incoming_group_meta(
         .ok()
         .flatten();
     if let Some(existing) = &existing_group {
-        let incoming_ver = meta.member_version as i64;
-        let incoming_updated = meta.updated_at_ms as i64;
+        let incoming_owner_hex = id_to_hex(&meta.owner_uid);
+        if incoming_owner_hex != existing.owner_uid {
+            warn!(
+                group_id = %meta.group_id,
+                expected_owner = %existing.owner_uid,
+                incoming_owner = %incoming_owner_hex,
+                "rejected GroupMetaSync attempting to hijack group ownership"
+            );
+            return;
+        }
+        let incoming_ver = i64::try_from(meta.member_version).unwrap_or(i64::MAX);
+        let incoming_updated = i64::try_from(meta.updated_at_ms).unwrap_or(i64::MAX);
         if incoming_ver < existing.member_version
             || (incoming_ver == existing.member_version && incoming_updated <= existing.updated_at)
         {
@@ -1105,11 +1104,12 @@ async fn handle_incoming_group_meta(
         }
     }
 
+    let incoming_ann_at = i64::try_from(meta.announcement_at_ms).unwrap_or(i64::MAX);
     let (merged_announcement, merged_announcement_at) = match &existing_group {
-        Some(existing) if existing.announcement_at > meta.announcement_at_ms as i64 => {
+        Some(existing) if existing.announcement_at > incoming_ann_at => {
             (existing.announcement.clone(), existing.announcement_at)
         }
-        _ => (meta.announcement.clone(), meta.announcement_at_ms as i64),
+        _ => (meta.announcement.clone(), incoming_ann_at),
     };
 
     let conv_id = group_conv_id(&meta.group_id);
@@ -1135,14 +1135,16 @@ async fn handle_incoming_group_meta(
         .await;
 
     let owner_hex = id_to_hex(&meta.owner_uid);
+    let incoming_ver_i64 = i64::try_from(meta.member_version).unwrap_or(i64::MAX);
+    let incoming_updated_i64 = i64::try_from(meta.updated_at_ms).unwrap_or(i64::MAX);
     let group_rec = GroupRecord {
         group_id: meta.group_id.clone(),
         conv_id,
         owner_uid: owner_hex.clone(),
-        member_version: meta.member_version as i64,
+        member_version: incoming_ver_i64,
         announcement: merged_announcement,
         announcement_at: merged_announcement_at,
-        updated_at: meta.updated_at_ms as i64,
+        updated_at: incoming_updated_i64,
     };
 
     let member_records: Vec<GroupMemberRecord> = meta
@@ -1158,7 +1160,7 @@ async fn handle_incoming_group_meta(
                     GroupRole::Member
                 },
                 user_id: uid_hex,
-                joined_at: meta.updated_at_ms as i64,
+                joined_at: incoming_updated_i64,
             }
         })
         .collect();
@@ -1460,7 +1462,50 @@ async fn handle_incoming_device_revocation(
         warn!("rejected DeviceRevocation with invalid user master signature");
         return;
     };
+
+    // Strict ownership enforcement: an account master key may ONLY revoke its own devices.
+    if rev.revoked_device_id == state.local_device_id() && rev_uid != state.local_user_id() {
+        warn!("rejected cross-account DeviceRevocation targeting local device");
+        return;
+    }
+
     let revoked_did_hex = id_to_hex(&rev.revoked_device_id);
+    let rev_uid_hex = id_to_hex(&rev_uid);
+    let known_db_owner = state
+        .storage
+        .get_device(revoked_did_hex.clone())
+        .await
+        .ok()
+        .flatten()
+        .map(|d| d.user_id);
+    let known_mem_owner = state.verified_user_for_device(&rev.revoked_device_id);
+
+    if let Some(ref db_owner) = known_db_owner
+        && *db_owner != rev_uid_hex
+    {
+        warn!(
+            revoked_did = %revoked_did_hex,
+            "rejected cross-account DeviceRevocation: issuer does not own device (db)"
+        );
+        return;
+    }
+    if let Some(mem_owner) = known_mem_owner
+        && mem_owner != rev_uid
+    {
+        warn!(
+            revoked_did = %revoked_did_hex,
+            "rejected cross-account DeviceRevocation: issuer does not own device (verified map)"
+        );
+        return;
+    }
+
+    if known_db_owner.is_none() && known_mem_owner.is_none() {
+        // Scope unknown-device revocations to `(rev_uid, revoked_device_id)` so an attacker
+        // cannot pre-revoke another account's unseen device ID.
+        state.record_pending_revocation(rev_uid, rev.revoked_device_id);
+        return;
+    }
+
     if let Ok(mut set) = state.revoked_devices.write() {
         set.insert(rev.revoked_device_id);
     }
@@ -1998,7 +2043,7 @@ impl PairingHandler for CorePairingHandler {
             };
 
             let new_device_id = lm_crypto::derive_device_id(&request.dev_pk);
-            state.register_device_user(new_device_id, user_id);
+            state.register_verified_device_user(new_device_id, user_id);
 
             let uid_hex = id_to_hex(&user_id);
             let did_hex = id_to_hex(&new_device_id);
@@ -2243,5 +2288,383 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod review1_tests {
+    use super::*;
+    use lm_proto::{
+        DeviceType, GroupMetaSync, MessageReaction, MessageRecall, PresenceStatus, ProfileSync,
+        ReadReceipt, SyncBatch, SyncScope,
+    };
+    use lm_storage::{MessageRecord, MessageStatus, MessageType};
+    use std::collections::{HashMap, HashSet};
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Mutex, RwLock};
+    use tokio::sync::{broadcast, mpsc};
+
+    use crate::config::CoreConfig;
+    use crate::identity::{CoreIdentity, dm_conv_id, group_conv_id, hex_to_id};
+    use crate::share::ShareManagerState;
+    use crate::state::LocalProfileState;
+    use crate::update::UpdateManagerState;
+
+    struct TestDir(std::path::PathBuf);
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let base = if Path::new("D:\\").exists() {
+                std::path::PathBuf::from("D:\\Cache\\limes\\test-tmp")
+            } else {
+                std::env::temp_dir().join("limes-test-tmp")
+            };
+            let path = base.join(format!("{label}-{}", ulid::Ulid::new()));
+            std::fs::create_dir_all(&path).expect("create test temp dir");
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_state(dir: &Path, name: &str) -> (Arc<SharedCoreState>, CoreIdentity) {
+        let storage = lm_storage::Storage::open(dir).expect("open storage");
+        let id = CoreIdentity::load_or_create(
+            &storage.layout().identity_key_path(),
+            name,
+            "Dept",
+            "PC",
+            DeviceType::Desktop,
+        )
+        .expect("create identity");
+        let cfg = CoreConfig::desktop(dir, name, "PC");
+        let (events_tx, _) = broadcast::channel(64);
+        let (outbox_wake_tx, _) = mpsc::channel(8);
+        let (send_queue_tx, _) = mpsc::channel(8);
+        let local_uid = id.user_id();
+        let local_did = id.device_id();
+        let profile = LocalProfileState {
+            display_name: name.to_string(),
+            department: "Dept".to_string(),
+            avatar_hash: None,
+            presence: PresenceStatus::Online,
+            status_text: String::new(),
+            offline_notice: String::new(),
+            profile_version: 1,
+            updated_at_ms: 1000,
+        };
+        let state = Arc::new(SharedCoreState {
+            auto_reply_cfg: RwLock::new(cfg.auto_reply.clone()),
+            file_policy: RwLock::new(cfg.file_policy.clone()),
+            allow_nudge: AtomicBool::new(cfg.allow_nudge),
+            send_read_receipts: AtomicBool::new(cfg.send_read_receipts),
+            config: cfg.clone(),
+            storage,
+            identity: RwLock::new(
+                CoreIdentity::load_or_create(
+                    &dir.join("identity.key"),
+                    name,
+                    "Dept",
+                    "PC",
+                    DeviceType::Desktop,
+                )
+                .expect("reload identity"),
+            ),
+            profile: RwLock::new(profile),
+            network_id: RwLock::new(String::new()),
+            network_hash: RwLock::new(lm_crypto::derive_network_hash("")),
+            blocked_users: RwLock::new(HashSet::new()),
+            revoked_devices: RwLock::new(HashSet::new()),
+            pending_revocations: RwLock::new(HashSet::new()),
+            device_to_user: RwLock::new(HashMap::new()),
+            verified_device_to_user: RwLock::new(HashMap::new()),
+            peer_user_pks: RwLock::new(HashMap::new()),
+            group_meta_cache: RwLock::new(HashMap::new()),
+            active_pairing: Mutex::new(None),
+            nudge_sent_cooldown: Mutex::new(HashMap::new()),
+            nudge_recv_cooldown: Mutex::new(HashMap::new()),
+            auto_reply_cooldown: Mutex::new(HashMap::new()),
+            pending_transfers: Mutex::new(HashMap::new()),
+            canceled_transfers: Mutex::new(HashSet::new()),
+            raffle_lock: tokio::sync::Mutex::new(()),
+            update_manager: Mutex::new(UpdateManagerState::new(cfg.app_version.clone(), None, &[])),
+            share_manager: Mutex::new(ShareManagerState::default()),
+            app_locked: AtomicBool::new(false),
+            events_tx,
+            outbox_wake_tx,
+            send_queue_tx,
+            net: RwLock::new(None),
+        });
+        state.register_verified_device_user(local_did, local_uid);
+        (state, id)
+    }
+
+    fn peer_info(id: &CoreIdentity) -> ControlHandshakeInfo {
+        ControlHandshakeInfo {
+            peer_user_id: id.user_id(),
+            peer_device_id: id.device_id(),
+            peer_cert: id.device_cert(),
+            app_version: "0.1.0".to_string(),
+            capability_flags: 0,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn review1_panic_and_security_boundary_regressions() {
+        // 1. Non-ASCII 64-byte UTF-8 hex string must not panic.
+        let non_ascii = format!("{}aa", "测".repeat(20) + "ab");
+        assert_eq!(non_ascii.len(), 64);
+        assert!(hex_to_id(&non_ascii).is_err());
+
+        let dir_a = TestDir::new("rev1-alice");
+        let dir_b = TestDir::new("rev1-bob");
+        let dir_e = TestDir::new("rev1-eve");
+        let (state_a, alice) = make_state(&dir_a.0, "Alice");
+        let (_state_b, bob) = make_state(&dir_b.0, "Bob");
+        let (_state_e, eve) = make_state(&dir_e.0, "Eve");
+
+        // 2. Multi-byte UTF-8 group_id prefix must not panic.
+        state_a
+            .ensure_conversation_for_id("grp:测试群聊名称超过八字节", 100)
+            .await
+            .expect("utf8 group conv");
+
+        // 3. Cross-account clipboard spoofing via unverified UDP `device_to_user` hint is rejected.
+        state_a.register_device_user(eve.device_id(), alice.user_id());
+        assert!(
+            !state_a
+                .is_verified_same_account_device(&eve.device_id(), &alice.user_id())
+                .await
+        );
+
+        // 4. Cross-account DeviceRevocation cannot revoke local or Bob's verified device;
+        // unknown device revocations are scoped to `(issuer_uid, device_id)`.
+        state_a
+            .record_verified_peer_cert(&bob.device_cert(), Some("Bob"), 100)
+            .await
+            .expect("record bob cert");
+        let eve_peer = peer_info(&eve);
+        let eve_rev_alice = eve
+            .user_keypair()
+            .expect("eve master")
+            .sign_device_revocation(alice.device_id(), 200)
+            .expect("sign rev");
+        handle_incoming_device_revocation(&state_a, &eve_peer, eve_rev_alice).await;
+        assert!(!state_a.is_device_revoked_for_user(&alice.user_id(), &alice.device_id()));
+
+        let eve_rev_bob = eve
+            .user_keypair()
+            .expect("eve master")
+            .sign_device_revocation(bob.device_id(), 201)
+            .expect("sign rev");
+        handle_incoming_device_revocation(&state_a, &eve_peer, eve_rev_bob).await;
+        assert!(!state_a.is_device_revoked_for_user(&bob.user_id(), &bob.device_id()));
+
+        let unseen_did = [42u8; 32];
+        let eve_rev_unseen = eve
+            .user_keypair()
+            .expect("eve master")
+            .sign_device_revocation(unseen_did, 202)
+            .expect("sign rev");
+        handle_incoming_device_revocation(&state_a, &eve_peer, eve_rev_unseen).await;
+        assert!(!state_a.is_device_revoked_for_user(&bob.user_id(), &unseen_did));
+        assert!(state_a.is_device_revoked_for_user(&eve.user_id(), &unseen_did));
+
+        // 5. GroupMetaSync ownership hijack with higher member_version is rejected.
+        let mut alice_meta = GroupMetaSync {
+            group_id: "g_owner_test".to_string(),
+            group_name: "Core".to_string(),
+            owner_uid: alice.user_id(),
+            member_version: 1,
+            members: vec![alice.user_id(), bob.user_id()],
+            announcement: "hello".to_string(),
+            announcement_at_ms: 100,
+            updated_at_ms: 100,
+            owner_signature: [0u8; 64],
+        };
+        alice
+            .user_keypair()
+            .expect("alice master")
+            .sign_group_meta(&mut alice_meta)
+            .expect("sign alice meta");
+        handle_incoming_group_meta(&state_a, &peer_info(&alice), alice_meta).await;
+
+        let mut eve_hijack = GroupMetaSync {
+            group_id: "g_owner_test".to_string(),
+            group_name: "Hijacked".to_string(),
+            owner_uid: eve.user_id(),
+            member_version: 99,
+            members: vec![eve.user_id()],
+            announcement: "owned".to_string(),
+            announcement_at_ms: 500,
+            updated_at_ms: 500,
+            owner_signature: [0u8; 64],
+        };
+        eve.user_keypair()
+            .expect("eve master")
+            .sign_group_meta(&mut eve_hijack)
+            .expect("sign eve meta");
+        handle_incoming_group_meta(&state_a, &eve_peer, eve_hijack).await;
+        let stored_group = state_a
+            .storage
+            .get_group("g_owner_test".to_string())
+            .await
+            .expect("get group")
+            .expect("group exists");
+        assert_eq!(stored_group.owner_uid, id_to_hex(&alice.user_id()));
+        assert_eq!(stored_group.member_version, 1);
+
+        // 6. ProfileSync with mismatched avatar_bytes must not pin garbage into CAS.
+        let bad_bytes = b"\x89PNG\r\n\x1a\ngarbage".to_vec();
+        let bad_hash = lm_crypto::blake3_hash(&bad_bytes);
+        let claimed_hash = [0xABu8; 32];
+        let profile_update = ProfileSync {
+            user_id: bob.user_id(),
+            profile_version: 2,
+            display_name: "Bob".to_string(),
+            department: "Dept".to_string(),
+            avatar_hash: Some(claimed_hash),
+            avatar_bytes: Some(bad_bytes),
+            presence: PresenceStatus::Online,
+            status_text: String::new(),
+            offline_notice: String::new(),
+            updated_at_ms: 2000,
+        };
+        let _ = state_a
+            .apply_incoming_profile_sync(&profile_update)
+            .await
+            .expect("apply profile");
+        assert!(
+            state_a
+                .storage
+                .get_cas_object_meta(id_to_hex(&bad_hash))
+                .await
+                .expect("cas meta")
+                .is_none()
+        );
+
+        // 7. SyncBatch(SyncScope::Group) cannot recall another user's message or touch a DM.
+        let dm_conv = dm_conv_id(&bob.user_id());
+        let grp_conv = group_conv_id("g_owner_test");
+        state_a
+            .ensure_conversation_for_id(&dm_conv, 100)
+            .await
+            .expect("dm conv");
+        state_a
+            .storage
+            .insert_messages_batch(vec![
+                MessageRecord {
+                    msg_id: "dm_msg_1".to_string(),
+                    conv_id: dm_conv.clone(),
+                    sender_uid: id_to_hex(&bob.user_id()),
+                    sender_did: id_to_hex(&bob.device_id()),
+                    msg_type: MessageType::Text,
+                    content: "secret dm".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: 100,
+                    extra_json: None,
+                },
+                MessageRecord {
+                    msg_id: "grp_msg_1".to_string(),
+                    conv_id: grp_conv.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Text,
+                    content: "alice group msg".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: 100,
+                    extra_json: None,
+                },
+            ])
+            .await
+            .expect("insert messages");
+
+        let hostile_batch = SyncBatch {
+            scope: SyncScope::Group {
+                group_id: "g_owner_test".to_string(),
+            },
+            messages: Vec::new(),
+            read_receipts: vec![ReadReceipt {
+                conv_id: dm_conv.clone(),
+                msg_ids: vec!["dm_msg_1".to_string()],
+                reader_uid: eve.user_id(),
+                read_at_ms: 500,
+            }],
+            recalls: vec![
+                MessageRecall {
+                    msg_id: "dm_msg_1".to_string(),
+                    conv_id: dm_conv.clone(),
+                    sender_uid: bob.user_id(),
+                    recalled_at_ms: 500,
+                },
+                MessageRecall {
+                    msg_id: "grp_msg_1".to_string(),
+                    conv_id: grp_conv.clone(),
+                    sender_uid: eve.user_id(),
+                    recalled_at_ms: 500,
+                },
+            ],
+            has_more: false,
+            next_since_ts_ms: 500,
+            reactions: vec![MessageReaction {
+                msg_id: "dm_msg_1".to_string(),
+                conv_id: dm_conv.clone(),
+                user_id: eve.user_id(),
+                emoji: "👍".to_string(),
+                removed: false,
+                updated_at_ms: 500,
+            }],
+            card_actions: Vec::new(),
+            raffle_actions: Vec::new(),
+        };
+        let (_, recalls_applied, receipts_recorded) = state_a
+            .apply_sync_batch(hostile_batch, "grp:g_owner_test", eve.device_id())
+            .await
+            .expect("apply hostile batch");
+        assert_eq!(recalls_applied, 0);
+        assert_eq!(receipts_recorded, 0);
+        assert_eq!(
+            state_a
+                .storage
+                .get_message("dm_msg_1".to_string())
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MessageStatus::Delivered
+        );
+        assert_eq!(
+            state_a
+                .storage
+                .get_message("grp_msg_1".to_string())
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MessageStatus::Delivered
+        );
+        assert!(
+            state_a
+                .storage
+                .list_read_receipts("dm_msg_1".to_string())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            state_a
+                .storage
+                .list_reactions_for_messages(vec!["dm_msg_1".to_string()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

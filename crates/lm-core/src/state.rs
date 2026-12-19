@@ -93,7 +93,14 @@ pub struct SharedCoreState {
     pub network_hash: RwLock<HashBytes>,
     pub blocked_users: RwLock<HashSet<UserId>>,
     pub revoked_devices: RwLock<HashSet<DeviceId>>,
+    /// Scoped revocations for devices not yet present in `devices` / `verified_device_to_user`,
+    /// preventing cross-account revocation DoS while still blocking future handshakes.
+    pub pending_revocations: RwLock<HashSet<(UserId, DeviceId)>>,
+    /// Hints populated from discovery & verified certs (for routing/UI/blocklist lookup).
     pub device_to_user: RwLock<HashMap<DeviceId, UserId>>,
+    /// Strictly populated ONLY from cryptographically verified `DeviceCert`s / local pairing.
+    /// Used for security-critical checks such as same-account `ClipboardSync` and device revocation.
+    pub verified_device_to_user: RwLock<HashMap<DeviceId, UserId>>,
     pub peer_user_pks: RwLock<HashMap<UserId, PublicKeyBytes>>,
     pub group_meta_cache: RwLock<HashMap<String, GroupMetaSync>>,
     pub active_pairing: Mutex<Option<ActivePairingSession>>,
@@ -144,10 +151,10 @@ impl SharedCoreState {
     }
 
     pub fn local_device_cert(&self) -> DeviceCert {
-        self.identity
-            .read()
-            .expect("identity rwlock poisoned")
-            .device_cert()
+        match self.identity.read() {
+            Ok(id) => id.device_cert(),
+            Err(poisoned) => poisoned.into_inner().device_cert(),
+        }
     }
 
     pub fn local_presence(&self) -> PresenceStatus {
@@ -187,10 +194,46 @@ impl SharedCoreState {
             .unwrap_or(false)
     }
 
+    pub fn is_device_revoked_for_user(&self, user_id: &UserId, device_id: &DeviceId) -> bool {
+        if self.is_device_revoked(device_id) {
+            return true;
+        }
+        self.pending_revocations
+            .read()
+            .map(|set| set.contains(&(*user_id, *device_id)))
+            .unwrap_or(false)
+    }
+
+    pub fn record_pending_revocation(&self, user_id: UserId, device_id: DeviceId) {
+        const MAX_PENDING_REVOCATIONS: usize = 4096;
+        let mut set = match self.pending_revocations.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if set.len() < MAX_PENDING_REVOCATIONS || set.contains(&(user_id, device_id)) {
+            set.insert((user_id, device_id));
+        }
+    }
+
     pub fn register_device_user(&self, device_id: DeviceId, user_id: UserId) {
         if let Ok(mut map) = self.device_to_user.write() {
             map.insert(device_id, user_id);
         }
+    }
+
+    /// Records a cryptographically verified `DeviceId -> UserId` binding (from `DeviceCert`).
+    pub fn register_verified_device_user(&self, device_id: DeviceId, user_id: UserId) {
+        if let Ok(mut map) = self.verified_device_to_user.write() {
+            map.insert(device_id, user_id);
+        }
+        self.register_device_user(device_id, user_id);
+    }
+
+    pub fn verified_user_for_device(&self, device_id: &DeviceId) -> Option<UserId> {
+        self.verified_device_to_user
+            .read()
+            .ok()
+            .and_then(|map| map.get(device_id).copied())
     }
 
     pub fn user_for_device(&self, device_id: &DeviceId) -> Option<UserId> {
@@ -251,13 +294,17 @@ impl SharedCoreState {
 
     /// Verifies that `peer_device_id` is a non-revoked device belonging to our exact own `UserID`
     /// (enforcing the strict Stream `0x04` ClipboardSync trust boundary).
+    ///
+    /// Security invariant: NEVER trusts unsigned UDP `DiscoveryBeacon` / `BridgeGossip` `user_id`
+    /// claims; relies strictly on cryptographically verified `DeviceCert` bindings.
     pub async fn is_verified_same_account_device(
         &self,
         peer_device_id: &DeviceId,
         claimed_uid: &UserId,
     ) -> bool {
         let local_uid = self.local_user_id();
-        if *claimed_uid != local_uid || self.is_device_revoked(peer_device_id) {
+        if *claimed_uid != local_uid || self.is_device_revoked_for_user(&local_uid, peer_device_id)
+        {
             return false;
         }
         let did_hex = id_to_hex(peer_device_id);
@@ -265,8 +312,8 @@ impl SharedCoreState {
         if let Ok(Some(dev)) = self.storage.get_device(did_hex).await {
             return !dev.is_revoked && dev.user_id == local_uid_hex;
         }
-        // Fallback: check in-memory verified route/device map if DB record wasn't persisted yet.
-        self.user_for_device(peer_device_id) == Some(local_uid)
+        // Only trust the verified DeviceCert map — never unverified UDP discovery claims.
+        self.verified_user_for_device(peer_device_id) == Some(local_uid)
     }
 
     /// Computes the active receive auto-accept threshold in bytes based on device platform & config.
@@ -414,36 +461,31 @@ impl SharedCoreState {
         profile: &ProfileSync,
     ) -> Result<ProfileApplyOutcome, CoreError> {
         let now_ms = now_unix_ms() as i64;
-        let mut avatar_hash_hex = profile.avatar_hash.map(|h| id_to_hex(&h));
-        let mut received_avatar_bytes = false;
-
-        if let Some(bytes) = &profile.avatar_bytes
-            && !bytes.is_empty()
-            && bytes.len() <= 512 * 1024
-            && let Ok((cas_rec, _)) = self
-                .storage
-                .put_cas_object(
-                    bytes.clone(),
-                    detect_avatar_mime(bytes).to_string(),
-                    true,
-                    now_ms,
-                )
-                .await
-        {
-            avatar_hash_hex = Some(cas_rec.hash);
-            received_avatar_bytes = true;
-        }
-
-        let should_fetch_avatar = !received_avatar_bytes
-            && avatar_hash_hex.as_deref().is_some_and(|hex| {
-                !lm_storage::cas_object_path(&self.storage.layout().cas_dir(), hex)
-                    .map(|p| p.is_file())
-                    .unwrap_or(false)
-            });
-
         let local_uid = self.local_user_id();
         let uid_hex = id_to_hex(&profile.user_id);
         let incoming_ts = profile.updated_at_ms.max(1);
+        let incoming_ver_i64 = i64::try_from(profile.profile_version).unwrap_or(i64::MAX);
+        let incoming_ts_i64 = i64::try_from(incoming_ts).unwrap_or(i64::MAX);
+
+        // Verify optional avatar digest before trusting or storing bytes into pinned CAS.
+        let validated_avatar_bytes = profile.avatar_bytes.as_ref().and_then(|bytes| {
+            if bytes.is_empty() || bytes.len() > 512 * 1024 {
+                return None;
+            }
+            if let Some(expected_hash) = profile.avatar_hash {
+                let actual = lm_crypto::blake3_hash(bytes);
+                if !lm_crypto::ct_eq_hash(&actual, &expected_hash) {
+                    tracing::warn!(
+                        "rejected ProfileSync avatar_bytes with mismatched BLAKE3 digest"
+                    );
+                    return None;
+                }
+            }
+            Some(bytes)
+        });
+
+        let mut avatar_hash_hex = profile.avatar_hash.map(|h| id_to_hex(&h));
+        let mut received_avatar_bytes = false;
 
         if profile.user_id == local_uid {
             let local_snap = self.local_profile_snapshot();
@@ -453,6 +495,32 @@ impl SharedCoreState {
             let local_is_newer = local_snap.profile_version > profile.profile_version
                 || (local_snap.profile_version == profile.profile_version
                     && local_snap.updated_at_ms > incoming_ts);
+            let avatar_matches_current = profile.profile_version == local_snap.profile_version
+                && avatar_hash_hex == local_snap.avatar_hash.map(|h| id_to_hex(&h));
+
+            // Only pin avatar bytes into CAS when the update is accepted or supplies the current avatar.
+            if (incoming_wins || avatar_matches_current)
+                && let Some(bytes) = validated_avatar_bytes
+                && let Ok((cas_rec, _)) = self
+                    .storage
+                    .put_cas_object(
+                        bytes.clone(),
+                        detect_avatar_mime(bytes).to_string(),
+                        true,
+                        now_ms,
+                    )
+                    .await
+            {
+                avatar_hash_hex = Some(cas_rec.hash);
+                received_avatar_bytes = true;
+            }
+
+            let should_fetch_avatar = !received_avatar_bytes
+                && avatar_hash_hex.as_deref().is_some_and(|hex| {
+                    !lm_storage::cas_object_path(&self.storage.layout().cas_dir(), hex)
+                        .map(|p| p.is_file())
+                        .unwrap_or(false)
+                });
 
             if incoming_wins {
                 let parsed_avatar_hash = avatar_hash_hex.as_deref().and_then(|h| hex_to_id(h).ok());
@@ -467,10 +535,10 @@ impl SharedCoreState {
                             remark: String::new(),
                             status_text: profile.status_text.clone(),
                             offline_notice: profile.offline_notice.clone(),
-                            profile_version: profile.profile_version as i64,
+                            profile_version: incoming_ver_i64,
                             is_blocked: false,
                             is_self: true,
-                            updated_at: incoming_ts as i64,
+                            updated_at: incoming_ts_i64,
                         })
                         .await?;
                 } else {
@@ -483,66 +551,73 @@ impl SharedCoreState {
                             avatar_hash_hex.clone(),
                             profile.status_text.clone(),
                             profile.offline_notice.clone(),
-                            profile.profile_version as i64,
-                            incoming_ts as i64,
+                            incoming_ver_i64,
+                            incoming_ts_i64,
                         )
                         .await?;
                 }
 
-                // Hot-update in-memory local profile (preserving this device's own presence).
-                if let Ok(mut prof) = self.profile.write() {
-                    prof.display_name = profile.display_name.clone();
-                    prof.department = profile.department.clone();
-                    prof.avatar_hash = parsed_avatar_hash;
-                    prof.status_text = profile.status_text.clone();
-                    prof.offline_notice = profile.offline_notice.clone();
-                    prof.profile_version = profile.profile_version;
-                    prof.updated_at_ms = incoming_ts;
-                }
+                // Re-check LWW under the write lock so concurrent ProfileSync updates cannot regress.
+                let applied_in_mem = if let Ok(mut prof) = self.profile.write() {
+                    let still_newer = profile.profile_version > prof.profile_version
+                        || (profile.profile_version == prof.profile_version
+                            && incoming_ts > prof.updated_at_ms);
+                    if still_newer {
+                        prof.display_name = profile.display_name.clone();
+                        prof.department = profile.department.clone();
+                        prof.avatar_hash = parsed_avatar_hash;
+                        prof.status_text = profile.status_text.clone();
+                        prof.offline_notice = profile.offline_notice.clone();
+                        prof.profile_version = profile.profile_version;
+                        prof.updated_at_ms = incoming_ts;
+                    }
+                    still_newer
+                } else {
+                    false
+                };
 
-                // Hot-update identity.key (display_name / department) atomically.
-                if let Ok(mut id) = self.identity.write() {
-                    id.update_profile_names(
-                        profile.display_name.clone(),
-                        profile.department.clone(),
-                    );
-                    let _ = id.save_atomic(&self.storage.layout().identity_key_path());
-                }
+                if applied_in_mem {
+                    // Hot-update identity.key (display_name / department) atomically.
+                    if let Ok(mut id) = self.identity.write() {
+                        id.update_profile_names(
+                            profile.display_name.clone(),
+                            profile.department.clone(),
+                        );
+                        let _ = id.save_atomic(&self.storage.layout().identity_key_path());
+                    }
 
-                // Hot-update live QUIC Stream 0x01 profile & UDP DiscoveryBeacon parameters.
-                if let Ok(net) = self.net() {
-                    net.update_local_profile(|p| {
-                        p.profile_version = profile.profile_version;
+                    // Hot-update live QUIC Stream 0x01 profile & UDP DiscoveryBeacon parameters.
+                    if let Ok(net) = self.net() {
+                        net.update_local_profile(|p| {
+                            p.profile_version = profile.profile_version;
+                        });
+                        net.update_discovery_profile(|p| {
+                            p.display_name = profile.display_name.clone();
+                            p.department = profile.department.clone();
+                            p.status_text = profile.status_text.clone();
+                            p.profile_version = profile.profile_version;
+                        });
+                    }
+
+                    self.emit(CoreEvent::SelfProfileUpdated {
+                        display_name: profile.display_name.clone(),
+                        department: profile.department.clone(),
+                        avatar_hash: avatar_hash_hex,
+                        status_text: profile.status_text.clone(),
+                        offline_notice: profile.offline_notice.clone(),
+                        profile_version: profile.profile_version,
+                        updated_at_ms: incoming_ts,
                     });
-                    net.update_discovery_profile(|p| {
-                        p.display_name = profile.display_name.clone();
-                        p.department = profile.department.clone();
-                        p.status_text = profile.status_text.clone();
-                        p.profile_version = profile.profile_version;
+                    self.emit(CoreEvent::PeerProfileUpdated {
+                        user_id: profile.user_id,
+                        display_name: profile.display_name.clone(),
+                        department: profile.department.clone(),
+                        status_text: profile.status_text.clone(),
+                        offline_notice: profile.offline_notice.clone(),
+                        profile_version: profile.profile_version,
                     });
                 }
-
-                self.emit(CoreEvent::SelfProfileUpdated {
-                    display_name: profile.display_name.clone(),
-                    department: profile.department.clone(),
-                    avatar_hash: avatar_hash_hex,
-                    status_text: profile.status_text.clone(),
-                    offline_notice: profile.offline_notice.clone(),
-                    profile_version: profile.profile_version,
-                    updated_at_ms: incoming_ts,
-                });
-                self.emit(CoreEvent::PeerProfileUpdated {
-                    user_id: profile.user_id,
-                    display_name: profile.display_name.clone(),
-                    department: profile.department.clone(),
-                    status_text: profile.status_text.clone(),
-                    offline_notice: profile.offline_notice.clone(),
-                    profile_version: profile.profile_version,
-                });
-            } else if received_avatar_bytes
-                && profile.profile_version == local_snap.profile_version
-                && avatar_hash_hex == local_snap.avatar_hash.map(|h| id_to_hex(&h))
-            {
+            } else if received_avatar_bytes && avatar_matches_current {
                 // Same version follow-up avatar bytes arrived into CAS: refresh UI immediately.
                 self.emit(CoreEvent::SelfProfileUpdated {
                     display_name: local_snap.display_name,
@@ -572,6 +647,34 @@ impl SharedCoreState {
                     || (profile.profile_version == ex_ver && incoming_ts > ex_ts)
             }
         };
+        let avatar_matches_existing = existing.as_ref().is_some_and(|rec| {
+            rec.profile_version.max(0) as u64 == profile.profile_version
+                && rec.avatar_hash == avatar_hash_hex
+        });
+
+        // Only pin avatar bytes into CAS when accepted or filling the current version's avatar.
+        if (should_update || avatar_matches_existing)
+            && let Some(bytes) = validated_avatar_bytes
+            && let Ok((cas_rec, _)) = self
+                .storage
+                .put_cas_object(
+                    bytes.clone(),
+                    detect_avatar_mime(bytes).to_string(),
+                    true,
+                    now_ms,
+                )
+                .await
+        {
+            avatar_hash_hex = Some(cas_rec.hash);
+            received_avatar_bytes = true;
+        }
+
+        let should_fetch_avatar = !received_avatar_bytes
+            && avatar_hash_hex.as_deref().is_some_and(|hex| {
+                !lm_storage::cas_object_path(&self.storage.layout().cas_dir(), hex)
+                    .map(|p| p.is_file())
+                    .unwrap_or(false)
+            });
 
         if existing.is_none() {
             self.storage
@@ -583,10 +686,10 @@ impl SharedCoreState {
                     remark: String::new(),
                     status_text: profile.status_text.clone(),
                     offline_notice: profile.offline_notice.clone(),
-                    profile_version: profile.profile_version as i64,
+                    profile_version: incoming_ver_i64,
                     is_blocked: self.is_user_blocked(&profile.user_id),
                     is_self: false,
-                    updated_at: incoming_ts as i64,
+                    updated_at: incoming_ts_i64,
                 })
                 .await?;
             self.emit(CoreEvent::PeerProfileUpdated {
@@ -607,8 +710,8 @@ impl SharedCoreState {
                     avatar_hash_hex,
                     profile.status_text.clone(),
                     profile.offline_notice.clone(),
-                    profile.profile_version as i64,
-                    incoming_ts as i64,
+                    incoming_ver_i64,
+                    incoming_ts_i64,
                 )
                 .await?
             {
@@ -647,7 +750,7 @@ impl SharedCoreState {
         now_ms: i64,
     ) -> Result<(UserId, DeviceId), CoreError> {
         let (uid, did) = verify_device_cert(cert)?;
-        self.register_device_user(did, uid);
+        self.register_verified_device_user(did, uid);
         self.register_user_pk(uid, cert.user_pk);
 
         let uid_hex = id_to_hex(&uid);
@@ -676,7 +779,10 @@ impl SharedCoreState {
                 .await?;
         }
 
-        let is_revoked = self.is_device_revoked(&did);
+        let is_revoked = self.is_device_revoked_for_user(&uid, &did);
+        if is_revoked && let Ok(mut set) = self.revoked_devices.write() {
+            set.insert(did);
+        }
         self.storage
             .upsert_device(DeviceRecord {
                 device_id: did_hex,
@@ -782,10 +888,8 @@ impl SharedCoreState {
                 .unwrap_or_else(|| rest.chars().take(12).collect());
             (ConversationType::Dm, title)
         } else if let Some(gid) = conv_id.strip_prefix("grp:") {
-            (
-                ConversationType::Group,
-                format!("Group {}", &gid[..gid.len().min(8)]),
-            )
+            let short_gid: String = gid.chars().take(8).collect();
+            (ConversationType::Group, format!("Group {short_gid}"))
         } else {
             (ConversationType::Dm, conv_id.to_string())
         };
@@ -833,18 +937,22 @@ impl SharedCoreState {
         peer_device_id: DeviceId,
     ) -> Result<(usize, usize, usize), CoreError> {
         let now_ms = now_unix_ms() as i64;
+        let expected_group_conv = match &batch.scope {
+            SyncScope::SelfAccount => None,
+            SyncScope::Group { group_id } => Some(group_conv_id(group_id)),
+        };
         let mut max_ts: i64 = 0;
         let mut records = Vec::with_capacity(batch.messages.len());
 
         for msg in &batch.messages {
-            let conv_id = match &batch.scope {
-                SyncScope::SelfAccount => msg.conv_id.clone(),
-                SyncScope::Group { group_id } => group_conv_id(group_id),
+            let conv_id = match &expected_group_conv {
+                None => msg.conv_id.clone(),
+                Some(gconv) => gconv.clone(),
             };
-            self.ensure_conversation_for_id(&conv_id, msg.created_at_ms as i64)
+            let created_at = i64::try_from(msg.created_at_ms).unwrap_or(i64::MAX);
+            self.ensure_conversation_for_id(&conv_id, created_at)
                 .await?;
-            let created_at = msg.created_at_ms as i64;
-            if created_at > max_ts {
+            if created_at < i64::MAX && created_at > max_ts {
                 max_ts = created_at;
             }
             let rec = self
@@ -884,6 +992,17 @@ impl SharedCoreState {
 
         let mut recalls_applied = 0usize;
         for recall in &batch.recalls {
+            let Ok(Some(msg)) = self.storage.get_message(recall.msg_id.clone()).await else {
+                continue;
+            };
+            if let Some(ref gconv) = expected_group_conv
+                && msg.conv_id != *gconv
+            {
+                continue;
+            }
+            if msg.sender_uid != id_to_hex(&recall.sender_uid) {
+                continue;
+            }
             if self.storage.recall_message(recall.msg_id.clone()).await? {
                 recalls_applied += 1;
             }
@@ -892,17 +1011,23 @@ impl SharedCoreState {
         let mut receipts_recorded = 0usize;
         for receipt in &batch.read_receipts {
             let reader_hex = id_to_hex(&receipt.reader_uid);
-            // Filter to msg_ids present locally to satisfy FK constraint cleanly.
+            // Filter to msg_ids present locally (and matching group scope) to satisfy FK & isolation.
             let mut present = Vec::new();
             for mid in &receipt.msg_ids {
-                if self.storage.get_message(mid.clone()).await?.is_some() {
+                if let Some(msg) = self.storage.get_message(mid.clone()).await? {
+                    if let Some(ref gconv) = expected_group_conv
+                        && msg.conv_id != *gconv
+                    {
+                        continue;
+                    }
                     present.push(mid.clone());
                 }
             }
             if !present.is_empty() {
+                let read_at_i64 = i64::try_from(receipt.read_at_ms).unwrap_or(i64::MAX);
                 receipts_recorded += self
                     .storage
-                    .record_read_receipts(present, reader_hex, receipt.read_at_ms as i64)
+                    .record_read_receipts(present, reader_hex, read_at_i64)
                     .await?;
             }
         }
@@ -912,7 +1037,12 @@ impl SharedCoreState {
                 continue;
             }
             if let Ok(Some(msg)) = self.storage.get_message(rxn.msg_id.clone()).await {
-                let updated_at = rxn.updated_at_ms as i64;
+                if let Some(ref gconv) = expected_group_conv
+                    && msg.conv_id != *gconv
+                {
+                    continue;
+                }
+                let updated_at = i64::try_from(rxn.updated_at_ms).unwrap_or(i64::MAX);
                 if let Ok(true) = self
                     .storage
                     .upsert_message_reaction(MessageReactionRecord {
@@ -941,15 +1071,19 @@ impl SharedCoreState {
                 continue;
             }
             if let Ok(Some(msg)) = self.storage.get_message(action.msg_id.clone()).await
+                && expected_group_conv
+                    .as_deref()
+                    .is_none_or(|gconv| msg.conv_id == gconv)
                 && let Some(local_extra) = msg.extra_json.as_deref()
             {
                 let actor_hex = id_to_hex(&action.user_id);
+                let action_ts = i64::try_from(action.updated_at_ms).unwrap_or(i64::MAX);
                 if let Ok(Some(merged)) = merge_card_action_into_extra(
                     local_extra,
                     &msg.sender_uid,
                     &actor_hex,
                     &action.action,
-                    action.updated_at_ms as i64,
+                    action_ts,
                 ) {
                     let _ = self
                         .storage
@@ -971,16 +1105,20 @@ impl SharedCoreState {
                     continue;
                 }
                 if let Ok(Some(msg)) = self.storage.get_message(action.msg_id.clone()).await
+                    && expected_group_conv
+                        .as_deref()
+                        .is_none_or(|gconv| msg.conv_id == gconv)
                     && let Some(local_extra) = msg.extra_json.as_deref()
                 {
                     let actor_hex = id_to_hex(&action.user_id);
+                    let action_ts = i64::try_from(action.updated_at_ms).unwrap_or(i64::MAX);
                     if let Ok(Some(merged)) = merge_raffle_action_into_extra(
                         &msg.msg_id,
                         local_extra,
                         &msg.sender_uid,
                         &actor_hex,
                         &action.action,
-                        action.updated_at_ms as i64,
+                        action_ts,
                     ) {
                         let _ = self
                             .storage
@@ -996,7 +1134,11 @@ impl SharedCoreState {
             }
         }
 
-        let cursor_ts = max_ts.max(batch.next_since_ts_ms as i64);
+        let next_since_i64 = i64::try_from(batch.next_since_ts_ms)
+            .ok()
+            .filter(|&v| v < i64::MAX)
+            .unwrap_or(0);
+        let cursor_ts = max_ts.max(next_since_i64);
         if cursor_ts > 0 {
             self.storage
                 .upsert_sync_cursor(SyncCursorRecord {
@@ -1197,7 +1339,7 @@ impl SharedCoreState {
             content,
             reply_to_id: msg.reply_to_id.clone(),
             status: MessageStatus::Delivered,
-            created_at: msg.created_at_ms as i64,
+            created_at: i64::try_from(msg.created_at_ms).unwrap_or(i64::MAX),
             extra_json,
         }
     }

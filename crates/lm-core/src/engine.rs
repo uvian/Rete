@@ -276,7 +276,9 @@ impl LimesCore {
             profile: RwLock::new(profile_state.clone()),
             blocked_users: RwLock::new(blocked_set),
             revoked_devices: RwLock::new(revoked_set),
+            pending_revocations: RwLock::new(HashSet::new()),
             device_to_user: RwLock::new(HashMap::new()),
+            verified_device_to_user: RwLock::new(HashMap::new()),
             peer_user_pks: RwLock::new(HashMap::new()),
             group_meta_cache: RwLock::new(HashMap::new()),
             active_pairing: Mutex::new(None),
@@ -294,7 +296,7 @@ impl LimesCore {
             send_queue_tx,
             net: RwLock::new(None),
         });
-        state.register_device_user(local_did, local_uid);
+        state.register_verified_device_user(local_did, local_uid);
 
         // Compute capability flags.
         let mut capability_flags = match initial_device_type {
@@ -736,8 +738,9 @@ impl LimesCore {
 
         let new_uid = qr.user_id;
         let local_did = self.device_id();
-        self.state.register_device_user(local_did, new_uid);
-        self.state.register_device_user(qr.device_id, new_uid);
+        self.state.register_verified_device_user(local_did, new_uid);
+        self.state
+            .register_verified_device_user(qr.device_id, new_uid);
         self.state.register_user_pk(new_uid, response.user_pk);
 
         if let Ok(mut prof) = self.state.profile.write() {
@@ -1486,9 +1489,10 @@ impl LimesCore {
             .storage
             .get_conversation(existing.conv_id.clone())
             .await?;
-        let group_name = conv
-            .map(|c| c.title)
-            .unwrap_or_else(|| format!("Group {}", &group_id[..group_id.len().min(8)]));
+        let group_name = conv.map(|c| c.title).unwrap_or_else(|| {
+            let short_gid: String = group_id.chars().take(8).collect();
+            format!("Group {short_gid}")
+        });
         let now_ms = now_unix_ms();
         let next_ver = (existing.member_version + 1).max(1) as u64;
 
@@ -5213,6 +5217,11 @@ impl LimesCore {
                 return Err(CoreError::Net(err));
             }
         };
+
+        if let Err(err) = resp.validate() {
+            cleanup_failed_share_pull_placeholder(&self.state, &transfer_id, &msg_id).await;
+            return Err(CoreError::Proto(err));
+        }
 
         if !resp.accepted {
             cleanup_failed_share_pull_placeholder(&self.state, &transfer_id, &msg_id).await;

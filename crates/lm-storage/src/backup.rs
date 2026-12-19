@@ -359,6 +359,22 @@ pub fn restore_backup_full_sync(
     passphrase: Option<&str>,
 ) -> Result<BackupMergeReport, StorageError> {
     let payload = unpack_backup_file(backup_path, passphrase)?;
+    // Validate SQLite header and every CAS object digest BEFORE modifying target directory files.
+    const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+    if payload.db_snapshot.len() < SQLITE_HEADER.len()
+        || !payload.db_snapshot.starts_with(SQLITE_HEADER)
+    {
+        return Err(StorageError::BackupFormat(
+            "invalid SQLite database snapshot header",
+        ));
+    }
+    for (hash, data) in &payload.cas_entries {
+        let actual_hash = blake3::hash(data).to_hex().to_string();
+        if actual_hash != *hash {
+            return Err(StorageError::BackupFormat("cas object digest mismatch"));
+        }
+    }
+
     target_layout.ensure_dirs()?;
 
     // Write database snapshot atomically, clearing stale WAL/SHM companions if any.
@@ -367,13 +383,9 @@ pub fn restore_backup_full_sync(
     let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     atomic_write_bytes(&db_path, &payload.db_snapshot)?;
 
-    // Restore CAS objects.
+    // Restore CAS objects (already digest-verified above).
     let mut restored_cas = 0usize;
     for (hash, data) in &payload.cas_entries {
-        let actual_hash = blake3::hash(data).to_hex().to_string();
-        if actual_hash != *hash {
-            return Err(StorageError::BackupFormat("cas object digest mismatch"));
-        }
         let (_, written) = write_cas_blob_if_missing(&target_layout.cas_dir(), hash, data)?;
         if written {
             restored_cas += 1;
@@ -468,10 +480,17 @@ pub fn merge_backup_sync(
         .ok_or(StorageError::InvalidArgument("non-UTF8 temp merge path"))?
         .to_string();
 
-    // Ensure snapshot schema is up to date before merging.
-    {
+    // Ensure snapshot schema is up to date before merging (cleaning up temp files on error).
+    let migrate_res = (|| -> Result<(), StorageError> {
         let mut src_conn = rusqlite::Connection::open(&tmp_src)?;
         crate::migrations::run_migrations(&mut src_conn)?;
+        Ok(())
+    })();
+    if let Err(err) = migrate_res {
+        let _ = std::fs::remove_file(&tmp_src);
+        let _ = std::fs::remove_file(tmp_src.with_extension("tmp-wal"));
+        let _ = std::fs::remove_file(tmp_src.with_extension("tmp-shm"));
+        return Err(err);
     }
 
     let merge_result = db.with_writer(|conn| {

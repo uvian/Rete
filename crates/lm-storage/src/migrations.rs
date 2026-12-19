@@ -89,12 +89,17 @@ pub fn run_migrations_with_backup(
                 .ok_or(StorageError::InvalidArgument("non-UTF8 backup path"))?
                 .to_string();
             let _ = std::fs::remove_file(&bak_tmp);
-            conn.execute("VACUUM INTO ?1", rusqlite::params![bak_tmp_str])
-                .map_err(|err| StorageError::MigrationFailed {
+            if let Err(err) = conn.execute("VACUUM INTO ?1", rusqlite::params![bak_tmp_str]) {
+                let _ = std::fs::remove_file(&bak_tmp);
+                return Err(StorageError::MigrationFailed {
                     version: LATEST_SCHEMA_VERSION,
                     reason: format!("pre-migration backup failed: {err}"),
-                })?;
-            std::fs::rename(&bak_tmp, &bak_path)?;
+                });
+            }
+            if let Err(err) = std::fs::rename(&bak_tmp, &bak_path) {
+                let _ = std::fs::remove_file(&bak_tmp);
+                return Err(StorageError::Io(err));
+            }
             info!(
                 from_version = current_version,
                 to_version = LATEST_SCHEMA_VERSION,

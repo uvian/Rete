@@ -409,6 +409,11 @@ pub fn platform_matches(manifest_platform: &str, host_platform: &str) -> bool {
     mp.eq_ignore_ascii_case("any") || mp.eq_ignore_ascii_case(host_platform.trim())
 }
 
+const WINDOWS_RESERVED_RELEASE_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 fn validate_release_file_name(name: &str) -> Result<(), ProtoError> {
     if name.is_empty() || name.len() > MAX_RELEASE_FILE_NAME_BYTES {
         return Err(ProtoError::InvalidField {
@@ -420,12 +425,27 @@ fn validate_release_file_name(name: &str) -> Result<(), ProtoError> {
         || name == ".."
         || name.contains('/')
         || name.contains('\\')
+        || name.contains(':')
         || name.contains('\0')
         || name.contains("..")
+        || name.ends_with([' ', '.'])
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
     {
         return Err(ProtoError::InvalidField {
             field: "file_name",
-            reason: "contains forbidden path traversal or separator characters",
+            reason: "contains forbidden path traversal, separator, ADS, or illegal characters",
+        });
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    if WINDOWS_RESERVED_RELEASE_NAMES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return Err(ProtoError::InvalidField {
+            field: "file_name",
+            reason: "must not use a Windows reserved device name",
         });
     }
     Ok(())
@@ -443,6 +463,12 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 fn decode_hex_vec(hex: &str, field: &'static str) -> Result<Vec<u8>, ProtoError> {
     let trimmed = hex.trim();
+    if !trimmed.is_ascii() {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "hex string must contain only ASCII characters",
+        });
+    }
     if !trimmed.len().is_multiple_of(2) {
         return Err(ProtoError::InvalidField {
             field,
@@ -485,4 +511,41 @@ fn decode_hex_64(hex: &str, field: &'static str) -> Result<[u8; 64], ProtoError>
     let mut arr = [0u8; 64];
     arr.copy_from_slice(&vec);
     Ok(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_file_name_rejects_ads_reserved_and_illegal_chars() {
+        assert!(validate_release_file_name("Limes-1.1.0-setup.exe").is_ok());
+        for bad in [
+            "C:evil.exe",
+            "foo.exe:Zone.Identifier",
+            "CON",
+            "NUL.txt",
+            "com1.exe",
+            "lpt9",
+            "bad.exe.",
+            "bad.exe ",
+            "bad*name.exe",
+            "bad?name.exe",
+            "bad\nname.exe",
+            "../evil.exe",
+        ] {
+            assert!(
+                validate_release_file_name(bad).is_err(),
+                "expected invalid release file_name for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_hex_rejects_non_ascii_without_panic() {
+        // 64 bytes of UTF-8 consisting of multi-byte characters (would panic on byte slicing).
+        let non_ascii = format!("{}aa", "测".repeat(20) + "ab");
+        assert_eq!(non_ascii.len(), 64);
+        assert!(decode_hex_32(&non_ascii, "test_field").is_err());
+    }
 }

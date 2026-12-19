@@ -192,12 +192,23 @@ struct AuthAttemptState {
 }
 
 /// Per-`(caller_user_id, share_id)` passcode brute-force rate limiter.
+const MAX_PASSCODE_LIMITER_ENTRIES: usize = 4096;
+
 #[derive(Debug, Default)]
 pub struct PasscodeRateLimiter {
     entries: HashMap<(UserId, String), AuthAttemptState>,
 }
 
 impl PasscodeRateLimiter {
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| match entry.locked_until {
+            Some(until) => now < until,
+            None => {
+                now.saturating_duration_since(entry.window_start) <= SHARE_PASSCODE_FAILURE_WINDOW
+            }
+        });
+    }
+
     pub fn check_locked(&mut self, user_id: UserId, share_id: &str, now: Instant) -> Option<u16> {
         let key = (user_id, share_id.to_string());
         let entry = self.entries.get_mut(&key)?;
@@ -208,12 +219,30 @@ impl PasscodeRateLimiter {
             }
             // Lockout elapsed: clear state so caller gets a fresh window.
             self.entries.remove(&key);
+        } else if now.saturating_duration_since(entry.window_start) > SHARE_PASSCODE_FAILURE_WINDOW
+        {
+            self.entries.remove(&key);
         }
         None
     }
 
     pub fn record_failure(&mut self, user_id: UserId, share_id: &str, now: Instant) -> Option<u16> {
         let key = (user_id, share_id.to_string());
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_PASSCODE_LIMITER_ENTRIES {
+            self.prune_expired(now);
+            if self.entries.len() >= MAX_PASSCODE_LIMITER_ENTRIES {
+                let oldest = self
+                    .entries
+                    .iter()
+                    .filter(|(_, st)| st.locked_until.is_none_or(|u| now >= u))
+                    .min_by_key(|(_, st)| st.window_start)
+                    .or_else(|| self.entries.iter().min_by_key(|(_, st)| st.window_start))
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    self.entries.remove(&k);
+                }
+            }
+        }
         let entry = self.entries.entry(key).or_insert(AuthAttemptState {
             failures: 0,
             window_start: now,
@@ -347,6 +376,20 @@ impl ShareManagerState {
                 detail: "peer device mismatch for shared cabinet download".to_string(),
             };
         }
+        let expected_msg_id = format!("__limes_share__:{}", offer.transfer_id);
+        if offer.msg_id != expected_msg_id {
+            warn!(
+                transfer_id = %offer.transfer_id,
+                msg_id = %offer.msg_id,
+                "rejected __limes_share__ FileOffer with mismatched msg_id tag"
+            );
+            return FileOfferDecision::Reject {
+                reason: FileRejectReason::UserDeclined,
+                detail: "mismatched shared cabinet msg_id tag".to_string(),
+            };
+        }
+        // Single-use consumption prevents replayed offers using the same transfer_id within TTL.
+        self.requested_downloads.remove(&offer.transfer_id);
         // User explicitly clicked Download in the Shared Cabinet UI -> auto-accept (still enforces
         // strict path sanitization, 512 MiB disk free space precheck, .part resume, and BLAKE3).
         FileOfferDecision::Accept {
@@ -873,7 +916,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_hex_fixed<const N: usize>(hex: &str) -> Result<[u8; N], ()> {
-    if hex.len() != N * 2 {
+    if hex.len() != N * 2 || !hex.is_ascii() {
         return Err(());
     }
     let mut out = [0u8; N];
@@ -1048,5 +1091,55 @@ mod tests {
         assert_eq!(total_bytes, 6);
 
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn non_ascii_passcode_hash_and_replayed_share_offer_are_rejected() {
+        let salt_utf8 = format!("{}aa", "测".repeat(10));
+        assert_eq!(salt_utf8.len(), 32);
+        let digest_utf8 = format!("{}a", "测".repeat(21));
+        assert_eq!(digest_utf8.len(), 64);
+        let malformed = format!("v1:{salt_utf8}:{digest_utf8}");
+        assert!(!verify_share_passcode("Office#2026", &malformed));
+
+        let mut mgr = ShareManagerState::default();
+        let peer_did = [9u8; 32];
+        mgr.register_requested_download(
+            "tr_1".to_string(),
+            peer_did,
+            "share_1".to_string(),
+            "report.pdf".to_string(),
+        );
+
+        let bad_msg_offer = FileOffer {
+            transfer_id: "tr_1".to_string(),
+            msg_id: "__limes_share__:other".to_string(),
+            file_id: "f_1".to_string(),
+            file_name: "report.pdf".to_string(),
+            rel_path: String::new(),
+            size: 10,
+            blake3_file_hash: [1u8; 32],
+            chunk_size: 1024,
+            is_cas_media: false,
+            mime_type: "application/pdf".to_string(),
+        };
+        assert!(matches!(
+            mgr.decide_incoming_share_offer(peer_did, &bad_msg_offer),
+            FileOfferDecision::Reject { .. }
+        ));
+
+        let valid_offer = FileOffer {
+            msg_id: "__limes_share__:tr_1".to_string(),
+            ..bad_msg_offer
+        };
+        assert!(matches!(
+            mgr.decide_incoming_share_offer(peer_did, &valid_offer),
+            FileOfferDecision::Accept { .. }
+        ));
+        // Second offer replaying the same transfer_id must be rejected (single-use).
+        assert!(matches!(
+            mgr.decide_incoming_share_offer(peer_did, &valid_offer),
+            FileOfferDecision::Reject { .. }
+        ));
     }
 }

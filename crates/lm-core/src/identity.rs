@@ -336,6 +336,11 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
 
 pub(crate) fn decode_hex_vec(hex: &str) -> Result<Vec<u8>, CoreError> {
     let trimmed = hex.trim();
+    if !trimmed.is_ascii() {
+        return Err(CoreError::InvalidArgument(
+            "hex string must contain only ASCII characters".into(),
+        ));
+    }
     if !trimmed.len().is_multiple_of(2) {
         return Err(CoreError::InvalidArgument(
             "hex string has odd length".into(),

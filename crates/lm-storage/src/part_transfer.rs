@@ -113,11 +113,13 @@ impl PartTransferWriter {
             chunk_bitmap.resize(min_len, 0);
         }
 
-        let already_written = verified_bytes_from_bitmap(&chunk_bitmap, total_size, chunk_size);
+        let part_path = part_path_for(&final_path);
+        let on_disk_len = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let already_written =
+            verified_bytes_from_bitmap(&chunk_bitmap, total_size, chunk_size).min(on_disk_len);
         let remaining_bytes = total_size.saturating_sub(already_written);
         check_disk_space_for_receive(parent, remaining_bytes, disk_free_reserve_mb)?;
 
-        let part_path = part_path_for(&final_path);
         let file = OpenOptions::new()
             .read(true)
             .write(true)

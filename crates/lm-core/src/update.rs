@@ -351,6 +351,11 @@ pub fn stage_verified_release_sync(
 
     // Copy package atomically via sibling `.part` so partial copies are never exposed.
     if package_src != target_pkg {
+        lm_storage::check_disk_space_for_receive(
+            &version_dir,
+            manifest.file_size,
+            lm_storage::DEFAULT_DISK_FREE_RESERVE_MB,
+        )?;
         let tmp_pkg = part_path_for(&target_pkg);
         std::fs::copy(package_src, &tmp_pkg)?;
         // Re-verify copied file before atomic rename.

@@ -649,7 +649,10 @@ where
             match policy.decide_offer(did, &offer, &dst_path, false).await {
                 FileOfferDecision::Accept { custom_final_path } => {
                     if let Some(custom) = custom_final_path {
-                        let parent = custom.parent().unwrap_or(&cfg.recv_root);
+                        let parent = custom
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or(&cfg.recv_root);
                         if let Err(err) = precheck_disk_space(cfg, parent, offer.size) {
                             return send_reject(
                                 &mut send,
@@ -663,7 +666,10 @@ where
                     }
                 }
                 FileOfferDecision::AcceptCustomNoDb { final_path, .. } => {
-                    let parent = final_path.parent().unwrap_or(&cfg.recv_root);
+                    let parent = final_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(&cfg.recv_root);
                     if let Err(err) = precheck_disk_space(cfg, parent, offer.size) {
                         return send_reject(
                             &mut send,
@@ -817,7 +823,10 @@ where
     // 4b. Pre-check disk free space against remaining bytes + disk_free_reserve_mb on the resolved target volume.
     let resumed_bytes = verified_bytes_from_bitmap(&existing_bitmap, offer.size, offer.chunk_size);
     let remaining_bytes = offer.size.saturating_sub(resumed_bytes);
-    let space_check_dir = active_final_path.parent().unwrap_or(&cfg.recv_root);
+    let space_check_dir = active_final_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&cfg.recv_root);
     if let Err(err) = precheck_disk_space(cfg, space_check_dir, remaining_bytes) {
         return send_reject(
             &mut send,

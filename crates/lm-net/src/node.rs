@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use lm_crypto::DeviceKeypair;
 use lm_proto::{
@@ -43,8 +44,18 @@ use crate::stream_file::{
 use crate::stream_pairing::{PairingHandler, accept_pairing_stream, run_pairing_stream_on};
 use crate::tls::{DeviceTlsIdentity, PeerCertIdentity, peer_identity_from_connection};
 
-type ConnPool = Arc<Mutex<HashMap<DeviceId, Connection>>>;
+#[derive(Default)]
+struct PooledConnMap {
+    conns: HashMap<DeviceId, Connection>,
+    generation: u64,
+}
+
+type ConnPool = Arc<Mutex<PooledConnMap>>;
 type RttCache = Arc<RwLock<HashMap<DeviceId, u16>>>;
+
+/// Bounded timeout for Stream `0x03` relay header, target dial, and E2EE handshake steps so
+/// stalled peers can never pin `RelayStreamPermit` slots or spawn unbounded hung tasks.
+const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Configuration for spinning up a [`DirectNetNode`].
 pub struct NetNodeConfig {
@@ -156,7 +167,7 @@ impl DirectNetNode {
         let local_user_id = Arc::new(RwLock::new(config.discovery.user_id));
         let local_device_id = device_keypair.device_id();
         let relay_runtime = Arc::new(RelayRuntime::new(config.relay.clone()));
-        let conn_pool: ConnPool = Arc::new(Mutex::new(HashMap::new()));
+        let conn_pool: ConnPool = Arc::new(Mutex::new(PooledConnMap::default()));
         let rtt_cache: RttCache = Arc::new(RwLock::new(HashMap::new()));
 
         if config.discovery.bridge_load_provider.is_none() {
@@ -899,6 +910,9 @@ impl DirectNetNode {
                     {
                         Ok(ack) => return Ok(ack),
                         Err(err) => {
+                            if is_terminal_app_error(&err) {
+                                return Err(err);
+                            }
                             debug!(%addr, %err, "direct chat attempt failed; trying fallback route");
                             last_err = Some(err);
                         }
@@ -977,6 +991,9 @@ impl DirectNetNode {
                     {
                         Ok(res) => return Ok(res),
                         Err(err) => {
+                            if is_terminal_app_error(&err) {
+                                return Err(err);
+                            }
                             debug!(%addr, %err, "direct file attempt failed; trying fallback route");
                             last_err = Some(err);
                         }
@@ -1144,7 +1161,9 @@ impl DirectNetNode {
                 Ok(ack)
             }
             Err(err) => {
-                evict_pooled_connection(&self.conn_pool, &target_device_id).await;
+                if !is_terminal_app_error(&err) {
+                    evict_pooled_connection(&self.conn_pool, &target_device_id).await;
+                }
                 Err(err)
             }
         }
@@ -1219,7 +1238,9 @@ impl DirectNetNode {
         match send_file(&conn, req, on_progress).await {
             Ok(res) => Ok(res),
             Err(err) => {
-                evict_pooled_connection(&self.conn_pool, &target_device_id).await;
+                if !is_terminal_app_error(&err) {
+                    evict_pooled_connection(&self.conn_pool, &target_device_id).await;
+                }
                 Err(err)
             }
         }
@@ -1346,35 +1367,40 @@ async fn get_or_connect_pooled(
     addr: SocketAddr,
     expected_dev_pk: Option<PublicKeyBytes>,
 ) -> Result<(Connection, PeerCertIdentity), NetError> {
-    {
+    let start_gen = {
         let mut guard = pool.lock().await;
-        if let Some(existing) = guard.get(&peer_device_id) {
+        if let Some(existing) = guard.conns.get(&peer_device_id) {
             if existing.close_reason().is_none() && existing.remote_address() == addr {
                 if let Ok(id) = peer_identity_from_connection(existing) {
                     record_rtt(rtt_cache, peer_device_id, existing);
                     return Ok((existing.clone(), id));
                 }
             } else {
-                guard.remove(&peer_device_id);
+                guard.conns.remove(&peer_device_id);
             }
         }
-    }
+        guard.generation
+    };
 
     let (conn, peer_id) = quic.connect(addr, expected_dev_pk).await?;
     record_rtt(rtt_cache, peer_device_id, &conn);
     let mut guard = pool.lock().await;
-    guard.insert(peer_device_id, conn.clone());
+    // Do not repopulate the pool with a connection initiated before a topology-change prune.
+    if guard.generation == start_gen {
+        guard.conns.insert(peer_device_id, conn.clone());
+    }
     Ok((conn, peer_id))
 }
 
 async fn evict_pooled_connection(pool: &ConnPool, peer_device_id: &DeviceId) {
     let mut guard = pool.lock().await;
-    guard.remove(peer_device_id);
+    guard.conns.remove(peer_device_id);
 }
 
 async fn prune_stale_connections(pool: &ConnPool) {
     let mut guard = pool.lock().await;
-    for (_, conn) in guard.drain() {
+    guard.generation = guard.generation.wrapping_add(1);
+    for (_, conn) in guard.conns.drain() {
         conn.close(quinn::VarInt::from_u32(0), b"network topology changed");
     }
 }
@@ -1695,11 +1721,20 @@ async fn handle_relay_tunnel_stream(
     pairing_handler: Option<Arc<dyn PairingHandler>>,
     events_tx: broadcast::Sender<NetEvent>,
 ) {
-    let header: RelayHeader = match read_frame(&mut a_recv, MAX_RELAY_HANDSHAKE_FRAME_BYTES).await {
-        Ok(Some(h)) => h,
-        Ok(None) => return,
-        Err(err) => {
+    let header: RelayHeader = match tokio::time::timeout(
+        RELAY_HANDSHAKE_TIMEOUT,
+        read_frame(&mut a_recv, MAX_RELAY_HANDSHAKE_FRAME_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(Some(h))) => h,
+        Ok(Ok(None)) => return,
+        Ok(Err(err)) => {
             debug!(%err, "failed to read RelayHeader on Stream 0x03");
+            return;
+        }
+        Err(_) => {
+            debug!("timed out waiting for RelayHeader on Stream 0x03");
             return;
         }
     };
@@ -1712,40 +1747,64 @@ async fn handle_relay_tunnel_stream(
             let _ = send_relay_reject(&mut a_send, RelayRejectReason::SourceIdentityMismatch).await;
             return;
         }
-        if let Err(err) = write_frame(
-            &mut a_send,
-            &RelayAck::Accepted,
-            MAX_RELAY_HANDSHAKE_FRAME_BYTES,
+        match tokio::time::timeout(
+            RELAY_HANDSHAKE_TIMEOUT,
+            write_frame(
+                &mut a_send,
+                &RelayAck::Accepted,
+                MAX_RELAY_HANDSHAKE_FRAME_BYTES,
+            ),
         )
         .await
         {
-            debug!(%err, "failed to send RelayAck::Accepted to bridge");
-            return;
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                debug!(%err, "failed to send RelayAck::Accepted to bridge");
+                return;
+            }
+            Err(_) => {
+                debug!("timed out sending RelayAck::Accepted to bridge");
+                return;
+            }
         }
 
-        let (e2ee_send, mut e2ee_recv, verified_a) = match accept_e2ee_responder(
-            a_send,
-            a_recv,
-            &device_keypair,
-            profile_snap.device_cert.clone(),
-            Some(header.src_device_id),
+        let (e2ee_send, mut e2ee_recv, verified_a) = match tokio::time::timeout(
+            RELAY_HANDSHAKE_TIMEOUT,
+            accept_e2ee_responder(
+                a_send,
+                a_recv,
+                &device_keypair,
+                profile_snap.device_cert.clone(),
+                Some(header.src_device_id),
+            ),
         )
         .await
         {
-            Ok(tuple) => tuple,
-            Err(err) => {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(err)) => {
                 warn!(%err, "Stream 0x03 E2EE responder handshake failed");
                 return;
             }
-        };
-
-        let inner_tag = match read_stream_tag(&mut e2ee_recv).await {
-            Ok(t) => t,
-            Err(err) => {
-                debug!(%err, "failed to read inner StreamTag inside E2EE relay stream");
+            Err(_) => {
+                debug!("timed out during Stream 0x03 E2EE responder handshake");
                 return;
             }
         };
+
+        let inner_tag =
+            match tokio::time::timeout(RELAY_HANDSHAKE_TIMEOUT, read_stream_tag(&mut e2ee_recv))
+                .await
+            {
+                Ok(Ok(t)) => t,
+                Ok(Err(err)) => {
+                    debug!(%err, "failed to read inner StreamTag inside E2EE relay stream");
+                    return;
+                }
+                Err(_) => {
+                    debug!("timed out reading inner StreamTag inside E2EE relay stream");
+                    return;
+                }
+            };
 
         let peer_a = PeerCertIdentity {
             dev_pk: verified_a.dev_pk,
@@ -1842,97 +1901,134 @@ async fn handle_relay_tunnel_stream(
         return;
     };
 
-    let (c_conn, _) = match get_or_connect_pooled(
-        &quic,
-        &conn_pool,
-        &rtt_cache,
-        target_peer.device_id,
-        target_peer.quic_addr,
-        Some(target_peer.dev_pk),
+    let (c_conn, _) = match tokio::time::timeout(
+        RELAY_HANDSHAKE_TIMEOUT,
+        get_or_connect_pooled(
+            &quic,
+            &conn_pool,
+            &rtt_cache,
+            target_peer.device_id,
+            target_peer.quic_addr,
+            Some(target_peer.dev_pk),
+        ),
     )
     .await
     {
-        Ok(pair) => pair,
-        Err(err) => {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
             warn!(target = %short_did_hex(&target_peer.device_id), %err, "bridge failed dialing target C");
+            relay_runtime.record_rejection();
+            let _ = send_relay_reject(&mut a_send, RelayRejectReason::TargetUnreachable).await;
+            return;
+        }
+        Err(_) => {
+            warn!(target = %short_did_hex(&target_peer.device_id), "bridge timed out dialing target C");
             relay_runtime.record_rejection();
             let _ = send_relay_reject(&mut a_send, RelayRejectReason::TargetUnreachable).await;
             return;
         }
     };
 
-    let (mut c_send, mut c_recv) = match c_conn.open_bi().await {
-        Ok(pair) => pair,
-        Err(err) => {
-            evict_pooled_connection(&conn_pool, &target_peer.device_id).await;
-            // Retry once with a fresh connection in case the pooled connection had just closed.
-            match get_or_connect_pooled(
-                &quic,
-                &conn_pool,
-                &rtt_cache,
-                target_peer.device_id,
-                target_peer.quic_addr,
-                Some(target_peer.dev_pk),
-            )
-            .await
-            {
-                Ok((fresh_conn, _)) => match fresh_conn.open_bi().await {
-                    Ok(pair) => pair,
-                    Err(_) => {
+    let (mut c_send, mut c_recv) =
+        match tokio::time::timeout(RELAY_HANDSHAKE_TIMEOUT, c_conn.open_bi()).await {
+            Ok(Ok(pair)) => pair,
+            Err(_) | Ok(Err(_)) => {
+                evict_pooled_connection(&conn_pool, &target_peer.device_id).await;
+                // Retry once with a fresh connection in case the pooled connection had just closed.
+                match tokio::time::timeout(
+                    RELAY_HANDSHAKE_TIMEOUT,
+                    get_or_connect_pooled(
+                        &quic,
+                        &conn_pool,
+                        &rtt_cache,
+                        target_peer.device_id,
+                        target_peer.quic_addr,
+                        Some(target_peer.dev_pk),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok((fresh_conn, _))) => {
+                        match tokio::time::timeout(RELAY_HANDSHAKE_TIMEOUT, fresh_conn.open_bi())
+                            .await
+                        {
+                            Ok(Ok(pair)) => pair,
+                            _ => {
+                                relay_runtime.record_rejection();
+                                let _ = send_relay_reject(
+                                    &mut a_send,
+                                    RelayRejectReason::TargetUnreachable,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                    _ => {
+                        debug!("bridge failed re-dialing target C after stale pooled stream");
                         relay_runtime.record_rejection();
                         let _ =
                             send_relay_reject(&mut a_send, RelayRejectReason::TargetUnreachable)
                                 .await;
                         return;
                     }
-                },
-                Err(_) => {
-                    debug!(%err, "bridge failed opening stream to target C");
-                    relay_runtime.record_rejection();
-                    let _ =
-                        send_relay_reject(&mut a_send, RelayRejectReason::TargetUnreachable).await;
-                    return;
                 }
             }
-        }
-    };
+        };
 
-    if write_stream_tag(&mut c_send, StreamTag::RelayTunnel)
-        .await
-        .is_err()
-        || write_frame(&mut c_send, &header, MAX_RELAY_HANDSHAKE_FRAME_BYTES)
-            .await
-            .is_err()
-    {
+    let fwd_ok = tokio::time::timeout(RELAY_HANDSHAKE_TIMEOUT, async {
+        write_stream_tag(&mut c_send, StreamTag::RelayTunnel).await?;
+        write_frame(&mut c_send, &header, MAX_RELAY_HANDSHAKE_FRAME_BYTES).await
+    })
+    .await;
+    if !matches!(fwd_ok, Ok(Ok(()))) {
+        evict_pooled_connection(&conn_pool, &target_peer.device_id).await;
         relay_runtime.record_rejection();
         let _ = send_relay_reject(&mut a_send, RelayRejectReason::TargetUnreachable).await;
         return;
     }
 
-    match read_frame::<_, RelayAck>(&mut c_recv, MAX_RELAY_HANDSHAKE_FRAME_BYTES).await {
-        Ok(Some(RelayAck::Accepted)) => {}
-        Ok(Some(RelayAck::Rejected(reason))) => {
+    match tokio::time::timeout(
+        RELAY_HANDSHAKE_TIMEOUT,
+        read_frame::<_, RelayAck>(&mut c_recv, MAX_RELAY_HANDSHAKE_FRAME_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(Some(RelayAck::Accepted))) => {}
+        Ok(Ok(Some(RelayAck::Rejected(reason)))) => {
             relay_runtime.record_rejection();
             let _ = send_relay_reject(&mut a_send, reason).await;
             return;
         }
         _ => {
+            evict_pooled_connection(&conn_pool, &target_peer.device_id).await;
             relay_runtime.record_rejection();
             let _ = send_relay_reject(&mut a_send, RelayRejectReason::TargetUnreachable).await;
             return;
         }
     }
 
-    if let Err(err) = write_frame(
-        &mut a_send,
-        &RelayAck::Accepted,
-        MAX_RELAY_HANDSHAKE_FRAME_BYTES,
+    match tokio::time::timeout(
+        RELAY_HANDSHAKE_TIMEOUT,
+        write_frame(
+            &mut a_send,
+            &RelayAck::Accepted,
+            MAX_RELAY_HANDSHAKE_FRAME_BYTES,
+        ),
     )
     .await
     {
-        debug!(%err, "bridge failed sending RelayAck::Accepted to initiator A");
-        let _ = c_send.reset(quinn::VarInt::from_u32(1));
-        return;
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            debug!(%err, "bridge failed sending RelayAck::Accepted to initiator A");
+            let _ = c_send.reset(quinn::VarInt::from_u32(1));
+            return;
+        }
+        Err(_) => {
+            debug!("bridge timed out sending RelayAck::Accepted to initiator A");
+            let _ = c_send.reset(quinn::VarInt::from_u32(1));
+            return;
+        }
     }
 
     // Zero-disk memory-only throttled bidirectional pipe with idle timeout.

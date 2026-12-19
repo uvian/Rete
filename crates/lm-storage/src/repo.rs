@@ -363,7 +363,7 @@ pub fn upsert_device(conn: &Connection, dev: &DeviceRecord) -> Result<(), Storag
             dh_pub_key = excluded.dh_pub_key,
             cert_sig = excluded.cert_sig,
             issued_at = excluded.issued_at,
-            is_revoked = excluded.is_revoked,
+            is_revoked = MAX(devices.is_revoked, excluded.is_revoked),
             last_seen_at = excluded.last_seen_at",
         params![
             dev.device_id,

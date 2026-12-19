@@ -2321,3 +2321,72 @@ async fn fix6_transfer_history_delete_and_bulk_cleanup_preserves_active_and_disk
     assert!(remaining.iter().all(|(ft, _)| !ft.state.is_ended()));
     assert!(real_file.is_file(), "disk file must still exist on disk");
 }
+
+#[tokio::test]
+async fn part_transfer_stale_bitmap_missing_part_enforces_disk_space_check() {
+    let tmp = TestDir::new("part-stale-bitmap");
+    let final_path = tmp.path().join("big.bin");
+    let total_size: u64 = 128 * 1024 * 1024;
+    let chunk_size: u32 = 1024 * 1024;
+    // Mark every chunk as "already verified" while no `.part` file exists on disk.
+    let stale_bitmap = vec![0xFFu8; 16];
+    let avail_bytes =
+        lm_storage::available_disk_bytes(tmp.path()).expect("query available disk bytes");
+    let avail_mb = avail_bytes / (1024 * 1024);
+    if avail_mb <= 64 {
+        return;
+    }
+    // Set reserve so `remaining == 0` would pass, but real `remaining == 128 MiB` fails.
+    let reserve_mb = avail_mb - 64;
+    let res = PartTransferWriter::open_or_resume(
+        final_path,
+        total_size,
+        chunk_size,
+        [7u8; 32],
+        stale_bitmap,
+        reserve_mb,
+    );
+    assert!(
+        matches!(res, Err(StorageError::InsufficientDiskSpace { .. })),
+        "stale bitmap must not bypass disk space check when .part is missing"
+    );
+}
+
+#[tokio::test]
+async fn upsert_device_cannot_unrevoke_revoked_device() {
+    let tmp = TestDir::new("upsert-device-revoke");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+    let dev = DeviceRecord {
+        device_id: "aa".repeat(32),
+        user_id: "bb".repeat(32),
+        device_name: "Desktop".to_string(),
+        device_type: DeviceKind::Desktop,
+        pub_key: vec![1u8; 32],
+        dh_pub_key: vec![2u8; 32],
+        cert_sig: vec![3u8; 64],
+        issued_at: 100,
+        is_revoked: true,
+        last_seen_at: 100,
+    };
+    storage
+        .upsert_peer(make_peer(&"bb".repeat(32), "Alice", "Dept", false))
+        .await
+        .expect("insert peer");
+    storage
+        .upsert_device(dev.clone())
+        .await
+        .expect("insert revoked");
+    let mut stale = dev;
+    stale.is_revoked = false;
+    stale.last_seen_at = 200;
+    storage
+        .upsert_device(stale)
+        .await
+        .expect("upsert stale unrevoked");
+    let loaded = storage
+        .get_device("aa".repeat(32))
+        .await
+        .expect("get device")
+        .expect("device present");
+    assert!(loaded.is_revoked, "revoked flag must be sticky via MAX()");
+}

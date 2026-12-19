@@ -135,7 +135,7 @@ pub fn effective_trusted_publisher_pks(override_pks: &[PublicKeyBytes]) -> Vec<P
 /// Parses a 64-char hexadecimal Ed25519 key (public or secret) into `[u8; 32]`.
 pub fn parse_hex_32(hex: &str) -> Result<[u8; 32], CryptoError> {
     let trimmed = hex.trim();
-    if trimmed.len() != 64 {
+    if trimmed.len() != 64 || !trimmed.is_ascii() {
         return Err(CryptoError::InvalidPublicKey);
     }
     let mut out = [0u8; 32];
@@ -212,4 +212,19 @@ pub fn verify_release_package_file(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_32_rejects_non_ascii_without_panic() {
+        let non_ascii = format!("{}aa", "测".repeat(20) + "ab");
+        assert_eq!(non_ascii.len(), 64);
+        assert!(matches!(
+            parse_hex_32(&non_ascii),
+            Err(CryptoError::InvalidPublicKey)
+        ));
+    }
 }

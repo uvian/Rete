@@ -404,6 +404,11 @@ pub enum DatagramOutcome {
     RejectedReplay,
 }
 
+/// Retention TTL for anti-replay cache entries after a peer stops broadcasting (prevents 7×24 RAM leaks).
+const REPLAY_WINDOW_TTL: Duration = Duration::from_secs(300);
+/// Hard cap on tracked anti-replay entries to defend against throwaway-key memory exhaustion floods.
+const MAX_REPLAY_ENTRIES: usize = 4096;
+
 #[derive(Debug, Clone)]
 struct GossipReplayState {
     boot_id: u64,
@@ -411,6 +416,7 @@ struct GossipReplayState {
     chunk_total: u8,
     received_chunks: HashSet<u8>,
     epoch_peers: HashSet<DeviceId>,
+    last_seen: Instant,
 }
 
 /// Pure, clock-injectable discovery, `BridgeGossip` (TTL=1), and `RouteTable` state machine.
@@ -418,7 +424,7 @@ pub struct DiscoveryState {
     local_device_id: DeviceId,
     network_hash: HashBytes,
     nic_snapshot: NicSnapshot,
-    replay_window: HashMap<DeviceId, (u64, u64)>,
+    replay_window: HashMap<DeviceId, (u64, u64, Instant)>,
     gossip_replay: HashMap<DeviceId, GossipReplayState>,
     peers: HashMap<DeviceId, DiscoveredPeer>,
     route_table: RouteTable,
@@ -576,7 +582,7 @@ impl DiscoveryState {
 
         // Clock-skew-tolerant anti-replay: reject seq <= last_seq for the same boot_id,
         // while permitting a reset whenever the sender restarts with a new random boot_id.
-        if let Some(&(prev_boot_id, prev_seq)) = self.replay_window.get(&beacon.device_id)
+        if let Some(&(prev_boot_id, prev_seq, _)) = self.replay_window.get(&beacon.device_id)
             && prev_boot_id == beacon.boot_id
             && beacon.seq <= prev_seq
         {
@@ -589,8 +595,25 @@ impl DiscoveryState {
             );
             return DatagramOutcome::RejectedReplay;
         }
+        if !self.replay_window.contains_key(&beacon.device_id)
+            && self.replay_window.len() >= MAX_REPLAY_ENTRIES
+        {
+            self.prune_replay_caches(now);
+            if self.replay_window.len() >= MAX_REPLAY_ENTRIES {
+                let evict_id = self
+                    .replay_window
+                    .iter()
+                    .filter(|(id, _)| !self.peers.contains_key(*id))
+                    .min_by_key(|(_, (_, _, ts))| *ts)
+                    .or_else(|| self.replay_window.iter().min_by_key(|(_, (_, _, ts))| *ts))
+                    .map(|(id, _)| *id);
+                if let Some(id) = evict_id {
+                    self.replay_window.remove(&id);
+                }
+            }
+        }
         self.replay_window
-            .insert(beacon.device_id, (beacon.boot_id, beacon.seq));
+            .insert(beacon.device_id, (beacon.boot_id, beacon.seq, now));
 
         let (nic_name, subnet) = match forced_subnet {
             Some((name, key)) => (Some(name), Some(key)),
@@ -703,9 +726,25 @@ impl DiscoveryState {
                         prev.epoch_peers.insert(peer.device_id);
                     }
                 }
+                prev.last_seen = now;
                 prev.received_chunks.len() == usize::from(prev.chunk_total)
             }
             _ => {
+                if !self.gossip_replay.contains_key(&bridge_id)
+                    && self.gossip_replay.len() >= MAX_REPLAY_ENTRIES
+                {
+                    self.prune_replay_caches(now);
+                    if self.gossip_replay.len() >= MAX_REPLAY_ENTRIES {
+                        let evict_id = self
+                            .gossip_replay
+                            .iter()
+                            .min_by_key(|(_, st)| st.last_seen)
+                            .map(|(id, _)| *id);
+                        if let Some(id) = evict_id {
+                            self.gossip_replay.remove(&id);
+                        }
+                    }
+                }
                 let mut received_chunks = HashSet::new();
                 received_chunks.insert(gossip.chunk_index);
                 let mut epoch_peers = HashSet::new();
@@ -723,6 +762,7 @@ impl DiscoveryState {
                         chunk_total: gossip.chunk_total,
                         received_chunks,
                         epoch_peers,
+                        last_seen: now,
                     },
                 );
                 complete
@@ -828,7 +868,23 @@ impl DiscoveryState {
             events.push(DiscoveryEvent::RouteChanged(route_ev));
         }
 
+        self.prune_replay_caches(now);
         events
+    }
+
+    fn prune_replay_caches(&mut self, now: Instant) {
+        let beacon_ttl = REPLAY_WINDOW_TTL.max(self.offline_timeout.saturating_mul(6));
+        let gossip_ttl = REPLAY_WINDOW_TTL.max(self.gossip_peer_timeout.saturating_mul(6));
+        self.replay_window.retain(|id, (_, _, last_seen)| {
+            self.peers.contains_key(id) || now.saturating_duration_since(*last_seen) < beacon_ttl
+        });
+        self.gossip_replay
+            .retain(|_, st| now.saturating_duration_since(st.last_seen) < gossip_ttl);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay_cache_lens(&self) -> (usize, usize) {
+        (self.replay_window.len(), self.gossip_replay.len())
     }
 }
 
@@ -1174,6 +1230,7 @@ impl DiscoveryService {
                             HealCommand::ApplySnapshot(snap, reason) => (snap, reason, false),
                         };
 
+                        let mut rebind_ok = true;
                         if rebind_sockets {
                             match bind_discovery_receiver(
                                 effective_port,
@@ -1195,12 +1252,15 @@ impl DiscoveryService {
                                     }
                                 }
                                 Err(err) => {
-                                    warn!(%err, "failed to rebind UDP discovery receiver during network heal; keeping existing socket");
+                                    rebind_ok = false;
+                                    warn!(%err, "failed to rebind UDP discovery receiver during network heal; keeping existing socket and retrying on next poll");
                                 }
                             }
                         }
 
-                        current_snapshot = new_snap.clone();
+                        if rebind_ok {
+                            current_snapshot = new_snap.clone();
+                        }
                         if let Ok(mut guard) = state_bg.write() {
                             guard.update_nic_snapshot(new_snap.clone());
                         }
@@ -1406,19 +1466,22 @@ impl DiscoveryService {
     /// Updates dynamic beacon metadata (presence, status text, display name, profile version,
     /// team `network_hash`, or adopted `UserID`) and immediately triggers a discovery burst.
     pub fn update_profile(&self, update: impl FnOnce(&mut DynamicBeaconProfile)) {
-        let mut new_network_hash = None;
-        if let Ok(mut guard) = self.profile.write() {
-            let old_hash = guard.network_hash;
-            update(&mut guard);
-            if guard.network_hash != old_hash {
-                new_network_hash = Some(guard.network_hash);
-            }
+        // Maintain strict lock order (`profile` -> `state`) so concurrent `network_hash` updates
+        // can never leave `profile.network_hash` and `state.network_hash` out of sync.
+        let mut guard = match self.profile.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let old_hash = guard.network_hash;
+        update(&mut guard);
+        if guard.network_hash != old_hash {
+            let mut st = match self.state.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            st.update_network_hash(guard.network_hash);
         }
-        if let Some(hash) = new_network_hash
-            && let Ok(mut st) = self.state.write()
-        {
-            st.update_network_hash(hash);
-        }
+        drop(guard);
         self.trigger_burst();
     }
 
@@ -1697,30 +1760,35 @@ fn apply_live_nic_refresh(
     inbound_tx: &mpsc::Sender<InboundDatagram>,
     reason: NetworkHealReason,
 ) -> Result<(), NetError> {
-    if let Ok(new_recv) =
-        bind_discovery_receiver(effective_port, config.multicast_addr, &fresh_snap.nics)
-    {
-        for h in recv_handles.drain(..) {
-            h.abort();
+    match bind_discovery_receiver(effective_port, config.multicast_addr, &fresh_snap.nics) {
+        Ok(new_recv) => {
+            for h in recv_handles.drain(..) {
+                h.abort();
+            }
+            recv_handles.push(spawn_recv_forwarder(new_recv, None, inbound_tx.clone()));
+            *senders = build_nic_senders(&fresh_snap.nics, effective_port);
+            if senders.is_empty()
+                && !config.extra_beacon_targets.is_empty()
+                && fallback_sender.is_none()
+            {
+                *fallback_sender = bind_fallback_sender().ok();
+            }
+            *current_snapshot = fresh_snap.clone();
+            if let Ok(mut guard) = state_bg.write() {
+                guard.update_nic_snapshot(fresh_snap.clone());
+            }
+            let _ = events_bg.send(DiscoveryEvent::NetworkTopologyChanged {
+                nic_snapshot: fresh_snap,
+                reason,
+            });
+            Ok(())
         }
-        recv_handles.push(spawn_recv_forwarder(new_recv, None, inbound_tx.clone()));
-        *senders = build_nic_senders(&fresh_snap.nics, effective_port);
-        if senders.is_empty()
-            && !config.extra_beacon_targets.is_empty()
-            && fallback_sender.is_none()
-        {
-            *fallback_sender = bind_fallback_sender().ok();
+        Err(err) => {
+            // Keep `current_snapshot` unchanged so the monitor loop retries rebinding on the next tick.
+            warn!(%err, "failed to rebind UDP discovery receiver during live NIC refresh; will retry");
+            Err(err)
         }
     }
-    *current_snapshot = fresh_snap.clone();
-    if let Ok(mut guard) = state_bg.write() {
-        guard.update_nic_snapshot(fresh_snap.clone());
-    }
-    let _ = events_bg.send(DiscoveryEvent::NetworkTopologyChanged {
-        nic_snapshot: fresh_snap,
-        reason,
-    });
-    Ok(())
 }
 
 fn spawn_recv_forwarder(
@@ -1747,7 +1815,16 @@ fn spawn_recv_forwarder(
                 }
                 Err(err) => {
                     // On Windows, UDP sockets can transiently surface WSAECONNRESET (10054).
+                    let is_transient = matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                    ) || err.raw_os_error() == Some(10054);
                     debug!(%err, "UDP discovery recv_from error (continuing)");
+                    if !is_transient {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                 }
             }
         }
@@ -2225,5 +2302,65 @@ mod tests {
             Duration::from_secs(3),
             Duration::from_secs(15),
         ));
+    }
+
+    #[test]
+    fn sweep_expired_prunes_replay_and_gossip_caches_after_ttl() {
+        let local_kp = DeviceKeypair::generate();
+        let peer_kp = DeviceKeypair::generate();
+        let bridge_kp = DeviceKeypair::generate();
+        let net_hash = derive_network_hash("");
+        let nic_snap = NicSnapshot {
+            nics: vec![PhysicalNic {
+                name: "Ethernet".to_string(),
+                ip: Ipv4Addr::new(192, 168, 1, 10),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                network: Ipv4Addr::new(192, 168, 1, 0),
+                broadcast: Ipv4Addr::new(192, 168, 1, 255),
+                prefix_len: 24,
+            }],
+            is_bridge: false,
+        };
+        let mut state = DiscoveryState::new(
+            local_kp.device_id(),
+            net_hash,
+            nic_snap,
+            Duration::from_secs(20),
+        );
+        let t0 = Instant::now();
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 47681);
+        let beacon = make_signed_beacon(&peer_kp, [2u8; 32], net_hash, 1, 1, "Peer");
+        let raw_beacon = encode_udp_datagram(&UdpDatagram::DiscoveryBeacon(beacon)).unwrap();
+        assert!(matches!(
+            state.process_raw_datagram(&raw_beacon, src, t0),
+            DatagramOutcome::Accepted(_)
+        ));
+
+        let mut gossip = BridgeGossip {
+            proto_version: PROTO_VERSION,
+            network_hash: net_hash,
+            bridge_device_id: bridge_kp.device_id(),
+            bridge_dev_pk: bridge_kp.public_key(),
+            bridge_quic_port: 47682,
+            bridge_load: 5,
+            ttl: 1,
+            boot_id: 9,
+            epoch: 1,
+            chunk_index: 0,
+            chunk_total: 1,
+            peers: Vec::new(),
+            timestamp_ms: 1_700_000_000_000,
+            signature: [0u8; 64],
+        };
+        bridge_kp.sign_gossip(&mut gossip).unwrap();
+        let raw_gossip = encode_udp_datagram(&UdpDatagram::BridgeGossip(gossip)).unwrap();
+        assert!(matches!(
+            state.process_raw_datagram(&raw_gossip, src, t0),
+            DatagramOutcome::AcceptedGossip(_)
+        ));
+
+        assert_eq!(state.replay_cache_lens(), (1, 1));
+        state.sweep_expired(t0 + REPLAY_WINDOW_TTL + Duration::from_secs(1));
+        assert_eq!(state.replay_cache_lens(), (0, 0));
     }
 }
