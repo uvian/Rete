@@ -5,7 +5,7 @@
 //! - [`CorePairingHandler`] (Stream `0x05` one-time QR pairing issuing ONLY `DeviceCert`)
 //! - [`CoreFileOfferPolicy`] (Stream `0x02` blocklist + desktop/Android threshold `pending_manual`)
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lm_crypto::{
@@ -14,17 +14,17 @@ use lm_crypto::{
 use lm_net::{
     ControlFuture, ControlHandshakeInfo, ControlStreamHandler, EphemeralFuture,
     EphemeralStreamHandler, FileOfferDecision, FileOfferPolicy, FilePolicyFuture, HandshakePolicy,
-    PairingFuture, PairingHandler, PeerCertIdentity, SendFileRequest,
+    PairingFuture, PairingHandler, PeerCertIdentity, SendFileRequest, TransferStopToken,
 };
 use lm_proto::{
     CAP_COLLAB_CARDS, CAP_INTERACTIVE_RAFFLE, CAP_REACTIONS, CardAction, ChatMessage, ControlFrame,
-    DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceId, EphemeralFrame, FileOffer, FileRejectReason,
-    HandshakeRejectReason, MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus,
-    PairingClientHello, PairingRequest, PairingResponse, PairingServerHello, PresenceStatus,
-    RaffleAction, RaffleActionKind, ShareErrorCode, ShareListRequest, ShareListResponse,
-    ShareMetaRequest, ShareMetaResponse, SharePullRequest, SharePullResponse, ShareSearchRequest,
-    ShareSearchResponse, SyncBatch, SyncScope, UpdateAnnounce, UpdatePackageRequest, UpdateQuery,
-    UserId, has_capability,
+    DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceId, EphemeralFrame, FileOffer, FilePullRequest,
+    FilePullResponse, FileRejectReason, HandshakeRejectReason, MAX_CHUNK_SIZE, MessageKind,
+    MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus, PairingClientHello, PairingRequest,
+    PairingResponse, PairingServerHello, PresenceStatus, RaffleAction, RaffleActionKind,
+    ShareErrorCode, ShareListRequest, ShareListResponse, ShareMetaRequest, ShareMetaResponse,
+    SharePullRequest, SharePullResponse, ShareSearchRequest, ShareSearchResponse, SyncBatch,
+    SyncScope, UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId, has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeviceRecord, FileTransferRecord, GroupMemberRecord,
@@ -35,7 +35,7 @@ use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
 use crate::events::CoreEvent;
-use crate::identity::{dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms};
+use crate::identity::{SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms};
 use crate::raffle::{
     BlindBoxRevealMode, RaffleCardExtra, RaffleCardMode, compute_blind_box_deck,
     extract_raffle_actions_since, merge_raffle_action_into_extra, next_unclaimed_blind_box_slot,
@@ -197,6 +197,9 @@ async fn handle_control_frame(
         ControlFrame::SharePullRequest(req) => Some(ControlFrame::SharePullResponse(
             handle_incoming_share_pull_request(state, peer, req).await,
         )),
+        ControlFrame::FilePullRequest(req) => Some(ControlFrame::FilePullResponse(
+            handle_incoming_file_pull_request(state, peer, req).await,
+        )),
         ControlFrame::Hello(_)
         | ControlFrame::HelloAck(_)
         | ControlFrame::DeliveryAck(_)
@@ -204,7 +207,8 @@ async fn handle_control_frame(
         | ControlFrame::SyncBatch(_)
         | ControlFrame::ShareListResponse(_)
         | ControlFrame::ShareSearchResponse(_)
-        | ControlFrame::SharePullResponse(_) => None,
+        | ControlFrame::SharePullResponse(_)
+        | ControlFrame::FilePullResponse(_) => None,
     }
 }
 
@@ -1050,6 +1054,157 @@ async fn handle_incoming_share_pull_request(
         file_size,
         error: None,
     }
+}
+
+/// Handles an incoming `ControlFrame::FilePullRequest` (gated by `CAP_ON_DEMAND_FILE_PULL`).
+///
+/// Verifies:
+/// 1. Valid `transfer_id` referencing a local outbound (`Send`) `file_transfers` record.
+/// 2. Requester is strictly authorized (exact target device, target DM/self user, or member of
+///    the target group).
+/// 3. Local source file still exists as a regular file on disk.
+///
+/// On success, replies [`FilePullResponse::Accepted`] and immediately spawns Stream `0x02`
+/// reusing the original `transfer_id` and `msg_id` so the receiver resumes any `.part` chunks.
+async fn handle_incoming_file_pull_request(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    req: FilePullRequest,
+) -> FilePullResponse {
+    if req.validate().is_err() {
+        return FilePullResponse::Rejected {
+            transfer_id: req.transfer_id,
+            reason: "无效的文件拉取请求".to_string(),
+        };
+    }
+
+    let rec_opt = match state
+        .storage
+        .get_file_transfer(req.transfer_id.clone())
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            warn!(%err, transfer_id = %req.transfer_id, "failed reading transfer record for FilePullRequest");
+            return FilePullResponse::Rejected {
+                transfer_id: req.transfer_id,
+                reason: "发送端读取传输记录失败".to_string(),
+            };
+        }
+    };
+
+    let Some(rec) = rec_opt else {
+        return FilePullResponse::Rejected {
+            transfer_id: req.transfer_id,
+            reason: "发送端未找到该文件传输记录".to_string(),
+        };
+    };
+
+    if rec.direction != TransferDirection::Send {
+        return FilePullResponse::Rejected {
+            transfer_id: req.transfer_id,
+            reason: "该传输记录不支持拉取".to_string(),
+        };
+    }
+
+    if !is_requester_authorized_for_transfer(state, peer, &rec).await {
+        warn!(
+            transfer_id = %req.transfer_id,
+            peer_uid = %id_to_hex(&peer.peer_user_id),
+            "rejected unauthorized FilePullRequest"
+        );
+        return FilePullResponse::Rejected {
+            transfer_id: req.transfer_id,
+            reason: "无权拉取该文件".to_string(),
+        };
+    }
+
+    let source_path = PathBuf::from(&rec.local_path);
+    let file_len = match tokio::fs::metadata(&source_path).await {
+        Ok(meta) if meta.is_file() => meta.len(),
+        _ => {
+            return FilePullResponse::Rejected {
+                transfer_id: req.transfer_id,
+                reason: "发送端原文件已移动或删除".to_string(),
+            };
+        }
+    };
+
+    if state.net().is_err() {
+        return FilePullResponse::Rejected {
+            transfer_id: req.transfer_id,
+            reason: "发送端网络引擎未就绪".to_string(),
+        };
+    }
+
+    let transfer_id = rec.transfer_id.clone();
+    let file_name = rec.file_name.clone();
+    let chunk_size = rec.chunk_size.clamp(1, MAX_CHUNK_SIZE);
+    let msg_id = rec.msg_id.clone();
+    let rel_path = rec.rel_path.clone();
+    let target_did = peer.peer_device_id;
+    let state_bg = Arc::clone(state);
+
+    tokio::spawn(async move {
+        let job = crate::state::QueuedSendJob {
+            transfer_id,
+            msg_id,
+            target_device_id: target_did,
+            source_path,
+            file_name,
+            rel_path,
+            total_size: file_len,
+            chunk_size,
+            mime_type: "application/octet-stream".to_string(),
+            is_cas_media: false,
+        };
+        crate::engine::run_outbound_send_job(&state_bg, job, false).await;
+    });
+
+    FilePullResponse::Accepted {
+        transfer_id: rec.transfer_id,
+        file_name: rec.file_name,
+        total_size: file_len,
+    }
+}
+
+async fn is_requester_authorized_for_transfer(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    rec: &FileTransferRecord,
+) -> bool {
+    let peer_did_hex = id_to_hex(&peer.peer_device_id);
+    if rec.peer_did.eq_ignore_ascii_case(&peer_did_hex) {
+        return true;
+    }
+
+    let peer_uid_hex = id_to_hex(&peer.peer_user_id);
+    if let Ok(Some(target_dev)) = state.storage.get_device(rec.peer_did.clone()).await
+        && target_dev.user_id.eq_ignore_ascii_case(&peer_uid_hex)
+    {
+        return true;
+    }
+
+    if let Ok(Some(msg)) = state.storage.get_message(rec.msg_id.clone()).await {
+        if msg.conv_id == SELF_CONV_ID {
+            return peer.peer_user_id == state.local_user_id();
+        }
+        if let Some(target_uid_hex) = msg.conv_id.strip_prefix("dm:")
+            && target_uid_hex.eq_ignore_ascii_case(&peer_uid_hex)
+        {
+            return true;
+        }
+        if let Some(group_id) = msg.conv_id.strip_prefix("grp:")
+            && let Ok(members) = state.storage.list_group_members(group_id.to_string()).await
+            && members
+                .iter()
+                .any(|m| m.user_id.eq_ignore_ascii_case(&peer_uid_hex))
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 async fn handle_incoming_group_meta(
@@ -2142,6 +2297,14 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                 return mgr.decide_incoming_share_offer(peer_device_id, &offer);
             }
 
+            if let Some(custom_save_path) =
+                state.take_authorized_pull(&offer.transfer_id, peer_device_id)
+            {
+                return FileOfferDecision::Accept {
+                    custom_final_path: if is_resumed { None } else { custom_save_path },
+                };
+            }
+
             if is_resumed {
                 return FileOfferDecision::Accept {
                     custom_final_path: None,
@@ -2274,7 +2437,7 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
 
             match tokio::time::timeout(wait_timeout, rx).await {
                 Ok(Ok(decision)) => decision,
-                Ok(Err(_)) | Err(_) => {
+                Err(_) | Ok(Err(_)) => {
                     if let Ok(mut guard) = state.pending_transfers.lock() {
                         guard.remove(&offer.transfer_id);
                     }
@@ -2288,6 +2451,14 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                 }
             }
         })
+    }
+
+    fn register_receive_stop_token(&self, transfer_id: &str) -> Option<TransferStopToken> {
+        Some(self.state.register_transfer_stop(transfer_id.to_string()))
+    }
+
+    fn unregister_receive_stop_token(&self, transfer_id: &str, token: &TransferStopToken) {
+        self.state.unregister_transfer_stop(transfer_id, token);
     }
 }
 
@@ -2388,6 +2559,8 @@ mod review1_tests {
             nudge_recv_cooldown: Mutex::new(HashMap::new()),
             auto_reply_cooldown: Mutex::new(HashMap::new()),
             pending_transfers: Mutex::new(HashMap::new()),
+            authorized_pulls: Mutex::new(HashMap::new()),
+            active_transfer_stops: Mutex::new(HashMap::new()),
             canceled_transfers: Mutex::new(HashSet::new()),
             raffle_lock: tokio::sync::Mutex::new(()),
             update_manager: Mutex::new(UpdateManagerState::new(cfg.app_version.clone(), None, &[])),

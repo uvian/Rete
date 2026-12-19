@@ -17,8 +17,8 @@ use lm_core::{
     CoreConfig, CoreEvent, LimesCore, SELF_CONV_ID, hex_to_id, humanize_share_error, id_to_hex,
 };
 use lm_net::RawIpv4Interface;
-use lm_proto::{ClipboardPayload, NudgeAckStatus, PROTO_VERSION, PairingQrPayload};
-use lm_storage::{MessageStatus, TransferState, sanitize_sender_name};
+use lm_proto::{CardActionKind, ClipboardPayload, NudgeAckStatus, PROTO_VERSION, PairingQrPayload};
+use lm_storage::{MessageRecord, MessageStatus, MessageType, TransferState, cas_object_path};
 use serde::Deserialize;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::broadcast;
@@ -450,12 +450,177 @@ impl ReteMobileEngine {
     // Conversations, Messages, Read Receipts, Reactions & Search
     // -----------------------------------------------------------------------
 
+    pub fn list_peer_routes(&self) -> Result<Vec<FfiPeerRoute>, FfiError> {
+        let core = self.core_handle()?;
+        let self_did = core.device_id();
+        Ok(core
+            .routes()
+            .into_iter()
+            .filter(|r| r.device_id != self_did)
+            .map(|route| {
+                let (route_kind, route_label) = classify_route(&route.route);
+                FfiPeerRoute {
+                    user_id: id_to_hex(&route.user_id),
+                    device_id: id_to_hex(&route.device_id),
+                    display_name: route.display_name,
+                    device_name: route.device_name,
+                    device_type: route.device_type.into(),
+                    presence: route.presence.into(),
+                    route_kind,
+                    route_label,
+                }
+            })
+            .collect())
+    }
+
     pub fn list_conversations(&self) -> Result<Vec<FfiConversation>, FfiError> {
         let core = self.core_handle()?;
         self.block_on(async move {
             let list = core.storage().list_conversations().await?;
-            Ok(list.into_iter().map(Into::into).collect())
+            let mut out = Vec::with_capacity(list.len());
+            for conv in list {
+                let preview = if let Some(ref mid) = conv.last_msg_id {
+                    core.storage()
+                        .get_message(mid.clone())
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|m| summarize_message_preview(&m))
+                } else {
+                    None
+                };
+                let mut item: FfiConversation = conv.into();
+                item.last_msg_preview = preview;
+                out.push(item);
+            }
+            Ok(out)
         })
+    }
+
+    pub fn get_group_detail(&self, group_id: String) -> Result<Option<FfiGroupDetail>, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let Some(group) = core.storage().get_group(group_id.clone()).await? else {
+                return Ok(None);
+            };
+            let title = core
+                .storage()
+                .get_conversation(group.conv_id.clone())
+                .await?
+                .map(|c| c.title)
+                .unwrap_or_else(|| "群聊".to_string());
+            let members = core
+                .storage()
+                .list_group_members(group_id)
+                .await?
+                .into_iter()
+                .map(|m| m.user_id)
+                .collect();
+            Ok(Some(FfiGroupDetail {
+                group_id: group.group_id,
+                conv_id: group.conv_id,
+                title,
+                owner_uid: group.owner_uid,
+                member_user_ids: members,
+                announcement: group.announcement,
+                announcement_at_ms: group.announcement_at,
+            }))
+        })
+    }
+
+    pub fn get_group_message_read_status(
+        &self,
+        group_id: String,
+        msg_id: String,
+    ) -> Result<FfiGroupReadStatus, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let st = core.get_group_message_read_status(group_id, msg_id).await?;
+            Ok(FfiGroupReadStatus {
+                group_id: st.group_id,
+                msg_id: st.msg_id,
+                read_members: st
+                    .read_members
+                    .into_iter()
+                    .map(|m| FfiGroupReadMember {
+                        user_id: m.user_id,
+                        read_at_ms: m.read_at,
+                    })
+                    .collect(),
+                unread_user_ids: st.unread_members,
+                read_count: st.read_count as u32,
+                unread_count: st.unread_count as u32,
+                total_target_count: st.total_target_count as u32,
+            })
+        })
+    }
+
+    pub fn list_message_reactions(
+        &self,
+        msg_ids: Vec<String>,
+    ) -> Result<Vec<FfiMessageReaction>, FfiError> {
+        if msg_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let rows = core.storage().list_reactions_for_messages(msg_ids).await?;
+            Ok(rows.into_iter().map(Into::into).collect())
+        })
+    }
+
+    pub fn submit_card_ack(&self, msg_id: String) -> Result<String, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            Ok(core
+                .submit_card_action(msg_id, CardActionKind::AckConfirm)
+                .await?)
+        })
+    }
+
+    pub fn submit_card_vote(
+        &self,
+        msg_id: String,
+        option_ids: Vec<String>,
+    ) -> Result<String, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            Ok(core
+                .submit_card_action(msg_id, CardActionKind::PollVote { option_ids })
+                .await?)
+        })
+    }
+
+    pub fn submit_card_jielong(&self, msg_id: String, text: String) -> Result<String, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            Ok(core
+                .submit_card_action(msg_id, CardActionKind::JielongSubmit { text })
+                .await?)
+        })
+    }
+
+    pub fn join_signup_raffle(&self, msg_id: String) -> Result<String, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.join_signup_raffle(msg_id).await?) })
+    }
+
+    pub fn draw_blind_box_lot(&self, msg_id: String) -> Result<String, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.draw_blind_box_lot(msg_id).await?) })
+    }
+
+    pub fn resolve_cas_file_path(&self, hash_hex: String) -> Result<Option<String>, FfiError> {
+        let core = self.core_handle()?;
+        let cas_dir = core.storage().layout().cas_dir();
+        let Ok(path) = cas_object_path(&cas_dir, hash_hex.trim()) else {
+            return Ok(None);
+        };
+        if path.is_file() {
+            Ok(Some(path.to_string_lossy().into_owned()))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Lists messages in `conv_id` ordered oldest-to-newest. `before_seq` maps to the
@@ -650,45 +815,24 @@ impl ReteMobileEngine {
         })
     }
 
-    /// Approves an incoming file transfer (`pending_manual`, e.g., >20MB card). If `save_dir` is
-    /// provided, saves to `<save_dir>/<sanitized_file_name>`.
+    /// Approves an incoming file transfer (`pending_manual`, e.g., >20MB card) or resumes a
+    /// `Paused`/`Failed` incoming transfer. If the initial Stream `0x02` is still open, accepts
+    /// inline; otherwise authorizes `<save_dir>/<sanitized_file_name>` and sends
+    /// `ControlFrame::FilePullRequest` to the original sender to re-stream (with `.part` resume).
     pub fn accept_incoming_file(
         &self,
         transfer_id: String,
         save_dir: Option<String>,
     ) -> Result<(), FfiError> {
         let core = self.core_handle()?;
+        let save_dir_path = save_dir
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from);
         self.block_on(async move {
-            let rec_opt = core
-                .storage()
-                .get_file_transfer(transfer_id.clone())
+            core.request_incoming_file(transfer_id, save_dir_path)
                 .await?;
-            let custom_path = match (save_dir, rec_opt.as_ref()) {
-                (Some(dir), Some(rec)) if !dir.trim().is_empty() => {
-                    let safe_name = sanitize_sender_name(&rec.file_name);
-                    Some(PathBuf::from(dir.trim()).join(safe_name))
-                }
-                _ => None,
-            };
-            match core
-                .accept_pending_transfer(transfer_id.clone(), custom_path)
-                .await
-            {
-                Ok(()) => Ok(()),
-                Err(lm_core::CoreError::TransferNotFound(_)) => {
-                    if let Some(rec) = rec_opt
-                        && rec.state == TransferState::PendingManual
-                    {
-                        return Err(FfiError::Transfer {
-                            msg: "initial offer stream already closed (>20MB deferred card); ask sender to resend or pull from Shared Cabinet".to_string(),
-                        });
-                    }
-                    Err(FfiError::Transfer {
-                        msg: format!("pending transfer not found: {transfer_id}"),
-                    })
-                }
-                Err(err) => Err(err.into()),
-            }
+            Ok(())
         })
     }
 
@@ -714,56 +858,16 @@ impl ReteMobileEngine {
         })
     }
 
-    /// Marks an active/queued transfer record as `Paused` (live mid-stream signal wiring follows in Session 8B).
+    /// Cooperatively pauses an active/queued transfer, preserving `.part` and `chunk_bitmap`.
     pub fn pause_transfer(&self, transfer_id: String) -> Result<bool, FfiError> {
         let core = self.core_handle()?;
-        self.block_on(async move {
-            let Some(rec) = core
-                .storage()
-                .get_file_transfer(transfer_id.clone())
-                .await?
-            else {
-                return Ok(false);
-            };
-            if rec.state.is_ended() {
-                return Ok(false);
-            }
-            Ok(core
-                .storage()
-                .update_transfer_state(
-                    transfer_id,
-                    TransferState::Paused,
-                    None,
-                    now_unix_ms() as i64,
-                )
-                .await?)
-        })
+        self.block_on(async move { Ok(core.pause_transfer(transfer_id).await?) })
     }
 
-    /// Transitions a `Paused` transfer record back to `Queued` (live mid-stream signal wiring follows in Session 8B).
+    /// Resumes a paused/failed transfer (re-enqueuing sends or sending `FilePullRequest` for receives).
     pub fn resume_transfer(&self, transfer_id: String) -> Result<bool, FfiError> {
         let core = self.core_handle()?;
-        self.block_on(async move {
-            let Some(rec) = core
-                .storage()
-                .get_file_transfer(transfer_id.clone())
-                .await?
-            else {
-                return Ok(false);
-            };
-            if rec.state != TransferState::Paused {
-                return Ok(false);
-            }
-            Ok(core
-                .storage()
-                .update_transfer_state(
-                    transfer_id,
-                    TransferState::Queued,
-                    None,
-                    now_unix_ms() as i64,
-                )
-                .await?)
-        })
+        self.block_on(async move { Ok(core.resume_transfer(transfer_id).await?) })
     }
 
     pub fn cancel_transfer(&self, transfer_id: String) -> Result<bool, FfiError> {
@@ -1129,6 +1233,26 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             removed,
             updated_at_ms,
         }),
+        CoreEvent::CardUpdated {
+            msg_id,
+            conv_id,
+            extra_json,
+        } => Some(FfiCoreEvent::CardUpdated {
+            msg_id,
+            conv_id,
+            extra_json,
+        }),
+        CoreEvent::GroupUpdated { group, .. } => Some(FfiCoreEvent::GroupUpdated {
+            group_id: group.group_id,
+        }),
+        CoreEvent::GroupAnnouncementUpdated {
+            group_id,
+            announcement,
+            ..
+        } => Some(FfiCoreEvent::GroupAnnouncementUpdated {
+            group_id,
+            announcement,
+        }),
         CoreEvent::ReadReceiptReceived {
             conv_id,
             msg_ids,
@@ -1327,6 +1451,48 @@ fn decode_pairing_qr(raw: &str) -> Result<PairingQrPayload, FfiError> {
     })
 }
 
+fn summarize_message_preview(msg: &MessageRecord) -> String {
+    if msg.status == MessageStatus::Recalled {
+        return "消息已撤回".to_string();
+    }
+    match msg.msg_type {
+        MessageType::Image => "[图片]".to_string(),
+        MessageType::File => format!("[文件] {}", msg.content),
+        MessageType::Folder => format!("[文件夹] {}", msg.content),
+        MessageType::System => msg.content.clone(),
+        MessageType::Text => {
+            if let Some(extra) = msg.extra_json.as_deref()
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(extra)
+                && let Some(kind) = val.get("kind").and_then(|v| v.as_str())
+            {
+                let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                return match kind {
+                    "ack_notice" => {
+                        if title.is_empty() {
+                            "[确认通知]".to_string()
+                        } else {
+                            format!("[确认通知] {title}")
+                        }
+                    }
+                    "poll" => {
+                        let mode = val.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+                        let tag = if mode == "jielong" {
+                            "接龙"
+                        } else {
+                            "投票"
+                        };
+                        format!("[{tag}] {title}")
+                    }
+                    "raffle" => format!("[抽签] {title}"),
+                    "sticker" => "[表情]".to_string(),
+                    _ => msg.content.clone(),
+                };
+            }
+            msg.content.clone()
+        }
+    }
+}
+
 fn parse_hex_id(hex: &str, field: &str) -> Result<[u8; 32], FfiError> {
     hex_to_id(hex.trim()).map_err(|_| FfiError::InvalidArgument {
         msg: format!("invalid 32-byte hex string for {field}"),
@@ -1418,6 +1584,28 @@ mod tests {
             .send_text(SELF_CONV_ID.to_string(), "hello mobile".into(), None)
             .expect("self note");
         assert!(!msg.msg_id.is_empty());
+
+        let convs_after = engine.list_conversations().expect("conversations after");
+        assert_eq!(convs_after.len(), 1);
+        assert_eq!(
+            convs_after[0].last_msg_preview.as_deref(),
+            Some("hello mobile")
+        );
+
+        let routes = engine.list_peer_routes().expect("peer routes");
+        assert!(routes.is_empty());
+
+        assert!(
+            engine
+                .accept_incoming_file("nonexistent".into(), None)
+                .is_err()
+        );
+        assert!(!engine.pause_transfer("nonexistent".into()).expect("pause"));
+        assert!(
+            !engine
+                .resume_transfer("nonexistent".into())
+                .expect("resume")
+        );
 
         let history = engine
             .get_messages(SELF_CONV_ID.to_string(), 20, None)

@@ -3681,3 +3681,631 @@ async fn v1_1_b_shared_cabinet_cross_subnet_relayed_browse_and_pull() {
     node_b.shutdown().await;
     node_c.shutdown().await;
 }
+
+// ===========================================================================
+// Test 17: Session 8B On-Demand File Pull (Android >20MB Deferred Card),
+//          Missing Source Graceful Error, Unauthorized Rejection, and Pause/Resume
+// ===========================================================================
+
+#[tokio::test]
+async fn session_8b_android_deferred_card_on_demand_pull_missing_source_and_auth() {
+    use lm_proto::{CAP_ON_DEMAND_FILE_PULL, FilePullRequest, FilePullResponse};
+
+    let dir_desktop = TempDir::new("s8b-desktop");
+    let dir_android = TempDir::new("s8b-android");
+    let dir_stranger = TempDir::new("s8b-stranger");
+    let dir_src = TempDir::new("s8b-src");
+    let dir_custom_save = TempDir::new("s8b-save");
+
+    // 1. Create a 256 KiB payload and configure Android auto-accept override to 64 KiB
+    //    (with manual_confirm_wait_timeout = Duration::ZERO, matching real Android >20MB cards).
+    let file_ok_bytes: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 37 + 13) % 251) as u8)
+        .collect();
+    let file_ok_path = dir_src.path().join("设计终版图纸.pdf");
+    std::fs::write(&file_ok_path, &file_ok_bytes).unwrap();
+
+    let file_missing_bytes: Vec<u8> = (0..(192 * 1024))
+        .map(|i| ((i * 19 + 5) % 251) as u8)
+        .collect();
+    let file_missing_path = dir_src.path().join("已移动附件.zip");
+    std::fs::write(&file_missing_path, &file_missing_bytes).unwrap();
+
+    let ports = reserve_free_udp_ports(3);
+    let (p_d, p_a, p_s) = (ports[0], ports[1], ports[2]);
+    let bind_ip = test_bind_ip();
+    let addr_d = SocketAddr::new(IpAddr::V4(bind_ip), p_d);
+    let addr_a = SocketAddr::new(IpAddr::V4(bind_ip), p_a);
+    let addr_s = SocketAddr::new(IpAddr::V4(bind_ip), p_s);
+
+    let sub_d = SimulatedSubnet::with_port(
+        "lan",
+        Ipv4Addr::new(192, 168, 50, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_d,
+    )
+    .with_targets(vec![addr_a, addr_s]);
+    let sub_a = SimulatedSubnet::with_port(
+        "lan",
+        Ipv4Addr::new(192, 168, 50, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_a,
+    )
+    .with_targets(vec![addr_d, addr_s]);
+    let sub_s = SimulatedSubnet::with_port(
+        "lan",
+        Ipv4Addr::new(192, 168, 50, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_s,
+    )
+    .with_targets(vec![addr_d, addr_a]);
+
+    let cfg_d = fast_loopback_config(
+        dir_desktop.path(),
+        "Desktop",
+        "Workstation",
+        DeviceType::Desktop,
+        sub_d,
+    );
+    let mut cfg_a = fast_loopback_config(
+        dir_android.path(),
+        "Android",
+        "Pixel-9",
+        DeviceType::Android,
+        sub_a,
+    );
+    cfg_a.file_policy.auto_accept_max_bytes_override = Some(64 * 1024);
+    cfg_a.file_policy.manual_confirm_wait_timeout = Duration::ZERO;
+    let cfg_s = fast_loopback_config(
+        dir_stranger.path(),
+        "Stranger",
+        "Other-PC",
+        DeviceType::Desktop,
+        sub_s,
+    );
+
+    let desktop = LimesCore::start(cfg_d).await.expect("start desktop");
+    let android = LimesCore::start(cfg_a).await.expect("start android");
+    let stranger = LimesCore::start(cfg_s).await.expect("start stranger");
+
+    wait_for_peer(&desktop, android.device_id(), Duration::from_secs(6)).await;
+    wait_for_peer(&android, desktop.device_id(), Duration::from_secs(6)).await;
+    wait_for_peer(&stranger, desktop.device_id(), Duration::from_secs(6)).await;
+
+    // 2. Desktop sends oversized file #1 -> Android saves PendingManual metadata card & closes stream.
+    let mut a_ev = android.subscribe();
+    let queued_ok = desktop
+        .enqueue_file_send(android.user_id(), file_ok_path.clone())
+        .await
+        .expect("enqueue ok file");
+
+    let pending_tid_ok = wait_event(&mut a_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::FileOfferPending { transfer_id, .. } if transfer_id == queued_ok.transfer_id => {
+            Some(transfer_id)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(pending_tid_ok, queued_ok.transfer_id);
+
+    // 3. Unauthorized third party attempts to pull Desktop -> Android's transfer.
+    let unauth_reply = stranger
+        .net()
+        .unwrap()
+        .send_control_frame_to_peer_if_capable(
+            desktop.device_id(),
+            CAP_ON_DEMAND_FILE_PULL,
+            ControlFrame::FilePullRequest(FilePullRequest {
+                transfer_id: pending_tid_ok.clone(),
+            }),
+            true,
+        )
+        .await
+        .expect("send unauthorized pull");
+    match unauth_reply {
+        Some(ControlFrame::FilePullResponse(FilePullResponse::Rejected { reason, .. })) => {
+            assert!(
+                reason.contains("无权"),
+                "expected unauthorized error, got: {reason}"
+            );
+        }
+        other => panic!("expected Rejected response for stranger, got: {other:?}"),
+    }
+
+    // 4. Android taps "Download" on deferred >20MB card with custom save dir -> pulls via FilePullRequest!
+    android
+        .request_incoming_file(
+            pending_tid_ok.clone(),
+            Some(dir_custom_save.path().to_path_buf()),
+        )
+        .await
+        .expect("on-demand pull accepted");
+
+    let saved_path = wait_event(&mut a_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            local_path,
+            ..
+        } if transfer_id == pending_tid_ok => Some(local_path),
+        _ => None,
+    })
+    .await;
+
+    assert_eq!(
+        saved_path,
+        dir_custom_save.path().join("设计终版图纸.pdf"),
+        "file must land inside requested custom save_dir"
+    );
+    assert_eq!(std::fs::read(&saved_path).unwrap(), file_ok_bytes);
+    let rec_done = android
+        .storage()
+        .get_file_transfer(pending_tid_ok.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_done.state, TransferState::Done);
+
+    // 5. Deferred card #2: delete source file on Desktop, verify graceful readable error & rollback.
+    let queued_missing = desktop
+        .enqueue_file_send(android.user_id(), file_missing_path.clone())
+        .await
+        .expect("enqueue missing file");
+    let pending_tid_missing = wait_event(&mut a_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::FileOfferPending { transfer_id, .. }
+            if transfer_id == queued_missing.transfer_id =>
+        {
+            Some(transfer_id)
+        }
+        _ => None,
+    })
+    .await;
+
+    std::fs::remove_file(&file_missing_path).unwrap();
+    let err = android
+        .request_incoming_file(pending_tid_missing.clone(), None)
+        .await
+        .expect_err("deleted source must return error");
+    assert!(
+        err.to_string().contains("发送端原文件已移动或删除"),
+        "unexpected missing-source error: {err}"
+    );
+    let rec_rollback = android
+        .storage()
+        .get_file_transfer(pending_tid_missing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec_rollback.state,
+        TransferState::PendingManual,
+        "failed pull must roll transfer state back to PendingManual"
+    );
+
+    desktop.shutdown().await;
+    android.shutdown().await;
+    stranger.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_8b_pause_and_resume_with_part_checkpoint_and_file_pull() {
+    use lm_proto::bitmap_set_chunk;
+    use lm_storage::{
+        FileTransferRecord, MessageRecord, MessageType, TransferDirection, part_path_for,
+    };
+
+    let dir_desktop = TempDir::new("s8b-pr-desktop");
+    let dir_android = TempDir::new("s8b-pr-android");
+    let dir_src = TempDir::new("s8b-pr-src");
+
+    // Build a 1 MiB file across 16 x 64 KiB chunks.
+    let chunk_size: u32 = 64 * 1024;
+    let total_size = 16usize * (chunk_size as usize);
+    let full_bytes: Vec<u8> = (0..total_size)
+        .map(|i| ((i * 31 + 17) % 251) as u8)
+        .collect();
+    let file_hash = blake3_hash(&full_bytes);
+    let file_hash_hex = id_to_hex(&file_hash);
+    let src_path = dir_src.path().join("续传工程包.bin");
+    std::fs::write(&src_path, &full_bytes).unwrap();
+
+    let ports = reserve_free_udp_ports(2);
+    let (p_d, p_a) = (ports[0], ports[1]);
+    let bind_ip = test_bind_ip();
+    let addr_d = SocketAddr::new(IpAddr::V4(bind_ip), p_d);
+    let addr_a = SocketAddr::new(IpAddr::V4(bind_ip), p_a);
+
+    let sub_d = SimulatedSubnet::with_port(
+        "lan",
+        Ipv4Addr::new(192, 168, 60, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_d,
+    )
+    .with_targets(vec![addr_a]);
+    let sub_a = SimulatedSubnet::with_port(
+        "lan",
+        Ipv4Addr::new(192, 168, 60, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_a,
+    )
+    .with_targets(vec![addr_d]);
+
+    let cfg_d = fast_loopback_config(
+        dir_desktop.path(),
+        "Desktop",
+        "Sender-PC",
+        DeviceType::Desktop,
+        sub_d,
+    );
+    let cfg_a = fast_loopback_config(
+        dir_android.path(),
+        "Android",
+        "Receiver-Phone",
+        DeviceType::Android,
+        sub_a,
+    );
+
+    let desktop = LimesCore::start(cfg_d).await.expect("start desktop");
+    let android = LimesCore::start(cfg_a).await.expect("start android");
+    wait_for_peer(&desktop, android.device_id(), Duration::from_secs(6)).await;
+    wait_for_peer(&android, desktop.device_id(), Duration::from_secs(6)).await;
+
+    // 1. Seed a paused outbound record on Desktop & a matching 6-chunk `.part` checkpoint on Android
+    //    (deterministic verification independent of loopback transfer speed).
+    let transfer_id = ulid::Ulid::new().to_string();
+    let msg_id = ulid::Ulid::new().to_string();
+    let now_ms = 1_765_000_000_000i64;
+    let d_did_hex = id_to_hex(&desktop.device_id());
+    let a_did_hex = id_to_hex(&android.device_id());
+    let d_uid_hex = id_to_hex(&desktop.user_id());
+    let a_uid_hex = id_to_hex(&android.user_id());
+
+    desktop
+        .storage()
+        .upsert_conversation(lm_storage::ConversationRecord {
+            conv_id: dm_conv_id(&android.user_id()),
+            conv_type: lm_storage::ConversationType::Dm,
+            title: "Android".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: now_ms,
+        })
+        .await
+        .unwrap();
+    desktop
+        .storage()
+        .insert_message(
+            MessageRecord {
+                msg_id: msg_id.clone(),
+                conv_id: dm_conv_id(&android.user_id()),
+                sender_uid: d_uid_hex.clone(),
+                sender_did: d_did_hex.clone(),
+                msg_type: MessageType::File,
+                content: "续传工程包.bin".to_string(),
+                reply_to_id: None,
+                status: MessageStatus::Sending,
+                created_at: now_ms,
+                extra_json: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    desktop
+        .storage()
+        .upsert_file_transfer(FileTransferRecord {
+            transfer_id: transfer_id.clone(),
+            msg_id: msg_id.clone(),
+            direction: TransferDirection::Send,
+            peer_did: a_did_hex,
+            file_name: "续传工程包.bin".to_string(),
+            rel_path: String::new(),
+            total_size: total_size as u64,
+            chunk_size,
+            blake3_hash: Some(file_hash_hex.clone()),
+            local_path: src_path.to_string_lossy().into_owned(),
+            chunk_bitmap: Vec::new(),
+            transferred: 0,
+            state: TransferState::Paused,
+            updated_at: now_ms,
+        })
+        .await
+        .unwrap();
+
+    // Prepare Android partial `.part` file with first 6 chunks (384 KiB) verified.
+    let recv_target = dir_android.path().join("续传工程包.bin");
+    let part_file = part_path_for(&recv_target);
+    let mut partial = vec![0u8; total_size];
+    let resumed_expected = 6usize * (chunk_size as usize);
+    partial[..resumed_expected].copy_from_slice(&full_bytes[..resumed_expected]);
+    std::fs::write(&part_file, &partial).unwrap();
+
+    let mut bitmap = Vec::new();
+    for idx in 0..6u32 {
+        bitmap_set_chunk(&mut bitmap, idx);
+    }
+
+    android
+        .storage()
+        .upsert_conversation(lm_storage::ConversationRecord {
+            conv_id: dm_conv_id(&desktop.user_id()),
+            conv_type: lm_storage::ConversationType::Dm,
+            title: "Desktop".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: now_ms,
+        })
+        .await
+        .unwrap();
+    android
+        .storage()
+        .insert_message(
+            MessageRecord {
+                msg_id: msg_id.clone(),
+                conv_id: dm_conv_id(&desktop.user_id()),
+                sender_uid: d_uid_hex,
+                sender_did: d_did_hex.clone(),
+                msg_type: MessageType::File,
+                content: "续传工程包.bin".to_string(),
+                reply_to_id: None,
+                status: MessageStatus::Delivered,
+                created_at: now_ms,
+                extra_json: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    android
+        .storage()
+        .upsert_file_transfer(FileTransferRecord {
+            transfer_id: transfer_id.clone(),
+            msg_id: msg_id.clone(),
+            direction: TransferDirection::Recv,
+            peer_did: d_did_hex,
+            file_name: "续传工程包.bin".to_string(),
+            rel_path: String::new(),
+            total_size: total_size as u64,
+            chunk_size,
+            blake3_hash: Some(file_hash_hex),
+            local_path: recv_target.to_string_lossy().into_owned(),
+            chunk_bitmap: bitmap,
+            transferred: resumed_expected as u64,
+            state: TransferState::Paused,
+            updated_at: now_ms,
+        })
+        .await
+        .unwrap();
+    let _ = a_uid_hex;
+
+    // 2. Receiver invokes `resume_transfer` -> sends FilePullRequest -> skips first 6 chunks -> Done!
+    let mut a_ev = android.subscribe();
+    let resumed = android
+        .resume_transfer(transfer_id.clone())
+        .await
+        .expect("resume_transfer succeeds");
+    assert!(resumed);
+
+    let mut observed_resumed_bytes = 0u64;
+    let done_path = wait_event(&mut a_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferProgress(p) if p.transfer_id == transfer_id => {
+            observed_resumed_bytes = observed_resumed_bytes.max(p.resumed_bytes);
+            None
+        }
+        CoreEvent::FileTransferCompleted {
+            transfer_id: tid,
+            local_path,
+            ..
+        } if tid == transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+
+    assert_eq!(observed_resumed_bytes, resumed_expected as u64);
+    assert_eq!(done_path, recv_target);
+    assert_eq!(std::fs::read(&done_path).unwrap(), full_bytes);
+    assert!(!part_file.exists(), ".part file must be atomically renamed");
+
+    // 3. Also verify cooperative live `pause_transfer` -> `resume_transfer` on sender side.
+    let queued_tid = ulid::Ulid::new().to_string();
+    let queued_msg_id = ulid::Ulid::new().to_string();
+    desktop
+        .storage()
+        .insert_message(
+            MessageRecord {
+                msg_id: queued_msg_id.clone(),
+                conv_id: dm_conv_id(&android.user_id()),
+                sender_uid: id_to_hex(&desktop.user_id()),
+                sender_did: id_to_hex(&desktop.device_id()),
+                msg_type: MessageType::File,
+                content: "续传工程包.bin".to_string(),
+                reply_to_id: None,
+                status: MessageStatus::Sending,
+                created_at: now_ms + 1,
+                extra_json: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    desktop
+        .storage()
+        .upsert_file_transfer(FileTransferRecord {
+            transfer_id: queued_tid.clone(),
+            msg_id: queued_msg_id,
+            direction: TransferDirection::Send,
+            peer_did: id_to_hex(&android.device_id()),
+            file_name: "续传工程包.bin".to_string(),
+            rel_path: String::new(),
+            total_size: total_size as u64,
+            chunk_size,
+            blake3_hash: None,
+            local_path: src_path.to_string_lossy().into_owned(),
+            chunk_bitmap: Vec::new(),
+            transferred: 0,
+            state: TransferState::Transferring,
+            updated_at: now_ms + 1,
+        })
+        .await
+        .unwrap();
+    assert!(desktop.pause_transfer(queued_tid.clone()).await.unwrap());
+    let paused_rec = desktop
+        .storage()
+        .get_file_transfer(queued_tid.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused_rec.state, TransferState::Paused);
+
+    assert!(desktop.resume_transfer(queued_tid.clone()).await.unwrap());
+    let mut d_ev = desktop.subscribe();
+    let sent_ok = wait_event(&mut d_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id: tid, ..
+        } if tid == queued_tid => Some(true),
+        _ => None,
+    })
+    .await;
+    assert!(sent_ok);
+
+    desktop.shutdown().await;
+    android.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_8b_live_cooperative_stop_token_pauses_stream_and_preserves_part() {
+    use lm_crypto::blake3_hash;
+    use lm_net::{
+        FileOfferPolicy, FileReceiveConfig, SendFileRequest, TransferStopToken,
+        accept_file_transfer_for_peer, send_file_on_with_stop,
+    };
+    use lm_proto::DeviceId;
+    use lm_storage::{Storage, part_path_for};
+    use std::sync::Arc;
+
+    struct PauseAfterChunksPolicy(TransferStopToken);
+    impl FileOfferPolicy for PauseAfterChunksPolicy {
+        fn register_receive_stop_token(&self, _transfer_id: &str) -> Option<TransferStopToken> {
+            Some(self.0.clone())
+        }
+    }
+
+    let dir_src = TempDir::new("s8b-tok-src");
+    let dir_recv = TempDir::new("s8b-tok-recv");
+    let dir_db = TempDir::new("s8b-tok-db");
+
+    let chunk_size: u32 = 16 * 1024;
+    let total_size = 24usize * (chunk_size as usize);
+    let data: Vec<u8> = (0..total_size)
+        .map(|i| ((i * 13 + 7) % 251) as u8)
+        .collect();
+    let expected_hash = blake3_hash(&data);
+    let src_path = dir_src.path().join("live_pause.bin");
+    std::fs::write(&src_path, &data).unwrap();
+
+    let storage = Storage::open(dir_db.path()).expect("open storage");
+    let recv_stop = TransferStopToken::new();
+    let cfg = FileReceiveConfig {
+        recv_root: dir_recv.path().to_path_buf(),
+        disk_free_reserve_mb: 0,
+        tz_offset_minutes: 0,
+        storage: Some(storage.clone()),
+        checkpoint_interval_chunks: 1,
+        override_available_disk_bytes: Some(1024 * 1024 * 1024),
+        offer_policy: Some(Arc::new(PauseAfterChunksPolicy(recv_stop.clone()))),
+    };
+
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (client_r, client_w) = tokio::io::split(client_io);
+    let (server_r, server_w) = tokio::io::split(server_io);
+
+    let mut req = SendFileRequest::from_path(&src_path).unwrap();
+    req.chunk_size = chunk_size;
+    let transfer_id = req.transfer_id.clone();
+    let peer_did: DeviceId = [0x42; 32];
+    let peer_did_hex = id_to_hex(&peer_did);
+
+    // Pause receiver right after first verified chunk arrives!
+    let recv_stop_cb = recv_stop.clone();
+    let recv_task = tokio::spawn(async move {
+        // Consume 1-byte stream tag written by send_file_on_with_stop.
+        let mut sr = server_r;
+        let _tag = lm_net::read_stream_tag(&mut sr).await.unwrap();
+        accept_file_transfer_for_peer(
+            server_w,
+            sr,
+            Some(peer_did),
+            "Sender",
+            &peer_did_hex,
+            &cfg,
+            move |_prog| {
+                recv_stop_cb.request_pause();
+            },
+        )
+        .await
+    });
+
+    let send_res = send_file_on_with_stop(client_w, client_r, req.clone(), None, |_| {}).await;
+    assert!(send_res.is_err(), "sender must abort after receiver pauses");
+
+    let recv_res = recv_task.await.unwrap();
+    assert!(
+        matches!(recv_res, Err(NetError::TransferPaused { .. })),
+        "expected TransferPaused, got: {recv_res:?}"
+    );
+
+    let rec = storage
+        .get_file_transfer(transfer_id.clone())
+        .await
+        .unwrap()
+        .expect("transfer record persisted");
+    assert_eq!(rec.state, TransferState::Paused);
+    assert!(rec.transferred > 0 && rec.transferred < total_size as u64);
+    assert!(!rec.chunk_bitmap.is_empty());
+    let part = part_path_for(Path::new(&rec.local_path));
+    assert!(part.is_file(), ".part file must remain on disk after pause");
+
+    // Resume on a fresh duplex stream reusing exact same `req` (transfer_id) and finish cleanly!
+    let (client_io2, server_io2) = tokio::io::duplex(64 * 1024);
+    let (client_r2, client_w2) = tokio::io::split(client_io2);
+    let (server_r2, server_w2) = tokio::io::split(server_io2);
+
+    let cfg2 = FileReceiveConfig {
+        recv_root: dir_recv.path().to_path_buf(),
+        disk_free_reserve_mb: 0,
+        tz_offset_minutes: 0,
+        storage: Some(storage.clone()),
+        checkpoint_interval_chunks: 4,
+        override_available_disk_bytes: Some(1024 * 1024 * 1024),
+        offer_policy: None,
+    };
+    let peer_did_hex2 = id_to_hex(&peer_did);
+    let recv_task2 = tokio::spawn(async move {
+        let mut sr = server_r2;
+        let _tag = lm_net::read_stream_tag(&mut sr).await.unwrap();
+        accept_file_transfer_for_peer(
+            server_w2,
+            sr,
+            Some(peer_did),
+            "Sender",
+            &peer_did_hex2,
+            &cfg2,
+            |_| {},
+        )
+        .await
+    });
+
+    let send_done = send_file_on_with_stop(client_w2, client_r2, req, None, |_| {})
+        .await
+        .expect("resumed send completes");
+    let recv_done = recv_task2.await.unwrap().expect("resumed recv completes");
+
+    assert_eq!(send_done.resumed_bytes, rec.transferred);
+    assert_eq!(recv_done.resumed_bytes, rec.transferred);
+    assert_eq!(recv_done.blake3_file_hash, expected_hash);
+    assert_eq!(std::fs::read(&recv_done.final_path).unwrap(), data);
+    assert!(!part.exists());
+}

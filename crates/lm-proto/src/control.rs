@@ -59,6 +59,52 @@ pub enum ControlFrame {
     SharePullRequest(SharePullRequest),
     /// Appended at end for backward compatibility (gated by `CAP_SHARE_CABINET`).
     SharePullResponse(SharePullResponse),
+    /// Appended at end for backward compatibility (gated by `CAP_ON_DEMAND_FILE_PULL`).
+    FilePullRequest(FilePullRequest),
+    /// Appended at end for backward compatibility (gated by `CAP_ON_DEMAND_FILE_PULL`).
+    FilePullResponse(FilePullResponse),
+}
+
+/// Request asking the original sender to re-stream a previously offered (`pending_manual`)
+/// or paused file transfer over Stream `0x02`, reusing `transfer_id` for `.part` chunk resume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePullRequest {
+    pub transfer_id: String,
+}
+
+impl FilePullRequest {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        let trimmed = self.transfer_id.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err(ProtoError::InvalidField {
+                field: "transfer_id",
+                reason: "must be 1..=128 bytes",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Response to [`FilePullRequest`] indicating whether the sender accepted and spawned a
+/// resumable Stream `0x02` re-transfer or rejected with a readable error reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilePullResponse {
+    /// Sender verified requester & source file and started streaming Stream `0x02`.
+    Accepted {
+        transfer_id: String,
+        file_name: String,
+        total_size: u64,
+    },
+    /// Sender declined the pull request with a human-readable error message.
+    Rejected { transfer_id: String, reason: String },
+}
+
+impl FilePullResponse {
+    pub fn transfer_id(&self) -> &str {
+        match self {
+            Self::Accepted { transfer_id, .. } | Self::Rejected { transfer_id, .. } => transfer_id,
+        }
+    }
 }
 
 /// Initial control handshake carrying `network_hash` isolation and `DeviceCert`.

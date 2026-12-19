@@ -17,6 +17,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use lm_crypto::{blake3_hash, ct_eq_hash, hash_reader_whole};
 use lm_proto::{
@@ -32,7 +33,7 @@ use lm_storage::{
 };
 use quinn::Connection;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::NetError;
@@ -136,6 +137,82 @@ pub enum FileOfferDecision {
     },
 }
 
+/// Cooperative interruption mode for an active Stream `0x02` file transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferAbortKind {
+    None = 0,
+    Pause = 1,
+    Cancel = 2,
+}
+
+/// Shared cooperative stop token allowing `pause_transfer` / `cancel_transfer` to immediately
+/// halt active send/receive chunk loops while preserving `.part` and `chunk_bitmap` on pause.
+#[derive(Debug, Clone, Default)]
+pub struct TransferStopToken {
+    inner: Arc<TransferStopInner>,
+}
+
+#[derive(Debug, Default)]
+struct TransferStopInner {
+    state: AtomicU8,
+    notify: Notify,
+}
+
+impl TransferStopToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn request_pause(&self) {
+        self.inner
+            .state
+            .store(TransferAbortKind::Pause as u8, Ordering::Release);
+        self.inner.notify.notify_waiters();
+    }
+
+    pub fn request_cancel(&self) {
+        self.inner
+            .state
+            .store(TransferAbortKind::Cancel as u8, Ordering::Release);
+        self.inner.notify.notify_waiters();
+    }
+
+    pub fn kind(&self) -> TransferAbortKind {
+        match self.inner.state.load(Ordering::Acquire) {
+            1 => TransferAbortKind::Pause,
+            2 => TransferAbortKind::Cancel,
+            _ => TransferAbortKind::None,
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.kind() != TransferAbortKind::None
+    }
+
+    /// Returns `true` if both handles reference the exact same stop token instance.
+    pub fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub async fn wait_stopped(&self) -> TransferAbortKind {
+        loop {
+            let notified = self.inner.notify.notified();
+            let k = self.kind();
+            if k != TransferAbortKind::None {
+                return k;
+            }
+            notified.await;
+        }
+    }
+}
+
+async fn wait_stop_opt(token: &Option<TransferStopToken>) -> TransferAbortKind {
+    match token {
+        Some(t) => t.wait_stopped().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Optional receiver policy hook for blocked-peer enforcement and desktop/Android large-file
 /// manual confirmation thresholds (`pending_manual`).
 pub trait FileOfferPolicy: Send + Sync {
@@ -159,6 +236,15 @@ pub trait FileOfferPolicy: Send + Sync {
             }
         })
     }
+
+    /// Optional cooperative stop token hook registered right before streaming chunks for an
+    /// accepted incoming transfer, enabling live pause/resume and cancel.
+    fn register_receive_stop_token(&self, _transfer_id: &str) -> Option<TransferStopToken> {
+        None
+    }
+
+    /// Called when an active incoming transfer exits so the policy can remove its stop token.
+    fn unregister_receive_stop_token(&self, _transfer_id: &str, _token: &TransferStopToken) {}
 }
 
 /// Receiver policy and persistence hooks for [`accept_file_transfer`].
@@ -227,16 +313,45 @@ pub async fn send_file<F>(
 where
     F: Fn(TransferProgress) + Send + Sync + 'static,
 {
+    send_file_with_stop(conn, req, None, on_progress).await
+}
+
+/// Same as [`send_file`] with an optional cooperative [`TransferStopToken`] for live pause/cancel.
+pub async fn send_file_with_stop<F>(
+    conn: &Connection,
+    req: SendFileRequest,
+    stop_token: Option<TransferStopToken>,
+    on_progress: F,
+) -> Result<FileSendResult, NetError>
+where
+    F: Fn(TransferProgress) + Send + Sync + 'static,
+{
     let (send, recv) = conn.open_bi().await?;
-    send_file_on(send, recv, req, on_progress).await
+    send_file_on_with_stop(send, recv, req, stop_token, on_progress).await
 }
 
 /// Sends a file over any bidirectional stream (`SendStream`/`RecvStream` or an E2EE relayed
 /// stream), writing `StreamTag::FileTransfer` and executing the full resumable chunked protocol.
 pub async fn send_file_on<S, R, F>(
+    send: S,
+    recv: R,
+    req: SendFileRequest,
+    on_progress: F,
+) -> Result<FileSendResult, NetError>
+where
+    S: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: Fn(TransferProgress) + Send + Sync + 'static,
+{
+    send_file_on_with_stop(send, recv, req, None, on_progress).await
+}
+
+/// Same as [`send_file_on`] with an optional cooperative [`TransferStopToken`] for live pause/cancel.
+pub async fn send_file_on_with_stop<S, R, F>(
     mut send: S,
     mut recv: R,
     req: SendFileRequest,
+    stop_token: Option<TransferStopToken>,
     on_progress: F,
 ) -> Result<FileSendResult, NetError>
 where
@@ -248,6 +363,18 @@ where
         return Err(NetError::InvalidConfig(
             "chunk_size must be in 1..=MAX_CHUNK_SIZE",
         ));
+    }
+
+    if let Some(tok) = &stop_token {
+        match tok.kind() {
+            TransferAbortKind::Pause => return Err(NetError::TransferPaused { transferred: 0 }),
+            TransferAbortKind::Cancel => {
+                return Err(NetError::TransferCanceled {
+                    file_id: req.file_id,
+                });
+            }
+            TransferAbortKind::None => {}
+        }
     }
 
     // 1. Stream whole-file BLAKE3 hash off the async runtime.
@@ -283,8 +410,26 @@ where
     )
     .await?;
 
-    // 3. Await FileAccept or FileReject.
-    let accept = match read_frame::<_, FileTransferFrame>(&mut recv, MAX_FILE_FRAME_BYTES).await? {
+    // 3. Await FileAccept or FileReject (cooperatively interruptible via stop_token).
+    let accept_frame = tokio::select! {
+        biased;
+        stop_kind = wait_stop_opt(&stop_token) => {
+            if stop_kind == TransferAbortKind::Cancel {
+                let _ = write_frame(
+                    &mut send,
+                    &FileTransferFrame::Cancel { file_id: req.file_id.clone() },
+                    MAX_FILE_FRAME_BYTES,
+                )
+                .await;
+                let _ = send.shutdown().await;
+                return Err(NetError::TransferCanceled { file_id: req.file_id });
+            }
+            let _ = send.shutdown().await;
+            return Err(NetError::TransferPaused { transferred: 0 });
+        }
+        res = read_frame::<_, FileTransferFrame>(&mut recv, MAX_FILE_FRAME_BYTES) => res?,
+    };
+    let accept = match accept_frame {
         Some(FileTransferFrame::Accept(accept)) => accept,
         Some(FileTransferFrame::Reject(reject)) => {
             return Err(NetError::TransferRejected {
@@ -353,6 +498,7 @@ where
     let source_path = req.source_path.clone();
     let chunk_size = req.chunk_size;
     let bitmap = accept.chunk_bitmap;
+    let reader_stop = stop_token.clone();
 
     let reader_task = tokio::task::spawn_blocking(move || {
         let mut file = match File::open(&source_path) {
@@ -364,6 +510,12 @@ where
         };
 
         for chunk_index in 0..total_chunks {
+            if reader_stop
+                .as_ref()
+                .is_some_and(TransferStopToken::is_stopped)
+            {
+                return;
+            }
             if bitmap_has_chunk(&bitmap, chunk_index) {
                 continue;
             }
@@ -394,20 +546,63 @@ where
         }
     });
 
-    while let Some(item) = chunk_rx.recv().await {
+    loop {
+        let item = tokio::select! {
+            biased;
+            stop_kind = wait_stop_opt(&stop_token) => {
+                drop(chunk_rx);
+                let _ = reader_task.await;
+                if stop_kind == TransferAbortKind::Cancel {
+                    let _ = write_frame(
+                        &mut send,
+                        &FileTransferFrame::Cancel { file_id: req.file_id.clone() },
+                        MAX_FILE_FRAME_BYTES,
+                    )
+                    .await;
+                    let _ = send.shutdown().await;
+                    return Err(NetError::TransferCanceled { file_id: req.file_id });
+                }
+                let _ = send.shutdown().await;
+                return Err(NetError::TransferPaused { transferred: transferred_bytes });
+            }
+            maybe_item = chunk_rx.recv() => match maybe_item {
+                Some(it) => it,
+                None => break,
+            },
+        };
         let (chunk_index, blake3_chunk, data) = item?;
         let chunk_len = data.len() as u64;
-        write_frame(
-            &mut send,
-            &FileTransferFrame::Chunk(FileChunk {
-                file_id: req.file_id.clone(),
-                chunk_index,
-                blake3_chunk,
-                data,
-            }),
-            MAX_FILE_FRAME_BYTES,
-        )
-        .await?;
+        let chunk_frame = FileTransferFrame::Chunk(FileChunk {
+            file_id: req.file_id.clone(),
+            chunk_index,
+            blake3_chunk,
+            data,
+        });
+        let write_res = tokio::select! {
+            biased;
+            stop_kind = wait_stop_opt(&stop_token) => {
+                drop(chunk_rx);
+                let _ = reader_task.await;
+                if stop_kind == TransferAbortKind::Cancel {
+                    let _ = write_frame(
+                        &mut send,
+                        &FileTransferFrame::Cancel { file_id: req.file_id.clone() },
+                        MAX_FILE_FRAME_BYTES,
+                    )
+                    .await;
+                    let _ = send.shutdown().await;
+                    return Err(NetError::TransferCanceled { file_id: req.file_id });
+                }
+                let _ = send.shutdown().await;
+                return Err(NetError::TransferPaused { transferred: transferred_bytes });
+            }
+            res = write_frame(
+                &mut send,
+                &chunk_frame,
+                MAX_FILE_FRAME_BYTES,
+            ) => res,
+        };
+        write_res?;
 
         bytes_sent = bytes_sent.saturating_add(chunk_len);
         transferred_bytes = transferred_bytes.saturating_add(chunk_len);
@@ -932,6 +1127,29 @@ where
     )
     .await?;
 
+    // Register cooperative stop token for live pause/resume and cancel (unregistered on drop).
+    let recv_stop_token = cfg
+        .offer_policy
+        .as_ref()
+        .and_then(|p| p.register_receive_stop_token(&active_transfer_id));
+    struct StopTokenGuard {
+        policy: Option<Arc<dyn FileOfferPolicy>>,
+        transfer_id: String,
+        token: Option<TransferStopToken>,
+    }
+    impl Drop for StopTokenGuard {
+        fn drop(&mut self) {
+            if let (Some(policy), Some(tok)) = (&self.policy, &self.token) {
+                policy.unregister_receive_stop_token(&self.transfer_id, tok);
+            }
+        }
+    }
+    let _stop_guard = StopTokenGuard {
+        policy: cfg.offer_policy.clone(),
+        transfer_id: active_transfer_id.clone(),
+        token: recv_stop_token.clone(),
+    };
+
     // 7. Spawn dedicated blocking disk writer for pipelined chunk verification & `.part` writes.
     // `cmd_tx` is bounded (8 chunks) to cap RAM; `ack_tx` is unbounded to guarantee a cycle-free,
     // deadlock-free pipeline between the async QUIC reader and the blocking disk writer.
@@ -1053,7 +1271,53 @@ where
             break Err(NetError::Storage(err));
         }
 
-        match read_frame::<_, FileTransferFrame>(&mut recv, MAX_FILE_FRAME_BYTES).await {
+        let read_res = tokio::select! {
+            biased;
+            stop_kind = wait_stop_opt(&recv_stop_token) => {
+                match stop_kind {
+                    TransferAbortKind::Pause => {
+                        let _ = send.shutdown().await;
+                        break Err(NetError::TransferPaused {
+                            transferred: latest_transferred,
+                        });
+                    }
+                    TransferAbortKind::Cancel => {
+                        let _ = write_frame(
+                            &mut send,
+                            &FileTransferFrame::Cancel {
+                                file_id: offer.file_id.clone(),
+                            },
+                            MAX_FILE_FRAME_BYTES,
+                        )
+                        .await;
+                        let _ = send.shutdown().await;
+                        let _ = cmd_tx.send(WriterCmd::Abort).await;
+                        drop(cmd_tx);
+                        let _ = writer_handle.await;
+                        if let Some(sidecar) = &bitmap_sidecar_path {
+                            let _ = std::fs::remove_file(sidecar);
+                        }
+                        if let Some(storage) = &active_storage {
+                            let _ = storage
+                                .update_transfer_state(
+                                    active_transfer_id.clone(),
+                                    TransferState::Canceled,
+                                    None,
+                                    now_unix_ms() as i64,
+                                )
+                                .await;
+                        }
+                        return Err(NetError::TransferCanceled {
+                            file_id: offer.file_id,
+                        });
+                    }
+                    TransferAbortKind::None => unreachable!(),
+                }
+            }
+            res = read_frame::<_, FileTransferFrame>(&mut recv, MAX_FILE_FRAME_BYTES) => res,
+        };
+
+        match read_res {
             Ok(Some(FileTransferFrame::Chunk(chunk))) => {
                 if chunk.file_id != offer.file_id {
                     break Err(NetError::TransferInterrupted {

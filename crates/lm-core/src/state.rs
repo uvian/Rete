@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use lm_crypto::verify_device_cert;
-use lm_net::{DirectNetNode, FileOfferDecision};
+use lm_net::{DirectNetNode, FileOfferDecision, TransferStopToken};
 use lm_proto::{
     CardAction, CardActionKind, ChatMessage, DeviceCert, DeviceId, DeviceType, GroupMetaSync,
     HashBytes, MAX_CARD_TEXT_CHARS, MAX_POLL_OPTIONS, MessageKind, MessageReaction, PresenceStatus,
@@ -68,6 +68,18 @@ pub struct PendingTransferEntry {
     pub default_final_path: PathBuf,
 }
 
+/// Time-to-live for an explicit on-demand pull authorization (`FilePullRequest`).
+pub const AUTHORIZED_PULL_TTL: Duration = Duration::from_secs(600);
+
+/// Pre-authorized incoming Stream `0x02` transfer triggered by `request_incoming_file` /
+/// `resume_transfer` after the initial offer stream closed (e.g., Android `>20MB` card).
+#[derive(Debug, Clone)]
+pub struct AuthorizedPullEntry {
+    pub peer_device_id: DeviceId,
+    pub custom_save_path: Option<PathBuf>,
+    pub created_at: Instant,
+}
+
 /// Outbound file or folder-entry transfer queued for the streaming send worker.
 #[derive(Debug, Clone)]
 pub struct QueuedSendJob {
@@ -112,6 +124,8 @@ pub struct SharedCoreState {
     pub send_read_receipts: AtomicBool,
     pub auto_reply_cooldown: Mutex<HashMap<UserId, Instant>>,
     pub pending_transfers: Mutex<HashMap<String, PendingTransferEntry>>,
+    pub authorized_pulls: Mutex<HashMap<String, AuthorizedPullEntry>>,
+    pub active_transfer_stops: Mutex<HashMap<String, TransferStopToken>>,
     pub canceled_transfers: Mutex<HashSet<String>>,
     pub raffle_lock: tokio::sync::Mutex<()>,
     pub update_manager: Mutex<UpdateManagerState>,
@@ -130,6 +144,111 @@ impl SharedCoreState {
             .ok()
             .and_then(|g| g.clone())
             .ok_or(CoreError::ShuttingDown)
+    }
+
+    /// Registers a one-shot authorization for an upcoming Stream `0x02` offer triggered by a
+    /// local `FilePullRequest` (for deferred `pending_manual` >20MB cards or paused transfers).
+    pub fn register_authorized_pull(
+        &self,
+        transfer_id: String,
+        peer_device_id: DeviceId,
+        custom_save_path: Option<PathBuf>,
+    ) {
+        let now = Instant::now();
+        let mut guard = match self.authorized_pulls.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.retain(|_, v| now.saturating_duration_since(v.created_at) < AUTHORIZED_PULL_TTL);
+        guard.insert(
+            transfer_id,
+            AuthorizedPullEntry {
+                peer_device_id,
+                custom_save_path,
+                created_at: now,
+            },
+        );
+    }
+
+    /// Consumes an active on-demand pull authorization if it exists, has not expired, and matches
+    /// the authenticated sender `peer_device_id`.
+    pub fn take_authorized_pull(
+        &self,
+        transfer_id: &str,
+        peer_device_id: DeviceId,
+    ) -> Option<Option<PathBuf>> {
+        let now = Instant::now();
+        let mut guard = match self.authorized_pulls.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.retain(|_, v| now.saturating_duration_since(v.created_at) < AUTHORIZED_PULL_TTL);
+        match guard.get(transfer_id) {
+            Some(entry) if entry.peer_device_id == peer_device_id => {
+                guard.remove(transfer_id).map(|e| e.custom_save_path)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn remove_authorized_pull(&self, transfer_id: &str) {
+        if let Ok(mut guard) = self.authorized_pulls.lock() {
+            guard.remove(transfer_id);
+        }
+    }
+
+    /// Registers a fresh cooperative stop token for an active Stream `0x02` send/receive loop.
+    pub fn register_transfer_stop(&self, transfer_id: String) -> TransferStopToken {
+        let token = TransferStopToken::new();
+        let mut guard = match self.active_transfer_stops.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.insert(transfer_id, token.clone());
+        token
+    }
+
+    /// Unregisters a stop token only if it is still the active instance (preventing a finishing
+    /// attempt from clearing a newer resumed attempt's token).
+    pub fn unregister_transfer_stop(&self, transfer_id: &str, token: &TransferStopToken) {
+        let mut guard = match self.active_transfer_stops.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard
+            .get(transfer_id)
+            .is_some_and(|existing| existing.same_instance(token))
+        {
+            guard.remove(transfer_id);
+        }
+    }
+
+    pub fn request_transfer_pause(&self, transfer_id: &str) -> bool {
+        let token = self
+            .active_transfer_stops
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(transfer_id).cloned());
+        if let Some(tok) = token {
+            tok.request_pause();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn request_transfer_cancel(&self, transfer_id: &str) -> bool {
+        let token = self
+            .active_transfer_stops
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(transfer_id).cloned());
+        if let Some(tok) = token {
+            tok.request_cancel();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn emit(&self, event: CoreEvent) {

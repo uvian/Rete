@@ -78,6 +78,9 @@ pub enum NetError {
     #[error("file transfer interrupted after {transferred}B: {reason}")]
     TransferInterrupted { transferred: u64, reason: String },
 
+    #[error("file transfer paused after {transferred}B")]
+    TransferPaused { transferred: u64 },
+
     #[error("file transfer canceled for file_id={file_id}")]
     TransferCanceled { file_id: String },
 

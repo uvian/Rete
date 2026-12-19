@@ -104,11 +104,24 @@ class ReteForegroundService : Service() {
         super.onDestroy()
     }
 
+    /**
+     * Android 15 (API 35) enforces a 6-hour cumulative quota on `dataSync` foreground services.
+     * Release Wi-Fi multicast resources and stop gracefully to avoid `RemoteServiceException`.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service timeout reached (startId=$startId, fgsType=$fgsType); stopping gracefully")
+        releaseMulticastLock()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
     private fun startForegroundWithTypes(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            startForeground(STATUS_NOTIFICATION_ID, notification, types)
+            startForeground(
+                STATUS_NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
         } else {
             startForeground(STATUS_NOTIFICATION_ID, notification)
         }

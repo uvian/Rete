@@ -362,5 +362,7 @@ fn frame_variant_name(frame: &ControlFrame) -> &'static str {
         ControlFrame::ShareSearchResponse(_) => "ShareSearchResponse",
         ControlFrame::SharePullRequest(_) => "SharePullRequest",
         ControlFrame::SharePullResponse(_) => "SharePullResponse",
+        ControlFrame::FilePullRequest(_) => "FilePullRequest",
+        ControlFrame::FilePullResponse(_) => "FilePullResponse",
     }
 }

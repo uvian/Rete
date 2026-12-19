@@ -19,9 +19,10 @@ pub use codec::{
 };
 pub use control::{
     CardAction, CardActionKind, ChatMessage, ControlFrame, ControlHello, ControlHelloAck,
-    DeliveryAck, GroupAnnouncement, GroupMetaSync, HandshakeRejectReason, MessageKind,
-    MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus, NudgeFrame, ProfileRequest,
-    ProfileSync, RaffleAction, RaffleActionKind, ReadReceipt, SyncBatch, SyncRequest, SyncScope,
+    DeliveryAck, FilePullRequest, FilePullResponse, GroupAnnouncement, GroupMetaSync,
+    HandshakeRejectReason, MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus,
+    NudgeFrame, ProfileRequest, ProfileSync, RaffleAction, RaffleActionKind, ReadReceipt,
+    SyncBatch, SyncRequest, SyncScope,
 };
 pub use discovery::{BridgeGossip, DiscoveryBeacon, RemotePeerSummary, UdpDatagram, UdpPacketType};
 pub use ephemeral::{ClipboardPayload, ClipboardSync, EphemeralFrame, TypingIndicator};
@@ -148,6 +149,9 @@ pub const CAP_UPDATE_SEEDER: u32 = 1 << 8;
 pub const CAP_SHARE_CABINET: u32 = 1 << 9;
 /// Dynamic capability bit advertised when this node currently has at least one active Shared Cabinet.
 pub const CAP_SHARE_ACTIVE: u32 = 1 << 10;
+/// Protocol capability bit indicating support for on-demand file pull (`FilePullRequest`/`FilePullResponse`)
+/// for deferred `pending_manual` (>20MB) cards and resumable paused transfers.
+pub const CAP_ON_DEMAND_FILE_PULL: u32 = 1 << 11;
 
 /// Default capability set for desktop clients.
 pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
@@ -158,7 +162,8 @@ pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
     | CAP_COLLAB_CARDS
     | CAP_INTERACTIVE_RAFFLE
     | CAP_SIGNED_UPDATE
-    | CAP_SHARE_CABINET;
+    | CAP_SHARE_CABINET
+    | CAP_ON_DEMAND_FILE_PULL;
 /// Default capability set for Android clients.
 pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
     | CAP_CLIPBOARD
@@ -167,7 +172,8 @@ pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
     | CAP_COLLAB_CARDS
     | CAP_INTERACTIVE_RAFFLE
     | CAP_SIGNED_UPDATE
-    | CAP_SHARE_CABINET;
+    | CAP_SHARE_CABINET
+    | CAP_ON_DEMAND_FILE_PULL;
 
 /// Checks whether all bits in `flag` are set in `capability_flags`.
 pub const fn has_capability(capability_flags: u32, flag: u32) -> bool {

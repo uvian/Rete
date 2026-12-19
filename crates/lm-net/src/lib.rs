@@ -65,7 +65,9 @@ pub use stream_ephemeral::{
 pub use stream_file::{
     DEFAULT_CHECKPOINT_INTERVAL_CHUNKS, FileOfferDecision, FileOfferPolicy, FilePolicyFuture,
     FileReceiveConfig, FileReceiveResult, FileSendResult, MAX_FILE_FRAME_BYTES, SendFileRequest,
-    TransferProgress, accept_file_transfer, accept_file_transfer_for_peer, send_file, send_file_on,
+    TransferAbortKind, TransferProgress, TransferStopToken, accept_file_transfer,
+    accept_file_transfer_for_peer, send_file, send_file_on, send_file_on_with_stop,
+    send_file_with_stop,
 };
 pub use stream_pairing::{
     PairingFuture, PairingHandler, accept_pairing_stream, run_pairing_stream_on,

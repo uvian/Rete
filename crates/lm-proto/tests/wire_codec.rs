@@ -2,11 +2,12 @@
 
 use lm_proto::{
     BridgeGossip, CAP_ALLOW_RELAY, CAP_CLIPBOARD, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID,
-    CAP_DEFAULT_DESKTOP, CAP_FOLDER_STREAM, CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_REACTIONS,
-    CardAction, CardActionKind, ChatMessage, ClipboardPayload, ClipboardSync, ControlFrame,
-    ControlHello, ControlHelloAck, DEFAULT_CHUNK_SIZE, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT,
-    DeliveryAck, DeviceCert, DeviceRevocation, DeviceType, DiscoveryBeacon, E2eeHello,
-    E2eeHelloAck, EphemeralFrame, FileAccept, FileChunk, FileComplete, FileOffer, FileReject,
+    CAP_DEFAULT_DESKTOP, CAP_FOLDER_STREAM, CAP_INTERACTIVE_RAFFLE, CAP_NUDGE,
+    CAP_ON_DEMAND_FILE_PULL, CAP_REACTIONS, CardAction, CardActionKind, ChatMessage,
+    ClipboardPayload, ClipboardSync, ControlFrame, ControlHello, ControlHelloAck,
+    DEFAULT_CHUNK_SIZE, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT, DeliveryAck, DeviceCert,
+    DeviceRevocation, DeviceType, DiscoveryBeacon, E2eeHello, E2eeHelloAck, EphemeralFrame,
+    FileAccept, FileChunk, FileComplete, FileOffer, FilePullRequest, FilePullResponse, FileReject,
     FileRejectReason, FileTransferFrame, GOSSIP_TTL, GroupAnnouncement, GroupMetaSync,
     HandshakeRejectReason, MAX_CONTROL_FRAME_BYTES, MAX_RAFFLE_ITEM_CHARS, MAX_RAFFLE_POOL_ITEMS,
     MAX_UDP_DATAGRAM_BYTES, MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus,
@@ -929,4 +930,76 @@ fn share_cabinet_frames_roundtrip_and_path_validation() {
     assert!(validate_share_rel_path("", true).is_ok());
     assert!(validate_share_rel_path("", false).is_err());
     assert!(validate_share_rel_path("图纸/2026/总图.dwg", false).is_ok());
+}
+
+#[test]
+fn file_pull_control_frames_append_at_end_with_capability_bit() {
+    use lm_proto::SharePullResponse;
+    assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_ON_DEMAND_FILE_PULL));
+    assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_ON_DEMAND_FILE_PULL));
+    assert_eq!(CAP_ON_DEMAND_FILE_PULL, 1 << 11);
+
+    // Confirm existing preceding variant discriminant remains stable (SharePullResponse = 28).
+    let prev = ControlFrame::SharePullResponse(SharePullResponse {
+        share_id: "s1".to_string(),
+        rel_path: "a.bin".to_string(),
+        transfer_id: "t1".to_string(),
+        accepted: false,
+        file_name: String::new(),
+        file_size: 0,
+        error: None,
+    });
+    let prev_bytes = encode_postcard(&prev).unwrap();
+    assert_eq!(prev_bytes[0], 28);
+
+    let req = ControlFrame::FilePullRequest(FilePullRequest {
+        transfer_id: "01JPULL0001".to_string(),
+    });
+    let req_bytes = encode_postcard(&req).unwrap();
+    assert_eq!(req_bytes[0], 29);
+
+    let accepted = ControlFrame::FilePullResponse(FilePullResponse::Accepted {
+        transfer_id: "01JPULL0001".to_string(),
+        file_name: "施工图.pdf".to_string(),
+        total_size: 32 * 1024 * 1024,
+    });
+    let accepted_bytes = encode_postcard(&accepted).unwrap();
+    assert_eq!(accepted_bytes[0], 30);
+
+    let rejected = ControlFrame::FilePullResponse(FilePullResponse::Rejected {
+        transfer_id: "01JPULL0001".to_string(),
+        reason: "发送端原文件已移动或删除".to_string(),
+    });
+    let rejected_bytes = encode_postcard(&rejected).unwrap();
+    assert_eq!(rejected_bytes[0], 30);
+
+    for frame in [req, accepted, rejected] {
+        let wire = encode_length_prefixed(&frame, MAX_CONTROL_FRAME_BYTES).unwrap();
+        let (decoded, consumed): (ControlFrame, usize) =
+            decode_length_prefixed(&wire, MAX_CONTROL_FRAME_BYTES).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert_eq!(decoded, frame);
+    }
+
+    assert!(
+        FilePullRequest {
+            transfer_id: "  ".to_string()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        FilePullRequest {
+            transfer_id: "x".repeat(129)
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        FilePullRequest {
+            transfer_id: "01JPULL0001".to_string()
+        }
+        .validate()
+        .is_ok()
+    );
 }

@@ -39,7 +39,7 @@ use crate::stream_control::{
 use crate::stream_ephemeral::{EphemeralStreamHandler, accept_ephemeral_stream, send_ephemeral_on};
 use crate::stream_file::{
     FileReceiveConfig, FileReceiveResult, FileSendResult, SendFileRequest, TransferProgress,
-    accept_file_transfer_for_peer, send_file, send_file_on,
+    TransferStopToken, accept_file_transfer_for_peer, send_file_on_with_stop, send_file_with_stop,
 };
 use crate::stream_pairing::{PairingHandler, accept_pairing_stream, run_pairing_stream_on};
 use crate::tls::{DeviceTlsIdentity, PeerCertIdentity, peer_identity_from_connection};
@@ -926,7 +926,7 @@ impl DirectNetNode {
         F: Fn(TransferProgress) + Send + Sync + 'static,
     {
         let (conn, _peer_mtls) = self.connect_peer(addr, expected_dev_pk).await?;
-        send_file(&conn, req, on_progress).await
+        send_file_with_stop(&conn, req, None, on_progress).await
     }
 
     /// Smart-routed chat delivery to `target_device_id`: prefers `Route::Direct`, and otherwise
@@ -1010,6 +1010,22 @@ impl DirectNetNode {
     where
         F: Fn(TransferProgress) + Send + Sync + 'static,
     {
+        self.send_file_to_peer_with_stop(target_device_id, req, None, on_progress)
+            .await
+    }
+
+    /// Same as [`Self::send_file_to_peer`] with an optional cooperative [`TransferStopToken`]
+    /// enabling live pause/resume and cancellation.
+    pub async fn send_file_to_peer_with_stop<F>(
+        &self,
+        target_device_id: DeviceId,
+        req: SendFileRequest,
+        stop_token: Option<TransferStopToken>,
+        on_progress: F,
+    ) -> Result<FileSendResult, NetError>
+    where
+        F: Fn(TransferProgress) + Send + Sync + 'static,
+    {
         let candidates = self.discovery.candidate_routes(&target_device_id);
         if candidates.is_empty() {
             return Err(NetError::PeerUnreachable {
@@ -1031,6 +1047,7 @@ impl DirectNetNode {
                             addr,
                             target_dev_pk,
                             req.clone(),
+                            stop_token.clone(),
                             move |p| cb(p),
                         )
                         .await
@@ -1058,6 +1075,7 @@ impl DirectNetNode {
                             bridge_addr,
                             target_device_id,
                             req.clone(),
+                            stop_token.clone(),
                             move |p| cb(p),
                         )
                         .await
@@ -1267,6 +1285,7 @@ impl DirectNetNode {
         addr: SocketAddr,
         expected_dev_pk: Option<PublicKeyBytes>,
         req: SendFileRequest,
+        stop_token: Option<TransferStopToken>,
         on_progress: F,
     ) -> Result<FileSendResult, NetError>
     where
@@ -1281,7 +1300,7 @@ impl DirectNetNode {
             expected_dev_pk,
         )
         .await?;
-        match send_file(&conn, req, on_progress).await {
+        match send_file_with_stop(&conn, req, stop_token, on_progress).await {
             Ok(res) => Ok(res),
             Err(err) => {
                 if !is_terminal_app_error(&err) {
@@ -1292,6 +1311,7 @@ impl DirectNetNode {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_file_via_bridge<F>(
         &self,
         bridge_id: DeviceId,
@@ -1299,6 +1319,7 @@ impl DirectNetNode {
         bridge_addr: SocketAddr,
         target_device_id: DeviceId,
         req: SendFileRequest,
+        stop_token: Option<TransferStopToken>,
         on_progress: F,
     ) -> Result<FileSendResult, NetError>
     where
@@ -1332,7 +1353,7 @@ impl DirectNetNode {
             }
         };
 
-        send_file_on(e2ee_send, e2ee_recv, req, on_progress).await
+        send_file_on_with_stop(e2ee_send, e2ee_recv, req, stop_token, on_progress).await
     }
 
     fn handle_bridge_attempt_error(
@@ -1736,6 +1757,9 @@ async fn dispatch_file_stream<S, R>(
                 result,
             });
         }
+        Err(err @ (NetError::TransferPaused { .. } | NetError::TransferCanceled { .. })) => {
+            info!(%err, "Stream 0x02 incoming file transfer stopped by user");
+        }
         Err(err) => {
             warn!(%err, "Stream 0x02 incoming file transfer ended with error");
             let _ = events_tx.send(NetEvent::FileFailed {
@@ -2127,6 +2151,7 @@ fn is_terminal_app_error(err: &NetError) -> bool {
         err,
         NetError::HandshakeRejected(_)
             | NetError::TransferRejected { .. }
+            | NetError::TransferPaused { .. }
             | NetError::TransferCanceled { .. }
     )
 }

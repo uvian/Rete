@@ -255,6 +255,7 @@ pub struct FfiConversation {
     pub is_muted: bool,
     pub unread_count: i64,
     pub last_msg_id: Option<String>,
+    pub last_msg_preview: Option<String>,
     pub last_msg_at_ms: i64,
 }
 
@@ -268,9 +269,38 @@ impl From<ConversationRecord> for FfiConversation {
             is_muted: r.is_muted,
             unread_count: r.unread_count,
             last_msg_id: r.last_msg_id,
+            last_msg_preview: None,
             last_msg_at_ms: r.last_msg_at,
         }
     }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiGroupDetail {
+    pub group_id: String,
+    pub conv_id: String,
+    pub title: String,
+    pub owner_uid: String,
+    pub member_user_ids: Vec<String>,
+    pub announcement: String,
+    pub announcement_at_ms: i64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiGroupReadMember {
+    pub user_id: String,
+    pub read_at_ms: i64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiGroupReadStatus {
+    pub group_id: String,
+    pub msg_id: String,
+    pub read_members: Vec<FfiGroupReadMember>,
+    pub unread_user_ids: Vec<String>,
+    pub read_count: u32,
+    pub unread_count: u32,
+    pub total_target_count: u32,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -559,6 +589,18 @@ pub enum FfiCoreEvent {
         emoji: String,
         removed: bool,
         updated_at_ms: i64,
+    },
+    CardUpdated {
+        msg_id: String,
+        conv_id: String,
+        extra_json: String,
+    },
+    GroupUpdated {
+        group_id: String,
+    },
+    GroupAnnouncementUpdated {
+        group_id: String,
+        announcement: String,
     },
     ReadReceiptReceived {
         conv_id: String,

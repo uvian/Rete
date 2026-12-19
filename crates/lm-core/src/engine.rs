@@ -17,18 +17,19 @@ use lm_net::{
 };
 use lm_proto::{
     CAP_ALLOW_RELAY, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP,
-    CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_REACTIONS, CAP_SHARE_ACTIVE, CAP_SHARE_CABINET,
-    CAP_SIGNED_UPDATE, CAP_UPDATE_SEEDER, CardAction, CardActionKind, ChatMessage,
-    ClipboardPayload, ClipboardSync, ControlFrame, DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceCert,
-    DeviceId, DeviceRevocation, DeviceType, EphemeralFrame, FileRejectReason, GroupAnnouncement,
-    GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS, MAX_RAFFLE_PARTICIPANTS,
-    MAX_REACTION_EMOJI_BYTES, MAX_SHARE_CABINETS_PER_NODE, MessageKind, MessageReaction,
-    MessageRecall, NudgeAck, NudgeFrame, PROTO_VERSION, PairingQrPayload, PairingRequest,
-    PairingResponse, PresenceStatus, ProfileRequest, ProfileSync, PublicKeyBytes, RaffleAction,
-    RaffleActionKind, ReadReceipt, ReleaseManifest, SYNC_OVERLAP_WINDOW_MS, ShareListRequest,
-    ShareListResponse, ShareMetaRequest, ShareMetaResponse, SharePullRequest, ShareSearchRequest,
-    ShareSearchResponse, SyncRequest, SyncScope, TypingIndicator, UpdateAnnounce,
-    UpdatePackageRequest, UpdateQuery, UserId, has_capability,
+    CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_ON_DEMAND_FILE_PULL, CAP_REACTIONS, CAP_SHARE_ACTIVE,
+    CAP_SHARE_CABINET, CAP_SIGNED_UPDATE, CAP_UPDATE_SEEDER, CardAction, CardActionKind,
+    ChatMessage, ClipboardPayload, ClipboardSync, ControlFrame, DEFAULT_CHUNK_SIZE, DeliveryAck,
+    DeviceCert, DeviceId, DeviceRevocation, DeviceType, EphemeralFrame, FilePullRequest,
+    FilePullResponse, FileRejectReason, GroupAnnouncement, GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS,
+    MAX_POLL_OPTIONS, MAX_RAFFLE_PARTICIPANTS, MAX_REACTION_EMOJI_BYTES,
+    MAX_SHARE_CABINETS_PER_NODE, MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeFrame,
+    PROTO_VERSION, PairingQrPayload, PairingRequest, PairingResponse, PresenceStatus,
+    ProfileRequest, ProfileSync, PublicKeyBytes, RaffleAction, RaffleActionKind, ReadReceipt,
+    ReleaseManifest, SYNC_OVERLAP_WINDOW_MS, ShareListRequest, ShareListResponse, ShareMetaRequest,
+    ShareMetaResponse, SharePullRequest, ShareSearchRequest, ShareSearchResponse, SyncRequest,
+    SyncScope, TypingIndicator, UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId,
+    has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceRecord, FileTransferRecord,
@@ -286,6 +287,8 @@ impl LimesCore {
             nudge_recv_cooldown: Mutex::new(HashMap::new()),
             auto_reply_cooldown: Mutex::new(HashMap::new()),
             pending_transfers: Mutex::new(HashMap::new()),
+            authorized_pulls: Mutex::new(HashMap::new()),
+            active_transfer_stops: Mutex::new(HashMap::new()),
             canceled_transfers: Mutex::new(HashSet::new()),
             raffle_lock: tokio::sync::Mutex::new(()),
             update_manager: Mutex::new(update_mgr),
@@ -2153,8 +2156,109 @@ impl LimesCore {
         Ok(res)
     }
 
-    /// Cancels a queued outbound transfer.
+    /// Pauses an active or queued transfer using a cooperative stop token, preserving any
+    /// already-verified `.part` chunks and `chunk_bitmap` in SQLite for lossless resume.
+    pub async fn pause_transfer(&self, transfer_id: String) -> Result<bool, CoreError> {
+        let Some(rec) = self
+            .state
+            .storage
+            .get_file_transfer(transfer_id.clone())
+            .await?
+        else {
+            return Ok(false);
+        };
+        if rec.state.is_ended() || rec.state == TransferState::PendingManual {
+            return Ok(false);
+        }
+        self.state.remove_authorized_pull(&transfer_id);
+        let signaled = self.state.request_transfer_pause(&transfer_id);
+        let updated = self
+            .state
+            .storage
+            .update_transfer_state(
+                transfer_id,
+                TransferState::Paused,
+                None,
+                now_unix_ms() as i64,
+            )
+            .await?;
+        Ok(updated || signaled)
+    }
+
+    /// Resumes a paused/failed transfer (or triggers on-demand pull for a `pending_manual` card).
+    /// - For outbound (`Send`) records: re-enqueues onto the streaming send worker reusing the
+    ///   original `transfer_id` and `msg_id` (receiver resumes from `.part` + `chunk_bitmap`).
+    /// - For inbound (`Recv`) records: authorizes the receive path locally and sends
+    ///   `ControlFrame::FilePullRequest` to the sender to re-stream from the breakpoint.
+    pub async fn resume_transfer(&self, transfer_id: String) -> Result<bool, CoreError> {
+        let Some(rec) = self
+            .state
+            .storage
+            .get_file_transfer(transfer_id.clone())
+            .await?
+        else {
+            return Ok(false);
+        };
+        match rec.state {
+            TransferState::Paused | TransferState::Failed | TransferState::PendingManual => {}
+            _ => return Ok(false),
+        }
+
+        match rec.direction {
+            TransferDirection::Send => {
+                let source_path = PathBuf::from(&rec.local_path);
+                let file_len = match tokio::fs::metadata(&source_path).await {
+                    Ok(meta) if meta.is_file() => meta.len(),
+                    _ => {
+                        return Err(CoreError::InvalidArgument(
+                            "原文件已移动或删除，无法继续发送".to_string(),
+                        ));
+                    }
+                };
+                let target_did = hex_to_id(&rec.peer_did)
+                    .map_err(|_| CoreError::InvalidArgument("无效的接收端设备标识".to_string()))?;
+                if let Ok(mut set) = self.state.canceled_transfers.lock() {
+                    set.remove(&transfer_id);
+                }
+                self.state
+                    .storage
+                    .update_transfer_state(
+                        transfer_id.clone(),
+                        TransferState::Queued,
+                        None,
+                        now_unix_ms() as i64,
+                    )
+                    .await?;
+                let job = QueuedSendJob {
+                    transfer_id: rec.transfer_id,
+                    msg_id: rec.msg_id,
+                    target_device_id: target_did,
+                    source_path,
+                    file_name: rec.file_name,
+                    rel_path: rec.rel_path,
+                    total_size: file_len,
+                    chunk_size: rec.chunk_size.clamp(1, lm_proto::MAX_CHUNK_SIZE),
+                    mime_type: "application/octet-stream".to_string(),
+                    is_cas_media: false,
+                };
+                self.state
+                    .send_queue_tx
+                    .send(job)
+                    .await
+                    .map_err(|_| CoreError::ShuttingDown)?;
+                Ok(true)
+            }
+            TransferDirection::Recv => {
+                self.request_incoming_file(transfer_id, None).await?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Cancels a queued or active transfer (signaling any active stop token to delete `.part`).
     pub async fn cancel_transfer(&self, transfer_id: String) -> Result<bool, CoreError> {
+        self.state.remove_authorized_pull(&transfer_id);
+        let signaled = self.state.request_transfer_cancel(&transfer_id);
         if let Ok(mut set) = self.state.canceled_transfers.lock() {
             set.insert(transfer_id.clone());
         }
@@ -2168,7 +2272,7 @@ impl LimesCore {
                 now_unix_ms() as i64,
             )
             .await?;
-        Ok(updated)
+        Ok(updated || signaled)
     }
 
     /// Deletes a single ended (`done`, `failed`, or `canceled`) transfer history record.
@@ -2207,6 +2311,130 @@ impl LimesCore {
             .storage
             .clear_ended_file_transfers(scope.target_states())
             .await?)
+    }
+
+    /// Approves an incoming large file (`pending_manual`, e.g., Android `>20MB` card).
+    ///
+    /// - If the initial Stream `0x02` is still waiting in `pending_transfers`, accepts it inline.
+    /// - Otherwise (initial stream already closed, or resuming a `Paused`/`Failed` receive),
+    ///   authorizes the destination path locally and sends `ControlFrame::FilePullRequest` to the
+    ///   original sender to re-stream reusing `transfer_id` (supporting `.part` chunk resume).
+    pub async fn request_incoming_file(
+        &self,
+        transfer_id: String,
+        custom_save_dir: Option<PathBuf>,
+    ) -> Result<(), CoreError> {
+        // 1. Fast path: initial Stream 0x02 is still open awaiting manual confirmation.
+        let pending_entry = {
+            let mut guard = match self.state.pending_transfers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.remove(&transfer_id)
+        };
+        if let Some(entry) = pending_entry {
+            let custom_path = custom_save_dir
+                .map(|dir| dir.join(lm_storage::sanitize_sender_name(&entry.file_name)));
+            let _ = entry.decision_tx.send(FileOfferDecision::Accept {
+                custom_final_path: custom_path,
+            });
+            return Ok(());
+        }
+
+        // 2. On-demand pull path: look up persisted transfer metadata and request sender re-stream.
+        let Some(rec) = self
+            .state
+            .storage
+            .get_file_transfer(transfer_id.clone())
+            .await?
+        else {
+            return Err(CoreError::TransferNotFound(transfer_id));
+        };
+        if rec.direction != TransferDirection::Recv {
+            return Err(CoreError::InvalidArgument(
+                "仅支持拉取接收方向的文件记录".to_string(),
+            ));
+        }
+        if rec.state == TransferState::Done {
+            return Ok(());
+        }
+        if rec.state == TransferState::Canceled {
+            return Err(CoreError::InvalidArgument("该传输已取消".to_string()));
+        }
+
+        let peer_device_id = hex_to_id(&rec.peer_did)
+            .map_err(|_| CoreError::InvalidArgument("无效的发送端设备标识".to_string()))?;
+
+        let has_partial_progress = !rec.chunk_bitmap.is_empty() || rec.transferred > 0;
+        let custom_save_path = if !has_partial_progress {
+            custom_save_dir
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|dir| dir.join(lm_storage::sanitize_sender_name(&rec.file_name)))
+        } else {
+            None
+        };
+
+        let prev_state = rec.state;
+        // Authorize incoming Stream 0x02 offer BEFORE sending FilePullRequest to avoid races.
+        self.state
+            .register_authorized_pull(transfer_id.clone(), peer_device_id, custom_save_path);
+        let _ = self
+            .state
+            .storage
+            .update_transfer_state(
+                transfer_id.clone(),
+                TransferState::Queued,
+                None,
+                now_unix_ms() as i64,
+            )
+            .await;
+
+        let net = match self.state.net() {
+            Ok(n) => n,
+            Err(err) => {
+                rollback_failed_file_pull(&self.state, &transfer_id, prev_state).await;
+                return Err(err);
+            }
+        };
+
+        let req = FilePullRequest {
+            transfer_id: transfer_id.clone(),
+        };
+        let reply = net
+            .send_control_frame_to_peer_if_capable(
+                peer_device_id,
+                CAP_ON_DEMAND_FILE_PULL,
+                ControlFrame::FilePullRequest(req),
+                true,
+            )
+            .await;
+
+        match reply {
+            Ok(Some(ControlFrame::FilePullResponse(FilePullResponse::Accepted { .. }))) => Ok(()),
+            Ok(Some(ControlFrame::FilePullResponse(FilePullResponse::Rejected {
+                reason, ..
+            }))) => {
+                rollback_failed_file_pull(&self.state, &transfer_id, prev_state).await;
+                Err(CoreError::InvalidArgument(reason))
+            }
+            Ok(None) => {
+                rollback_failed_file_pull(&self.state, &transfer_id, prev_state).await;
+                Err(CoreError::InvalidArgument(
+                    "对方当前版本暂不支持按需拉取，请让发送端重新发送".to_string(),
+                ))
+            }
+            Ok(other) => {
+                rollback_failed_file_pull(&self.state, &transfer_id, prev_state).await;
+                Err(CoreError::UnexpectedReply {
+                    expected: "FilePullResponse",
+                    actual: format!("{other:?}"),
+                })
+            }
+            Err(err) => {
+                rollback_failed_file_pull(&self.state, &transfer_id, prev_state).await;
+                Err(CoreError::Net(err))
+            }
+        }
     }
 
     /// Approves an incoming large file waiting in `pending_manual` (desktop `[Accept]` or `[Save As...]`).
@@ -6012,6 +6240,14 @@ fn spawn_send_queue_worker(
 }
 
 async fn process_queued_send_job(state: &Arc<SharedCoreState>, job: QueuedSendJob) {
+    run_outbound_send_job(state, job, true).await;
+}
+
+pub(crate) async fn run_outbound_send_job(
+    state: &Arc<SharedCoreState>,
+    job: QueuedSendJob,
+    respect_queue_state: bool,
+) {
     let is_canceled = state
         .canceled_transfers
         .lock()
@@ -6020,6 +6256,34 @@ async fn process_queued_send_job(state: &Arc<SharedCoreState>, job: QueuedSendJo
     if is_canceled {
         return;
     }
+
+    if respect_queue_state
+        && let Ok(Some(rec)) = state
+            .storage
+            .get_file_transfer(job.transfer_id.clone())
+            .await
+        && matches!(rec.state, TransferState::Paused | TransferState::Canceled)
+    {
+        return;
+    }
+
+    let stop_token = state.register_transfer_stop(job.transfer_id.clone());
+    struct SendStopGuard {
+        state: Arc<SharedCoreState>,
+        transfer_id: String,
+        token: lm_net::TransferStopToken,
+    }
+    impl Drop for SendStopGuard {
+        fn drop(&mut self) {
+            self.state
+                .unregister_transfer_stop(&self.transfer_id, &self.token);
+        }
+    }
+    let _stop_guard = SendStopGuard {
+        state: Arc::clone(state),
+        transfer_id: job.transfer_id.clone(),
+        token: stop_token.clone(),
+    };
 
     let now_ms = now_unix_ms() as i64;
     let _ = state
@@ -6050,9 +6314,14 @@ async fn process_queued_send_job(state: &Arc<SharedCoreState>, job: QueuedSendJo
 
     let st_prog = Arc::clone(state);
     match net
-        .send_file_to_peer(job.target_device_id, req, move |prog| {
-            st_prog.emit(CoreEvent::FileTransferProgress(prog));
-        })
+        .send_file_to_peer_with_stop(
+            job.target_device_id,
+            req,
+            Some(stop_token.clone()),
+            move |prog| {
+                st_prog.emit(CoreEvent::FileTransferProgress(prog));
+            },
+        )
         .await
     {
         Ok(res) => {
@@ -6079,6 +6348,28 @@ async fn process_queued_send_job(state: &Arc<SharedCoreState>, job: QueuedSendJo
                 instant_matched: res.instant_matched,
             });
         }
+        Err(NetError::TransferPaused { .. }) => {
+            let _ = state
+                .storage
+                .update_transfer_state(
+                    job.transfer_id.clone(),
+                    TransferState::Paused,
+                    None,
+                    now_unix_ms() as i64,
+                )
+                .await;
+        }
+        Err(NetError::TransferCanceled { .. }) => {
+            let _ = state
+                .storage
+                .update_transfer_state(
+                    job.transfer_id.clone(),
+                    TransferState::Canceled,
+                    None,
+                    now_unix_ms() as i64,
+                )
+                .await;
+        }
         Err(NetError::TransferRejected { reason, detail }) => {
             let _ = state
                 .storage
@@ -6098,6 +6389,43 @@ async fn process_queued_send_job(state: &Arc<SharedCoreState>, job: QueuedSendJo
             });
         }
         Err(err) => {
+            if stop_token.kind() == lm_net::TransferAbortKind::Pause {
+                let _ = state
+                    .storage
+                    .update_transfer_state(
+                        job.transfer_id.clone(),
+                        TransferState::Paused,
+                        None,
+                        now_unix_ms() as i64,
+                    )
+                    .await;
+                return;
+            }
+            if stop_token.kind() == lm_net::TransferAbortKind::Cancel {
+                let _ = state
+                    .storage
+                    .update_transfer_state(
+                        job.transfer_id.clone(),
+                        TransferState::Canceled,
+                        None,
+                        now_unix_ms() as i64,
+                    )
+                    .await;
+                return;
+            }
+            let current_state = state
+                .storage
+                .get_file_transfer(job.transfer_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.state);
+            if matches!(
+                current_state,
+                Some(TransferState::Paused | TransferState::Canceled)
+            ) {
+                return;
+            }
             let _ = state
                 .storage
                 .update_transfer_state(
@@ -6113,6 +6441,30 @@ async fn process_queued_send_job(state: &Arc<SharedCoreState>, job: QueuedSendJo
                 reason: err.to_string(),
             });
         }
+    }
+}
+
+async fn rollback_failed_file_pull(
+    state: &Arc<SharedCoreState>,
+    transfer_id: &str,
+    prev_state: TransferState,
+) {
+    state.remove_authorized_pull(transfer_id);
+    if let Ok(Some(cur)) = state
+        .storage
+        .get_file_transfer(transfer_id.to_string())
+        .await
+        && cur.state == TransferState::Queued
+    {
+        let _ = state
+            .storage
+            .update_transfer_state(
+                transfer_id.to_string(),
+                prev_state,
+                None,
+                now_unix_ms() as i64,
+            )
+            .await;
     }
 }
 

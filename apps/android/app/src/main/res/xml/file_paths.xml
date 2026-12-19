@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Rete received files & data storage under app internal filesDir -->
+    <files-path
+        name="rete_data"
+        path="rete_data/" />
+    <!-- App-specific external files directory (e.g. optional custom save location) -->
+    <external-files-path
+        name="rete_external_files"
+        path="." />
+    <!-- Temporary cache directory for picked attachments & image viewer sharing -->
+    <cache-path
+        name="rete_cache"
+        path="." />
+</paths>
