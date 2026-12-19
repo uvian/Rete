@@ -45,8 +45,8 @@ use crate::share::{
     verify_share_passcode,
 };
 use crate::state::{
-    PendingTransferEntry, SharedCoreState, device_type_to_kind, extract_card_actions_since,
-    merge_card_action_into_extra,
+    AuthorizedPullMatch, PendingTransferEntry, SharedCoreState, device_type_to_kind,
+    extract_card_actions_since, merge_card_action_into_extra,
 };
 
 // ---------------------------------------------------------------------------
@@ -1071,7 +1071,7 @@ async fn handle_incoming_file_pull_request(
     peer: &ControlHandshakeInfo,
     req: FilePullRequest,
 ) -> FilePullResponse {
-    if req.validate().is_err() {
+    if req.validate().is_err() || req.transfer_id != req.transfer_id.trim() {
         return FilePullResponse::Rejected {
             transfer_id: req.transfer_id,
             reason: "无效的文件拉取请求".to_string(),
@@ -1107,6 +1107,23 @@ async fn handle_incoming_file_pull_request(
         };
     }
 
+    if rec.state == TransferState::Canceled {
+        return FilePullResponse::Rejected {
+            transfer_id: req.transfer_id,
+            reason: "发送端已取消该文件传输".to_string(),
+        };
+    }
+
+    if rec.msg_id.trim().is_empty()
+        || rec.msg_id.starts_with("__limes_update__:")
+        || rec.msg_id.starts_with("__limes_share__:")
+    {
+        return FilePullResponse::Rejected {
+            transfer_id: req.transfer_id,
+            reason: "该传输记录不支持按需拉取".to_string(),
+        };
+    }
+
     if !is_requester_authorized_for_transfer(state, peer, &rec).await {
         warn!(
             transfer_id = %req.transfer_id,
@@ -1130,6 +1147,18 @@ async fn handle_incoming_file_pull_request(
         }
     };
 
+    let Some(stop_token) = state.try_register_transfer_stop(rec.transfer_id.clone()) else {
+        return FilePullResponse::Rejected {
+            transfer_id: req.transfer_id,
+            reason: "该文件正在传输中，请稍候".to_string(),
+        };
+    };
+    let stop_guard = crate::engine::SendStopGuard::new(
+        Arc::clone(state),
+        rec.transfer_id.clone(),
+        stop_token.clone(),
+    );
+
     if state.net().is_err() {
         return FilePullResponse::Rejected {
             transfer_id: req.transfer_id,
@@ -1146,6 +1175,7 @@ async fn handle_incoming_file_pull_request(
     let state_bg = Arc::clone(state);
 
     tokio::spawn(async move {
+        let _guard = stop_guard;
         let job = crate::state::QueuedSendJob {
             transfer_id,
             msg_id,
@@ -1158,7 +1188,8 @@ async fn handle_incoming_file_pull_request(
             mime_type: "application/octet-stream".to_string(),
             is_cas_media: false,
         };
-        crate::engine::run_outbound_send_job(&state_bg, job, false).await;
+        crate::engine::run_outbound_send_job_with_token(&state_bg, job, false, Some(stop_token))
+            .await;
     });
 
     FilePullResponse::Accepted {
@@ -1185,7 +1216,9 @@ async fn is_requester_authorized_for_transfer(
         return true;
     }
 
-    if let Ok(Some(msg)) = state.storage.get_message(rec.msg_id.clone()).await {
+    if !rec.msg_id.trim().is_empty()
+        && let Ok(Some(msg)) = state.storage.get_message(rec.msg_id.clone()).await
+    {
         if msg.conv_id == SELF_CONV_ID {
             return peer.peer_user_id == state.local_user_id();
         }
@@ -2297,12 +2330,30 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                 return mgr.decide_incoming_share_offer(peer_device_id, &offer);
             }
 
-            if let Some(custom_save_path) =
-                state.take_authorized_pull(&offer.transfer_id, peer_device_id)
-            {
-                return FileOfferDecision::Accept {
-                    custom_final_path: if is_resumed { None } else { custom_save_path },
-                };
+            let offer_hash_hex = id_to_hex(&offer.blake3_file_hash);
+            match state.take_authorized_pull_for_offer(
+                &offer.transfer_id,
+                peer_device_id,
+                offer.size,
+                &offer_hash_hex,
+            ) {
+                AuthorizedPullMatch::Matched(custom_save_path) => {
+                    return FileOfferDecision::Accept {
+                        custom_final_path: if is_resumed { None } else { custom_save_path },
+                    };
+                }
+                AuthorizedPullMatch::Mismatch => {
+                    warn!(
+                        transfer_id = %offer.transfer_id,
+                        "rejected FileOffer whose size or BLAKE3 hash did not match authorized pull"
+                    );
+                    return FileOfferDecision::Reject {
+                        reason: FileRejectReason::IoError,
+                        detail: "offered file metadata did not match authorized pull request"
+                            .to_string(),
+                    };
+                }
+                AuthorizedPullMatch::NotAuthorized => {}
             }
 
             if is_resumed {
@@ -2438,9 +2489,11 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
             match tokio::time::timeout(wait_timeout, rx).await {
                 Ok(Ok(decision)) => decision,
                 Err(_) | Ok(Err(_)) => {
-                    if let Ok(mut guard) = state.pending_transfers.lock() {
-                        guard.remove(&offer.transfer_id);
-                    }
+                    let mut guard = match state.pending_transfers.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    guard.remove(&offer.transfer_id);
                     FileOfferDecision::Reject {
                         reason: FileRejectReason::TooLargeForAutoAccept,
                         detail: format!(
@@ -2455,6 +2508,16 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
 
     fn register_receive_stop_token(&self, transfer_id: &str) -> Option<TransferStopToken> {
         Some(self.state.register_transfer_stop(transfer_id.to_string()))
+    }
+
+    fn try_register_receive_stop_token(
+        &self,
+        transfer_id: &str,
+    ) -> Result<Option<TransferStopToken>, FileRejectReason> {
+        self.state
+            .try_register_transfer_stop(transfer_id.to_string())
+            .map(Some)
+            .ok_or(FileRejectReason::IoError)
     }
 
     fn unregister_receive_stop_token(&self, transfer_id: &str, token: &TransferStopToken) {
@@ -2839,5 +2902,246 @@ mod review1_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn review_android_1_file_pull_and_stop_token_guards() {
+        let dir_a = TestDir::new("android-rev1-sender");
+        let dir_b = TestDir::new("android-rev1-recv");
+        let (state_a, alice) = make_state(&dir_a.0, "Alice");
+        let (_state_b, bob) = make_state(&dir_b.0, "Bob");
+        state_a
+            .record_verified_peer_cert(&bob.device_cert(), Some("Bob"), 100)
+            .await
+            .expect("record bob cert");
+
+        let src_file = dir_a.0.join("report.pdf");
+        std::fs::write(&src_file, b"hello pull bytes").expect("write source");
+        let src_path = src_file.to_string_lossy().into_owned();
+        let dm = dm_conv_id(&bob.user_id());
+        state_a
+            .ensure_conversation_for_id(&dm, 100)
+            .await
+            .expect("ensure dm");
+        state_a
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_ok".to_string(),
+                    conv_id: dm.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::File,
+                    content: "report.pdf".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: 100,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert msg");
+        state_a
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "__limes_share__:t_sys".to_string(),
+                    conv_id: dm,
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::File,
+                    content: "report.pdf".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: 101,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert sys msg");
+
+        // 1. Canceled Send record must reject FilePullRequest.
+        state_a
+            .storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: "t_canceled".to_string(),
+                msg_id: "m_ok".to_string(),
+                direction: TransferDirection::Send,
+                peer_did: id_to_hex(&bob.device_id()),
+                file_name: "report.pdf".to_string(),
+                rel_path: String::new(),
+                total_size: 16,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                blake3_hash: None,
+                local_path: src_path.clone(),
+                chunk_bitmap: Vec::new(),
+                transferred: 0,
+                state: TransferState::Canceled,
+                updated_at: 100,
+            })
+            .await
+            .expect("upsert canceled");
+        let bob_peer = peer_info(&bob);
+        let canceled_resp = handle_incoming_file_pull_request(
+            &state_a,
+            &bob_peer,
+            FilePullRequest {
+                transfer_id: "t_canceled".to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(canceled_resp, FilePullResponse::Rejected { ref reason, .. } if reason.contains("取消")),
+            "expected canceled pull rejection, got {canceled_resp:?}"
+        );
+
+        // 2. System transfer (__limes_share__:) must reject FilePullRequest.
+        state_a
+            .storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: "t_sys".to_string(),
+                msg_id: "__limes_share__:t_sys".to_string(),
+                direction: TransferDirection::Send,
+                peer_did: id_to_hex(&bob.device_id()),
+                file_name: "report.pdf".to_string(),
+                rel_path: String::new(),
+                total_size: 16,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                blake3_hash: None,
+                local_path: src_path.clone(),
+                chunk_bitmap: Vec::new(),
+                transferred: 0,
+                state: TransferState::Done,
+                updated_at: 101,
+            })
+            .await
+            .expect("upsert sys");
+        let sys_resp = handle_incoming_file_pull_request(
+            &state_a,
+            &bob_peer,
+            FilePullRequest {
+                transfer_id: "t_sys".to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(sys_resp, FilePullResponse::Rejected { .. }),
+            "expected system transfer pull rejection, got {sys_resp:?}"
+        );
+
+        // 3. Untrimmed transfer_id must reject FilePullRequest.
+        let untrimmed_resp = handle_incoming_file_pull_request(
+            &state_a,
+            &bob_peer,
+            FilePullRequest {
+                transfer_id: " t_ok ".to_string(),
+            },
+        )
+        .await;
+        assert!(matches!(untrimmed_resp, FilePullResponse::Rejected { .. }));
+
+        // 4. Duplicate concurrent FilePullRequest must not overwrite active stop token.
+        state_a
+            .storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: "t_active".to_string(),
+                msg_id: "m_ok".to_string(),
+                direction: TransferDirection::Send,
+                peer_did: id_to_hex(&bob.device_id()),
+                file_name: "report.pdf".to_string(),
+                rel_path: String::new(),
+                total_size: 16,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                blake3_hash: None,
+                local_path: src_path,
+                chunk_bitmap: Vec::new(),
+                transferred: 0,
+                state: TransferState::Transferring,
+                updated_at: 102,
+            })
+            .await
+            .expect("upsert active");
+        let existing_tok = state_a.register_transfer_stop("t_active".to_string());
+        let dup_resp = handle_incoming_file_pull_request(
+            &state_a,
+            &bob_peer,
+            FilePullRequest {
+                transfer_id: "t_active".to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(dup_resp, FilePullResponse::Rejected { ref reason, .. } if reason.contains("正在传输")),
+            "expected duplicate pull rejection, got {dup_resp:?}"
+        );
+        // Existing token must stay intact until explicitly unregistered.
+        assert!(state_a.is_transfer_active("t_active"));
+        state_a.unregister_transfer_stop("t_active", &existing_tok);
+        assert!(!state_a.is_transfer_active("t_active"));
+
+        // 5. authorized_pulls bait-and-switch protection and capacity cap.
+        let expected_hash = id_to_hex(&[0x11u8; 32]);
+        let wrong_hash = id_to_hex(&[0x22u8; 32]);
+        let stranger_did = [0x99u8; 32];
+        state_a.register_authorized_pull_expected(
+            "t_pin".to_string(),
+            bob.device_id(),
+            Some(dir_b.0.join("report.pdf")),
+            Some(25 * 1024 * 1024),
+            Some(expected_hash.clone()),
+        );
+        // Stranger cannot consume or match bob's authorization.
+        assert_eq!(
+            state_a.take_authorized_pull_for_offer(
+                "t_pin",
+                stranger_did,
+                25 * 1024 * 1024,
+                &expected_hash,
+            ),
+            AuthorizedPullMatch::NotAuthorized
+        );
+        // Compromised sender substituting a smaller file or wrong digest returns Mismatch and consumes entry.
+        assert_eq!(
+            state_a.take_authorized_pull_for_offer("t_pin", bob.device_id(), 1024, &wrong_hash,),
+            AuthorizedPullMatch::Mismatch
+        );
+        assert_eq!(
+            state_a.take_authorized_pull_for_offer(
+                "t_pin",
+                bob.device_id(),
+                25 * 1024 * 1024,
+                &expected_hash,
+            ),
+            AuthorizedPullMatch::NotAuthorized
+        );
+
+        // Matching identity + size + hash succeeds and consumes the one-shot authorization.
+        state_a.register_authorized_pull_expected(
+            "t_pin_ok".to_string(),
+            bob.device_id(),
+            Some(dir_b.0.join("report.pdf")),
+            Some(25 * 1024 * 1024),
+            Some(expected_hash.clone()),
+        );
+        assert_eq!(
+            state_a.take_authorized_pull_for_offer(
+                "t_pin_ok",
+                bob.device_id(),
+                25 * 1024 * 1024,
+                &expected_hash,
+            ),
+            AuthorizedPullMatch::Matched(Some(dir_b.0.join("report.pdf")))
+        );
+
+        // Cap enforcement keeps authorized_pulls bounded.
+        for i in 0..(crate::state::MAX_AUTHORIZED_PULLS + 20) {
+            state_a.register_authorized_pull(format!("t_cap_{i}"), bob.device_id(), None);
+        }
+        let len = state_a.authorized_pulls.lock().unwrap().len();
+        assert!(len <= crate::state::MAX_AUTHORIZED_PULLS);
+        state_a.clear_transient_transfer_state();
+        assert_eq!(state_a.authorized_pulls.lock().unwrap().len(), 0);
     }
 }

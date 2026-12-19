@@ -243,6 +243,15 @@ pub trait FileOfferPolicy: Send + Sync {
         None
     }
 
+    /// Atomically registers a receive stop token, returning `Err(reason)` if another active
+    /// stream already owns `transfer_id` (preventing concurrent `.part` writes and token clobber).
+    fn try_register_receive_stop_token(
+        &self,
+        transfer_id: &str,
+    ) -> Result<Option<TransferStopToken>, FileRejectReason> {
+        Ok(self.register_receive_stop_token(transfer_id))
+    }
+
     /// Called when an active incoming transfer exits so the policy can remove its stop token.
     fn unregister_receive_stop_token(&self, _transfer_id: &str, _token: &TransferStopToken) {}
 }
@@ -1032,6 +1041,41 @@ where
         .await;
     }
 
+    // Register cooperative stop token BEFORE opening `.part` so duplicate concurrent streams for
+    // the same `active_transfer_id` are rejected without racing on the file handle.
+    let recv_stop_token = match &cfg.offer_policy {
+        Some(policy) => match policy.try_register_receive_stop_token(&active_transfer_id) {
+            Ok(tok) => tok,
+            Err(reason) => {
+                return send_reject(
+                    &mut send,
+                    &offer.file_id,
+                    reason,
+                    "transfer already in progress".to_string(),
+                )
+                .await;
+            }
+        },
+        None => None,
+    };
+    struct StopTokenGuard {
+        policy: Option<Arc<dyn FileOfferPolicy>>,
+        transfer_id: String,
+        token: Option<TransferStopToken>,
+    }
+    impl Drop for StopTokenGuard {
+        fn drop(&mut self) {
+            if let (Some(policy), Some(tok)) = (&self.policy, &self.token) {
+                policy.unregister_receive_stop_token(&self.transfer_id, tok);
+            }
+        }
+    }
+    let _stop_guard = StopTokenGuard {
+        policy: cfg.offer_policy.clone(),
+        transfer_id: active_transfer_id.clone(),
+        token: recv_stop_token.clone(),
+    };
+
     // 5. Open or resume `<final_path>.part` via `lm_storage::PartTransferWriter`.
     let writer_final_path = active_final_path.clone();
     let offer_size = offer.size;
@@ -1126,29 +1170,6 @@ where
         MAX_FILE_FRAME_BYTES,
     )
     .await?;
-
-    // Register cooperative stop token for live pause/resume and cancel (unregistered on drop).
-    let recv_stop_token = cfg
-        .offer_policy
-        .as_ref()
-        .and_then(|p| p.register_receive_stop_token(&active_transfer_id));
-    struct StopTokenGuard {
-        policy: Option<Arc<dyn FileOfferPolicy>>,
-        transfer_id: String,
-        token: Option<TransferStopToken>,
-    }
-    impl Drop for StopTokenGuard {
-        fn drop(&mut self) {
-            if let (Some(policy), Some(tok)) = (&self.policy, &self.token) {
-                policy.unregister_receive_stop_token(&self.transfer_id, tok);
-            }
-        }
-    }
-    let _stop_guard = StopTokenGuard {
-        policy: cfg.offer_policy.clone(),
-        transfer_id: active_transfer_id.clone(),
-        token: recv_stop_token.clone(),
-    };
 
     // 7. Spawn dedicated blocking disk writer for pipelined chunk verification & `.part` writes.
     // `cmd_tx` is bounded (8 chunks) to cap RAM; `ack_tx` is unbounded to guarantee a cycle-free,
@@ -1520,7 +1541,7 @@ where
         }
         Err(err) => {
             drop(ack_rx);
-            pause_and_persist(
+            let persisted_pause = pause_and_persist(
                 &cmd_tx,
                 writer_handle,
                 &active_storage,
@@ -1528,6 +1549,19 @@ where
                 &active_transfer_id,
             )
             .await;
+            if !persisted_pause
+                && !matches!(err, NetError::TransferPaused { .. })
+                && let Some(storage) = &active_storage
+            {
+                let _ = storage
+                    .update_transfer_state(
+                        active_transfer_id.clone(),
+                        TransferState::Failed,
+                        None,
+                        now_unix_ms() as i64,
+                    )
+                    .await;
+            }
             Err(err)
         }
     }
@@ -1539,7 +1573,8 @@ async fn pause_and_persist(
     storage: &Option<Storage>,
     bitmap_sidecar_path: Option<&Path>,
     transfer_id: &str,
-) {
+) -> bool {
+    let mut persisted = false;
     let (pause_tx, pause_rx) = oneshot::channel();
     if cmd_tx.send(WriterCmd::Pause(pause_tx)).await.is_ok()
         && let Ok(Ok((bitmap, transferred))) = pause_rx.await
@@ -1557,8 +1592,10 @@ async fn pause_and_persist(
         } else if let Some(sidecar) = bitmap_sidecar_path {
             let _ = std::fs::write(sidecar, &bitmap);
         }
+        persisted = true;
     }
     let _ = writer_handle.await;
+    persisted
 }
 
 async fn send_reject<S, T>(

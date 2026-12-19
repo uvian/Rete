@@ -57,6 +57,9 @@ type RttCache = Arc<RwLock<HashMap<DeviceId, u16>>>;
 /// stalled peers can never pin `RelayStreamPermit` slots or spawn unbounded hung tasks.
 const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Bounded timeout for manual IP:port peer probes so unreachable LAN addresses fail promptly.
+const MANUAL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Configuration for spinning up a [`DirectNetNode`].
 pub struct NetNodeConfig {
     pub bind_ip: Ipv4Addr,
@@ -481,15 +484,36 @@ impl DirectNetNode {
         &self,
         addr: SocketAddr,
     ) -> Result<ControlHandshakeInfo, NetError> {
-        let (conn, peer_mtls) = self.connect_peer(addr, None).await?;
+        let start_gen = self.conn_pool.lock().await.generation;
         let profile = self.local_profile();
-        let mut ctrl = open_control_stream(&conn, peer_mtls, &profile).await?;
-        let peer_info = ctrl.peer().clone();
-        let _ = ctrl.finish();
+        let (conn, peer_info) = tokio::time::timeout(MANUAL_PROBE_TIMEOUT, async {
+            let (conn, peer_mtls) = self.connect_peer(addr, None).await?;
+            let mut ctrl = open_control_stream(&conn, peer_mtls, &profile).await?;
+            let peer_info = ctrl.peer().clone();
+            let _ = ctrl.finish();
+            Ok::<_, NetError>((conn, peer_info))
+        })
+        .await
+        .map_err(|_| {
+            NetError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "manual peer probe timed out",
+            ))
+        })??;
 
+        if peer_info.peer_device_id == self.local_device_id {
+            conn.close(quinn::VarInt::from_u32(0), b"self probe");
+            return Err(NetError::InvalidConfig(
+                "cannot register local device as manual peer",
+            ));
+        }
+
+        record_rtt(&self.rtt_cache, peer_info.peer_device_id, &conn);
         {
             let mut pool = self.conn_pool.lock().await;
-            pool.conns.insert(peer_info.peer_device_id, conn);
+            if pool.generation == start_gen {
+                pool.conns.insert(peer_info.peer_device_id, conn);
+            }
         }
         let discovered = DiscoveredPeer {
             user_id: peer_info.peer_user_id,
@@ -513,6 +537,12 @@ impl DirectNetNode {
         };
         self.discovery.register_manual_peer(discovered);
         Ok(peer_info)
+    }
+
+    /// Removes a peer from discovery routes and evicts any pooled QUIC connection.
+    pub async fn evict_peer(&self, device_id: &DeviceId) {
+        self.discovery.remove_peer(device_id);
+        evict_pooled_connection(&self.conn_pool, device_id).await;
     }
 
     /// Triggers immediate network-interface self-healing (rebind sockets + burst beacons + prune pool).

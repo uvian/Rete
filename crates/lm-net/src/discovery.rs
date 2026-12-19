@@ -521,13 +521,54 @@ impl DiscoveryState {
         self.route_table.all_routes()
     }
 
-    /// Directly registers or refreshes a verified peer (e.g., from manual IP:port addition).
-    pub fn upsert_manual_peer(&mut self, peer: DiscoveredPeer) -> DiscoveryEvent {
+    /// Directly registers or refreshes a verified peer (e.g., from manual IP:port addition),
+    /// preserving richer metadata already learned via UDP discovery beacons.
+    pub fn upsert_manual_peer(&mut self, mut peer: DiscoveredPeer) -> DiscoveryEvent {
+        if let Some(existing) = self.peers.get(&peer.device_id) {
+            if !existing.display_name.is_empty()
+                && (peer.display_name.is_empty() || peer.display_name == peer.device_name)
+            {
+                peer.display_name = existing.display_name.clone();
+            }
+            if peer.department.is_empty() && !existing.department.is_empty() {
+                peer.department = existing.department.clone();
+            }
+            if peer.status_text.is_empty() && !existing.status_text.is_empty() {
+                peer.status_text = existing.status_text.clone();
+            }
+            if peer.nic_name.is_none() {
+                peer.nic_name = existing.nic_name.clone();
+            }
+            if peer.subnet.is_none() {
+                peer.subnet = existing.subnet;
+            }
+            if existing.is_bridge && !peer.is_bridge {
+                peer.is_bridge = true;
+                peer.bridge_load = existing.bridge_load;
+            }
+            if existing.profile_version > peer.profile_version {
+                peer.profile_version = existing.profile_version;
+            }
+        }
         let _ = self.route_table.upsert_direct(peer.clone());
         match self.peers.insert(peer.device_id, peer.clone()) {
             None => DiscoveryEvent::PeerDiscovered(peer),
             Some(_) => DiscoveryEvent::PeerUpdated(peer),
         }
+    }
+
+    /// Removes a direct peer and any associated route entry (e.g. if blocked/revoked locally).
+    pub fn remove_peer(&mut self, device_id: &DeviceId) -> Option<DiscoveryEvent> {
+        let peer = self.peers.remove(device_id)?;
+        let _ = self.route_table.remove_direct(device_id);
+        if peer.is_bridge {
+            let _ = self.route_table.invalidate_bridge(device_id);
+        }
+        Some(DiscoveryEvent::PeerOffline {
+            device_id: peer.device_id,
+            user_id: peer.user_id,
+            display_name: peer.display_name,
+        })
     }
 
     /// Decodes, verifies, anti-replay checks, and records a raw UDP discovery/gossip datagram.
@@ -1283,14 +1324,14 @@ impl DiscoveryService {
 
                         if rebind_ok {
                             current_snapshot = new_snap.clone();
+                            if let Ok(mut guard) = state_bg.write() {
+                                guard.update_nic_snapshot(new_snap.clone());
+                            }
+                            let _ = events_bg.send(DiscoveryEvent::NetworkTopologyChanged {
+                                nic_snapshot: new_snap,
+                                reason,
+                            });
                         }
-                        if let Ok(mut guard) = state_bg.write() {
-                            guard.update_nic_snapshot(new_snap.clone());
-                        }
-                        let _ = events_bg.send(DiscoveryEvent::NetworkTopologyChanged {
-                            nic_snapshot: new_snap,
-                            reason,
-                        });
                         // Trigger 0s, 1s, 3s burst + immediate gossip round.
                         pending_burst = config.burst_delays.iter().copied().collect();
                         send_now = true;
@@ -1537,6 +1578,15 @@ impl DiscoveryService {
         if let Some(event) = ev {
             let _ = self.events_tx.send(event);
         }
+    }
+
+    /// Removes a peer from the discovery and direct routing tables.
+    pub fn remove_peer(&self, device_id: &DeviceId) {
+        let mut guard = match self.state.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let _ = guard.remove_peer(device_id);
     }
 
     /// Notifies the discovery engine of a network interface change or system wake event so it
@@ -2420,5 +2470,74 @@ mod tests {
         assert_eq!(state.replay_cache_lens(), (1, 1));
         state.sweep_expired(t0 + REPLAY_WINDOW_TTL + Duration::from_secs(1));
         assert_eq!(state.replay_cache_lens(), (0, 0));
+    }
+
+    #[test]
+    fn upsert_manual_peer_preserves_existing_richer_discovery_metadata() {
+        let local_kp = DeviceKeypair::generate();
+        let bridge_kp = DeviceKeypair::generate();
+        let user_kp = UserKeypair::generate();
+        let net_hash = derive_network_hash("");
+        let nic_snap = NicSnapshot {
+            nics: vec![PhysicalNic {
+                name: "Ethernet".to_string(),
+                ip: Ipv4Addr::new(192, 168, 1, 10),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                network: Ipv4Addr::new(192, 168, 1, 0),
+                broadcast: Ipv4Addr::new(192, 168, 1, 255),
+                prefix_len: 24,
+            }],
+            is_bridge: false,
+        };
+        let mut state = DiscoveryState::new(
+            local_kp.device_id(),
+            net_hash,
+            nic_snap,
+            Duration::from_secs(20),
+        );
+        let t0 = Instant::now();
+        let mut beacon = make_signed_beacon(&bridge_kp, user_kp.user_id(), net_hash, 1, 1, "王工");
+        beacon.is_bridge = true;
+        beacon.bridge_load = 23;
+        beacon.department = "结构所".to_string();
+        beacon.status_text = "出图中".to_string();
+        bridge_kp.sign_beacon(&mut beacon).unwrap();
+        let raw = encode_udp_datagram(&UdpDatagram::DiscoveryBeacon(beacon)).unwrap();
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 47681);
+        assert!(matches!(
+            state.process_raw_datagram(&raw, src, t0),
+            DatagramOutcome::Accepted(_)
+        ));
+
+        let manual = DiscoveredPeer {
+            user_id: user_kp.user_id(),
+            device_id: bridge_kp.device_id(),
+            dev_pk: bridge_kp.public_key(),
+            display_name: "Workstation".to_string(),
+            department: String::new(),
+            device_name: "Workstation".to_string(),
+            device_type: DeviceType::Desktop,
+            presence: PresenceStatus::Online,
+            status_text: String::new(),
+            profile_version: 1,
+            app_version: "0.1.0".to_string(),
+            quic_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 47682),
+            nic_name: None,
+            subnet: None,
+            is_bridge: false,
+            bridge_load: 0,
+            capability_flags: CAP_DEFAULT_DESKTOP,
+            last_seen: t0 + Duration::from_secs(1),
+        };
+        let _ = state.upsert_manual_peer(manual);
+
+        let kept = state.get_peer(&bridge_kp.device_id()).expect("peer exists");
+        assert_eq!(kept.display_name, "王工");
+        assert_eq!(kept.department, "结构所");
+        assert_eq!(kept.status_text, "出图中");
+        assert_eq!(kept.nic_name.as_deref(), Some("Ethernet"));
+        assert!(kept.subnet.is_some());
+        assert!(kept.is_bridge);
+        assert_eq!(kept.bridge_load, 23);
     }
 }

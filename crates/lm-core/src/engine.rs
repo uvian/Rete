@@ -587,6 +587,14 @@ impl LimesCore {
     pub async fn add_manual_peer(&self, addr: SocketAddr) -> Result<PeerRoute, CoreError> {
         let net = self.state.net()?;
         let info = net.probe_and_register_peer(addr).await?;
+        if self.state.is_user_blocked(&info.peer_user_id)
+            || self
+                .state
+                .is_device_revoked_for_user(&info.peer_user_id, &info.peer_device_id)
+        {
+            net.evict_peer(&info.peer_device_id).await;
+            return Err(CoreError::PeerBlocked);
+        }
         let now_ms = now_unix_ms() as i64;
         self.state
             .record_verified_peer_cert(&info.peer_cert, None, now_ms)
@@ -2259,7 +2267,19 @@ impl LimesCore {
     pub async fn cancel_transfer(&self, transfer_id: String) -> Result<bool, CoreError> {
         self.state.remove_authorized_pull(&transfer_id);
         let signaled = self.state.request_transfer_cancel(&transfer_id);
-        if let Ok(mut set) = self.state.canceled_transfers.lock() {
+        let rec_opt = self
+            .state
+            .storage
+            .get_file_transfer(transfer_id.clone())
+            .await?;
+        if rec_opt
+            .as_ref()
+            .is_some_and(|r| r.direction == TransferDirection::Send && !r.state.is_ended())
+        {
+            let mut set = match self.state.canceled_transfers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
             set.insert(transfer_id.clone());
         }
         let updated = self
@@ -2361,6 +2381,9 @@ impl LimesCore {
         if rec.state == TransferState::Canceled {
             return Err(CoreError::InvalidArgument("该传输已取消".to_string()));
         }
+        if self.state.is_transfer_active(&transfer_id) {
+            return Ok(());
+        }
 
         let peer_device_id = hex_to_id(&rec.peer_did)
             .map_err(|_| CoreError::InvalidArgument("无效的发送端设备标识".to_string()))?;
@@ -2375,9 +2398,15 @@ impl LimesCore {
         };
 
         let prev_state = rec.state;
-        // Authorize incoming Stream 0x02 offer BEFORE sending FilePullRequest to avoid races.
-        self.state
-            .register_authorized_pull(transfer_id.clone(), peer_device_id, custom_save_path);
+        // Authorize incoming Stream 0x02 offer BEFORE sending FilePullRequest to avoid races,
+        // pinning expected size and BLAKE3 digest to block bait-and-switch responses.
+        self.state.register_authorized_pull_expected(
+            transfer_id.clone(),
+            peer_device_id,
+            custom_save_path,
+            (rec.total_size > 0).then_some(rec.total_size),
+            rec.blake3_hash.clone(),
+        );
         let _ = self
             .state
             .storage
@@ -5579,9 +5608,7 @@ impl LimesCore {
     /// `PRAGMA wal_checkpoint(TRUNCATE)` so `limes.db` is completely flushed before exiting.
     pub async fn prepare_for_exit(&self) -> Result<(), CoreError> {
         let _ = self.shutdown_tx.send(true);
-        if let Ok(mut pending) = self.state.pending_transfers.lock() {
-            pending.clear();
-        }
+        self.state.clear_transient_transfer_state();
         let net_arc = self.state.net.write().ok().and_then(|mut g| g.take());
         if let Some(net) = net_arc {
             net.stop();
@@ -5595,6 +5622,7 @@ impl LimesCore {
 
     /// Gracefully stops background tasks and shuts down `lm-net` (`DirectNetNode`).
     pub async fn shutdown(mut self) {
+        self.state.clear_transient_transfer_state();
         let _ = self.shutdown_tx.send(true);
         if let Some(h) = self.net_event_task.take() {
             let _ = h.await;
@@ -5605,9 +5633,7 @@ impl LimesCore {
         if let Some(h) = self.send_queue_task.take() {
             let _ = h.await;
         }
-        if let Ok(mut pending) = self.state.pending_transfers.lock() {
-            pending.clear();
-        }
+        self.state.clear_transient_transfer_state();
         // Break the Arc<SharedCoreState> <-> Arc<DirectNetNode> reference cycle and stop all sockets.
         let net_arc = self.state.net.write().ok().and_then(|mut g| g.take());
         if let Some(net) = net_arc {
@@ -6114,6 +6140,7 @@ fn spawn_outbox_worker(
                     let _ = drain_outbox_once(&state, target_uid).await;
                 }
                 _ = ticker.tick() => {
+                    state.prune_expired_authorized_pulls();
                     let _ = drain_outbox_once(&state, None).await;
                 }
             }
@@ -6243,10 +6270,46 @@ async fn process_queued_send_job(state: &Arc<SharedCoreState>, job: QueuedSendJo
     run_outbound_send_job(state, job, true).await;
 }
 
+pub(crate) struct SendStopGuard {
+    state: Arc<SharedCoreState>,
+    transfer_id: String,
+    token: lm_net::TransferStopToken,
+}
+
+impl SendStopGuard {
+    pub(crate) fn new(
+        state: Arc<SharedCoreState>,
+        transfer_id: String,
+        token: lm_net::TransferStopToken,
+    ) -> Self {
+        Self {
+            state,
+            transfer_id,
+            token,
+        }
+    }
+}
+
+impl Drop for SendStopGuard {
+    fn drop(&mut self) {
+        self.state
+            .unregister_transfer_stop(&self.transfer_id, &self.token);
+    }
+}
+
 pub(crate) async fn run_outbound_send_job(
     state: &Arc<SharedCoreState>,
     job: QueuedSendJob,
     respect_queue_state: bool,
+) {
+    run_outbound_send_job_with_token(state, job, respect_queue_state, None).await;
+}
+
+pub(crate) async fn run_outbound_send_job_with_token(
+    state: &Arc<SharedCoreState>,
+    job: QueuedSendJob,
+    respect_queue_state: bool,
+    pre_registered_token: Option<lm_net::TransferStopToken>,
 ) {
     let is_canceled = state
         .canceled_transfers
@@ -6262,27 +6325,27 @@ pub(crate) async fn run_outbound_send_job(
             .storage
             .get_file_transfer(job.transfer_id.clone())
             .await
-        && matches!(rec.state, TransferState::Paused | TransferState::Canceled)
+        && matches!(
+            rec.state,
+            TransferState::Paused | TransferState::Canceled | TransferState::Done
+        )
     {
         return;
     }
 
-    let stop_token = state.register_transfer_stop(job.transfer_id.clone());
-    struct SendStopGuard {
-        state: Arc<SharedCoreState>,
-        transfer_id: String,
-        token: lm_net::TransferStopToken,
-    }
-    impl Drop for SendStopGuard {
-        fn drop(&mut self) {
-            self.state
-                .unregister_transfer_stop(&self.transfer_id, &self.token);
+    let (stop_token, _owned_guard) = match pre_registered_token {
+        Some(tok) => (tok, None),
+        None => {
+            let Some(tok) = state.try_register_transfer_stop(job.transfer_id.clone()) else {
+                debug!(
+                    transfer_id = %job.transfer_id,
+                    "skipping outbound send job because transfer_id is already active"
+                );
+                return;
+            };
+            let guard = SendStopGuard::new(Arc::clone(state), job.transfer_id.clone(), tok.clone());
+            (tok, Some(guard))
         }
-    }
-    let _stop_guard = SendStopGuard {
-        state: Arc::clone(state),
-        transfer_id: job.transfer_id.clone(),
-        token: stop_token.clone(),
     };
 
     let now_ms = now_unix_ms() as i64;
@@ -6349,26 +6412,43 @@ pub(crate) async fn run_outbound_send_job(
             });
         }
         Err(NetError::TransferPaused { .. }) => {
-            let _ = state
+            // Only transition Transferring -> Paused so we never clobber a concurrent Queued resume.
+            if let Ok(Some(cur)) = state
                 .storage
-                .update_transfer_state(
-                    job.transfer_id.clone(),
-                    TransferState::Paused,
-                    None,
-                    now_unix_ms() as i64,
-                )
-                .await;
+                .get_file_transfer(job.transfer_id.clone())
+                .await
+                && cur.state == TransferState::Transferring
+            {
+                let _ = state
+                    .storage
+                    .update_transfer_state(
+                        job.transfer_id.clone(),
+                        TransferState::Paused,
+                        None,
+                        now_unix_ms() as i64,
+                    )
+                    .await;
+            }
         }
         Err(NetError::TransferCanceled { .. }) => {
-            let _ = state
+            let current_state = state
                 .storage
-                .update_transfer_state(
-                    job.transfer_id.clone(),
-                    TransferState::Canceled,
-                    None,
-                    now_unix_ms() as i64,
-                )
-                .await;
+                .get_file_transfer(job.transfer_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.state);
+            if current_state != Some(TransferState::Done) {
+                let _ = state
+                    .storage
+                    .update_transfer_state(
+                        job.transfer_id.clone(),
+                        TransferState::Canceled,
+                        None,
+                        now_unix_ms() as i64,
+                    )
+                    .await;
+            }
         }
         Err(NetError::TransferRejected { reason, detail }) => {
             let _ = state
@@ -6390,27 +6470,43 @@ pub(crate) async fn run_outbound_send_job(
         }
         Err(err) => {
             if stop_token.kind() == lm_net::TransferAbortKind::Pause {
-                let _ = state
+                if let Ok(Some(cur)) = state
                     .storage
-                    .update_transfer_state(
-                        job.transfer_id.clone(),
-                        TransferState::Paused,
-                        None,
-                        now_unix_ms() as i64,
-                    )
-                    .await;
+                    .get_file_transfer(job.transfer_id.clone())
+                    .await
+                    && cur.state == TransferState::Transferring
+                {
+                    let _ = state
+                        .storage
+                        .update_transfer_state(
+                            job.transfer_id.clone(),
+                            TransferState::Paused,
+                            None,
+                            now_unix_ms() as i64,
+                        )
+                        .await;
+                }
                 return;
             }
             if stop_token.kind() == lm_net::TransferAbortKind::Cancel {
-                let _ = state
+                let current_state = state
                     .storage
-                    .update_transfer_state(
-                        job.transfer_id.clone(),
-                        TransferState::Canceled,
-                        None,
-                        now_unix_ms() as i64,
-                    )
-                    .await;
+                    .get_file_transfer(job.transfer_id.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.state);
+                if current_state != Some(TransferState::Done) {
+                    let _ = state
+                        .storage
+                        .update_transfer_state(
+                            job.transfer_id.clone(),
+                            TransferState::Canceled,
+                            None,
+                            now_unix_ms() as i64,
+                        )
+                        .await;
+                }
                 return;
             }
             let current_state = state

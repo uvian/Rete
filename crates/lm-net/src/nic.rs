@@ -49,14 +49,17 @@ const DEFAULT_VIRTUAL_SUBSTRINGS: &[&str] = &[
     "ccmni",
     "pdp",
     "seth_lte",
+    "wwan",
     "dummy",
     "p2p",
     "swlan",
+    "softap",
     "ap0",
+    "ip6tnl",
 ];
 
 /// Virtual interface prefixes that should match at interface-name start (e.g. `br-1234`, `cni0`, `tun0`).
-const DEFAULT_VIRTUAL_PREFIXES: &[&str] = &["br-", "cni", "tun"];
+const DEFAULT_VIRTUAL_PREFIXES: &[&str] = &["br-", "cni", "tun", "clat", "v4-", "epdg", "ipsec"];
 
 /// Raw IPv4 interface description extracted from the OS or constructed in unit tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +162,9 @@ pub fn is_virtual_nic_name(name: &str) -> bool {
         || is_numbered_prefix(&lower, "tun")
         || is_numbered_prefix(&lower, "tap")
         || is_numbered_prefix(&lower, "wg")
+        || is_numbered_prefix(&lower, "ap")
+        || is_numbered_prefix(&lower, "ppp")
+        || is_numbered_prefix(&lower, "sit")
     {
         return true;
     }
@@ -491,5 +497,31 @@ mod tests {
         let resolved = resolve_nic_snapshot_with_fallback(empty, &bad_fallback, &cfg);
         assert!(resolved.nics.is_empty());
         assert!(!resolved.is_bridge);
+    }
+
+    #[test]
+    fn filters_extended_android_cellular_vpn_hotspot_and_preserves_lan() {
+        let interfaces = vec![
+            raw("wwan0", [10, 100, 1, 2], [255, 255, 255, 0]),
+            raw("softap0", [192, 168, 43, 1], [255, 255, 255, 0]),
+            raw("ap1", [192, 168, 45, 1], [255, 255, 255, 0]),
+            raw("clat4", [192, 0, 0, 4], [255, 255, 255, 248]),
+            raw("v4-rmnet_data0", [192, 0, 0, 2], [255, 255, 255, 248]),
+            raw("epdg0", [10, 101, 1, 2], [255, 255, 255, 0]),
+            raw("ppp0", [10, 102, 1, 2], [255, 255, 255, 255]),
+            raw("ipsec0", [10, 103, 1, 2], [255, 255, 255, 0]),
+            raw("sit0", [10, 104, 1, 2], [255, 255, 255, 0]),
+            raw("ip6tnl0", [10, 105, 1, 2], [255, 255, 255, 0]),
+            // Legal Wi-Fi and Ethernet adapters MUST remain allowed.
+            raw("wlan0", [192, 168, 1, 10], [255, 255, 255, 0]),
+            raw("wlan1", [192, 168, 2, 10], [255, 255, 255, 0]),
+            raw("eth0", [10, 10, 0, 10], [255, 255, 255, 0]),
+            raw("en0", [172, 16, 0, 10], [255, 255, 255, 0]),
+        ];
+
+        let snap = filter_interfaces(&interfaces, &NicFilterConfig::default());
+        let names: Vec<&str> = snap.nics.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["wlan0", "wlan1", "eth0", "en0"]);
+        assert!(snap.is_bridge);
     }
 }

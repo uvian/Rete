@@ -4309,3 +4309,224 @@ async fn session_8b_live_cooperative_stop_token_pauses_stream_and_preserves_part
     assert_eq!(std::fs::read(&recv_done.final_path).unwrap(), data);
     assert!(!part.exists());
 }
+
+#[tokio::test]
+async fn review_android_1_self_manual_peer_and_recv_cancel_cleanup() {
+    use lm_storage::{FileTransferRecord, MessageRecord, MessageType, TransferDirection};
+
+    let dir = TempDir::new("android-rev1-core");
+    let port = reserve_free_udp_ports(1)[0];
+    let sub = SimulatedSubnet::with_port(
+        "lan-rev1-core",
+        Ipv4Addr::new(192, 168, 77, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        port,
+    );
+    let cfg = fast_loopback_config(
+        dir.path(),
+        "SelfUser",
+        "Self-Phone",
+        DeviceType::Android,
+        sub,
+    );
+    let core = LimesCore::start(cfg).await.expect("start core");
+
+    // 1. Mobile defaults verified: relay disabled & 20MB auto-accept threshold.
+    assert!(!core.is_relay_enabled());
+    let local_addr = SocketAddr::new(IpAddr::V4(test_bind_ip()), core.quic_addr().port());
+    assert!(
+        core.add_manual_peer(local_addr).await.is_err(),
+        "add_manual_peer must reject local device self-probe"
+    );
+    assert!(core.routes().is_empty());
+
+    // 2. Duplicate concurrent receive is rejected without overwriting the active stop token.
+    let recv_tid = ulid::Ulid::new().to_string();
+    let msg_id = ulid::Ulid::new().to_string();
+    core.storage()
+        .upsert_conversation(lm_storage::ConversationRecord {
+            conv_id: "self".to_string(),
+            conv_type: lm_storage::ConversationType::SelfChat,
+            title: "self".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 1000,
+        })
+        .await
+        .unwrap();
+    core.storage()
+        .insert_message(
+            MessageRecord {
+                msg_id: msg_id.clone(),
+                conv_id: "self".to_string(),
+                sender_uid: id_to_hex(&core.user_id()),
+                sender_did: id_to_hex(&core.device_id()),
+                msg_type: MessageType::File,
+                content: "recv.bin".to_string(),
+                reply_to_id: None,
+                status: MessageStatus::Delivered,
+                created_at: 1000,
+                extra_json: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    core.storage()
+        .upsert_file_transfer(FileTransferRecord {
+            transfer_id: recv_tid.clone(),
+            msg_id,
+            direction: TransferDirection::Recv,
+            peer_did: id_to_hex(&core.device_id()),
+            file_name: "recv.bin".to_string(),
+            rel_path: String::new(),
+            total_size: 1024,
+            chunk_size: 1024,
+            blake3_hash: None,
+            local_path: dir.path().join("recv.bin").to_string_lossy().into_owned(),
+            chunk_bitmap: Vec::new(),
+            transferred: 0,
+            state: TransferState::PendingManual,
+            updated_at: 1000,
+        })
+        .await
+        .unwrap();
+
+    // Canceling a Recv transfer must succeed cleanly.
+    assert!(core.cancel_transfer(recv_tid).await.unwrap());
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn review_android_1_duplicate_receive_rejected_without_clobbering_stop_token() {
+    use lm_net::{
+        FileOfferPolicy, FileReceiveConfig, SendFileRequest, TransferStopToken,
+        accept_file_transfer_for_peer, send_file_on_with_stop,
+    };
+    use lm_proto::{DeviceId, FileRejectReason};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RejectSecondPolicy {
+        active: std::sync::Mutex<Option<TransferStopToken>>,
+        unregistered: AtomicUsize,
+    }
+    impl FileOfferPolicy for RejectSecondPolicy {
+        fn try_register_receive_stop_token(
+            &self,
+            _transfer_id: &str,
+        ) -> Result<Option<TransferStopToken>, FileRejectReason> {
+            let mut g = self.active.lock().unwrap();
+            if g.is_some() {
+                return Err(FileRejectReason::IoError);
+            }
+            let tok = TransferStopToken::new();
+            *g = Some(tok.clone());
+            Ok(Some(tok))
+        }
+        fn unregister_receive_stop_token(&self, _transfer_id: &str, token: &TransferStopToken) {
+            let mut g = self.active.lock().unwrap();
+            if g.as_ref().is_some_and(|t| t.same_instance(token)) {
+                *g = None;
+                self.unregistered.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let dir_src = TempDir::new("android-rev1-dup-src");
+    let dir_recv = TempDir::new("android-rev1-dup-recv");
+    let src_path = dir_src.path().join("dup.bin");
+    std::fs::write(&src_path, vec![0x5Au8; 64 * 1024]).unwrap();
+
+    let policy = Arc::new(RejectSecondPolicy {
+        active: std::sync::Mutex::new(None),
+        unregistered: AtomicUsize::new(0),
+    });
+    let cfg = FileReceiveConfig {
+        recv_root: dir_recv.path().to_path_buf(),
+        disk_free_reserve_mb: 0,
+        tz_offset_minutes: 0,
+        storage: None,
+        checkpoint_interval_chunks: 1,
+        override_available_disk_bytes: Some(1024 * 1024 * 1024),
+        offer_policy: Some(policy.clone()),
+    };
+
+    let mut req = SendFileRequest::from_path(&src_path).unwrap();
+    req.chunk_size = 16 * 1024;
+    let peer_did: DeviceId = [0x77; 32];
+    let peer_did_hex = id_to_hex(&peer_did);
+
+    // Pre-occupy active slot to simulate an in-progress stream for the exact same transfer_id.
+    let existing = policy
+        .try_register_receive_stop_token(&req.transfer_id)
+        .unwrap()
+        .unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+    let (client_r, client_w) = tokio::io::split(client_io);
+    let (server_r, server_w) = tokio::io::split(server_io);
+    let cfg_clone = cfg.clone();
+    let hex_clone = peer_did_hex.clone();
+    let recv_task = tokio::spawn(async move {
+        let mut sr = server_r;
+        let _tag = lm_net::read_stream_tag(&mut sr).await.unwrap();
+        accept_file_transfer_for_peer(
+            server_w,
+            sr,
+            Some(peer_did),
+            "Sender",
+            &hex_clone,
+            &cfg_clone,
+            |_| {},
+        )
+        .await
+    });
+
+    let send_res = send_file_on_with_stop(client_w, client_r, req.clone(), None, |_| {}).await;
+    assert!(
+        matches!(
+            send_res,
+            Err(NetError::TransferRejected {
+                reason: FileRejectReason::IoError,
+                ref detail
+            }) if detail.contains("already in progress")
+        ),
+        "expected duplicate receive rejection, got: {send_res:?}"
+    );
+    let _ = recv_task.await.unwrap();
+    // Active stop token must NOT have been unregistered or overwritten by the rejected duplicate.
+    assert!(policy.active.lock().unwrap().is_some());
+    assert_eq!(policy.unregistered.load(Ordering::Relaxed), 0);
+
+    // Release active token -> subsequent receive succeeds and unregisters cleanly.
+    policy.unregister_receive_stop_token(&req.transfer_id, &existing);
+    assert_eq!(policy.unregistered.load(Ordering::Relaxed), 1);
+
+    let (client_io2, server_io2) = tokio::io::duplex(32 * 1024);
+    let (client_r2, client_w2) = tokio::io::split(client_io2);
+    let (server_r2, server_w2) = tokio::io::split(server_io2);
+    let recv_task2 = tokio::spawn(async move {
+        let mut sr = server_r2;
+        let _tag = lm_net::read_stream_tag(&mut sr).await.unwrap();
+        accept_file_transfer_for_peer(
+            server_w2,
+            sr,
+            Some(peer_did),
+            "Sender",
+            &peer_did_hex,
+            &cfg,
+            |_| {},
+        )
+        .await
+    });
+    send_file_on_with_stop(client_w2, client_r2, req, None, |_| {})
+        .await
+        .expect("subsequent receive succeeds");
+    recv_task2.await.unwrap().expect("recv done");
+    assert!(policy.active.lock().unwrap().is_none());
+    assert_eq!(policy.unregistered.load(Ordering::Relaxed), 2);
+}

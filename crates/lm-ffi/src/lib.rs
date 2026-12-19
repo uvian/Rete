@@ -7,23 +7,24 @@
 pub mod error;
 pub mod types;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::JoinHandle as ThreadJoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lm_core::{
     CoreConfig, CoreEvent, LimesCore, SELF_CONV_ID, hex_to_id, humanize_share_error, id_to_hex,
 };
 use lm_net::RawIpv4Interface;
 use lm_proto::{CardActionKind, ClipboardPayload, NudgeAckStatus, PROTO_VERSION, PairingQrPayload};
-use lm_storage::{MessageRecord, MessageStatus, MessageType, TransferState, cas_object_path};
+use lm_storage::{MessageRecord, MessageStatus, MessageType, cas_object_path};
 use serde::Deserialize;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::warn;
 
 pub use error::FfiError;
 pub use types::*;
@@ -84,12 +85,29 @@ pub fn start_engine(
     let core = Arc::new(runtime.block_on(LimesCore::start(cfg))?);
 
     let listener: Arc<RwLock<Option<Arc<dyn CoreEventListener>>>> = Arc::new(RwLock::new(None));
-    let event_task = spawn_event_bridge(&runtime, Arc::clone(&core), Arc::clone(&listener));
+    let event_pump = Arc::new(EventPump::new(PROGRESS_THROTTLE));
+    let dispatch_thread =
+        match spawn_event_dispatcher(Arc::clone(&event_pump), Arc::clone(&listener)) {
+            Ok(h) => h,
+            Err(e) => {
+                event_pump.close();
+                if let Ok(owned) = Arc::try_unwrap(core) {
+                    runtime.block_on(owned.shutdown());
+                }
+                runtime.shutdown_timeout(Duration::from_secs(1));
+                return Err(FfiError::Internal {
+                    msg: format!("failed to spawn event dispatcher thread: {e}"),
+                });
+            }
+        };
+    let event_task = spawn_event_bridge(&runtime, Arc::clone(&core), Arc::clone(&event_pump));
 
     Ok(Arc::new(ReteMobileEngine {
-        runtime: Mutex::new(Some(runtime)),
+        runtime: RwLock::new(Some(runtime)),
         core: RwLock::new(Some(core)),
         listener,
+        event_pump,
+        dispatch_thread: Mutex::new(Some(dispatch_thread)),
         event_task: Mutex::new(Some(event_task)),
         android_auto_accept_max_mb: auto_accept_mb,
     }))
@@ -98,9 +116,11 @@ pub fn start_engine(
 /// Cross-thread-safe mobile engine facade hosting an isolated Tokio runtime and `Arc<LimesCore>`.
 #[derive(uniffi::Object)]
 pub struct ReteMobileEngine {
-    runtime: Mutex<Option<Runtime>>,
+    runtime: RwLock<Option<Runtime>>,
     core: RwLock<Option<Arc<LimesCore>>>,
     listener: Arc<RwLock<Option<Arc<dyn CoreEventListener>>>>,
+    event_pump: Arc<EventPump>,
+    dispatch_thread: Mutex<Option<ThreadJoinHandle<()>>>,
     event_task: Mutex<Option<JoinHandle<()>>>,
     android_auto_accept_max_mb: u64,
 }
@@ -120,7 +140,12 @@ impl ReteMobileEngine {
     where
         F: std::future::Future<Output = Result<T, FfiError>>,
     {
-        let rt_guard = self.runtime.lock().map_err(|_| FfiError::Internal {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(FfiError::Internal {
+                msg: "cannot call blocking FFI method from async runtime thread".to_string(),
+            });
+        }
+        let rt_guard = self.runtime.read().map_err(|_| FfiError::Internal {
             msg: "runtime lock poisoned".to_string(),
         })?;
         let rt = rt_guard.as_ref().ok_or(FfiError::NotRunning)?;
@@ -136,16 +161,20 @@ impl ReteMobileEngine {
 
     /// Registers or replaces the real-time event listener pushed from `lm-core`.
     pub fn set_event_listener(&self, listener: Box<dyn CoreEventListener>) {
-        if let Ok(mut guard) = self.listener.write() {
-            *guard = Some(Arc::from(listener));
-        }
+        let mut guard = match self.listener.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = Some(Arc::from(listener));
     }
 
     /// Clears the registered event listener (e.g., when tearing down callbacks).
     pub fn clear_event_listener(&self) {
-        if let Ok(mut guard) = self.listener.write() {
-            *guard = None;
-        }
+        let mut guard = match self.listener.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = None;
     }
 
     /// Returns whether the core engine is currently running.
@@ -155,35 +184,113 @@ impl ReteMobileEngine {
 
     /// Gracefully stops the event bridge, flushes SQLite WAL, shuts down QUIC/UDP, and drops the runtime.
     pub fn shutdown(&self) {
-        if let Ok(mut l) = self.listener.write() {
+        {
+            let mut l = match self.listener.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
             *l = None;
         }
-        if let Ok(mut task_guard) = self.event_task.lock()
-            && let Some(handle) = task_guard.take()
-        {
-            handle.abort();
-        }
-        let core_opt = self.core.write().ok().and_then(|mut g| g.take());
-        let rt_opt = self.runtime.lock().ok().and_then(|mut g| g.take());
+        self.event_pump.close();
 
-        match (core_opt, rt_opt) {
+        let dispatch_opt = {
+            let mut guard = match self.dispatch_thread.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.take()
+        };
+        if let Some(handle) = dispatch_opt
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+
+        let event_task_opt = {
+            let mut task_guard = match self.event_task.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            task_guard.take()
+        };
+
+        let core_opt = {
+            let mut guard = match self.core.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.take()
+        };
+
+        // Close QUIC/discovery sockets before waiting for `runtime.write()` so any in-flight
+        // network FFI call unwinds promptly instead of delaying shutdown until idle timeout.
+        if let Some(ref core_arc) = core_opt
+            && let Ok(net) = core_arc.net()
+        {
+            net.stop();
+        }
+
+        let rt_opt = {
+            let mut guard = match self.runtime.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.take()
+        };
+
+        if core_opt.is_none() && rt_opt.is_none() && event_task_opt.is_none() {
+            return;
+        }
+
+        let finish_shutdown = move || match (core_opt, rt_opt) {
             (Some(core_arc), Some(rt)) => {
+                if let Some(handle) = event_task_opt {
+                    handle.abort();
+                    let _ = rt.block_on(handle);
+                }
+                let db = core_arc.storage().db().clone();
                 match Arc::try_unwrap(core_arc) {
                     Ok(core) => {
                         rt.block_on(core.shutdown());
+                        let _ =
+                            rt.block_on(rt.spawn_blocking(move || db.checkpoint_wal_truncate()));
                     }
                     Err(shared) => {
                         let _ = rt.block_on(shared.prepare_for_exit());
                         drop(shared);
                     }
                 }
-                rt.shutdown_timeout(std::time::Duration::from_secs(2));
+                rt.shutdown_timeout(Duration::from_secs(2));
             }
             (None, Some(rt)) => {
-                rt.shutdown_timeout(std::time::Duration::from_secs(1));
+                if let Some(handle) = event_task_opt {
+                    handle.abort();
+                    let _ = rt.block_on(handle);
+                }
+                rt.shutdown_timeout(Duration::from_secs(1));
             }
-            (Some(core_arc), None) => drop(core_arc),
-            (None, None) => {}
+            (Some(core_arc), None) => {
+                if let Some(handle) = event_task_opt {
+                    handle.abort();
+                }
+                drop(core_arc);
+            }
+            (None, None) => {
+                if let Some(handle) = event_task_opt {
+                    handle.abort();
+                }
+            }
+        };
+
+        if tokio::runtime::Handle::try_current().is_ok() {
+            if let Ok(joiner) = std::thread::Builder::new()
+                .name("rete-shutdown".to_string())
+                .spawn(finish_shutdown)
+            {
+                let _ = joiner.join();
+            }
+        } else {
+            finish_shutdown();
         }
     }
 
@@ -270,8 +377,8 @@ impl ReteMobileEngine {
             relay_bytes_per_sec: core.relay_bytes_per_sec(),
             network_id: core.network_id(),
             nics,
-            online_peer_count: online_users.len() as u32,
-            online_device_count: routes.len() as u32,
+            online_peer_count: sat_u32(online_users.len()),
+            online_device_count: sat_u32(routes.len()),
             android_auto_accept_max_mb: self.android_auto_accept_max_mb,
         })
     }
@@ -384,7 +491,7 @@ impl ReteMobileEngine {
                 .into_iter()
                 .map(|p| {
                     let user_routes = routes_by_uid.get(&p.user_id);
-                    let device_count = user_routes.map(|v| v.len()).unwrap_or(0) as u32;
+                    let device_count = sat_u32(user_routes.map(|v| v.len()).unwrap_or(0));
                     let best = user_routes.and_then(|v| {
                         v.iter()
                             .find(|r| matches!(r.route, lm_net::Route::Direct(_)))
@@ -548,9 +655,9 @@ impl ReteMobileEngine {
                     })
                     .collect(),
                 unread_user_ids: st.unread_members,
-                read_count: st.read_count as u32,
-                unread_count: st.unread_count as u32,
-                total_target_count: st.total_target_count as u32,
+                read_count: sat_u32(st.read_count),
+                unread_count: sat_u32(st.unread_count),
+                total_target_count: sat_u32(st.total_target_count),
             })
         })
     }
@@ -667,7 +774,7 @@ impl ReteMobileEngine {
             Ok(FfiSendResult {
                 msg_id: report.msg_id,
                 conv_id: report.conv_id,
-                delivered_devices: report.delivered_devices as u32,
+                delivered_devices: sat_u32(report.delivered_devices),
                 queued_offline: report.queued_offline,
                 offline_notice: report.offline_notice,
             })
@@ -716,7 +823,7 @@ impl ReteMobileEngine {
                 .map(|m| m.msg_id)
                 .collect();
             let count = core.mark_messages_read(conv_id, unread_msg_ids).await?;
-            Ok(count as u32)
+            Ok(sat_u32(count))
         })
     }
 
@@ -842,15 +949,14 @@ impl ReteMobileEngine {
             match core.reject_pending_transfer(transfer_id.clone()).await {
                 Ok(()) => Ok(()),
                 Err(lm_core::CoreError::TransferNotFound(_)) => {
-                    let _ = core
+                    if let Some(rec) = core
                         .storage()
-                        .update_transfer_state(
-                            transfer_id,
-                            TransferState::Canceled,
-                            None,
-                            now_unix_ms() as i64,
-                        )
-                        .await?;
+                        .get_file_transfer(transfer_id.clone())
+                        .await?
+                        && !rec.state.is_ended()
+                    {
+                        let _ = core.cancel_transfer(transfer_id).await?;
+                    }
                     Ok(())
                 }
                 Err(err) => Err(err.into()),
@@ -951,7 +1057,7 @@ impl ReteMobileEngine {
         let core = self.core_handle()?;
         self.block_on(async move {
             let sent = core.sync_clipboard(ClipboardPayload::Text(text)).await?;
-            Ok(sent as u32)
+            Ok(sat_u32(sent))
         })
     }
 
@@ -1093,10 +1199,199 @@ impl Drop for ReteMobileEngine {
     }
 }
 
+/// Minimum interval between consecutive non-terminal `FileTransferProgress` callbacks per
+/// `transfer_id` pushed across JNI to Kotlin.
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
+
+struct EventPumpState {
+    closed: bool,
+    discrete: VecDeque<FfiCoreEvent>,
+    pending_progress: HashMap<String, FfiCoreEvent>,
+    progress_order: VecDeque<String>,
+    last_progress_sent: HashMap<String, Instant>,
+}
+
+struct EventPump {
+    throttle: Duration,
+    state: Mutex<EventPumpState>,
+    cv: Condvar,
+}
+
+impl EventPump {
+    fn new(throttle: Duration) -> Self {
+        Self {
+            throttle,
+            state: Mutex::new(EventPumpState {
+                closed: false,
+                discrete: VecDeque::new(),
+                pending_progress: HashMap::new(),
+                progress_order: VecDeque::new(),
+                last_progress_sent: HashMap::new(),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, ev: FfiCoreEvent) {
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if st.closed {
+            return;
+        }
+        match &ev {
+            FfiCoreEvent::FileTransferProgress { transfer_id, .. } => {
+                let tid = transfer_id.clone();
+                if !st.pending_progress.contains_key(&tid) {
+                    st.progress_order.push_back(tid.clone());
+                }
+                st.pending_progress.insert(tid, ev);
+            }
+            FfiCoreEvent::FileTransferCompleted { transfer_id, .. } => {
+                if let Some(last_prog) = st.pending_progress.remove(transfer_id) {
+                    st.progress_order.retain(|id| id != transfer_id);
+                    st.discrete.push_back(last_prog);
+                }
+                st.last_progress_sent.remove(transfer_id);
+                st.discrete.push_back(ev);
+            }
+            FfiCoreEvent::FileTransferFailed {
+                transfer_id: Some(tid),
+                ..
+            }
+            | FfiCoreEvent::FileTransferRejected {
+                transfer_id: Some(tid),
+                ..
+            } => {
+                if let Some(last_prog) = st.pending_progress.remove(tid) {
+                    st.progress_order.retain(|id| id != tid);
+                    st.discrete.push_back(last_prog);
+                }
+                st.last_progress_sent.remove(tid);
+                st.discrete.push_back(ev);
+            }
+            _ => {
+                st.discrete.push_back(ev);
+            }
+        }
+        self.cv.notify_one();
+    }
+
+    fn close(&self) {
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        st.closed = true;
+        st.discrete.clear();
+        st.pending_progress.clear();
+        st.progress_order.clear();
+        st.last_progress_sent.clear();
+        self.cv.notify_all();
+    }
+
+    fn next_batch(&self) -> Option<Vec<FfiCoreEvent>> {
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        loop {
+            if st.closed {
+                return None;
+            }
+            let mut batch: Vec<FfiCoreEvent> = st.discrete.drain(..).collect();
+
+            let now = Instant::now();
+            let mut deferred = VecDeque::new();
+            let mut min_wait: Option<Duration> = None;
+
+            while let Some(tid) = st.progress_order.pop_front() {
+                let Some(ev) = st.pending_progress.get(&tid) else {
+                    continue;
+                };
+                let is_terminal = matches!(
+                    ev,
+                    FfiCoreEvent::FileTransferProgress {
+                        transferred_bytes,
+                        total_bytes,
+                        ..
+                    } if *total_bytes == 0 || *transferred_bytes >= *total_bytes
+                );
+                let eligible = if is_terminal {
+                    true
+                } else {
+                    match st.last_progress_sent.get(&tid) {
+                        None => true,
+                        Some(last) => {
+                            let elapsed = now.saturating_duration_since(*last);
+                            if elapsed >= self.throttle {
+                                true
+                            } else {
+                                let rem = self.throttle.saturating_sub(elapsed);
+                                min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+                                false
+                            }
+                        }
+                    }
+                };
+                if eligible {
+                    if let Some(ready) = st.pending_progress.remove(&tid) {
+                        if is_terminal {
+                            st.last_progress_sent.remove(&tid);
+                        } else {
+                            st.last_progress_sent.insert(tid, now);
+                        }
+                        batch.push(ready);
+                    }
+                } else {
+                    deferred.push_back(tid);
+                }
+            }
+            st.progress_order = deferred;
+
+            if !batch.is_empty() {
+                return Some(batch);
+            }
+            st = match min_wait {
+                Some(wait_dur) => match self.cv.wait_timeout(st, wait_dur) {
+                    Ok((g, _)) => g,
+                    Err(p) => p.into_inner().0,
+                },
+                None => match self.cv.wait(st) {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                },
+            };
+        }
+    }
+}
+
+fn spawn_event_dispatcher(
+    pump: Arc<EventPump>,
+    listener: Arc<RwLock<Option<Arc<dyn CoreEventListener>>>>,
+) -> std::io::Result<ThreadJoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("rete-event-dispatch".to_string())
+        .spawn(move || {
+            while let Some(batch) = pump.next_batch() {
+                for ffi_ev in batch {
+                    let cb = match listener.read() {
+                        Ok(g) => g.clone(),
+                        Err(p) => p.into_inner().clone(),
+                    };
+                    if let Some(target) = cb {
+                        target.on_event(ffi_ev);
+                    }
+                }
+            }
+        })
+}
+
 fn spawn_event_bridge(
     runtime: &Runtime,
     core: Arc<LimesCore>,
-    listener: Arc<RwLock<Option<Arc<dyn CoreEventListener>>>>,
+    pump: Arc<EventPump>,
 ) -> JoinHandle<()> {
     let mut rx = core.subscribe();
     runtime.spawn(async move {
@@ -1106,18 +1401,22 @@ fn spawn_event_bridge(
                     let Some(ffi_ev) = map_core_event(ev) else {
                         continue;
                     };
-                    let cb = listener.read().ok().and_then(|g| g.clone());
-                    if let Some(target) = cb {
-                        target.on_event(ffi_ev);
-                    }
+                    pump.push(ffi_ev);
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    debug!(skipped, "lm-ffi CoreEvent listener lagged");
+                    warn!(
+                        skipped,
+                        "lm-ffi CoreEvent listener lagged; some events were dropped"
+                    );
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     })
+}
+
+fn sat_u32(val: usize) -> u32 {
+    u32::try_from(val).unwrap_or(u32::MAX)
 }
 
 fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
@@ -1368,9 +1667,9 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             ..
         } => Some(FfiCoreEvent::SyncCompleted {
             peer_device_id: id_to_hex(&peer_device_id),
-            messages_inserted: messages_inserted as u32,
-            receipts_recorded: receipts_recorded as u32,
-            recalls_applied: recalls_applied as u32,
+            messages_inserted: sat_u32(messages_inserted),
+            receipts_recorded: sat_u32(receipts_recorded),
+            recalls_applied: sat_u32(recalls_applied),
         }),
         CoreEvent::ClipboardReceived {
             sender_uid,
@@ -1391,7 +1690,7 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             nic_count,
         } => Some(FfiCoreEvent::NetworkHealed {
             is_bridge,
-            nic_count: nic_count as u32,
+            nic_count: sat_u32(nic_count),
         }),
         CoreEvent::ShareCabinetsChanged | CoreEvent::RemoteShareCabinetsUpdated => {
             Some(FfiCoreEvent::ShareCabinetsUpdated)
@@ -1509,6 +1808,7 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lm_storage::TransferState;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountingListener(Arc<AtomicUsize>);
@@ -1537,8 +1837,19 @@ mod tests {
         assert_eq!(ffi_protocol_version(), 1);
     }
 
+    fn lock_ffi_test_port() -> std::sync::MutexGuard<'static, ()> {
+        // Tests start real engines on the default UDP multicast discovery port with open network_id,
+        // so serialize them to prevent cross-test peer discovery on the same host.
+        static GUARD: Mutex<()> = Mutex::new(());
+        match GUARD.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
     #[test]
     fn engine_starts_with_mobile_defaults_and_shuts_down_cleanly() {
+        let _serial = lock_ffi_test_port();
         let dir = temp_data_dir("rete_ffi_defaults");
         let engine = start_engine(dir.to_string_lossy().into_owned(), "Pixel-Test".into())
             .expect("engine should start");
@@ -1626,6 +1937,7 @@ mod tests {
 
     #[test]
     fn parse_pairing_qr_validates_compact_payload() {
+        let _serial = lock_ffi_test_port();
         let dir = temp_data_dir("rete_ffi_qr");
         let engine = start_engine(dir.to_string_lossy().into_owned(), "QR-Test".into())
             .expect("engine should start");
@@ -1663,6 +1975,7 @@ mod tests {
 
     #[test]
     fn test_app_lock_pin_and_recovery_roundtrip() {
+        let _serial = lock_ffi_test_port();
         let dir = temp_data_dir("rete_ffi_lock");
         let engine = start_engine(dir.to_string_lossy().into_owned(), "Lock-Test".into())
             .expect("engine should start");
@@ -1690,5 +2003,281 @@ mod tests {
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reentrant_event_listener_does_not_panic_or_deadlock() {
+        struct ReentrantListener {
+            engine: Arc<ReteMobileEngine>,
+            called: Arc<AtomicUsize>,
+            saw_ok: Arc<AtomicUsize>,
+        }
+
+        impl CoreEventListener for ReentrantListener {
+            fn on_event(&self, event: FfiCoreEvent) {
+                self.called.fetch_add(1, Ordering::Relaxed);
+                if matches!(event, FfiCoreEvent::PresenceChanged { .. })
+                    && self.engine.list_conversations().is_ok()
+                    && self
+                        .engine
+                        .get_messages(SELF_CONV_ID.to_string(), 10, None)
+                        .is_ok()
+                {
+                    self.saw_ok.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let _serial = lock_ffi_test_port();
+        let dir = temp_data_dir("rete_ffi_reentrant");
+        let engine = start_engine(dir.to_string_lossy().into_owned(), "Reent-Test".into())
+            .expect("engine should start");
+
+        let called = Arc::new(AtomicUsize::new(0));
+        let saw_ok = Arc::new(AtomicUsize::new(0));
+        engine.set_event_listener(Box::new(ReentrantListener {
+            engine: Arc::clone(&engine),
+            called: Arc::clone(&called),
+            saw_ok: Arc::clone(&saw_ok),
+        }));
+
+        engine
+            .set_presence(FfiPresenceStatus::Busy)
+            .expect("set presence");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while saw_ok.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            saw_ok.load(Ordering::Relaxed) >= 1,
+            "re-entrant listener calls must succeed without panic/deadlock (called={})",
+            called.load(Ordering::Relaxed)
+        );
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reject_incoming_file_does_not_overwrite_done_transfer() {
+        let _serial = lock_ffi_test_port();
+        let dir = temp_data_dir("rete_ffi_reject_done");
+        let engine = start_engine(dir.to_string_lossy().into_owned(), "Reject-Test".into())
+            .expect("engine should start");
+
+        let core = engine.core_handle().expect("core handle");
+        let did_hex = id_to_hex(&core.device_id());
+        let uid_hex = id_to_hex(&core.user_id());
+        engine
+            .block_on(async move {
+                core.storage()
+                    .upsert_conversation(lm_storage::ConversationRecord {
+                        conv_id: SELF_CONV_ID.to_string(),
+                        conv_type: lm_storage::ConversationType::SelfChat,
+                        title: "self".to_string(),
+                        is_pinned: false,
+                        is_muted: false,
+                        unread_count: 0,
+                        last_msg_id: None,
+                        last_msg_at: 1000,
+                    })
+                    .await?;
+                core.storage()
+                    .insert_message(
+                        MessageRecord {
+                            msg_id: "m_done".to_string(),
+                            conv_id: SELF_CONV_ID.to_string(),
+                            sender_uid: uid_hex,
+                            sender_did: did_hex.clone(),
+                            msg_type: MessageType::File,
+                            content: "done.bin".to_string(),
+                            reply_to_id: None,
+                            status: MessageStatus::Delivered,
+                            created_at: 1000,
+                            extra_json: None,
+                        },
+                        None,
+                    )
+                    .await?;
+                core.storage()
+                    .upsert_file_transfer(lm_storage::FileTransferRecord {
+                        transfer_id: "t_done".to_string(),
+                        msg_id: "m_done".to_string(),
+                        direction: lm_storage::TransferDirection::Recv,
+                        peer_did: did_hex,
+                        file_name: "done.bin".to_string(),
+                        rel_path: String::new(),
+                        total_size: 12,
+                        chunk_size: 1024,
+                        blake3_hash: None,
+                        local_path: String::new(),
+                        chunk_bitmap: Vec::new(),
+                        transferred: 12,
+                        state: TransferState::Done,
+                        updated_at: 1000,
+                    })
+                    .await?;
+                Ok(())
+            })
+            .expect("seed done transfer");
+
+        engine
+            .reject_incoming_file("t_done".to_string())
+            .expect("reject done should be no-op");
+        let transfers = engine.list_transfers().expect("list transfers");
+        assert_eq!(transfers.len(), 1);
+        assert_eq!(transfers[0].state, FfiTransferState::Done);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reentrant_shutdown_from_listener_does_not_deadlock() {
+        struct ShutdownListener {
+            engine: Arc<ReteMobileEngine>,
+            triggered: Arc<AtomicUsize>,
+            completed: Arc<AtomicUsize>,
+        }
+
+        impl CoreEventListener for ShutdownListener {
+            fn on_event(&self, event: FfiCoreEvent) {
+                if matches!(event, FfiCoreEvent::PresenceChanged { .. })
+                    && self.triggered.fetch_add(1, Ordering::Relaxed) == 0
+                {
+                    self.engine.shutdown();
+                    self.completed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let _serial = lock_ffi_test_port();
+        let dir = temp_data_dir("rete_ffi_reent_shutdown");
+        let engine = start_engine(dir.to_string_lossy().into_owned(), "Reent-Shut".into())
+            .expect("engine should start");
+        let triggered = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        engine.set_event_listener(Box::new(ShutdownListener {
+            engine: Arc::clone(&engine),
+            triggered: Arc::clone(&triggered),
+            completed: Arc::clone(&completed),
+        }));
+
+        engine
+            .set_presence(FfiPresenceStatus::Away)
+            .expect("set presence");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while completed.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(triggered.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            completed.load(Ordering::Relaxed),
+            1,
+            "re-entrant shutdown inside on_event must return cleanly without panic/deadlock"
+        );
+        assert!(!engine.is_running());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_releases_listener_strong_reference() {
+        struct DropCanary(Arc<AtomicUsize>);
+        impl Drop for DropCanary {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        impl CoreEventListener for DropCanary {
+            fn on_event(&self, _event: FfiCoreEvent) {}
+        }
+
+        let _serial = lock_ffi_test_port();
+        let dir = temp_data_dir("rete_ffi_drop_listener");
+        let engine = start_engine(dir.to_string_lossy().into_owned(), "Drop-Test".into())
+            .expect("engine should start");
+        let dropped = Arc::new(AtomicUsize::new(0));
+        engine.set_event_listener(Box::new(DropCanary(Arc::clone(&dropped))));
+
+        engine.shutdown();
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            1,
+            "listener strong reference must be dropped on shutdown"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_pump_throttles_and_coalesces_progress_without_dropping_discrete() {
+        let pump = EventPump::new(Duration::from_secs(10));
+        let total = 1000u64;
+        for i in 1..=500u64 {
+            pump.push(FfiCoreEvent::FileTransferProgress {
+                transfer_id: "t1".to_string(),
+                file_name: "big.bin".to_string(),
+                transferred_bytes: i,
+                total_bytes: total,
+                resumed_bytes: 0,
+            });
+        }
+        pump.push(FfiCoreEvent::PresenceChanged {
+            presence: FfiPresenceStatus::Online,
+        });
+        let first_batch = pump.next_batch().expect("first batch");
+        assert!(matches!(
+            first_batch.first(),
+            Some(FfiCoreEvent::PresenceChanged { .. })
+        ));
+        assert!(matches!(
+            first_batch.last(),
+            Some(FfiCoreEvent::FileTransferProgress {
+                transferred_bytes: 500,
+                ..
+            })
+        ));
+        assert_eq!(first_batch.len(), 2);
+
+        // Second burst within throttle window is held back until completion flushes it.
+        pump.push(FfiCoreEvent::FileTransferProgress {
+            transfer_id: "t1".to_string(),
+            file_name: "big.bin".to_string(),
+            transferred_bytes: 800,
+            total_bytes: total,
+            resumed_bytes: 0,
+        });
+        pump.push(FfiCoreEvent::FileTransferProgress {
+            transfer_id: "t1".to_string(),
+            file_name: "big.bin".to_string(),
+            transferred_bytes: 1000,
+            total_bytes: total,
+            resumed_bytes: 0,
+        });
+        pump.push(FfiCoreEvent::FileTransferCompleted {
+            transfer_id: "t1".to_string(),
+            direction: FfiTransferDirection::Recv,
+            file_name: "big.bin".to_string(),
+            total_size: total,
+            local_path: "/tmp/big.bin".to_string(),
+            instant_matched: false,
+        });
+        let second_batch = pump.next_batch().expect("second batch");
+        assert_eq!(second_batch.len(), 2);
+        assert!(matches!(
+            &second_batch[0],
+            FfiCoreEvent::FileTransferProgress {
+                transferred_bytes: 1000,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &second_batch[1],
+            FfiCoreEvent::FileTransferCompleted { .. }
+        ));
+        pump.close();
+        assert!(pump.next_batch().is_none());
     }
 }

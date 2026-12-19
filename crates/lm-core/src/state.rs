@@ -71,13 +71,29 @@ pub struct PendingTransferEntry {
 /// Time-to-live for an explicit on-demand pull authorization (`FilePullRequest`).
 pub const AUTHORIZED_PULL_TTL: Duration = Duration::from_secs(600);
 
+/// Hard cap on simultaneously pending on-demand pull authorizations.
+pub const MAX_AUTHORIZED_PULLS: usize = 256;
+
 /// Pre-authorized incoming Stream `0x02` transfer triggered by `request_incoming_file` /
 /// `resume_transfer` after the initial offer stream closed (e.g., Android `>20MB` card).
 #[derive(Debug, Clone)]
 pub struct AuthorizedPullEntry {
     pub peer_device_id: DeviceId,
     pub custom_save_path: Option<PathBuf>,
+    pub expected_size: Option<u64>,
+    pub expected_blake3_hash: Option<String>,
     pub created_at: Instant,
+}
+
+/// Result of checking an incoming Stream `0x02` offer against `authorized_pulls`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorizedPullMatch {
+    /// No active authorization matched `(transfer_id, peer_device_id)`.
+    NotAuthorized,
+    /// Authorization matched `(transfer_id, peer_device_id)`, but offer size/hash differed.
+    Mismatch,
+    /// Authorization matched sender identity and expected metadata.
+    Matched(Option<PathBuf>),
 }
 
 /// Outbound file or folder-entry transfer queued for the streaming send worker.
@@ -154,17 +170,47 @@ impl SharedCoreState {
         peer_device_id: DeviceId,
         custom_save_path: Option<PathBuf>,
     ) {
+        self.register_authorized_pull_expected(
+            transfer_id,
+            peer_device_id,
+            custom_save_path,
+            None,
+            None,
+        );
+    }
+
+    /// Same as [`Self::register_authorized_pull`], pinning expected file size and BLAKE3 digest
+    /// so a compromised sender cannot swap a different file under the same `transfer_id`.
+    pub fn register_authorized_pull_expected(
+        &self,
+        transfer_id: String,
+        peer_device_id: DeviceId,
+        custom_save_path: Option<PathBuf>,
+        expected_size: Option<u64>,
+        expected_blake3_hash: Option<String>,
+    ) {
         let now = Instant::now();
         let mut guard = match self.authorized_pulls.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         guard.retain(|_, v| now.saturating_duration_since(v.created_at) < AUTHORIZED_PULL_TTL);
+        if !guard.contains_key(&transfer_id) && guard.len() >= MAX_AUTHORIZED_PULLS {
+            let oldest = guard
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone());
+            if let Some(key) = oldest {
+                guard.remove(&key);
+            }
+        }
         guard.insert(
             transfer_id,
             AuthorizedPullEntry {
                 peer_device_id,
                 custom_save_path,
+                expected_size,
+                expected_blake3_hash,
                 created_at: now,
             },
         );
@@ -191,10 +237,56 @@ impl SharedCoreState {
         }
     }
 
-    pub fn remove_authorized_pull(&self, transfer_id: &str) {
-        if let Ok(mut guard) = self.authorized_pulls.lock() {
-            guard.remove(transfer_id);
+    /// Consumes an active on-demand pull authorization while strictly verifying sender identity
+    /// plus any pinned `expected_size` and `expected_blake3_hash`.
+    pub fn take_authorized_pull_for_offer(
+        &self,
+        transfer_id: &str,
+        peer_device_id: DeviceId,
+        offer_size: u64,
+        offer_hash_hex: &str,
+    ) -> AuthorizedPullMatch {
+        let now = Instant::now();
+        let mut guard = match self.authorized_pulls.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.retain(|_, v| now.saturating_duration_since(v.created_at) < AUTHORIZED_PULL_TTL);
+        let Some(entry) = guard.get(transfer_id) else {
+            return AuthorizedPullMatch::NotAuthorized;
+        };
+        if entry.peer_device_id != peer_device_id {
+            return AuthorizedPullMatch::NotAuthorized;
         }
+        let size_ok = entry.expected_size.is_none_or(|sz| sz == offer_size);
+        let hash_ok = entry
+            .expected_blake3_hash
+            .as_deref()
+            .is_none_or(|h| h.eq_ignore_ascii_case(offer_hash_hex));
+        let removed = guard.remove(transfer_id);
+        if size_ok && hash_ok {
+            AuthorizedPullMatch::Matched(removed.and_then(|e| e.custom_save_path))
+        } else {
+            AuthorizedPullMatch::Mismatch
+        }
+    }
+
+    /// Evicts expired entries from `authorized_pulls` (called periodically even when idle).
+    pub fn prune_expired_authorized_pulls(&self) {
+        let now = Instant::now();
+        let mut guard = match self.authorized_pulls.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.retain(|_, v| now.saturating_duration_since(v.created_at) < AUTHORIZED_PULL_TTL);
+    }
+
+    pub fn remove_authorized_pull(&self, transfer_id: &str) {
+        let mut guard = match self.authorized_pulls.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.remove(transfer_id);
     }
 
     /// Registers a fresh cooperative stop token for an active Stream `0x02` send/receive loop.
@@ -206,6 +298,30 @@ impl SharedCoreState {
         };
         guard.insert(transfer_id, token.clone());
         token
+    }
+
+    /// Atomically registers a fresh cooperative stop token ONLY if no transfer loop currently
+    /// owns `transfer_id`. Returns `None` if `transfer_id` is already active.
+    pub fn try_register_transfer_stop(&self, transfer_id: String) -> Option<TransferStopToken> {
+        let mut guard = match self.active_transfer_stops.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.contains_key(&transfer_id) {
+            return None;
+        }
+        let token = TransferStopToken::new();
+        guard.insert(transfer_id, token.clone());
+        Some(token)
+    }
+
+    /// Returns `true` if `transfer_id` currently has an active stop token registered.
+    pub fn is_transfer_active(&self, transfer_id: &str) -> bool {
+        let guard = match self.active_transfer_stops.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.contains_key(transfer_id)
     }
 
     /// Unregisters a stop token only if it is still the active instance (preventing a finishing
@@ -224,11 +340,13 @@ impl SharedCoreState {
     }
 
     pub fn request_transfer_pause(&self, transfer_id: &str) -> bool {
-        let token = self
-            .active_transfer_stops
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(transfer_id).cloned());
+        let token = {
+            let guard = match self.active_transfer_stops.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.get(transfer_id).cloned()
+        };
         if let Some(tok) = token {
             tok.request_pause();
             true
@@ -238,16 +356,54 @@ impl SharedCoreState {
     }
 
     pub fn request_transfer_cancel(&self, transfer_id: &str) -> bool {
-        let token = self
-            .active_transfer_stops
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(transfer_id).cloned());
+        let token = {
+            let guard = match self.active_transfer_stops.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.get(transfer_id).cloned()
+        };
         if let Some(tok) = token {
             tok.request_cancel();
             true
         } else {
             false
+        }
+    }
+
+    /// Signals pause on all active transfers (preserving `.part` files) and clears transient maps
+    /// during graceful shutdown or exit handoff.
+    pub fn clear_transient_transfer_state(&self) {
+        let tokens: Vec<TransferStopToken> = {
+            let guard = match self.active_transfer_stops.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.values().cloned().collect()
+        };
+        for tok in tokens {
+            tok.request_pause();
+        }
+        {
+            let mut pending = match self.pending_transfers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            pending.clear();
+        }
+        {
+            let mut pulls = match self.authorized_pulls.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            pulls.clear();
+        }
+        {
+            let mut canceled = match self.canceled_transfers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            canceled.clear();
         }
     }
 
