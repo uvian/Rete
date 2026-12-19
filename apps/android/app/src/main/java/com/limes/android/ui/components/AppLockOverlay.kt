@@ -47,14 +47,17 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -66,6 +69,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.limes.android.core.AppLockPrefs
 import com.limes.android.core.BiometricAvailability
 import com.limes.android.core.ReteEngineHolder
@@ -83,12 +89,19 @@ fun AppLockOverlay(
 
     val context = LocalContext.current
     val activity = remember(context) { context.findFragmentActivity() }
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
-    val biometricAvailability = remember(context) {
-        AppLockPrefs.checkBiometricAvailability(context)
+    var biometricAvailability by remember(context) {
+        mutableStateOf(AppLockPrefs.checkBiometricAvailability(context))
     }
+    var biometricLockedOut by rememberSaveable { mutableStateOf(false) }
+    var isResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+
     val canUseBiometric = biometricEnabled &&
+        !biometricLockedOut &&
         biometricAvailability == BiometricAvailability.Available &&
         activity != null
 
@@ -96,41 +109,110 @@ fun AppLockOverlay(
     var showPin by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
-    var autoPrompted by remember { mutableStateOf(false) }
+    var autoPrompted by rememberSaveable { mutableStateOf(false) }
 
     // Recovery mode state
-    var showRecovery by remember { mutableStateOf(false) }
+    var showRecovery by rememberSaveable { mutableStateOf(false) }
     var recoveryCode by remember { mutableStateOf("") }
     var newPin by remember { mutableStateOf("") }
     var confirmNewPin by remember { mutableStateOf("") }
 
-    fun launchBiometricPrompt() {
-        val host = activity ?: return
-        errorMsg = null
-        val prompt = BiometricPrompt(
-            host,
-            ContextCompat.getMainExecutor(host),
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    ReteEngineHolder.unlockLocallyWithBiometric()
+    // Keep a single BiometricPrompt bound to the current FragmentActivity so callbacks survive
+    // configuration changes without leaking orphaned prompts or crashing after stop/destroy.
+    val biometricPrompt = remember(activity) {
+        activity?.let { host ->
+            BiometricPrompt(
+                host,
+                ContextCompat.getMainExecutor(host),
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        ReteEngineHolder.unlockLocallyWithBiometric()
+                    }
+
+                    override fun onAuthenticationFailed() {
+                        errorMsg = "未能识别指纹或人脸，请重试或改用 PIN 码"
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        when (errorCode) {
+                            BiometricPrompt.ERROR_USER_CANCELED,
+                            BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                            BiometricPrompt.ERROR_CANCELED,
+                            -> Unit
+
+                            BiometricPrompt.ERROR_LOCKOUT,
+                            BiometricPrompt.ERROR_LOCKOUT_PERMANENT,
+                            -> {
+                                biometricLockedOut = true
+                                errorMsg = "生物识别尝试次数过多，请改用 PIN 码解锁"
+                            }
+
+                            BiometricPrompt.ERROR_NO_BIOMETRICS -> {
+                                biometricAvailability = BiometricAvailability.NoneEnrolled
+                                errorMsg = "系统尚未录入指纹或人脸，请使用 PIN 码解锁"
+                            }
+
+                            BiometricPrompt.ERROR_HW_NOT_PRESENT,
+                            BiometricPrompt.ERROR_HW_UNAVAILABLE,
+                            -> {
+                                biometricAvailability = BiometricAvailability.Unavailable
+                                errorMsg = "当前生物识别硬件不可用，请使用 PIN 码解锁"
+                            }
+
+                            else -> {
+                                errorMsg = errString.toString().ifBlank { "生物识别不可用，请使用 PIN 解锁" }
+                            }
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, biometricPrompt, activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isResumed = true
+                    biometricAvailability = AppLockPrefs.checkBiometricAvailability(context)
                 }
 
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    when (errorCode) {
-                        BiometricPrompt.ERROR_USER_CANCELED,
-                        BiometricPrompt.ERROR_NEGATIVE_BUTTON,
-                        BiometricPrompt.ERROR_CANCELED,
-                        -> Unit
+                Lifecycle.Event.ON_PAUSE -> {
+                    isResumed = false
+                }
 
-                        BiometricPrompt.ERROR_LOCKOUT,
-                        BiometricPrompt.ERROR_LOCKOUT_PERMANENT,
-                        -> errorMsg = "生物识别尝试次数过多，请改用 PIN 码解锁"
-
-                        else -> errorMsg = errString.toString().ifBlank { "生物识别不可用，请使用 PIN 解锁" }
+                Lifecycle.Event.ON_STOP -> {
+                    isResumed = false
+                    if (activity?.isChangingConfigurations != true) {
+                        runCatching { biometricPrompt?.cancelAuthentication() }
                     }
                 }
-            },
-        )
+
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (activity?.isChangingConfigurations != true) {
+                runCatching { biometricPrompt?.cancelAuthentication() }
+            }
+            pin = ""
+            recoveryCode = ""
+            newPin = ""
+            confirmNewPin = ""
+        }
+    }
+
+    fun launchBiometricPrompt() {
+        val host = activity ?: return
+        val prompt = biometricPrompt ?: return
+        if (host.isFinishing || host.isDestroyed ||
+            !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        ) {
+            return
+        }
+        errorMsg = null
         val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle("解锁 Rete")
             .setSubtitle("验证指纹或人脸以继续访问聊天与文件")
@@ -143,8 +225,12 @@ fun AppLockOverlay(
             }
     }
 
-    LaunchedEffect(canUseBiometric) {
-        if (canUseBiometric && !autoPrompted && !showRecovery) {
+    LaunchedEffect(canUseBiometric, showRecovery, isResumed) {
+        if (showRecovery) {
+            runCatching { biometricPrompt?.cancelAuthentication() }
+            return@LaunchedEffect
+        }
+        if (canUseBiometric && isResumed && !autoPrompted) {
             autoPrompted = true
             launchBiometricPrompt()
         }
@@ -216,7 +302,15 @@ fun AppLockOverlay(
     Surface(
         modifier = modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(MaterialTheme.colorScheme.background)
+            // Consume all pointer events so taps never leak through to underlying content.
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitPointerEvent().changes.forEach { it.consume() }
+                    }
+                }
+            },
         color = MaterialTheme.colorScheme.background,
     ) {
         Column(

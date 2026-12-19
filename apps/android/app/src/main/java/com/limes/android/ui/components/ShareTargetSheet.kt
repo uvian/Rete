@@ -35,6 +35,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,11 +57,15 @@ import com.limes.android.ffi.FfiPresenceStatus
 import com.limes.android.ffi.FfiRouteKind
 import com.limes.android.ui.screens.SELF_CONV_ID
 import com.limes.android.ui.theme.reteColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 
 private data class ShareTargetItem(
     val convId: String,
@@ -89,11 +94,14 @@ fun ShareTargetSheet(
 
     var searchQuery by remember { mutableStateOf("") }
     var sendingStatus by remember { mutableStateOf<String?>(null) }
+    var firstFileName by remember(payload.id) { mutableStateOf<String?>(null) }
 
-    val firstFileName = remember(payload.id) {
-        payload.streamUris.firstOrNull()?.let { uri ->
-            FileUriHelper.peekDisplayName(context, uri)
+    LaunchedEffect(payload.id) {
+        val firstUri = payload.streamUris.firstOrNull() ?: return@LaunchedEffect
+        val resolved = withContext(Dispatchers.IO) {
+            FileUriHelper.peekDisplayName(context, firstUri)
         }
+        firstFileName = resolved
     }
 
     val targets = remember(uiState.conversations, uiState.peers, payload.hasFiles, searchQuery) {
@@ -216,15 +224,18 @@ fun ShareTargetSheet(
             var firstError: String? = null
 
             for ((index, uri) in payload.streamUris.withIndex()) {
+                currentCoroutineContext().ensureActive()
                 sendingStatus = "正在处理并发送文件（${index + 1}/$totalCount）…"
                 val copyRes = withContext(Dispatchers.IO) {
                     FileUriHelper.copyUriToCache(context, uri)
                 }
-                val copiedFile = copyRes.getOrNull()
+                val copyErr = copyRes.exceptionOrNull()
+                if (copyErr is CancellationException) throw copyErr
+                val copiedFile: File? = copyRes.getOrNull()
                 if (copiedFile == null) {
                     failedCount++
                     if (firstError == null) {
-                        firstError = copyRes.exceptionOrNull()?.message ?: "无法读取共享文件"
+                        firstError = copyErr?.message ?: "无法读取共享文件"
                     }
                     continue
                 }
@@ -233,6 +244,10 @@ fun ShareTargetSheet(
                     .onFailure { err ->
                         failedCount++
                         if (firstError == null) firstError = err.message ?: "文件发送失败"
+                        // Clean up unreferenced cache copy when enqueue fails immediately.
+                        withContext(Dispatchers.IO) {
+                            runCatching { copiedFile.delete() }
+                        }
                     }
             }
 

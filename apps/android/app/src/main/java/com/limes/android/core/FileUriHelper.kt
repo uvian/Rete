@@ -13,8 +13,20 @@ import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.UUID
+
+internal data class CachedFileEntry(
+    val path: String,
+    val sizeBytes: Long,
+    val lastModifiedMs: Long,
+)
 
 object FileUriHelper {
+    private const val OUTGOING_CACHE_DIR = "outgoing_picks"
+    const val DEFAULT_OUTGOING_MAX_AGE_MS = 72L * 60L * 60L * 1000L // 3 days
+    const val DEFAULT_OUTGOING_MIN_GRACE_MS = 60L * 60L * 1000L // 1 hour
+    const val DEFAULT_OUTGOING_MAX_TOTAL_BYTES = 512L * 1024L * 1024L // 512 MB
+
     private val INVALID_FILENAME_CHARS = Regex("""[\\/:*?"<>|\u0000-\u001F]""")
     private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
 
@@ -26,28 +38,156 @@ object FileUriHelper {
     }
 
     fun copyUriToCache(context: Context, uri: Uri): Result<File> = runCatching {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val privateDirs = listOfNotNull(
+                context.filesDir?.canonicalPath,
+                context.cacheDir?.canonicalPath,
+                context.applicationInfo?.dataDir,
+            )
+            val resolvedPath = uri.path?.let { p ->
+                runCatching { File(p).canonicalPath }.getOrNull() ?: p
+            }
+            require(ShareIntentSanitizer.isSafeExternalFilePath(resolvedPath, privateDirs)) {
+                "拒绝访问应用私有或受保护路径"
+            }
+        } else {
+            require(uri.scheme.equals("content", ignoreCase = true) && !uri.authority.isNullOrBlank()) {
+                "不支持的文件来源"
+            }
+        }
+
         val resolver = context.contentResolver
         val rawName = queryDisplayName(context, uri)
             ?: uri.lastPathSegment?.substringAfterLast('/')
             ?: "attachment_${System.currentTimeMillis()}"
-        val safeName = sanitizeFilename(rawName, resolver.getType(uri))
-        val targetDir = File(context.cacheDir, "outgoing_picks").apply { mkdirs() }
+        val mime = runCatching { resolver.getType(uri) }.getOrNull()
+        val safeName = sanitizeFilename(rawName, mime)
+        val targetDir = File(context.cacheDir, OUTGOING_CACHE_DIR).apply { mkdirs() }
         val uniqueFile = uniqueChildFile(targetDir, safeName)
 
-        resolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(uniqueFile).use { output ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    output.write(buffer, 0, read)
+        try {
+            resolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(uniqueFile).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        if (Thread.currentThread().isInterrupted) {
+                            throw InterruptedException("文件复制已取消")
+                        }
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read > 0) output.write(buffer, 0, read)
+                    }
+                    output.flush()
                 }
-                output.flush()
-            }
-        } ?: error("无法读取所选文件")
+            } ?: error("无法读取所选文件")
+        } catch (t: Throwable) {
+            runCatching { if (uniqueFile.exists()) uniqueFile.delete() }
+            throw t
+        }
 
         uniqueFile
     }
+
+    /**
+     * Deletes expired or over-quota cached outgoing files under `cacheDir/outgoing_picks`, while
+     * never deleting files referenced by [protectedPaths] or files newer than [minGraceMs].
+     */
+    fun pruneOutgoingCache(
+        context: Context,
+        protectedPaths: Set<String>,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = DEFAULT_OUTGOING_MAX_AGE_MS,
+        minGraceMs: Long = DEFAULT_OUTGOING_MIN_GRACE_MS,
+        maxTotalBytes: Long = DEFAULT_OUTGOING_MAX_TOTAL_BYTES,
+    ): Int {
+        val targetDir = File(context.cacheDir, OUTGOING_CACHE_DIR)
+        if (!targetDir.exists() || !targetDir.isDirectory) return 0
+
+        val normalizedProtected = protectedPaths
+            .filter { it.isNotBlank() }
+            .map { normalizeFilePath(it) }
+            .toSet()
+
+        val files = targetDir.listFiles()?.filter { it.isFile }.orEmpty()
+        if (files.isEmpty()) return 0
+
+        val byNormalizedPath = HashMap<String, File>(files.size)
+        val entries = files.map { file ->
+            val norm = normalizeFilePath(file.absolutePath)
+            byNormalizedPath[norm] = file
+            CachedFileEntry(
+                path = norm,
+                sizeBytes = file.length().coerceAtLeast(0L),
+                lastModifiedMs = file.lastModified(),
+            )
+        }
+
+        val toDelete = selectOutgoingFilesToPrune(
+            entries = entries,
+            protectedPaths = normalizedProtected,
+            nowMs = nowMs,
+            maxAgeMs = maxAgeMs,
+            minGraceMs = minGraceMs,
+            maxTotalBytes = maxTotalBytes,
+        )
+        var deleted = 0
+        for (path in toDelete) {
+            val file = byNormalizedPath[path] ?: continue
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                deleted++
+            }
+        }
+        return deleted
+    }
+
+    /**
+     * Pure selection algorithm for pruning `outgoing_picks`:
+     * 1. Never prune any path in [protectedPaths] (active/paused/failed send transfers).
+     * 2. Never prune any file modified within [minGraceMs] (protects in-flight copies/enqueues).
+     * 3. Prune eligible files older than [maxAgeMs].
+     * 4. If total remaining cache size exceeds [maxTotalBytes], evict oldest eligible files first.
+     */
+    internal fun selectOutgoingFilesToPrune(
+        entries: List<CachedFileEntry>,
+        protectedPaths: Set<String>,
+        nowMs: Long,
+        maxAgeMs: Long = DEFAULT_OUTGOING_MAX_AGE_MS,
+        minGraceMs: Long = DEFAULT_OUTGOING_MIN_GRACE_MS,
+        maxTotalBytes: Long = DEFAULT_OUTGOING_MAX_TOTAL_BYTES,
+    ): List<String> {
+        val selected = LinkedHashSet<String>()
+        val eligibleRemaining = ArrayList<CachedFileEntry>()
+        var remainingTotalBytes = 0L
+
+        for (entry in entries) {
+            val ageMs = (nowMs - entry.lastModifiedMs).coerceAtLeast(0L)
+            val isProtected = entry.path in protectedPaths
+            val isInGrace = ageMs < minGraceMs
+
+            if (!isProtected && !isInGrace && ageMs >= maxAgeMs) {
+                selected.add(entry.path)
+            } else {
+                remainingTotalBytes += entry.sizeBytes.coerceAtLeast(0L)
+                if (!isProtected && !isInGrace) {
+                    eligibleRemaining.add(entry)
+                }
+            }
+        }
+
+        if (remainingTotalBytes > maxTotalBytes && eligibleRemaining.isNotEmpty()) {
+            eligibleRemaining.sortBy { it.lastModifiedMs }
+            for (entry in eligibleRemaining) {
+                if (remainingTotalBytes <= maxTotalBytes) break
+                selected.add(entry.path)
+                remainingTotalBytes -= entry.sizeBytes.coerceAtLeast(0L)
+            }
+        }
+
+        return selected.toList()
+    }
+
+    private fun normalizeFilePath(raw: String): String =
+        runCatching { File(raw).canonicalPath }.getOrDefault(File(raw).absolutePath)
 
     fun openFileWithSystemApp(context: Context, filePath: String): Result<Unit> = runCatching {
         val file = File(filePath)
@@ -186,6 +326,9 @@ object FileUriHelper {
         while (candidate.exists() && i < 1000) {
             candidate = File(dir, "${stem}_$i$ext")
             i++
+        }
+        if (candidate.exists()) {
+            candidate = File(dir, "${stem}_${UUID.randomUUID().toString().take(8)}$ext")
         }
         return candidate
     }

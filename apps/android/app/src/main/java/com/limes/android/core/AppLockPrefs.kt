@@ -66,6 +66,21 @@ object AppLockPrefs {
     fun timeoutLabel(seconds: Int): String =
         TIMEOUT_OPTIONS.firstOrNull { it.first == seconds }?.second ?: "${seconds / 60} 分钟"
 
+    /**
+     * Pure lock-timeout policy. A backward wall-clock jump ([nowMs] < [lastBackgroundAtMs]) locks
+     * immediately to prevent bypassing timeout via manual clock changes.
+     */
+    internal fun shouldLockAfterBackground(
+        lastBackgroundAtMs: Long,
+        nowMs: Long,
+        timeoutSeconds: Int,
+    ): Boolean {
+        if (lastBackgroundAtMs <= 0L) return false
+        if (nowMs < lastBackgroundAtMs) return true
+        val timeoutMs = timeoutSeconds.coerceAtLeast(0).toLong() * 1000L
+        return (nowMs - lastBackgroundAtMs) >= timeoutMs
+    }
+
     fun checkBiometricAvailability(context: Context): BiometricAvailability {
         val manager = BiometricManager.from(context.applicationContext)
         val result = manager.canAuthenticate(

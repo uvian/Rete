@@ -10,6 +10,7 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.TorchState
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -86,6 +87,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -103,6 +105,7 @@ import com.limes.android.ui.theme.StatusBusy
 import com.limes.android.ui.theme.reteColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.EnumMap
@@ -143,7 +146,7 @@ fun QrScannerScreen(
     var scanError by remember { mutableStateOf<String?>(null) }
 
     val analysisPaused = remember { AtomicBoolean(false) }
-    val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
+    val scanDebouncer = remember { ScanDebouncer(cooldownMs = 1_500L) }
 
     LaunchedEffect(scanError) {
         if (scanError != null) {
@@ -157,13 +160,16 @@ fun QrScannerScreen(
         parsedInfo = null
         isParsing = false
         isConfirming = false
+        scanDebouncer.reset()
         analysisPaused.set(false)
     }
 
     fun onRawQrDecoded(rawText: String) {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return
+        if (!scanDebouncer.shouldAccept(trimmed)) return
         if (analysisPaused.getAndSet(true)) return
         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-        val trimmed = rawText.trim()
         pendingPayload = trimmed
         isParsing = true
         scanError = null
@@ -188,11 +194,16 @@ fun QrScannerScreen(
     DisposableEffect(lifecycleOwner) {
         var disposed = false
         var boundProvider: ProcessCameraProvider? = null
+        var boundAnalyzer: ImageAnalysis? = null
+        var boundCamera: Camera? = null
+        val analyzerExecutor = Executors.newSingleThreadExecutor()
         val providerFuture = ProcessCameraProvider.getInstance(context)
         val mainExecutor = ContextCompat.getMainExecutor(context)
 
         providerFuture.addListener({
-            if (disposed) return@addListener
+            if (disposed || !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.INITIALIZED)) {
+                return@addListener
+            }
             runCatching {
                 val provider = providerFuture.get()
                 boundProvider = provider
@@ -214,21 +225,30 @@ fun QrScannerScreen(
                     .also { analysis ->
                         analysis.setAnalyzer(
                             analyzerExecutor,
-                            ZxingQrAnalyzer { decoded ->
-                                mainExecutor.execute { onRawQrDecoded(decoded) }
-                            },
+                            ZxingQrAnalyzer(
+                                isPaused = { disposed || analysisPaused.get() },
+                                onDecoded = { decoded ->
+                                    mainExecutor.execute {
+                                        if (!disposed) {
+                                            onRawQrDecoded(decoded)
+                                        }
+                                    }
+                                },
+                            ),
                         )
                     }
+                boundAnalyzer = analyzer
 
                 provider.unbindAll()
-                val boundCamera = provider.bindToLifecycle(
+                val activeCamera = provider.bindToLifecycle(
                     lifecycleOwner,
                     CameraSelector.DEFAULT_BACK_CAMERA,
                     preview,
                     analyzer,
                 )
-                camera = boundCamera
-                hasFlash = boundCamera.cameraInfo.hasFlashUnit()
+                boundCamera = activeCamera
+                camera = activeCamera
+                hasFlash = activeCamera.cameraInfo.hasFlashUnit()
             }.onFailure { err ->
                 Log.e(SCAN_TAG, "Failed to bind CameraX preview", err)
                 cameraError = "无法启动相机：${err.localizedMessage ?: "请检查相机权限或改用粘贴配对码"}"
@@ -237,10 +257,15 @@ fun QrScannerScreen(
 
         onDispose {
             disposed = true
+            runCatching { boundAnalyzer?.clearAnalyzer() }
             runCatching {
-                if (torchOn) camera?.cameraControl?.enableTorch(false)
+                if (boundCamera?.cameraInfo?.torchState?.value == TorchState.ON) {
+                    boundCamera?.cameraControl?.enableTorch(false)
+                }
             }
             runCatching { boundProvider?.unbindAll() }
+            camera = null
+            torchOn = false
             analyzerExecutor.shutdown()
         }
     }
@@ -686,12 +711,146 @@ private fun ScannerViewfinderOverlay(isActive: Boolean) {
 }
 
 /**
+ * Thread-safe scan callback debouncer preventing duplicate QR parses within [cooldownMs].
+ */
+internal class ScanDebouncer(
+    private val cooldownMs: Long = 1_500L,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    private var lastPayload: String? = null
+    private var lastAcceptedAtMs: Long = Long.MIN_VALUE
+
+    @Synchronized
+    fun shouldAccept(payload: String): Boolean {
+        val now = clockMs()
+        if (payload == lastPayload && lastAcceptedAtMs != Long.MIN_VALUE && (now - lastAcceptedAtMs) < cooldownMs) {
+            return false
+        }
+        lastPayload = payload
+        lastAcceptedAtMs = now
+        return true
+    }
+
+    @Synchronized
+    fun reset() {
+        lastPayload = null
+        lastAcceptedAtMs = Long.MIN_VALUE
+    }
+}
+
+internal data class ExtractedYPlane(
+    val data: ByteArray,
+    val width: Int,
+    val height: Int,
+)
+
+/**
+ * Pure-JVM Y-plane extractor supporting arbitrary `rowStride`/`pixelStride` padding (including
+ * unpadded HAL final rows of length `(height - 1) * rowStride + width`) and `cropRect` bounds.
+ */
+internal object YuvPlaneExtractor {
+    fun extract(
+        source: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        cropLeft: Int = 0,
+        cropTop: Int = 0,
+        cropRight: Int = width,
+        cropBottom: Int = height,
+        reusableOut: ByteArray? = null,
+        reusableRow: ByteArray? = null,
+    ): ExtractedYPlane? {
+        if (width <= 0 || height <= 0 || rowStride <= 0 || pixelStride <= 0) return null
+        val left = cropLeft.coerceIn(0, width)
+        val top = cropTop.coerceIn(0, height)
+        val right = cropRight.coerceIn(left, width)
+        val bottom = cropBottom.coerceIn(top, height)
+        val outWidth = right - left
+        val outHeight = bottom - top
+        if (outWidth <= 0 || outHeight <= 0) return null
+
+        val dup = source.duplicate()
+        dup.rewind()
+        val limit = dup.limit()
+        if (limit <= 0) return null
+
+        val requiredSize = outWidth * outHeight
+        val out = if (reusableOut != null && reusableOut.size == requiredSize) {
+            reusableOut
+        } else {
+            ByteArray(requiredSize)
+        }
+
+        // Fast path: full uncropped tightly-packed plane.
+        if (pixelStride == 1 && rowStride == width && outWidth == width && outHeight == height &&
+            left == 0 && top == 0
+        ) {
+            val copyLen = minOf(limit, requiredSize)
+            dup.get(out, 0, copyLen)
+            if (copyLen < requiredSize) {
+                out.fill(0, copyLen, requiredSize)
+            }
+            return ExtractedYPlane(out, outWidth, outHeight)
+        }
+
+        if (pixelStride == 1) {
+            var dstOffset = 0
+            for (row in 0 until outHeight) {
+                val rowStart = (top + row) * rowStride + left
+                if (rowStart >= limit) {
+                    out.fill(0, dstOffset, requiredSize)
+                    break
+                }
+                val copyLen = minOf(outWidth, limit - rowStart)
+                dup.position(rowStart)
+                dup.get(out, dstOffset, copyLen)
+                if (copyLen < outWidth) {
+                    out.fill(0, dstOffset + copyLen, dstOffset + outWidth)
+                }
+                dstOffset += outWidth
+            }
+            return ExtractedYPlane(out, outWidth, outHeight)
+        }
+
+        val rowSpan = (outWidth - 1) * pixelStride + 1
+        val rowBuffer = if (reusableRow != null && reusableRow.size >= rowSpan) {
+            reusableRow
+        } else {
+            ByteArray(rowSpan)
+        }
+        var dstOffset = 0
+        for (row in 0 until outHeight) {
+            val rowStart = (top + row) * rowStride + left * pixelStride
+            if (rowStart >= limit) {
+                out.fill(0, dstOffset, requiredSize)
+                break
+            }
+            val bytesToRead = minOf(rowSpan, limit - rowStart)
+            dup.position(rowStart)
+            dup.get(rowBuffer, 0, bytesToRead)
+            var srcOffset = 0
+            for (col in 0 until outWidth) {
+                out[dstOffset++] = if (srcOffset < bytesToRead) rowBuffer[srcOffset] else 0
+                srcOffset += pixelStride
+            }
+        }
+        return ExtractedYPlane(out, outWidth, outHeight)
+    }
+}
+
+/**
  * Pure-Java ZXing QR analyzer for CameraX [ImageAnalysis].
- * Handles arbitrary Y-plane `rowStride`/`pixelStride` padding and inverted dark-mode QR codes.
+ * Handles arbitrary Y-plane `rowStride`/`pixelStride` padding, `cropRect`, and inverted dark-mode QR codes.
  */
 private class ZxingQrAnalyzer(
+    private val isPaused: () -> Boolean,
     private val onDecoded: (String) -> Unit,
 ) : ImageAnalysis.Analyzer {
+
+    private var cachedOut: ByteArray? = null
+    private var cachedRow: ByteArray? = null
 
     private val reader = MultiFormatReader().apply {
         val hints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java).apply {
@@ -704,18 +863,45 @@ private class ZxingQrAnalyzer(
 
     override fun analyze(image: ImageProxy) {
         try {
-            if (image.format != ImageFormat.YUV_420_888) return
-            val yBytes = extractYPlane(image) ?: return
-            val width = image.width
-            val height = image.height
+            if (isPaused()) return
+            val format = image.format
+            if (format != ImageFormat.YUV_420_888 &&
+                format != ImageFormat.NV21 &&
+                format != ImageFormat.YV12
+            ) {
+                return
+            }
+            val plane = image.planes.firstOrNull() ?: return
+            val crop = image.cropRect
+            val extracted = YuvPlaneExtractor.extract(
+                source = plane.buffer,
+                width = image.width,
+                height = image.height,
+                rowStride = plane.rowStride,
+                pixelStride = plane.pixelStride,
+                cropLeft = crop.left,
+                cropTop = crop.top,
+                cropRight = crop.right,
+                cropBottom = crop.bottom,
+                reusableOut = cachedOut,
+                reusableRow = cachedRow,
+            ) ?: return
+            cachedOut = extracted.data
+            if (plane.pixelStride > 1) {
+                val needed = (extracted.width - 1) * plane.pixelStride + 1
+                if (cachedRow == null || (cachedRow?.size ?: 0) < needed) {
+                    cachedRow = ByteArray(needed)
+                }
+            }
+
             val source = PlanarYUVLuminanceSource(
-                yBytes,
-                width,
-                height,
+                extracted.data,
+                extracted.width,
+                extracted.height,
                 0,
                 0,
-                width,
-                height,
+                extracted.width,
+                extracted.height,
                 false,
             )
             val text = tryDecode(source) ?: tryDecode(source.invert())
@@ -725,8 +911,11 @@ private class ZxingQrAnalyzer(
         } catch (t: Throwable) {
             Log.d(SCAN_TAG, "QR decode skipped frame", t)
         } finally {
-            reader.reset()
-            image.close()
+            try {
+                reader.reset()
+            } finally {
+                image.close()
+            }
         }
     }
 
@@ -736,39 +925,4 @@ private class ZxingQrAnalyzer(
         } catch (_: NotFoundException) {
             null
         }
-
-    private fun extractYPlane(image: ImageProxy): ByteArray? {
-        val plane = image.planes.firstOrNull() ?: return null
-        val width = image.width
-        val height = image.height
-        val rowStride = plane.rowStride
-        val pixelStride = plane.pixelStride
-        val buffer = plane.buffer
-        buffer.rewind()
-
-        val out = ByteArray(width * height)
-        if (pixelStride == 1 && rowStride == width) {
-            buffer.get(out, 0, minOf(buffer.remaining(), out.size))
-            return out
-        }
-
-        val rowBuffer = ByteArray(rowStride)
-        var dstOffset = 0
-        for (row in 0 until height) {
-            val remaining = buffer.remaining()
-            if (remaining <= 0) break
-            val bytesToRead = minOf(rowStride, remaining)
-            buffer.get(rowBuffer, 0, bytesToRead)
-            var srcOffset = 0
-            for (col in 0 until width) {
-                if (srcOffset < bytesToRead) {
-                    out[dstOffset++] = rowBuffer[srcOffset]
-                } else {
-                    out[dstOffset++] = 0
-                }
-                srcOffset += pixelStride
-            }
-        }
-        return out
-    }
 }

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -53,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -119,8 +121,11 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         maybeRequestNotificationPermission()
-        ReteForegroundService.start(this)
         ReteEngineHolder.ensureStarted(this)
+        if (ReteEngineHolder.uiState.value.appLockEnabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        ReteForegroundService.start(this)
         consumeIncomingIntent(intent)
 
         setContent {
@@ -130,6 +135,7 @@ class MainActivity : FragmentActivity() {
                     onConsumeShare = { pendingShare.value = null },
                     pendingChatNavFlow = pendingChatNav,
                     onConsumeChatNav = { pendingChatNav.value = null },
+                    onAppLockEnabledChanged = ::applySecureFlag,
                 )
             }
         }
@@ -138,12 +144,16 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        // Re-evaluate lock timeout before consuming incoming Share Sheet or deep-link intents.
+        ReteEngineHolder.onAppReturnedToForeground(this)
         consumeIncomingIntent(intent)
     }
 
     override fun onStart() {
         super.onStart()
         ReteEngineHolder.onAppReturnedToForeground(this)
+        // Restart keep-alive service & MulticastLock if stopped by Android 15 dataSync timeout or OS kill.
+        ReteForegroundService.ensureRunning(this)
     }
 
     override fun onStop() {
@@ -153,11 +163,24 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun applySecureFlag(enabled: Boolean) {
+        if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
     private fun consumeIncomingIntent(incoming: Intent?) {
         if (incoming == null) return
 
         // 1. Android system Share Sheet (ACTION_SEND / ACTION_SEND_MULTIPLE)
-        val sharePayload = ShareIntentParser.parse(incoming)
+        val privateDirs = listOfNotNull(
+            runCatching { filesDir.absolutePath }.getOrNull(),
+            runCatching { cacheDir.absolutePath }.getOrNull(),
+            applicationInfo?.dataDir,
+        )
+        val sharePayload = ShareIntentParser.parse(incoming, privateDataDirs = privateDirs)
         if (sharePayload != null) {
             pendingShare.value = sharePayload
             ShareIntentParser.clearShareExtras(incoming)
@@ -165,12 +188,16 @@ class MainActivity : FragmentActivity() {
         }
 
         // 2. Notification click deep-link to a specific conversation
-        val convId = incoming.getStringExtra(ReteForegroundService.EXTRA_CONV_ID)
+        val convId = runCatching { incoming.getStringExtra(ReteForegroundService.EXTRA_CONV_ID) }.getOrNull()
         if (!convId.isNullOrBlank()) {
-            val title = incoming.getStringExtra(ReteForegroundService.EXTRA_CONV_TITLE).orEmpty()
+            val title = runCatching {
+                incoming.getStringExtra(ReteForegroundService.EXTRA_CONV_TITLE)
+            }.getOrNull().orEmpty()
             pendingChatNav.value = PendingChatNavigation(convId = convId, title = title)
-            incoming.removeExtra(ReteForegroundService.EXTRA_CONV_ID)
-            incoming.removeExtra(ReteForegroundService.EXTRA_CONV_TITLE)
+            incoming.action = Intent.ACTION_MAIN
+            runCatching { incoming.setDataAndType(null, null) }
+            runCatching { incoming.removeExtra(ReteForegroundService.EXTRA_CONV_ID) }
+            runCatching { incoming.removeExtra(ReteForegroundService.EXTRA_CONV_TITLE) }
         }
     }
 
@@ -208,6 +235,7 @@ private fun ReteAppRoot(
     onConsumeShare: () -> Unit,
     pendingChatNavFlow: MutableStateFlow<PendingChatNavigation?>,
     onConsumeChatNav: () -> Unit,
+    onAppLockEnabledChanged: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val navController = rememberNavController()
@@ -219,6 +247,18 @@ private fun ReteAppRoot(
     var refreshDevicesSignal by remember { mutableIntStateOf(0) }
     var rotatedRecoveryCode by remember { mutableStateOf<String?>(null) }
     var rotatedRecoveryAck by remember { mutableStateOf(false) }
+    // Do not compose chat/contact UI on cold start until App Lock has been unlocked at least once.
+    var hasUnlockedThisSession by remember { mutableStateOf(!uiState.isAppLocked) }
+
+    LaunchedEffect(uiState.isAppLocked) {
+        if (!uiState.isAppLocked) {
+            hasUnlockedThisSession = true
+        }
+    }
+
+    LaunchedEffect(uiState.appLockEnabled) {
+        onAppLockEnabledChanged(uiState.appLockEnabled)
+    }
 
     LaunchedEffect(Unit) {
         ReteEngineHolder.userNotices.collect { msg ->
@@ -234,10 +274,12 @@ private fun ReteAppRoot(
         }
     }
 
-    // Defer notification deep-link navigation until engine is running and App Lock is unlocked.
-    LaunchedEffect(pendingChatNav, uiState.phase, uiState.isAppLocked) {
+    // Defer notification deep-link navigation until engine is running, NavHost is mounted, and App Lock is unlocked.
+    LaunchedEffect(pendingChatNav, uiState.phase, uiState.isAppLocked, hasUnlockedThisSession) {
         val target = pendingChatNav ?: return@LaunchedEffect
-        if (uiState.phase != EnginePhase.Running || uiState.isAppLocked) return@LaunchedEffect
+        if (uiState.phase != EnginePhase.Running || uiState.isAppLocked || !hasUnlockedThisSession) {
+            return@LaunchedEffect
+        }
         val resolvedTitle = target.title.ifBlank {
             uiState.conversations.firstOrNull { it.convId == target.convId }?.title.orEmpty()
         }
@@ -250,61 +292,74 @@ private fun ReteAppRoot(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        NavHost(
-            navController = navController,
-            startDestination = "tabs",
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            composable("tabs") {
-                ReteTabsHost(
-                    uiState = uiState,
-                    onOpenChat = ::openChat,
-                    onOpenSharedCabinets = { navController.navigate(ROUTE_SHARED_CABINETS) },
-                    onOpenQrScanner = { navController.navigate(ROUTE_QR_SCANNER) },
-                    openPastePairingSignal = openPastePairingSignal,
-                    refreshDevicesSignal = refreshDevicesSignal,
-                )
+        if (hasUnlockedThisSession) {
+            val contentModifier = if (uiState.isAppLocked) {
+                Modifier
+                    .fillMaxSize()
+                    .clearAndSetSemantics { }
+            } else {
+                Modifier.fillMaxSize()
             }
-            composable(
-                route = ROUTE_CHAT,
-                arguments = listOf(
-                    navArgument("convId") { type = NavType.StringType },
-                    navArgument("title") {
-                        type = NavType.StringType
-                        defaultValue = ""
-                    },
-                ),
-            ) { entry ->
-                val rawId = entry.arguments?.getString("convId").orEmpty()
-                val rawTitle = entry.arguments?.getString("title").orEmpty()
-                val convId = URLDecoder.decode(rawId, StandardCharsets.UTF_8.name())
-                val title = URLDecoder.decode(rawTitle, StandardCharsets.UTF_8.name())
-                ChatScreen(
-                    convId = convId,
-                    initialTitle = title,
-                    uiState = uiState,
-                    onBack = { navController.popBackStack() },
-                )
-            }
-            composable(ROUTE_SHARED_CABINETS) {
-                SharedCabinetScreen(
-                    uiState = uiState,
-                    onBack = { navController.popBackStack() },
-                )
-            }
-            composable(ROUTE_QR_SCANNER) {
-                QrScannerScreen(
-                    onBack = { navController.popBackStack() },
-                    onFallbackToPaste = {
-                        navController.popBackStack()
-                        openPastePairingSignal++
-                    },
-                    onPairedSuccess = { msg ->
-                        navController.popBackStack()
-                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                        refreshDevicesSignal++
-                    },
-                )
+            NavHost(
+                navController = navController,
+                startDestination = "tabs",
+                modifier = contentModifier,
+            ) {
+                composable("tabs") {
+                    ReteTabsHost(
+                        uiState = uiState,
+                        onOpenChat = ::openChat,
+                        onOpenSharedCabinets = { navController.navigate(ROUTE_SHARED_CABINETS) },
+                        onOpenQrScanner = { navController.navigate(ROUTE_QR_SCANNER) },
+                        openPastePairingSignal = openPastePairingSignal,
+                        refreshDevicesSignal = refreshDevicesSignal,
+                    )
+                }
+                composable(
+                    route = ROUTE_CHAT,
+                    arguments = listOf(
+                        navArgument("convId") { type = NavType.StringType },
+                        navArgument("title") {
+                            type = NavType.StringType
+                            defaultValue = ""
+                        },
+                    ),
+                ) { entry ->
+                    val rawId = entry.arguments?.getString("convId").orEmpty()
+                    val rawTitle = entry.arguments?.getString("title").orEmpty()
+                    val convId = runCatching {
+                        URLDecoder.decode(rawId, StandardCharsets.UTF_8.name())
+                    }.getOrDefault(rawId)
+                    val title = runCatching {
+                        URLDecoder.decode(rawTitle, StandardCharsets.UTF_8.name())
+                    }.getOrDefault(rawTitle)
+                    ChatScreen(
+                        convId = convId,
+                        initialTitle = title,
+                        uiState = uiState,
+                        onBack = { navController.popBackStack() },
+                    )
+                }
+                composable(ROUTE_SHARED_CABINETS) {
+                    SharedCabinetScreen(
+                        uiState = uiState,
+                        onBack = { navController.popBackStack() },
+                    )
+                }
+                composable(ROUTE_QR_SCANNER) {
+                    QrScannerScreen(
+                        onBack = { navController.popBackStack() },
+                        onFallbackToPaste = {
+                            navController.popBackStack()
+                            openPastePairingSignal++
+                        },
+                        onPairedSuccess = { msg ->
+                            navController.popBackStack()
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            refreshDevicesSignal++
+                        },
+                    )
+                }
             }
         }
 

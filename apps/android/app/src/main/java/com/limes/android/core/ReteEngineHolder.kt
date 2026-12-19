@@ -31,11 +31,15 @@ import com.limes.android.ffi.FfiSendResult
 import com.limes.android.ffi.FfiShareListResponse
 import com.limes.android.ffi.FfiSharePullStart
 import com.limes.android.ffi.FfiTransfer
+import com.limes.android.ffi.FfiTransferDirection
+import com.limes.android.ffi.FfiTransferState
 import com.limes.android.ffi.ReteMobileEngine
 import com.limes.android.ffi.startEngine
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -47,9 +51,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.Inet4Address
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 enum class EnginePhase {
     Stopped,
@@ -84,6 +91,208 @@ data class ReteUiState(
 }
 
 /**
+ * Serializes and coalesces bursty state refreshes so concurrent UniFFI calls never pile up or
+ * overwrite `_uiState` with older snapshots, while preserving immediate execution for terminal
+ * events and explicit user actions.
+ */
+internal class CoalescedRefreshCoordinator(
+    private val scope: CoroutineScope,
+    private val snapshotDebounceMs: Long = 80L,
+    private val conversationsDebounceMs: Long = 60L,
+    private val transfersDebounceMs: Long = 150L,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val runSnapshot: suspend () -> Unit,
+    private val runConversations: suspend () -> Unit,
+    private val runTransfers: suspend () -> Unit,
+) {
+    private val lock = Any()
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+
+    private var workerActive = false
+    private var snapshotDueMs = NO_DUE
+    private var conversationsDueMs = NO_DUE
+    private var transfersDueMs = NO_DUE
+    private val snapshotWaiters = ArrayList<CompletableDeferred<Unit>>()
+    private val conversationsWaiters = ArrayList<CompletableDeferred<Unit>>()
+    private val transfersWaiters = ArrayList<CompletableDeferred<Unit>>()
+
+    fun requestSnapshot(immediate: Boolean = false) {
+        synchronized(lock) {
+            snapshotDueMs = earlierDue(snapshotDueMs, clockMs() + if (immediate) 0L else snapshotDebounceMs)
+            ensureWorkerLocked()
+        }
+        wake.trySend(Unit)
+    }
+
+    fun requestConversations(immediate: Boolean = false) {
+        synchronized(lock) {
+            conversationsDueMs = earlierDue(
+                conversationsDueMs,
+                clockMs() + if (immediate) 0L else conversationsDebounceMs,
+            )
+            ensureWorkerLocked()
+        }
+        wake.trySend(Unit)
+    }
+
+    fun requestTransfers(immediate: Boolean = false) {
+        synchronized(lock) {
+            transfersDueMs = earlierDue(transfersDueMs, clockMs() + if (immediate) 0L else transfersDebounceMs)
+            ensureWorkerLocked()
+        }
+        wake.trySend(Unit)
+    }
+
+    suspend fun awaitSnapshotNow() {
+        val waiter = CompletableDeferred<Unit>()
+        synchronized(lock) {
+            snapshotDueMs = earlierDue(snapshotDueMs, clockMs())
+            snapshotWaiters.add(waiter)
+            ensureWorkerLocked()
+        }
+        wake.trySend(Unit)
+        waiter.await()
+    }
+
+    suspend fun awaitConversationsNow() {
+        val waiter = CompletableDeferred<Unit>()
+        synchronized(lock) {
+            conversationsDueMs = earlierDue(conversationsDueMs, clockMs())
+            conversationsWaiters.add(waiter)
+            ensureWorkerLocked()
+        }
+        wake.trySend(Unit)
+        waiter.await()
+    }
+
+    suspend fun awaitTransfersNow() {
+        val waiter = CompletableDeferred<Unit>()
+        synchronized(lock) {
+            transfersDueMs = earlierDue(transfersDueMs, clockMs())
+            transfersWaiters.add(waiter)
+            ensureWorkerLocked()
+        }
+        wake.trySend(Unit)
+        waiter.await()
+    }
+
+    fun reset() {
+        val toComplete = synchronized(lock) {
+            snapshotDueMs = NO_DUE
+            conversationsDueMs = NO_DUE
+            transfersDueMs = NO_DUE
+            drainAllWaitersLocked()
+        }
+        toComplete.forEach { it.complete(Unit) }
+    }
+
+    private fun ensureWorkerLocked() {
+        if (workerActive) return
+        workerActive = true
+        scope.launch { runLoop() }
+    }
+
+    private suspend fun runLoop() {
+        while (true) {
+            val task = synchronized(lock) {
+                val now = clockMs()
+                when {
+                    snapshotDueMs != NO_DUE && snapshotDueMs <= now -> {
+                        snapshotDueMs = NO_DUE
+                        val waiters = ArrayList<CompletableDeferred<Unit>>(snapshotWaiters)
+                        snapshotWaiters.clear()
+                        // A full snapshot also refreshes conversations and transfers.
+                        if (conversationsDueMs != NO_DUE && conversationsDueMs <= now) {
+                            conversationsDueMs = NO_DUE
+                            waiters.addAll(conversationsWaiters)
+                            conversationsWaiters.clear()
+                        }
+                        if (transfersDueMs != NO_DUE && transfersDueMs <= now) {
+                            transfersDueMs = NO_DUE
+                            waiters.addAll(transfersWaiters)
+                            transfersWaiters.clear()
+                        }
+                        ScheduledTask.Run(TaskKind.SNAPSHOT, waiters)
+                    }
+
+                    transfersDueMs != NO_DUE && transfersDueMs <= now -> {
+                        transfersDueMs = NO_DUE
+                        val waiters = ArrayList<CompletableDeferred<Unit>>(transfersWaiters)
+                        transfersWaiters.clear()
+                        ScheduledTask.Run(TaskKind.TRANSFERS, waiters)
+                    }
+
+                    conversationsDueMs != NO_DUE && conversationsDueMs <= now -> {
+                        conversationsDueMs = NO_DUE
+                        val waiters = ArrayList<CompletableDeferred<Unit>>(conversationsWaiters)
+                        conversationsWaiters.clear()
+                        ScheduledTask.Run(TaskKind.CONVERSATIONS, waiters)
+                    }
+
+                    else -> {
+                        val nextDue = minOf(snapshotDueMs, conversationsDueMs, transfersDueMs)
+                        if (nextDue == NO_DUE) {
+                            workerActive = false
+                            ScheduledTask.Stop
+                        } else {
+                            ScheduledTask.Wait((nextDue - now).coerceAtLeast(1L))
+                        }
+                    }
+                }
+            }
+
+            when (task) {
+                ScheduledTask.Stop -> return
+                is ScheduledTask.Wait -> withTimeoutOrNull(task.delayMs) { wake.receive() }
+                is ScheduledTask.Run -> {
+                    try {
+                        when (task.kind) {
+                            TaskKind.SNAPSHOT -> runSnapshot()
+                            TaskKind.CONVERSATIONS -> runConversations()
+                            TaskKind.TRANSFERS -> runTransfers()
+                        }
+                    } finally {
+                        task.waiters.forEach { it.complete(Unit) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun drainAllWaitersLocked(): List<CompletableDeferred<Unit>> {
+        val all = ArrayList<CompletableDeferred<Unit>>(
+            snapshotWaiters.size + conversationsWaiters.size + transfersWaiters.size,
+        )
+        all.addAll(snapshotWaiters)
+        all.addAll(conversationsWaiters)
+        all.addAll(transfersWaiters)
+        snapshotWaiters.clear()
+        conversationsWaiters.clear()
+        transfersWaiters.clear()
+        return all
+    }
+
+    private fun earlierDue(existing: Long, candidate: Long): Long =
+        if (existing == NO_DUE || candidate < existing) candidate else existing
+
+    private enum class TaskKind {
+        SNAPSHOT,
+        CONVERSATIONS,
+        TRANSFERS,
+    }
+
+    private sealed interface ScheduledTask {
+        data object Stop : ScheduledTask
+        data class Wait(val delayMs: Long) : ScheduledTask
+        data class Run(val kind: TaskKind, val waiters: List<CompletableDeferred<Unit>>) : ScheduledTask
+    }
+
+    private companion object {
+        const val NO_DUE = Long.MAX_VALUE
+    }
+}
+
+/**
  * Process-wide singleton hosting [ReteMobileEngine], bridging UniFFI [CoreEventListener] callbacks
  * to Compose-friendly StateFlow/SharedFlow streams, and feeding Android ConnectivityManager Wi-Fi
  * IPv4 hints into Rust (fallback for Android 11+ OEM ROMs that restrict `getifaddrs()`).
@@ -95,6 +304,17 @@ object ReteEngineHolder {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
+    private val appLockEpoch = AtomicLong(0L)
+    private val pendingCoreLock = AtomicBoolean(false)
+    private val cachePrunedThisStart = AtomicBoolean(false)
+    private val transfersLoadedFromCore = AtomicBoolean(false)
+
+    private val refreshCoordinator = CoalescedRefreshCoordinator(
+        scope = scope,
+        runSnapshot = { refreshSnapshot() },
+        runConversations = { refreshConversations() },
+        runTransfers = { refreshTransfers() },
+    )
 
     @Volatile
     private var engine: ReteMobileEngine? = null
@@ -137,7 +357,7 @@ object ReteEngineHolder {
                 is FfiCoreEvent.GroupUpdated,
                 is FfiCoreEvent.GroupAnnouncementUpdated,
                 is FfiCoreEvent.ShareCabinetsUpdated,
-                -> scope.launch { refreshSnapshot() }
+                -> refreshCoordinator.requestSnapshot(immediate = false)
 
                 is FfiCoreEvent.MessageReceived,
                 is FfiCoreEvent.MessageStatusUpdated,
@@ -145,7 +365,7 @@ object ReteEngineHolder {
                 is FfiCoreEvent.ReadReceiptReceived,
                 is FfiCoreEvent.CardUpdated,
                 is FfiCoreEvent.SyncCompleted,
-                -> scope.launch { refreshConversations() }
+                -> refreshCoordinator.requestConversations(immediate = false)
 
                 is FfiCoreEvent.FileOfferPending,
                 is FfiCoreEvent.FileTransferProgress,
@@ -160,7 +380,8 @@ object ReteEngineHolder {
                             total = event.totalBytes,
                         )
                     } else {
-                        scope.launch { refreshTransfers() }
+                        // Terminal & offer-pending transfer events bypass debounce for immediate UI feedback.
+                        refreshCoordinator.requestTransfers(immediate = true)
                     }
                     if (event is FfiCoreEvent.FileTransferRejected) {
                         _userNotices.tryEmit("文件传输被拒：${event.fileName}")
@@ -172,12 +393,16 @@ object ReteEngineHolder {
                 }
 
                 is FfiCoreEvent.AppLockChanged -> {
+                    appLockEpoch.incrementAndGet()
+                    if (event.locked) {
+                        pendingCoreLock.set(false)
+                    }
                     appContextRef?.let { ctx -> AppLockPrefs.setCachedLockEnabled(ctx, event.enabled) }
                     _uiState.update { st ->
                         st.copy(
                             appLockEnabled = event.enabled,
-                            appLockCoreLocked = event.locked,
-                            appLockBiometricUnlocked = if (!event.enabled || event.locked) {
+                            appLockCoreLocked = event.locked || (event.enabled && pendingCoreLock.get()),
+                            appLockBiometricUnlocked = if (!event.enabled || event.locked || pendingCoreLock.get()) {
                                 false
                             } else {
                                 st.appLockBiometricUnlocked
@@ -195,18 +420,18 @@ object ReteEngineHolder {
         override fun onAvailable(network: Network) {
             connectivityManager?.getLinkProperties(network)?.let { lp ->
                 activeLanNetworks[network] = lp
-                pushActiveWifiHint()
+                scope.launch { pushActiveWifiHint() }
             }
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
             activeLanNetworks[network] = linkProperties
-            pushActiveWifiHint()
+            scope.launch { pushActiveWifiHint() }
         }
 
         override fun onLost(network: Network) {
             activeLanNetworks.remove(network)
-            pushActiveWifiHint()
+            scope.launch { pushActiveWifiHint() }
         }
     }
 
@@ -219,22 +444,17 @@ object ReteEngineHolder {
         if (defaultSaveDirPath.isEmpty()) {
             val saveDir = File(appContext.filesDir, "rete_data/files").apply { mkdirs() }
             defaultSaveDirPath = saveDir.absolutePath
-            _uiState.update {
-                it.copy(
-                    defaultSaveDir = defaultSaveDirPath,
-                    appLockBiometricEnabled = bioEnabled,
-                    appLockTimeoutSeconds = timeoutSecs,
-                    appLockEnabled = if (engine == null) cachedLockEnabled else it.appLockEnabled,
-                    appLockCoreLocked = if (engine == null) cachedLockEnabled else it.appLockCoreLocked,
-                )
-            }
-        } else {
-            _uiState.update {
-                it.copy(
-                    appLockBiometricEnabled = bioEnabled,
-                    appLockTimeoutSeconds = timeoutSecs,
-                )
-            }
+        }
+        _uiState.update {
+            it.copy(
+                defaultSaveDir = defaultSaveDirPath,
+                appLockBiometricEnabled = bioEnabled,
+                appLockTimeoutSeconds = timeoutSecs,
+                // Always restore cached lock state while engine is null to prevent cold/restart flashes.
+                appLockEnabled = if (engine == null) cachedLockEnabled else it.appLockEnabled,
+                appLockCoreLocked = if (engine == null) cachedLockEnabled else it.appLockCoreLocked,
+                appLockBiometricUnlocked = if (engine == null && cachedLockEnabled) false else it.appLockBiometricUnlocked,
+            )
         }
         if (engine != null && _uiState.value.phase == EnginePhase.Running) {
             registerNetworkCallback(appContext)
@@ -245,6 +465,8 @@ object ReteEngineHolder {
                 if (engine != null) {
                     return@withLock
                 }
+                cachePrunedThisStart.set(false)
+                transfersLoadedFromCore.set(false)
                 _uiState.update { it.copy(phase = EnginePhase.Starting, errorMessage = null) }
                 try {
                     val dataDir = File(appContext.filesDir, "rete_data").apply { mkdirs() }
@@ -259,7 +481,10 @@ object ReteEngineHolder {
                     engine = created
                     registerNetworkCallback(appContext)
                     pushActiveWifiHint()
-                    refreshSnapshot()
+                    refreshCoordinator.awaitSnapshotNow()
+                    if (transfersLoadedFromCore.get() && cachePrunedThisStart.compareAndSet(false, true)) {
+                        pruneOutgoingCacheSafely(appContext)
+                    }
                     _uiState.update {
                         it.copy(
                             phase = EnginePhase.Running,
@@ -291,20 +516,20 @@ object ReteEngineHolder {
         scope.launch {
             pushActiveWifiHint()
             engine?.notifyNetworkChanged()
-            refreshSnapshot()
+            refreshCoordinator.awaitSnapshotNow()
         }
     }
 
     fun refreshSnapshotAsync() {
-        scope.launch { refreshSnapshot() }
+        refreshCoordinator.requestSnapshot(immediate = true)
     }
 
     fun refreshTransfersAsync() {
-        scope.launch { refreshTransfers() }
+        refreshCoordinator.requestTransfers(immediate = true)
     }
 
     fun refreshConversationsAsync() {
-        scope.launch { refreshConversations() }
+        refreshCoordinator.requestConversations(immediate = true)
     }
 
     // -----------------------------------------------------------------------
@@ -336,15 +561,15 @@ object ReteEngineHolder {
     suspend fun sendText(convId: String, text: String, replyToId: String?): Result<FfiSendResult> =
         ioCall {
             val res = it.sendText(convId, text, replyToId)
-            refreshConversations()
+            refreshCoordinator.awaitConversationsNow()
             res
         }
 
     suspend fun sendFile(convId: String, filePath: String): Result<Unit> =
         ioCall {
             it.sendFile(convId, filePath)
-            refreshConversations()
-            refreshTransfers()
+            refreshCoordinator.awaitConversationsNow()
+            refreshCoordinator.awaitTransfersNow()
         }
 
     suspend fun sendNudge(
@@ -356,20 +581,20 @@ object ReteEngineHolder {
     suspend fun markConversationRead(convId: String): Result<Unit> =
         ioCall {
             it.markConversationRead(convId)
-            refreshConversations()
+            refreshCoordinator.awaitConversationsNow()
         }
 
     suspend fun recallMessage(msgId: String): Result<Boolean> =
         ioCall {
             val ok = it.recallMessage(msgId)
-            refreshConversations()
+            refreshCoordinator.awaitConversationsNow()
             ok
         }
 
     suspend fun deleteMessage(msgId: String): Result<Boolean> =
         ioCall {
             val ok = it.deleteMessage(msgId)
-            refreshConversations()
+            refreshCoordinator.awaitConversationsNow()
             ok
         }
 
@@ -531,7 +756,10 @@ object ReteEngineHolder {
 
     suspend fun lockApp(): Result<Unit> =
         ioCall {
+            appLockEpoch.incrementAndGet()
+            pendingCoreLock.set(true)
             it.lockApp()
+            pendingCoreLock.set(false)
             appContextRef?.let { ctx -> AppLockPrefs.setCachedLockEnabled(ctx, true) }
             _uiState.update { st ->
                 st.copy(
@@ -546,6 +774,8 @@ object ReteEngineHolder {
         ioCall {
             val ok = it.disableAppLockPin(pin)
             if (ok) {
+                appLockEpoch.incrementAndGet()
+                pendingCoreLock.set(false)
                 appContextRef?.let { ctx ->
                     AppLockPrefs.setCachedLockEnabled(ctx, false)
                     AppLockPrefs.setBiometricEnabled(ctx, false)
@@ -615,9 +845,9 @@ object ReteEngineHolder {
         val lastBg = AppLockPrefs.getLastBackgroundAtMs(context)
         if (lastBg <= 0L) return
         AppLockPrefs.setLastBackgroundAtMs(context, 0L)
-        val elapsedMs = (System.currentTimeMillis() - lastBg).coerceAtLeast(0L)
-        val timeoutMs = state.appLockTimeoutSeconds.toLong() * 1000L
-        if (elapsedMs >= timeoutMs) {
+        if (AppLockPrefs.shouldLockAfterBackground(lastBg, System.currentTimeMillis(), state.appLockTimeoutSeconds)) {
+            appLockEpoch.incrementAndGet()
+            pendingCoreLock.set(true)
             _uiState.update {
                 it.copy(
                     appLockCoreLocked = true,
@@ -625,12 +855,18 @@ object ReteEngineHolder {
                 )
             }
             scope.launch {
-                runCatching { engine?.lockApp() }
+                val active = engine ?: return@launch
+                runCatching { active.lockApp() }
+                pendingCoreLock.set(false)
             }
         }
     }
 
     private fun syncAppLockStatus(status: FfiAppLockStatus, clearBiometricFlag: Boolean = false) {
+        appLockEpoch.incrementAndGet()
+        if (!status.enabled || status.locked) {
+            pendingCoreLock.set(false)
+        }
         appContextRef?.let { ctx -> AppLockPrefs.setCachedLockEnabled(ctx, status.enabled) }
         _uiState.update { st ->
             st.copy(
@@ -701,6 +937,7 @@ object ReteEngineHolder {
     fun shutdown() {
         scope.launch {
             lifecycleMutex.withLock {
+                refreshCoordinator.reset()
                 unregisterNetworkCallback()
                 val active = engine
                 engine = null
@@ -710,23 +947,57 @@ object ReteEngineHolder {
                 } catch (t: Throwable) {
                     Log.w(TAG, "Error during engine shutdown", t)
                 }
-                _uiState.update { ReteUiState(phase = EnginePhase.Stopped) }
+                val ctx = appContextRef
+                val cachedLockEnabled = ctx?.let { AppLockPrefs.isCachedLockEnabled(it) } ?: false
+                val bioEnabled = ctx?.let { AppLockPrefs.isBiometricEnabled(it) } ?: false
+                val timeoutSecs = ctx?.let { AppLockPrefs.getLockTimeoutSeconds(it) }
+                    ?: AppLockPrefs.DEFAULT_TIMEOUT_SECONDS
+                _uiState.update {
+                    ReteUiState(
+                        phase = EnginePhase.Stopped,
+                        defaultSaveDir = defaultSaveDirPath,
+                        appLockEnabled = cachedLockEnabled,
+                        appLockCoreLocked = cachedLockEnabled,
+                        appLockBiometricEnabled = bioEnabled,
+                        appLockTimeoutSeconds = timeoutSecs,
+                    )
+                }
             }
         }
     }
 
-    private suspend fun refreshSnapshot() {
+    private fun pruneOutgoingCacheSafely(appContext: Context) {
+        val protectedPaths = _uiState.value.transfers
+            .filter { tr ->
+                tr.direction == FfiTransferDirection.SEND &&
+                    tr.localPath.isNotBlank() &&
+                    tr.state != FfiTransferState.DONE &&
+                    tr.state != FfiTransferState.CANCELED
+            }
+            .mapTo(HashSet()) { it.localPath }
+        val removed = FileUriHelper.pruneOutgoingCache(appContext, protectedPaths)
+        if (removed > 0) {
+            Log.i(TAG, "Pruned $removed expired/over-quota outgoing cache file(s)")
+        }
+    }
+
+    private fun refreshSnapshot() {
         val active = engine ?: return
         runCatching {
+            val epochBefore = appLockEpoch.get()
             val profile = active.getSelfProfile()
             val net = active.getNetworkStatus()
             val peers = active.listPeers(includeBlocked = true)
             val routes = active.listPeerRoutes()
             val convs = active.listConversations()
             val transfers = active.listTransfers()
+            transfersLoadedFromCore.set(true)
             val cabinets = active.listRemoteShareCabinets()
             val lockStatus = active.getAppLockStatus()
-            appContextRef?.let { ctx -> AppLockPrefs.setCachedLockEnabled(ctx, lockStatus.enabled) }
+            val canApplyLockStatus = epochBefore == appLockEpoch.get() && !pendingCoreLock.get()
+            if (canApplyLockStatus) {
+                appContextRef?.let { ctx -> AppLockPrefs.setCachedLockEnabled(ctx, lockStatus.enabled) }
+            }
             _uiState.update {
                 it.copy(
                     profile = profile,
@@ -736,12 +1007,12 @@ object ReteEngineHolder {
                     conversations = convs,
                     transfers = transfers,
                     remoteCabinets = cabinets,
-                    appLockEnabled = lockStatus.enabled,
-                    appLockCoreLocked = lockStatus.locked,
-                    appLockBiometricUnlocked = if (!lockStatus.enabled || !lockStatus.locked) {
-                        false
-                    } else {
-                        it.appLockBiometricUnlocked
+                    appLockEnabled = if (canApplyLockStatus) lockStatus.enabled else it.appLockEnabled,
+                    appLockCoreLocked = if (canApplyLockStatus) lockStatus.locked else it.appLockCoreLocked,
+                    appLockBiometricUnlocked = when {
+                        !canApplyLockStatus -> it.appLockBiometricUnlocked
+                        !lockStatus.enabled || !lockStatus.locked -> false
+                        else -> it.appLockBiometricUnlocked
                     },
                 )
             }
@@ -759,7 +1030,10 @@ object ReteEngineHolder {
     private fun refreshTransfers() {
         val active = engine ?: return
         runCatching { active.listTransfers() }
-            .onSuccess { list -> _uiState.update { it.copy(transfers = list) } }
+            .onSuccess { list ->
+                transfersLoadedFromCore.set(true)
+                _uiState.update { it.copy(transfers = list) }
+            }
     }
 
     private fun patchTransferProgress(transferId: String, transferred: ULong, total: ULong) {
@@ -771,8 +1045,8 @@ object ReteEngineHolder {
                     tr.copy(
                         transferred = transferred,
                         totalSize = if (total > 0uL) total else tr.totalSize,
-                        state = if (tr.state == com.limes.android.ffi.FfiTransferState.QUEUED) {
-                            com.limes.android.ffi.FfiTransferState.TRANSFERRING
+                        state = if (tr.state == FfiTransferState.QUEUED) {
+                            FfiTransferState.TRANSFERRING
                         } else {
                             tr.state
                         },
@@ -784,7 +1058,7 @@ object ReteEngineHolder {
             state.copy(transfers = updated)
         }
         if (!found) {
-            scope.launch { refreshTransfers() }
+            refreshCoordinator.requestTransfers(immediate = false)
         }
     }
 
@@ -832,9 +1106,12 @@ object ReteEngineHolder {
             }
         }
         if (lp == null) {
-            runCatching { engine?.updateAndroidWifiHint("", "", "") }
+            val active = engine
+            if (active != null) {
+                runCatching { active.updateAndroidWifiHint("", "", "") }
+                runCatching { active.notifyNetworkChanged() }
+            }
             _uiState.update { it.copy(wifiHintIp = null, wifiHintInterface = null) }
-            engine?.notifyNetworkChanged()
             return
         }
         applyLinkPropertiesHint(lp)

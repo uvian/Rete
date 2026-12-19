@@ -126,5 +126,6 @@ dependencies {
     // triggers InvalidFragmentVersionForActivityResult with registerForActivityResult).
     implementation("androidx.fragment:fragment-ktx:1.8.5")
 
+    testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
