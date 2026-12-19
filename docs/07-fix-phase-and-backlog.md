@@ -41,6 +41,12 @@
    - 所有标签、说明、空状态均须采用克制、简短、自然的日常办公软件用语（参考微信/飞书/Telegram 桌面端）。
 5. **数据库与配置绝对向后兼容**：
    - 冻结 `crates/lm-storage/migrations/0001_init.sql` 永不改动；严禁通过 `DROP TABLE` 重建 `messages` 主表；新结构迁移前自动生成 `limes.db.v{N}.bak`；`limes.toml` 新增字段一律带 `#[serde(default)]`。
+6. **虚拟列表禁止“滚动条显隐 ↔ 宽度重测”抽搐死循环（`ChatPane.tsx` 实测教训）**：
+   - **根因**：当 `overflow-y-auto` 容器上使用 `ResizeObserver` 监听内盒宽度 `contentRect.width`（或初始值混用 `clientWidth`），且回调内调用了 `virtualizer.measure()` 时：对于总高临界于视口高度的会话（典型如窄屏打开中等长度单聊），`virtualizer.measure()` 会瞬间清空已测行高缓存、退回较小的 `estimateSize`，导致总高跌破视口 → `6px` 垂直滚动条消失 → `contentRect.width` 变宽 `6px` → 再次触发 `ResizeObserver`；随后行高重测恢复溢出 → 滚动条重现 → 宽度缩窄 `6px` → 再度重置缓存，形成高频抖动与中间帧气泡重叠。
+   - **强制规范**：
+     1. 虚拟列表重测行高**严禁**调用会清空缓存的 `virtualizer.measure()`，必须仅对已挂载的 `[data-index]` 节点原地调用 `virtualizer.resizeItem(idx, Math.ceil(rect.height))`。
+     2. `ResizeObserver` 判定宽度变化必须使用包含滚动条的外盒宽度（`entry.borderBoxSize?.[0]?.inlineSize ?? el.offsetWidth`，且初始值同取 `el.offsetWidth`），绝不能监听会随滚动条显隐跳变的 `contentRect.width` / `clientWidth`。
+     3. 虚拟滚动容器统一添加 `[scrollbar-gutter:stable]`（保留滚动槽占位），彻底隔绝内容从短变长引发的横向微移与布局重排。
 
 ---
 
