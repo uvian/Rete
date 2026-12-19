@@ -70,9 +70,14 @@ pub fn capture_virtual_desktop() -> Result<DesktopCapture, String> {
         return Err("无法获取有效的虚拟桌面尺寸".to_string());
     }
 
-    let virtual_bounds = ScreenRect::new(vx, vy, vx + vw, vy + vh);
+    let virtual_bounds = ScreenRect::new(vx, vy, vx.saturating_add(vw), vy.saturating_add(vh));
     let monitors = enumerate_monitors();
     let window_rects = enumerate_snap_windows(virtual_bounds);
+
+    let pixel_bytes = (vw as usize)
+        .checked_mul(vh as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "虚拟桌面画布尺寸溢出".to_string())?;
 
     let mut base_pixmap =
         Pixmap::new(vw as u32, vh as u32).ok_or_else(|| "分配虚拟桌面画布内存失败".to_string())?;
@@ -134,7 +139,6 @@ pub fn capture_virtual_desktop() -> Result<DesktopCapture, String> {
             SRCCOPY | CAPTUREBLT,
         );
 
-        let pixel_bytes = (vw as usize) * (vh as usize) * 4;
         if ok != 0 {
             let src = std::slice::from_raw_parts(bits as *const u8, pixel_bytes);
             let dst = base_pixmap.data_mut();
@@ -152,7 +156,9 @@ pub fn capture_virtual_desktop() -> Result<DesktopCapture, String> {
             }
         }
 
-        SelectObject(mem_dc, old_bmp);
+        if !old_bmp.is_null() && old_bmp as isize != -1 {
+            SelectObject(mem_dc, old_bmp);
+        }
         DeleteObject(hbmp as _);
         DeleteDC(mem_dc);
         ReleaseDC(std::ptr::null_mut(), screen_dc);
@@ -367,6 +373,14 @@ impl RegionCapturer {
                 bmiColors: [std::mem::zeroed(); 1],
             };
 
+            let byte_len = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| {
+                    DeleteDC(mem_dc);
+                    "滚动抓帧尺寸溢出".to_string()
+                })?;
+
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
             let hbmp = CreateDIBSection(
                 screen_dc,
@@ -390,7 +404,7 @@ impl RegionCapturer {
                 hbmp,
                 old_bmp,
                 bits: bits as *const u8,
-                byte_len: (w as usize) * (h as usize) * 4,
+                byte_len,
             })
         }
     }
@@ -449,7 +463,9 @@ impl Drop for RegionCapturer {
     fn drop(&mut self) {
         // SAFETY: Restores original bitmap and frees owned GDI handles cleanly.
         unsafe {
-            SelectObject(self.mem_dc, self.old_bmp);
+            if !self.old_bmp.is_null() && self.old_bmp as isize != -1 {
+                SelectObject(self.mem_dc, self.old_bmp);
+            }
             DeleteObject(self.hbmp as _);
             DeleteDC(self.mem_dc);
         }

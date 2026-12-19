@@ -82,7 +82,7 @@ pub fn measure_text(text: &str, font_px: i32, bold: bool, max_width: Option<i32>
         }
         DrawTextW(hdc, wide.as_ptr(), wide.len() as i32, &mut rect, flags);
 
-        if !old_font.is_null() {
+        if !old_font.is_null() && old_font as isize != -1 {
             SelectObject(hdc, old_font);
         }
         if !hfont.is_null() {
@@ -187,9 +187,18 @@ pub fn draw_text_onto_pixmap(
             return;
         }
 
+        let Some(pixel_count) = (buf_w as usize).checked_mul(buf_h as usize) else {
+            DeleteObject(hbmp as _);
+            DeleteDC(hdc);
+            return;
+        };
+        let Some(byte_len) = pixel_count.checked_mul(4) else {
+            DeleteObject(hbmp as _);
+            DeleteDC(hdc);
+            return;
+        };
         let old_bmp = SelectObject(hdc, hbmp as _);
-        let pixel_count = (buf_w as usize) * (buf_h as usize);
-        std::ptr::write_bytes(bits as *mut u8, 0, pixel_count * 4);
+        std::ptr::write_bytes(bits as *mut u8, 0, byte_len);
 
         let hfont = CreateFontW(
             height,
@@ -233,16 +242,18 @@ pub fn draw_text_onto_pixmap(
         DrawTextW(hdc, wide.as_ptr(), wide.len() as i32, &mut rect, flags);
         GdiFlush();
 
-        let src = std::slice::from_raw_parts(bits as *const u8, pixel_count * 4);
+        let src = std::slice::from_raw_parts(bits as *const u8, byte_len);
         composite_alpha_mask_onto_pixmap(pixmap, src, buf_w, buf_h, dst_x, dst_y, color);
 
-        if !old_font.is_null() {
+        if !old_font.is_null() && old_font as isize != -1 {
             SelectObject(hdc, old_font);
         }
         if !hfont.is_null() {
             DeleteObject(hfont as _);
         }
-        SelectObject(hdc, old_bmp);
+        if !old_bmp.is_null() && old_bmp as isize != -1 {
+            SelectObject(hdc, old_bmp);
+        }
         DeleteObject(hbmp as _);
         DeleteDC(hdc);
     }

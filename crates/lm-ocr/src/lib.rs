@@ -362,4 +362,103 @@ mod tests {
         assert_eq!(drop_count.load(Ordering::SeqCst), 2);
         assert!(!engine.unload_now());
     }
+
+    #[test]
+    fn failed_first_inference_still_unloads_after_idle_timeout_and_concurrent_load_runs_once() {
+        struct FailingPipeline {
+            drop_count: Arc<AtomicUsize>,
+        }
+        impl Drop for FailingPipeline {
+            fn drop(&mut self) {
+                self.drop_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl LoadedOcrPipeline for FailingPipeline {
+            fn recognize(
+                &mut self,
+                _img: &RgbImage,
+                _cfg: &OcrConfig,
+            ) -> Result<Vec<OcrTextLine>, OcrError> {
+                Err(OcrError::Inference("simulated inference error".to_string()))
+            }
+        }
+        struct FailingLoader {
+            drop_count: Arc<AtomicUsize>,
+        }
+        impl OcrPipelineLoader for FailingLoader {
+            fn load(&self, _cfg: &OcrConfig) -> Result<Box<dyn LoadedOcrPipeline>, OcrError> {
+                Ok(Box::new(FailingPipeline {
+                    drop_count: Arc::clone(&self.drop_count),
+                }))
+            }
+        }
+
+        let drop_count = Arc::new(AtomicUsize::new(0));
+        let engine = OcrEngine::with_loader(
+            OcrConfig {
+                model_dir: PathBuf::from("mock"),
+                idle_unload_secs: 600,
+                ..Default::default()
+            },
+            Arc::new(FailingLoader {
+                drop_count: Arc::clone(&drop_count),
+            }),
+        );
+        let img = RgbImage::from_pixel(32, 32, Rgb([255, 255, 255]));
+        let t0 = Instant::now();
+        assert!(engine.recognize_rgb_at(&img, t0).is_err());
+        assert!(engine.is_loaded());
+        assert!(!engine.unload_if_idle_at(t0 + Duration::from_secs(599)));
+        assert!(engine.unload_if_idle_at(t0 + Duration::from_secs(600)));
+        assert!(!engine.is_loaded());
+        assert_eq!(drop_count.load(Ordering::SeqCst), 1);
+
+        // Concurrent cold-start calls serialize cleanly and load the pipeline exactly once.
+        let load_count = Arc::new(AtomicUsize::new(0));
+        let conc_drops = Arc::new(AtomicUsize::new(0));
+        struct SlowLoader {
+            load_count: Arc<AtomicUsize>,
+            drop_count: Arc<AtomicUsize>,
+        }
+        impl OcrPipelineLoader for SlowLoader {
+            fn load(&self, _cfg: &OcrConfig) -> Result<Box<dyn LoadedOcrPipeline>, OcrError> {
+                self.load_count.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                Ok(Box::new(MockPipeline {
+                    drop_count: Arc::clone(&self.drop_count),
+                }))
+            }
+        }
+
+        let conc_engine = Arc::new(OcrEngine::with_loader(
+            OcrConfig {
+                model_dir: PathBuf::from("mock"),
+                idle_unload_secs: 600,
+                ..Default::default()
+            },
+            Arc::new(SlowLoader {
+                load_count: Arc::clone(&load_count),
+                drop_count: Arc::clone(&conc_drops),
+            }),
+        ));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let eng = Arc::clone(&conc_engine);
+            let i = img.clone();
+            handles.push(std::thread::spawn(move || {
+                eng.recognize_rgb_at(&i, Instant::now())
+            }));
+        }
+        // While loading is in progress, `is_loaded` and `unload_if_idle_at` must not block/panic.
+        std::thread::sleep(Duration::from_millis(15));
+        let _ = conc_engine.status();
+        assert!(!conc_engine.unload_if_idle_at(Instant::now() + Duration::from_secs(3600)));
+
+        for h in handles {
+            assert!(h.join().unwrap().is_ok());
+        }
+        assert_eq!(load_count.load(Ordering::SeqCst), 1);
+        assert!(conc_engine.is_loaded());
+    }
 }

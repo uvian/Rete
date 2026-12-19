@@ -61,6 +61,7 @@ const OVERLAY_CLASS_NAME: &str = "LimesNativeScreenshotOverlayV1";
 const TIMER_TOAST_CLEAR: usize = 101;
 const WM_COMMIT_INLINE_TEXT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 11;
 const WM_CANCEL_INLINE_TEXT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 12;
+const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
 
 static REGISTER_OVERLAY_CLASS: Once = Once::new();
 
@@ -139,22 +140,27 @@ struct InlineTextEditor {
     font_size: f32,
 }
 
-impl InlineTextEditor {
-    fn destroy(self) {
-        // SAFETY: Destroys child EDIT control and frees owned GDI font/brush handles.
+impl Drop for InlineTextEditor {
+    fn drop(&mut self) {
+        // SAFETY: Destroys child EDIT control and frees owned GDI font/brush handles exactly once.
         unsafe {
             if !self.hwnd.is_null() {
                 DestroyWindow(self.hwnd);
+                self.hwnd = std::ptr::null_mut();
             }
             if !self.hfont.is_null() {
                 DeleteObject(self.hfont as _);
+                self.hfont = std::ptr::null_mut();
             }
             if !self.hbrush.is_null() {
                 DeleteObject(self.hbrush as _);
+                self.hbrush = std::ptr::null_mut();
             }
         }
     }
+}
 
+impl InlineTextEditor {
     fn read_text(&self) -> String {
         // SAFETY: Queries UTF-16 length and text from our live child EDIT control.
         unsafe {
@@ -187,6 +193,13 @@ struct BackBuffer {
 
 impl BackBuffer {
     fn new(width: i32, height: i32) -> Result<Self, String> {
+        if width <= 0 || height <= 0 {
+            return Err("双缓冲尺寸无效".to_string());
+        }
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "双缓冲尺寸溢出".to_string())?;
         // SAFETY: Allocates memory DC + 32bpp top-down DIB section for double-buffered painting.
         unsafe {
             let mem_dc = CreateCompatibleDC(std::ptr::null_mut());
@@ -228,7 +241,7 @@ impl BackBuffer {
                 hbmp,
                 old_bmp,
                 bits: bits_ptr as *mut u8,
-                byte_len: (width as usize) * (height as usize) * 4,
+                byte_len,
                 width,
                 height,
             })
@@ -245,7 +258,9 @@ impl Drop for BackBuffer {
     fn drop(&mut self) {
         // SAFETY: Restores original bitmap and deletes GDI resources cleanly.
         unsafe {
-            SelectObject(self.mem_dc, self.old_bmp);
+            if !self.old_bmp.is_null() && self.old_bmp as isize != -1 {
+                SelectObject(self.mem_dc, self.old_bmp);
+            }
             DeleteObject(self.hbmp as _);
             DeleteDC(self.mem_dc);
         }
@@ -289,6 +304,24 @@ struct OverlayState {
     toast_message: Option<(String, Instant)>,
     dirty: bool,
     outcome: Option<OverlayOutcome>,
+}
+
+impl Drop for OverlayState {
+    fn drop(&mut self) {
+        // Guarantee inline EDIT + GDI handles are freed and the fullscreen topmost window is
+        // detached from GWLP_USERDATA and destroyed even if `GetMessageW` fails or exits early.
+        let _ = self.inline_text.take();
+        if !self.hwnd.is_null() {
+            let hwnd = self.hwnd;
+            self.hwnd = std::ptr::null_mut();
+            // SAFETY: Clears dangling userdata pointer before destroying our owned overlay HWND.
+            unsafe {
+                KillTimer(hwnd, TIMER_TOAST_CLEAR);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(hwnd);
+            }
+        }
+    }
 }
 
 impl OverlayState {
@@ -369,6 +402,9 @@ impl OverlayState {
         let bounds = monitor.bounds;
         let vw = bounds.width();
         let vh = bounds.height();
+        if vw <= 0 || vh <= 0 {
+            return Err("目标显示器尺寸无效".to_string());
+        }
         let mut dimmed_pixmap =
             Pixmap::new(vw as u32, vh as u32).ok_or_else(|| "分配长图背景画布失败".to_string())?;
         dimmed_pixmap.fill(Color::from_rgba8(18, 24, 38, 255));
@@ -557,7 +593,7 @@ impl OverlayState {
             let origin = editor.ann_origin;
             let color = editor.color;
             let font_size = editor.ann_font_size;
-            editor.destroy();
+            drop(editor);
             if !text.trim().is_empty() {
                 self.history.push(Annotation::Text {
                     origin,
@@ -578,7 +614,7 @@ impl OverlayState {
 
     fn cancel_inline_text(&mut self) {
         if let Some(editor) = self.inline_text.take() {
-            editor.destroy();
+            drop(editor);
             if !self.hwnd.is_null() {
                 // SAFETY: Returns keyboard focus to the overlay window.
                 unsafe {
@@ -2575,8 +2611,48 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             0
         }
+        WM_CAPTURECHANGED_MSG => {
+            if (lparam as HWND) != hwnd {
+                match state.mode {
+                    InteractionMode::DraggingSelection { .. } => {
+                        if state
+                            .selection
+                            .is_some_and(|sel| sel.width() >= 4 && sel.height() >= 4)
+                        {
+                            state.mode = InteractionMode::Ready;
+                            state.recompute_bars();
+                        } else {
+                            state.selection = None;
+                            state.mode = InteractionMode::Hover;
+                        }
+                        state.request_redraw();
+                    }
+                    InteractionMode::DrawingAnnotation => {
+                        state.active_draft = None;
+                        state.mode = InteractionMode::Ready;
+                        state.request_redraw();
+                    }
+                    InteractionMode::MovingSelection { .. }
+                    | InteractionMode::ResizingSelection { .. }
+                    | InteractionMode::DraggingBadge { .. } => {
+                        state.mode = InteractionMode::Ready;
+                        state.recompute_bars();
+                        state.request_redraw();
+                    }
+                    InteractionMode::Hover | InteractionMode::Ready => {}
+                }
+            }
+            0
+        }
         WM_DESTROY => {
+            let _ = state.inline_text.take();
+            state.hwnd = std::ptr::null_mut();
             unsafe {
+                KillTimer(hwnd, TIMER_TOAST_CLEAR);
+                if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
             }
             0
@@ -2703,7 +2779,8 @@ fn run_overlay_state_loop(
         }
     }
 
-    // Clear userdata pointer before dropping `state`.
+    // Extract outcome; `state` Drop guarantees GWLP_USERDATA is cleared and any surviving HWND
+    // or inline editor GDI handles are released on every exit path.
     Ok(state.outcome.take().unwrap_or(OverlayOutcome::Cancelled))
 }
 

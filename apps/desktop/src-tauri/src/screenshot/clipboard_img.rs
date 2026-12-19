@@ -104,6 +104,10 @@ pub fn write_dual_format_image_to_clipboard(
     };
     use windows_sys::Win32::System::Ole::CF_DIB;
 
+    if dib_bytes.is_empty() || png_bytes.is_empty() {
+        return Err("剪贴板图片数据为空".to_string());
+    }
+
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -242,5 +246,7 @@ mod tests {
     fn rejects_invalid_dimensions_and_buffer_lengths() {
         assert!(encode_rgba_to_dib_v3(&[], 0, 10).is_err());
         assert!(encode_rgba_to_png(&[0; 8], 2, 2).is_err());
+        assert!(write_dual_format_image_to_clipboard(&[], b"png").is_err());
+        assert!(write_dual_format_image_to_clipboard(b"dib", &[]).is_err());
     }
 }

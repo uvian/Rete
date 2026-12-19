@@ -58,6 +58,8 @@ const POLL_INTERVAL_MS: u32 = 40;
 const AUTO_SCROLL_INTERVAL_MS: u64 = 150;
 const MANUAL_SAMPLE_INTERVAL_MS: u64 = 110;
 const INITIAL_SETTLE_MS: u64 = 150;
+const MAX_AUTO_SCROLL_DURATION: Duration = Duration::from_secs(60);
+const MAX_CONSECUTIVE_CAPTURE_ERRORS: u32 = 20;
 
 static REGISTER_SCROLL_CLASSES: Once = Once::new();
 
@@ -327,6 +329,7 @@ struct ScrollingSessionState {
     auto_anchor_cursor: (i32, i32),
     auto_sent_wheel: bool,
     consecutive_low_conf: u32,
+    consecutive_capture_errors: u32,
     status_hint: String,
     hovered_btn: Option<PanelButton>,
     pressed_btn: Option<PanelButton>,
@@ -335,6 +338,27 @@ struct ScrollingSessionState {
     keys: KeyEdgeTracker,
     outcome: Option<ScrollingOutcome>,
     closing: bool,
+}
+
+impl Drop for ScrollingSessionState {
+    fn drop(&mut self) {
+        // Guarantee click-through topmost border window and control panel are always destroyed and
+        // detached from GWLP_USERDATA even on `GetMessageW == -1`, early return, or panic unwind.
+        unsafe {
+            if !self.panel_hwnd.is_null() {
+                KillTimer(self.panel_hwnd, TIMER_POLL);
+                SetWindowLongPtrW(self.panel_hwnd, GWLP_USERDATA, 0);
+            }
+            if !self.border_hwnd.is_null() {
+                DestroyWindow(self.border_hwnd);
+                self.border_hwnd = std::ptr::null_mut();
+            }
+            if !self.panel_hwnd.is_null() {
+                DestroyWindow(self.panel_hwnd);
+                self.panel_hwnd = std::ptr::null_mut();
+            }
+        }
+    }
 }
 
 impl ScrollingSessionState {
@@ -360,6 +384,7 @@ impl ScrollingSessionState {
             auto_anchor_cursor: center,
             auto_sent_wheel: false,
             consecutive_low_conf: 0,
+            consecutive_capture_errors: 0,
             status_hint: "移动鼠标或按键可随时暂停".to_string(),
             hovered_btn: None,
             pressed_btn: None,
@@ -449,10 +474,11 @@ impl ScrollingSessionState {
     fn close_with(&mut self, outcome: ScrollingOutcome) {
         self.closing = true;
         self.outcome = Some(outcome);
-        // SAFETY: Stops timer and destroys both native scrolling windows on this UI thread.
+        // SAFETY: Stops timer, detaches userdata, and destroys both native scrolling windows on this UI thread.
         unsafe {
             if !self.panel_hwnd.is_null() {
                 KillTimer(self.panel_hwnd, TIMER_POLL);
+                SetWindowLongPtrW(self.panel_hwnd, GWLP_USERDATA, 0);
             }
             if !self.border_hwnd.is_null() {
                 DestroyWindow(self.border_hwnd);
@@ -462,6 +488,8 @@ impl ScrollingSessionState {
                 DestroyWindow(self.panel_hwnd);
                 self.panel_hwnd = std::ptr::null_mut();
             }
+            // Since userdata was cleared before DestroyWindow, ensure message loop always exits cleanly.
+            PostQuitMessage(0);
         }
     }
 
@@ -509,6 +537,10 @@ impl ScrollingSessionState {
                 self.switch_to_manual("检测到键鼠操作，已切换手动滚轮");
                 return;
             }
+            if self.auto_started_at.elapsed() >= MAX_AUTO_SCROLL_DURATION {
+                self.finish_completed(Some("自动滚动已达时长上限，已保留当前长图".to_string()));
+                return;
+            }
         }
 
         // Wait briefly after closing overlay before capturing Frame 0 so DWM frame is clean.
@@ -517,6 +549,7 @@ impl ScrollingSessionState {
                 return;
             }
             if self.capturer.capture_into(&mut self.frame_buf).is_ok() {
+                self.consecutive_capture_errors = 0;
                 let _ = self.stitcher.push_frame(
                     &self.frame_buf,
                     self.capturer.width(),
@@ -536,6 +569,11 @@ impl ScrollingSessionState {
                 }
                 self.last_step_at = Instant::now();
                 self.render_panel();
+            } else {
+                self.consecutive_capture_errors = self.consecutive_capture_errors.saturating_add(1);
+                if self.consecutive_capture_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+                    self.finish_cancelled();
+                }
             }
             return;
         }
@@ -550,6 +588,10 @@ impl ScrollingSessionState {
         self.last_step_at = Instant::now();
 
         if self.capturer.capture_into(&mut self.frame_buf).is_err() {
+            self.consecutive_capture_errors = self.consecutive_capture_errors.saturating_add(1);
+            if self.consecutive_capture_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+                self.finish_completed(Some("画面捕获连续中断，已保留当前长图".to_string()));
+            }
             return;
         }
         let Ok(report) = self.stitcher.push_frame(
@@ -557,8 +599,13 @@ impl ScrollingSessionState {
             self.capturer.width(),
             self.capturer.height(),
         ) else {
+            self.consecutive_capture_errors = self.consecutive_capture_errors.saturating_add(1);
+            if self.consecutive_capture_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+                self.finish_completed(Some("长图拼接异常中断，已保留当前画面".to_string()));
+            }
             return;
         };
+        self.consecutive_capture_errors = 0;
 
         match report.outcome {
             StitchStepOutcome::InitialFrame => {
@@ -1274,38 +1321,44 @@ fn commit_layered_pixmap(hwnd: HWND, pixmap: &Pixmap, screen_x: i32, screen_y: i
             0,
         );
         if !hbmp.is_null() && !bits.is_null() {
-            let old_bmp = SelectObject(mem_dc, hbmp as _);
-            let byte_len = (w as usize) * (h as usize) * 4;
-            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
-            copy_pixmap_rgba_to_bgra(pixmap, dst);
-            GdiFlush();
+            if let Some(byte_len) = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4))
+            {
+                let old_bmp = SelectObject(mem_dc, hbmp as _);
+                let dst = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
+                copy_pixmap_rgba_to_bgra(pixmap, dst);
+                GdiFlush();
 
-            let dst_pt = POINT {
-                x: screen_x,
-                y: screen_y,
-            };
-            let src_pt = POINT { x: 0, y: 0 };
-            let size = SIZE { cx: w, cy: h };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
+                let dst_pt = POINT {
+                    x: screen_x,
+                    y: screen_y,
+                };
+                let src_pt = POINT { x: 0, y: 0 };
+                let size = SIZE { cx: w, cy: h };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
 
-            UpdateLayeredWindow(
-                hwnd,
-                std::ptr::null_mut(),
-                &dst_pt,
-                &size,
-                mem_dc,
-                &src_pt,
-                0,
-                &blend,
-                ULW_ALPHA,
-            );
+                UpdateLayeredWindow(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    &dst_pt,
+                    &size,
+                    mem_dc,
+                    &src_pt,
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                );
 
-            SelectObject(mem_dc, old_bmp);
+                if !old_bmp.is_null() && old_bmp as isize != -1 {
+                    SelectObject(mem_dc, old_bmp);
+                }
+            }
             DeleteObject(hbmp as _);
         }
         DeleteDC(mem_dc);
@@ -1414,6 +1467,18 @@ unsafe extern "system" fn panel_wnd_proc(
             0
         }
         WM_DESTROY => {
+            unsafe {
+                KillTimer(hwnd, TIMER_POLL);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            state.panel_hwnd = std::ptr::null_mut();
+            if !state.border_hwnd.is_null() {
+                let border = state.border_hwnd;
+                state.border_hwnd = std::ptr::null_mut();
+                unsafe {
+                    DestroyWindow(border);
+                }
+            }
             unsafe {
                 PostQuitMessage(0);
             }
@@ -1557,7 +1622,10 @@ pub fn run_scrolling_capture(
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
 
-        SetTimer(panel_hwnd, TIMER_POLL, POLL_INTERVAL_MS, None);
+        let timer_id = SetTimer(panel_hwnd, TIMER_POLL, POLL_INTERVAL_MS, None);
+        if timer_id == 0 {
+            return Err("启动滚动长截屏采集定时器失败".to_string());
+        }
     }
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };

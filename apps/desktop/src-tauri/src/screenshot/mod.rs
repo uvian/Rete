@@ -82,22 +82,32 @@ pub fn start_screenshot_session(app: AppHandle, hide_main: bool) -> Result<(), S
         std::thread::Builder::new()
             .name("limes-screenshot-overlay".to_string())
             .spawn(move || {
-                struct ActiveGuard;
-                impl Drop for ActiveGuard {
+                struct ActiveGuard<'a> {
+                    app: &'a AppHandle,
+                    restore_main: bool,
+                }
+                impl Drop for ActiveGuard<'_> {
                     fn drop(&mut self) {
+                        if self.restore_main
+                            && let Some(main_win) = self.app.get_webview_window(MAIN_WINDOW_LABEL)
+                        {
+                            let _ = main_win.show();
+                        }
                         CAPTURE_IN_PROGRESS.store(false, Ordering::Release);
                     }
                 }
-                let _guard = ActiveGuard;
+                let mut guard = ActiveGuard {
+                    app: &app,
+                    restore_main: false,
+                };
 
                 // Optionally hide main window and wait 120ms for DWM refresh so Limes doesn't occlude the desktop.
-                let mut hid_main = false;
                 if hide_main
                     && let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL)
                     && main_win.is_visible().unwrap_or(false)
                     && main_win.hide().is_ok()
                 {
-                    hid_main = true;
+                    guard.restore_main = true;
                     std::thread::sleep(Duration::from_millis(120));
                 }
 
@@ -105,11 +115,6 @@ pub fn start_screenshot_session(app: AppHandle, hide_main: bool) -> Result<(), S
                     Ok(c) => c,
                     Err(err) => {
                         warn!(%err, "failed to capture virtual desktop");
-                        if hid_main
-                            && let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL)
-                        {
-                            let _ = main_win.show();
-                        }
                         emit_notice(&app, format!("截图初始化失败：{err}"), "error");
                         return;
                     }
@@ -163,11 +168,13 @@ pub fn start_screenshot_session(app: AppHandle, hide_main: bool) -> Result<(), S
                     overlay_win::OverlayOutcome::OcrImage { .. }
                         | overlay_win::OverlayOutcome::SendToChat { .. }
                 );
-                if hid_main
-                    && !outcome_wants_main
-                    && let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL)
-                {
-                    let _ = main_win.show();
+                if guard.restore_main && !outcome_wants_main {
+                    guard.restore_main = false;
+                    if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                        let _ = main_win.show();
+                    }
+                } else if outcome_wants_main {
+                    guard.restore_main = false;
                 }
 
                 handle_overlay_outcome(&app, outcome);

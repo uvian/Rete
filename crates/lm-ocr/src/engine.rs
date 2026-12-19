@@ -1,7 +1,8 @@
 //! Lazy-loading, idle-unloading PP-OCRv4 engine backed by ONNX Runtime (`ort`) CPU EP.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::time::Instant;
 
 use image::{DynamicImage, RgbImage, imageops};
@@ -311,6 +312,7 @@ struct EngineInner {
 pub struct OcrEngine {
     config: OcrConfig,
     loader: Arc<dyn OcrPipelineLoader>,
+    loaded: AtomicBool,
     inner: Mutex<EngineInner>,
 }
 
@@ -324,6 +326,7 @@ impl OcrEngine {
         Self {
             config,
             loader,
+            loaded: AtomicBool::new(false),
             inner: Mutex::new(EngineInner {
                 pipeline: None,
                 last_used_at: None,
@@ -336,12 +339,9 @@ impl OcrEngine {
         &self.config
     }
 
-    /// Returns `true` if ONNX sessions are currently resident in memory.
+    /// Returns `true` if ONNX sessions are currently resident in memory (lock-free).
     pub fn is_loaded(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|g| g.pipeline.is_some())
-            .unwrap_or(false)
+        self.loaded.load(Ordering::Acquire)
     }
 
     /// Inspects model availability and runtime status without loading ONNX models.
@@ -392,13 +392,25 @@ impl OcrEngine {
         if guard.pipeline.is_none() {
             let loaded = self.loader.load(&self.config)?;
             guard.pipeline = Some(loaded);
+            self.loaded.store(true, Ordering::Release);
+            // Record load timestamp immediately so even if the first inference returns Err,
+            // the 10-minute idle reaper still releases the loaded ONNX sessions.
+            guard.last_used_at = Some(now);
         }
 
         let lines = match guard.pipeline.as_mut() {
-            Some(pipeline) => pipeline.recognize(img, &self.config)?,
-            None => return Err(OcrError::Inference("OCR pipeline unavailable".to_string())),
+            Some(pipeline) => {
+                let res = pipeline.recognize(img, &self.config);
+                // Refresh idle timer regardless of inference success/failure so sessions are
+                // always eligible for idle eviction without getting stuck resident forever.
+                guard.last_used_at = Some(guard.last_used_at.map_or(now, |prev| prev.max(now)));
+                res?
+            }
+            None => {
+                self.loaded.store(false, Ordering::Release);
+                return Err(OcrError::Inference("OCR pipeline unavailable".to_string()));
+            }
         };
-        guard.last_used_at = Some(now);
 
         let full_text = lines
             .iter()
@@ -428,16 +440,27 @@ impl OcrEngine {
     }
 
     /// Releases loaded ONNX sessions if `now - last_used_at >= idle_unload_duration`.
+    /// Uses `try_lock` so an async idle reaper never blocks while OCR inference is active.
     pub fn unload_if_idle_at(&self, now: Instant) -> bool {
-        let Ok(mut guard) = self.inner.lock() else {
+        let mut guard = match self.inner.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::Poisoned(_)) => return false,
+        };
+        let Some(_) = &guard.pipeline else {
+            self.loaded.store(false, Ordering::Release);
             return false;
         };
-        let (Some(_), Some(last_used)) = (&guard.pipeline, guard.last_used_at) else {
-            return false;
+        let should_unload = match guard.last_used_at {
+            Some(last_used) => {
+                now.saturating_duration_since(last_used) >= self.config.idle_unload_duration()
+            }
+            None => true,
         };
-        if now.saturating_duration_since(last_used) >= self.config.idle_unload_duration() {
+        if should_unload {
             guard.pipeline = None;
             guard.last_used_at = None;
+            self.loaded.store(false, Ordering::Release);
             info!(
                 idle_unload_secs = self.config.idle_unload_secs,
                 "Released idle PP-OCRv4 ONNX sessions to reclaim memory"
@@ -455,6 +478,7 @@ impl OcrEngine {
         };
         let was_loaded = guard.pipeline.take().is_some();
         guard.last_used_at = None;
+        self.loaded.store(false, Ordering::Release);
         if was_loaded {
             info!("Manually unloaded PP-OCRv4 ONNX sessions");
         }

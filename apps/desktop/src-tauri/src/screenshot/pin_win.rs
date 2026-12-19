@@ -100,6 +100,7 @@ pub struct PinCreateRequest {
 }
 
 static REGISTER_PIN_CLASS: Once = Once::new();
+static PIN_START_LOCK: Mutex<()> = Mutex::new(());
 static PIN_MANAGER_TID: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_PIN_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PENDING_PINS: OnceLock<Mutex<VecDeque<PinCreateRequest>>> = OnceLock::new();
@@ -122,18 +123,38 @@ pub fn spawn_pin_window(req: PinCreateRequest) -> Result<(), String> {
     if req.width == 0 || req.height == 0 {
         return Err("无法贴图：图片尺寸无效".to_string());
     }
+    let expected = (req.width as usize)
+        .checked_mul(req.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "无法贴图：图片尺寸溢出".to_string())?;
+    if req.rgba.len() != expected {
+        return Err(format!(
+            "无法贴图：RGBA 字节长度不匹配（期望 {expected}，实际 {}）",
+            req.rgba.len()
+        ));
+    }
     ensure_pin_thread_started()?;
 
     if let Ok(mut q) = pending_queue().lock() {
         q.push_back(req);
+    } else {
+        return Err("贴图任务队列不可用".to_string());
     }
 
     let tid = PIN_MANAGER_TID.load(Ordering::Acquire);
-    if tid != 0 {
-        // SAFETY: Posts custom spawn notification to our own live Win32 pin manager thread.
-        unsafe {
-            PostThreadMessageW(tid, WM_SPAWN_PIN, 0, 0);
+    if tid == 0 {
+        if let Ok(mut q) = pending_queue().lock() {
+            q.pop_back();
         }
+        return Err("贴图管理线程未运行".to_string());
+    }
+    // SAFETY: Posts custom spawn notification to our own live Win32 pin manager thread.
+    let posted = unsafe { PostThreadMessageW(tid, WM_SPAWN_PIN, 0, 0) };
+    if posted == 0 {
+        if let Ok(mut q) = pending_queue().lock() {
+            q.pop_back();
+        }
+        return Err("投递贴图创建消息失败".to_string());
     }
     Ok(())
 }
@@ -150,6 +171,12 @@ pub fn close_all_pin_windows() {
 }
 
 fn ensure_pin_thread_started() -> Result<(), String> {
+    if PIN_MANAGER_TID.load(Ordering::Acquire) != 0 {
+        return Ok(());
+    }
+    let _start_guard = PIN_START_LOCK
+        .lock()
+        .map_err(|_| "贴图线程启动锁异常".to_string())?;
     if PIN_MANAGER_TID.load(Ordering::Acquire) != 0 {
         return Ok(());
     }
@@ -368,42 +395,49 @@ impl PinWindowState {
                 0,
             );
             if !hbmp.is_null() && !bits.is_null() {
-                let old_bmp = SelectObject(mem_dc, hbmp as _);
-                let byte_len = (win_w as usize) * (win_h as usize) * 4;
-                let dst_slice = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
-                copy_pixmap_rgba_to_bgra(&pixmap, dst_slice);
-                GdiFlush();
+                if let Some(byte_len) = (win_w as usize)
+                    .checked_mul(win_h as usize)
+                    .and_then(|n| n.checked_mul(4))
+                {
+                    let old_bmp = SelectObject(mem_dc, hbmp as _);
+                    let dst_slice = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
+                    copy_pixmap_rgba_to_bgra(&pixmap, dst_slice);
+                    GdiFlush();
 
-                let dst_pt = POINT {
-                    x: self.pos_x,
-                    y: self.pos_y,
-                };
-                let src_pt = POINT { x: 0, y: 0 };
-                let size = SIZE {
-                    cx: win_w as i32,
-                    cy: win_h as i32,
-                };
-                let alpha_u8 = (self.opacity.clamp(MIN_OPACITY, MAX_OPACITY) * 255.0).round() as u8;
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: alpha_u8,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
+                    let dst_pt = POINT {
+                        x: self.pos_x,
+                        y: self.pos_y,
+                    };
+                    let src_pt = POINT { x: 0, y: 0 };
+                    let size = SIZE {
+                        cx: win_w as i32,
+                        cy: win_h as i32,
+                    };
+                    let alpha_u8 =
+                        (self.opacity.clamp(MIN_OPACITY, MAX_OPACITY) * 255.0).round() as u8;
+                    let blend = BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: alpha_u8,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    };
 
-                UpdateLayeredWindow(
-                    self.hwnd,
-                    std::ptr::null_mut(),
-                    &dst_pt,
-                    &size,
-                    mem_dc,
-                    &src_pt,
-                    0,
-                    &blend,
-                    ULW_ALPHA,
-                );
+                    UpdateLayeredWindow(
+                        self.hwnd,
+                        std::ptr::null_mut(),
+                        &dst_pt,
+                        &size,
+                        mem_dc,
+                        &src_pt,
+                        0,
+                        &blend,
+                        ULW_ALPHA,
+                    );
 
-                SelectObject(mem_dc, old_bmp);
+                    if !old_bmp.is_null() && old_bmp as isize != -1 {
+                        SelectObject(mem_dc, old_bmp);
+                    }
+                }
                 DeleteObject(hbmp as _);
             }
             DeleteDC(mem_dc);
@@ -513,6 +547,13 @@ impl PinWindowState {
                 self.hwnd,
                 std::ptr::null(),
             ) as u32;
+            // Per Win32 contract, post WM_NULL after TrackPopupMenu so menu dismissal completes cleanly.
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                self.hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_NULL,
+                0,
+                0,
+            );
             DestroyMenu(hmenu);
             chosen
         };
@@ -599,6 +640,12 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             0
         }
+        0x0215 /* WM_CAPTURECHANGED */ => {
+            if (lparam as HWND) != hwnd {
+                state.dragging = false;
+            }
+            0
+        }
         WM_LBUTTONDBLCLK => {
             unsafe {
                 DestroyWindow(hwnd);
@@ -673,6 +720,15 @@ unsafe extern "system" fn pin_wnd_proc(
             0
         }
         WM_DESTROY => {
+            unsafe {
+                KillTimer(hwnd, TIMER_HUD_CLEAR);
+                if state.dragging {
+                    state.dragging = false;
+                    if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
+                }
+            }
             if let Ok(mut list) = live_hwnds().lock() {
                 list.retain(|&h| h != hwnd as isize);
             }
@@ -814,6 +870,11 @@ fn create_pin_window_on_thread(req: PinCreateRequest) {
 
     boxed.hwnd = hwnd;
     let raw_ptr = Box::into_raw(boxed);
+    // Track lifecycle before ShowWindow/SetWindowPos so a synchronous WM_DESTROY cannot underflow count.
+    ACTIVE_PIN_COUNT.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut list) = live_hwnds().lock() {
+        list.push(hwnd as isize);
+    }
     // SAFETY: Transfers ownership of `raw_ptr` to the Win32 window until `WM_NCDESTROY` drops it.
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
@@ -832,11 +893,6 @@ fn create_pin_window_on_thread(req: PinCreateRequest) {
             0,
             SWP_NOSIZE | SWP_NOACTIVATE,
         );
-    }
-
-    ACTIVE_PIN_COUNT.fetch_add(1, Ordering::AcqRel);
-    if let Ok(mut list) = live_hwnds().lock() {
-        list.push(hwnd as isize);
     }
 }
 
@@ -892,4 +948,16 @@ fn run_pin_manager_loop(ready_tx: std::sync::mpsc::SyncSender<Result<u32, String
             DispatchMessageW(&msg);
         }
     }
+
+    // Ensure no orphaned pin windows survive loop exit and allow clean restart if needed.
+    // Destroy surviving windows on this thread before clearing `PIN_MANAGER_TID` so no new
+    // manager thread starts racing with `live_hwnds`.
+    let remaining: Vec<isize> = live_hwnds().lock().map(|g| g.clone()).unwrap_or_default();
+    for h in remaining {
+        // SAFETY: Destroys surviving pin windows owned by this exiting manager thread.
+        unsafe {
+            DestroyWindow(h as HWND);
+        }
+    }
+    PIN_MANAGER_TID.store(0, Ordering::Release);
 }

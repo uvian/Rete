@@ -14,7 +14,8 @@ use std::collections::HashMap;
 use std::io::{BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -32,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
@@ -43,6 +44,9 @@ pub const DEFAULT_WEB_SHARE_MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
 /// Default disk free space reserve (512 MiB).
 pub const DEFAULT_WEB_SHARE_DISK_RESERVE_MB: u64 = 512;
 const WEB_SHARE_SUBDIR_NAME: &str = "扫码互传";
+const MAX_FILES_PER_UPLOAD: usize = 100;
+const MAX_NON_FILE_FIELD_BYTES: u64 = 64 * 1024;
+const MAX_TOTAL_UPLOAD_MULTIPLIER: u64 = 16;
 
 /// Errors returned by [`WebShareManager`].
 #[derive(Debug, Error)]
@@ -162,6 +166,9 @@ struct ActiveSession {
     tz_offset_minutes: i32,
     shared_files: RwLock<Vec<SharedDownloadFile>>,
     received_files: RwLock<Vec<ReceivedWebFile>>,
+    commit_lock: Mutex<()>,
+    closed: AtomicBool,
+    shutdown_notify: Notify,
     shutdown_tx: RwLock<Option<oneshot::Sender<()>>>,
 }
 
@@ -170,11 +177,17 @@ impl ActiveSession {
         now_unix_ms() >= self.expires_at_ms
     }
 
+    fn is_closed_or_expired(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.is_expired()
+    }
+
     fn verify_token(&self, candidate: &str) -> bool {
         ct_eq_bytes(self.token.as_bytes(), candidate.as_bytes())
     }
 
     fn trigger_shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
         if let Ok(mut guard) = self.shutdown_tx.write()
             && let Some(tx) = guard.take()
         {
@@ -193,8 +206,8 @@ impl ActiveSession {
 
     fn to_status(&self) -> WebShareStatus {
         let now = now_unix_ms();
-        let remaining_ms = self.expires_at_ms.saturating_sub(now);
-        let remaining_secs = (remaining_ms as u64).div_ceil(1000);
+        let remaining_ms = self.expires_at_ms.saturating_sub(now).max(0) as u64;
+        let remaining_secs = remaining_ms.div_ceil(1000);
         let selected_ip = self.selected_ip.read().map(|g| g.clone()).ok();
         let shared_files = self
             .shared_files
@@ -260,7 +273,8 @@ impl WebShareManager {
         let token = generate_token_128bit();
         let ttl_secs = cfg.ttl_secs.max(1);
         let now = now_unix_ms();
-        let expires_at_ms = now.saturating_add((ttl_secs.saturating_mul(1000)) as i64);
+        let ttl_ms = i64::try_from(ttl_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let expires_at_ms = now.saturating_add(ttl_ms);
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
@@ -278,11 +292,19 @@ impl WebShareManager {
             tz_offset_minutes: cfg.tz_offset_minutes,
             shared_files: RwLock::new(Vec::new()),
             received_files: RwLock::new(Vec::new()),
+            commit_lock: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            shutdown_notify: Notify::new(),
             shutdown_tx: RwLock::new(Some(shutdown_tx)),
         });
 
-        if let Ok(mut guard) = self.session.write() {
-            *guard = Some(Arc::clone(&session));
+        let previous = self
+            .session
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.replace(Arc::clone(&session)));
+        if let Some(old) = previous {
+            old.trigger_shutdown();
         }
 
         let router = build_router(Arc::clone(&session));
@@ -308,24 +330,28 @@ impl WebShareManager {
             info!(port = server_session.port, "LAN web share server stopped");
         });
 
-        // Spawn auto-expiration watchdog.
+        // Spawn auto-expiration watchdog (exits promptly if stopped manually).
         let expiry_session = Arc::clone(&session);
         let expiry_manager = Arc::downgrade(self);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(ttl_secs)).await;
-            expiry_session.trigger_shutdown();
-            if let Some(mgr) = expiry_manager.upgrade()
-                && let Ok(mut guard) = mgr.session.write()
-                && guard
-                    .as_ref()
-                    .is_some_and(|s| Arc::ptr_eq(s, &expiry_session))
-            {
-                *guard = None;
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(ttl_secs)) => {
+                    expiry_session.trigger_shutdown();
+                    if let Some(mgr) = expiry_manager.upgrade()
+                        && let Ok(mut guard) = mgr.session.write()
+                        && guard
+                            .as_ref()
+                            .is_some_and(|s| Arc::ptr_eq(s, &expiry_session))
+                    {
+                        *guard = None;
+                    }
+                    info!(
+                        port = expiry_session.port,
+                        ttl_secs, "LAN web share session expired and closed automatically"
+                    );
+                }
+                () = expiry_session.shutdown_notify.notified() => {}
             }
-            info!(
-                port = expiry_session.port,
-                ttl_secs, "LAN web share session expired and closed automatically"
-            );
         });
 
         info!(port, ttl_secs, "LAN temporary web share started");
@@ -609,6 +635,36 @@ struct UploadResponse {
     uploaded: Vec<ReceivedWebFile>,
 }
 
+struct PartFileCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl PartFileCleanupGuard {
+    fn disarmed() -> Self {
+        Self { path: None }
+    }
+
+    fn arm(&mut self, path: PathBuf) {
+        self.path = Some(path);
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+
+    fn cleanup_now(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for PartFileCleanupGuard {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
 async fn api_upload(
     State(session): State<Arc<ActiveSession>>,
     AxumPath(token): AxumPath<String>,
@@ -618,9 +674,23 @@ async fn api_upload(
         return resp;
     }
 
+    let max_total_bytes = session
+        .max_upload_bytes
+        .saturating_mul(MAX_TOTAL_UPLOAD_MULTIPLIER);
+    let mut total_uploaded_bytes: u64 = 0;
+    let mut total_non_file_bytes: u64 = 0;
     let mut uploaded = Vec::new();
 
     loop {
+        if session.is_closed_or_expired() {
+            return (
+                StatusCode::GONE,
+                [(header::CACHE_CONTROL, "no-store")],
+                "临时互传链接已过期或关闭，请在电脑端重新开启",
+            )
+                .into_response();
+        }
+
         let next_field = match multipart.next_field().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
@@ -632,8 +702,34 @@ async fn api_upload(
         };
 
         let Some(raw_file_name) = next_field.file_name().map(str::to_string) else {
+            // Drain non-file form fields with a strict size cap since DefaultBodyLimit is disabled.
+            let mut field = next_field;
+            loop {
+                match field.chunk().await {
+                    Ok(Some(chunk)) => {
+                        total_non_file_bytes =
+                            total_non_file_bytes.saturating_add(chunk.len() as u64);
+                        if total_non_file_bytes > MAX_NON_FILE_FIELD_BYTES {
+                            return (StatusCode::PAYLOAD_TOO_LARGE, "表单字段体积超过限制")
+                                .into_response();
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        return (StatusCode::BAD_REQUEST, "上传表单数据异常").into_response();
+                    }
+                }
+            }
             continue;
         };
+
+        if uploaded.len() >= MAX_FILES_PER_UPLOAD {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("单次最多上传 {MAX_FILES_PER_UPLOAD} 个文件"),
+            )
+                .into_response();
+        }
 
         let safe_name = match sanitize_upload_filename(&raw_file_name) {
             Ok(name) => name,
@@ -668,16 +764,25 @@ async fn api_upload(
             }
         };
 
-        let target_path = allocate_unique_path(&verified);
-        let part_path = part_path_for(&target_path);
+        // Use a globally unique `.part` staging filename so concurrent same-name uploads never
+        // collide on `create_new(true)`.
+        let staging_name = format!("{safe_name}.{}", ulid::Ulid::new());
+        let part_path = part_path_for(&dest_dir.join(staging_name));
 
+        // Declare RAII cleanup guard BEFORE `part_file` so on future cancellation / drop / panic,
+        // `part_file` closes its OS handle FIRST (required on Windows) and then `part_guard`
+        // removes the temporary `.part` file.
+        let mut part_guard = PartFileCleanupGuard::disarmed();
         let mut part_file = match tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&part_path)
             .await
         {
-            Ok(f) => f,
+            Ok(f) => {
+                part_guard.arm(part_path.clone());
+                f
+            }
             Err(err) => {
                 warn!(%err, path = %part_path.display(), "failed to open .part file");
                 return (StatusCode::INTERNAL_SERVER_ERROR, "无法创建临时写入文件").into_response();
@@ -689,12 +794,23 @@ async fn api_upload(
         let mut written_bytes: u64 = 0;
 
         loop {
+            if session.is_closed_or_expired() {
+                drop(part_file);
+                part_guard.cleanup_now();
+                return (
+                    StatusCode::GONE,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    "临时互传链接已过期或关闭，临时文件已清理",
+                )
+                    .into_response();
+            }
             match field.chunk().await {
                 Ok(Some(chunk)) => {
                     written_bytes = written_bytes.saturating_add(chunk.len() as u64);
+                    total_uploaded_bytes = total_uploaded_bytes.saturating_add(chunk.len() as u64);
                     if written_bytes > session.max_upload_bytes {
                         drop(part_file);
-                        let _ = tokio::fs::remove_file(&part_path).await;
+                        part_guard.cleanup_now();
                         return (
                             StatusCode::PAYLOAD_TOO_LARGE,
                             format!(
@@ -704,10 +820,16 @@ async fn api_upload(
                         )
                             .into_response();
                     }
+                    if total_uploaded_bytes > max_total_bytes {
+                        drop(part_file);
+                        part_guard.cleanup_now();
+                        return (StatusCode::PAYLOAD_TOO_LARGE, "单次批量上传总体积超过上限")
+                            .into_response();
+                    }
                     hasher.update(&chunk);
                     if let Err(err) = part_file.write_all(&chunk).await {
                         drop(part_file);
-                        let _ = tokio::fs::remove_file(&part_path).await;
+                        part_guard.cleanup_now();
                         warn!(%err, "failed writing web share .part chunk");
                         return (StatusCode::INTERNAL_SERVER_ERROR, "写入文件失败").into_response();
                     }
@@ -715,7 +837,7 @@ async fn api_upload(
                 Ok(None) => break,
                 Err(err) => {
                     drop(part_file);
-                    let _ = tokio::fs::remove_file(&part_path).await;
+                    part_guard.cleanup_now();
                     warn!(%err, "upload chunk interrupted");
                     return (StatusCode::BAD_REQUEST, "上传中断，临时文件已清理").into_response();
                 }
@@ -724,13 +846,13 @@ async fn api_upload(
 
         if let Err(err) = part_file.flush().await {
             drop(part_file);
-            let _ = tokio::fs::remove_file(&part_path).await;
+            part_guard.cleanup_now();
             warn!(%err, "failed flushing .part file");
             return (StatusCode::INTERNAL_SERVER_ERROR, "文件落盘同步失败").into_response();
         }
         if let Err(err) = part_file.sync_all().await {
             drop(part_file);
-            let _ = tokio::fs::remove_file(&part_path).await;
+            part_guard.cleanup_now();
             warn!(%err, "failed syncing .part file");
             return (StatusCode::INTERNAL_SERVER_ERROR, "文件落盘同步失败").into_response();
         }
@@ -747,7 +869,7 @@ async fn api_upload(
             Ok((disk_size, disk_hash))
                 if disk_size == written_bytes && disk_hash == *expected_hash.as_bytes() => {}
             Ok(_) | Err(_) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
+                part_guard.cleanup_now();
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "文件完整性校验未通过，已丢弃临时文件",
@@ -756,17 +878,22 @@ async fn api_upload(
             }
         }
 
-        let final_path = if target_path.exists() {
-            allocate_unique_path(&target_path)
-        } else {
+        // Serialize final unique-name allocation + atomic rename to eliminate TOCTOU overwrites
+        // across concurrent uploads sharing the same sanitized filename.
+        let final_path = {
+            let Ok(_commit_guard) = session.commit_lock.lock() else {
+                part_guard.cleanup_now();
+                return (StatusCode::INTERNAL_SERVER_ERROR, "文件归档锁异常").into_response();
+            };
+            let target_path = allocate_unique_path(&verified);
+            if let Err(err) = std::fs::rename(&part_path, &target_path) {
+                part_guard.cleanup_now();
+                warn!(%err, "failed atomic rename of .part file");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "文件归档重命名失败").into_response();
+            }
+            part_guard.disarm();
             target_path
         };
-
-        if let Err(err) = std::fs::rename(&part_path, &final_path) {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            warn!(%err, "failed atomic rename of .part file");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "文件归档重命名失败").into_response();
-        }
 
         let final_name = final_path
             .file_name()
@@ -1145,18 +1272,18 @@ mod tests {
             .expect("connect test http server");
         // Server may respond early (e.g. 413 Payload Too Large) and close the socket before
         // draining the entire request body, so ignore write errors if response bytes arrive.
-        let _ = stream.write_all(req).await;
-        let _ = stream.flush().await;
+        let wres = stream.write_all(req).await;
+        let fres = stream.flush().await;
 
         let mut buf = Vec::new();
-        let _ = stream.read_to_end(&mut buf).await;
+        let rres = stream.read_to_end(&mut buf).await;
 
         let sep = buf
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
             .unwrap_or_else(|| {
                 panic!(
-                    "expected HTTP header separator, got {} bytes: {:?}",
+                    "expected HTTP header separator, got {} bytes (write={wres:?}, flush={fres:?}, read={rres:?}): {:?}",
                     buf.len(),
                     String::from_utf8_lossy(&buf)
                 )
@@ -1407,8 +1534,17 @@ mod tests {
             tz_offset_minutes: 480,
             shared_files: RwLock::new(Vec::new()),
             received_files: RwLock::new(Vec::new()),
+            commit_lock: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            shutdown_notify: Notify::new(),
             shutdown_tx: RwLock::new(Some(tx)),
         });
+
+        assert_eq!(
+            session.to_status().remaining_secs,
+            0,
+            "expired session remaining_secs must be clamped to 0 without u64 wraparound"
+        );
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
@@ -1428,6 +1564,170 @@ mod tests {
         assert_eq!(status, 410);
 
         server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    fn count_part_files(root: &Path) -> usize {
+        let mut count = 0usize;
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    count += count_part_files(&p);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("part") {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_same_name_uploads_and_aborted_upload_leave_zero_part_files() {
+        let _guard = WEB_SHARE_TEST_LOCK.lock().await;
+        let tmp_root =
+            std::env::temp_dir().join(format!("limes-webshare-conc-{}", ulid::Ulid::new()));
+        let recv_dir = tmp_root.join("RecvFiles");
+        std::fs::create_dir_all(&recv_dir).expect("mkdir recv");
+
+        let mgr = Arc::new(WebShareManager::new());
+        let mut cfg = WebShareStartConfig::new(
+            "TEST-CONC".to_string(),
+            recv_dir.clone(),
+            vec![WebShareLanIp {
+                nic_name: "Ethernet".to_string(),
+                ip: "127.0.0.1".to_string(),
+                subnet: "127.0.0.0/8".to_string(),
+            }],
+        );
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.max_upload_bytes = 256 * 1024;
+        cfg.disk_free_reserve_mb = 1;
+
+        let status = mgr.start(cfg).await.expect("start");
+        let port = status.port.expect("port");
+        let token = status
+            .url
+            .as_deref()
+            .and_then(|u| u.rsplit("/s/").next())
+            .expect("token")
+            .to_string();
+
+        // 1) Fire 4 concurrent uploads with the exact same filename and distinct contents.
+        // Use HTTP/1.1 keep-alive so Windows loopback `Connection: close` socket teardown cannot
+        // race ahead of client reads and mask valid 200 OK responses with WSAECONNRESET (10054).
+        let mut tasks = Vec::new();
+        for i in 0u8..4 {
+            let tok = token.clone();
+            let payload = vec![b'A' + i; 4096];
+            tasks.push(tokio::spawn(async move {
+                let req = String::from_utf8_lossy(&build_multipart_upload(
+                    &tok,
+                    "same_photo.jpg",
+                    &payload,
+                ))
+                .replace("Connection: close", "Connection: keep-alive")
+                .into_bytes();
+                let mut stream = TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .expect("connect");
+                stream.write_all(&req).await.expect("write");
+                stream.flush().await.expect("flush");
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut tmp).await.expect("read http response");
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if expected_total.is_none()
+                        && let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let head = String::from_utf8_lossy(&buf[..sep]);
+                        let content_len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(sep + 4 + content_len);
+                    }
+                    if let Some(total) = expected_total
+                        && buf.len() >= total
+                    {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                assert!(
+                    head.starts_with("HTTP/1.1 200"),
+                    "task {i} expected 200, got {} bytes: {head:?}",
+                    buf.len()
+                );
+                200u16
+            }));
+        }
+        for (idx, t) in tasks.into_iter().enumerate() {
+            let st = t
+                .await
+                .unwrap_or_else(|e| panic!("task {idx} join failed: {e}"));
+            assert_eq!(st, 200, "concurrent same-name upload {idx} must succeed");
+        }
+
+        let after_conc = mgr.status();
+        assert_eq!(after_conc.received_files.len(), 4);
+        let mut unique_paths = std::collections::HashSet::new();
+        for rec in &after_conc.received_files {
+            assert!(PathBuf::from(&rec.saved_path).is_file());
+            assert!(unique_paths.insert(rec.saved_path.clone()));
+        }
+        assert_eq!(count_part_files(&recv_dir), 0);
+
+        // 2) Truncated / abruptly disconnected multipart upload must clean up `.part`.
+        let boundary = "----LimesTruncatedBoundary";
+        let header = format!(
+            "POST /s/{token}/api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: 10000\r\n\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"interrupted.bin\"\r\nContent-Type: application/octet-stream\r\n\r\npartial_bytes_"
+        );
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect");
+            stream.write_all(header.as_bytes()).await.expect("write");
+            stream.flush().await.expect("flush");
+            // Drop socket abruptly without sending closing boundary or remaining body.
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            count_part_files(&recv_dir),
+            0,
+            "aborted upload must never leave .part files behind"
+        );
+
+        // 3) Oversized non-file form field is rejected cleanly.
+        let junk = "x".repeat((MAX_NON_FILE_FIELD_BYTES as usize) + 1024);
+        let mut field_body = Vec::new();
+        field_body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n{junk}\r\n--{boundary}--\r\n"
+            )
+            .as_bytes(),
+        );
+        let mut junk_req = format!(
+            "POST /s/{token}/api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n\r\n",
+            field_body.len()
+        )
+        .into_bytes();
+        junk_req.extend_from_slice(&field_body);
+        let (st_junk, _, _) = raw_http_request(port, &junk_req).await;
+        assert_eq!(st_junk, 413);
+        assert_eq!(count_part_files(&recv_dir), 0);
+
+        let _ = mgr.stop();
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

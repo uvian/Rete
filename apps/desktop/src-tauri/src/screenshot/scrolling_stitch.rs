@@ -210,7 +210,10 @@ impl ScrollingStitcher {
             self.frame_height = height;
             let eff_max = self.effective_max_height();
             let initial_h = height.min(eff_max);
-            let initial_bytes = (width as usize) * (initial_h as usize) * 4;
+            let initial_bytes = (width as usize)
+                .checked_mul(initial_h as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "初始长图画布字节长度溢出".to_string())?;
             self.canvas_rgba = rgba[..initial_bytes].to_vec();
             self.canvas_height = initial_h;
             self.prev_frame = rgba.to_vec();
@@ -328,11 +331,26 @@ impl ScrollingStitcher {
         );
 
         let MatchResult::Matched { dy, confidence } = match_res else {
-            let best_ncc = match match_res {
-                MatchResult::LowConfidence { best_ncc } => best_ncc,
-                MatchResult::Matched { .. } => 0.0,
+            return match match_res {
+                MatchResult::Unchanged => {
+                    self.consecutive_unchanged = self.consecutive_unchanged.saturating_add(1);
+                    let outcome =
+                        if self.consecutive_unchanged >= self.config.end_of_scroll_frames.max(1) {
+                            StitchStepOutcome::ReachedEnd
+                        } else {
+                            StitchStepOutcome::DuplicateIgnored {
+                                consecutive_unchanged: self.consecutive_unchanged,
+                            }
+                        };
+                    Ok(self.report(outcome))
+                }
+                MatchResult::LowConfidence { best_ncc } => {
+                    Ok(self.report(StitchStepOutcome::LowConfidence { best_ncc }))
+                }
+                MatchResult::Matched { .. } => {
+                    Ok(self.report(StitchStepOutcome::LowConfidence { best_ncc: 0.0 }))
+                }
             };
-            return Ok(self.report(StitchStepOutcome::LowConfidence { best_ncc }));
         };
 
         // Commit sticky bar boundaries on the first successful stitch!
@@ -342,10 +360,20 @@ impl ScrollingStitcher {
             self.sticky_bottom = st_bot;
             if st_bot > 0 && self.canvas_height > st_bot {
                 let row_bytes = (self.width as usize) * 4;
-                // Trim Frame 0's sticky footer from canvas body so it never causes a mid-image ghost.
-                self.canvas_height -= st_bot;
-                self.canvas_rgba
-                    .truncate((self.canvas_height as usize) * row_bytes);
+                // Trim Frame 0's sticky footer from canvas body so it never causes a mid-image ghost,
+                // and immediately populate `sticky_footer_rgba` so `total_height()` == `finalize()` always.
+                let footer_start = ((self.frame_height - st_bot) as usize) * row_bytes;
+                if let Some(footer_slice) = self.prev_frame.get(footer_start..) {
+                    self.sticky_footer_rgba.clear();
+                    self.sticky_footer_rgba.extend_from_slice(footer_slice);
+                    self.canvas_height -= st_bot;
+                    self.canvas_rgba
+                        .truncate((self.canvas_height as usize) * row_bytes);
+                } else {
+                    self.sticky_bottom = 0;
+                }
+            } else if st_bot > 0 {
+                self.sticky_bottom = 0;
             }
         }
 
@@ -428,7 +456,10 @@ impl ScrollingStitcher {
             .clamp(1.0, max_w as f64) as u32;
         let out_h = ((total_h as f64) * scale).round().clamp(1.0, max_h as f64) as u32;
 
-        let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+        let out_bytes = (out_w as usize)
+            .checked_mul(out_h as usize)
+            .and_then(|n| n.checked_mul(4))?;
+        let mut out = vec![0u8; out_bytes];
         let src_w = self.width as usize;
         let row_bytes = src_w * 4;
 
@@ -491,9 +522,19 @@ impl ScrollingStitcher {
         if self.width == 0 || total_h == 0 {
             return Err("尚未捕获任何长截图画面".to_string());
         }
-        let mut out = Vec::with_capacity(self.canvas_rgba.len() + self.sticky_footer_rgba.len());
+        let footer_bytes = if self.sticky_bottom > 0 && !self.sticky_footer_rgba.is_empty() {
+            self.sticky_footer_rgba.len()
+        } else {
+            0
+        };
+        let cap = self
+            .canvas_rgba
+            .len()
+            .checked_add(footer_bytes)
+            .ok_or_else(|| "导出长图字节长度溢出".to_string())?;
+        let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(&self.canvas_rgba);
-        if self.sticky_bottom > 0 && !self.sticky_footer_rgba.is_empty() {
+        if footer_bytes > 0 {
             out.extend_from_slice(&self.sticky_footer_rgba);
         }
         Ok((out, self.width, total_h))
@@ -671,6 +712,7 @@ fn detect_sticky_bars(
 #[derive(Debug, Clone, Copy)]
 enum MatchResult {
     Matched { dy: u32, confidence: f64 },
+    Unchanged,
     LowConfidence { best_ncc: f64 },
 }
 
@@ -988,6 +1030,7 @@ fn find_scroll_displacement(
     struct CandidateEval {
         dy: u32,
         ncc: f64,
+        o_mae: f64,
         combined: f64,
     }
 
@@ -1049,7 +1092,12 @@ fn find_scroll_displacement(
             }
 
             let combined = ncc - (o_mae / 255.0) * 0.65 - (s_mae / 255.0) * 0.35;
-            verified.push(CandidateEval { dy, ncc, combined });
+            verified.push(CandidateEval {
+                dy,
+                ncc,
+                o_mae,
+                combined,
+            });
         }
     }
 
@@ -1069,6 +1117,7 @@ fn find_scroll_displacement(
     // Among near-identical candidates (within 0.005 score, e.g. strictly periodic stripes),
     // prefer the displacement closest to the previous scroll step (or smaller conservative `dy`).
     let mut best = verified[0];
+    let mut best_o_mae = verified[0].o_mae;
     let near_ties: Vec<CandidateEval> = verified
         .into_iter()
         .filter(|c| top_score - c.combined <= 0.005)
@@ -1077,10 +1126,33 @@ fn find_scroll_displacement(
         if let Some(prev_dy) = last_dy {
             if let Some(&closest) = near_ties.iter().min_by_key(|c| c.dy.abs_diff(prev_dy)) {
                 best = closest;
+                best_o_mae = closest.o_mae;
             }
         } else if let Some(&smallest) = near_ties.iter().min_by_key(|c| c.dy) {
             best = smallest;
+            best_o_mae = smallest.o_mae;
         }
+    }
+
+    // Guard against strictly periodic / repeating tables where a tiny non-scroll animation (e.g.
+    // blinking badge or clock) passes `region_change_metrics` and would otherwise phantom-stitch
+    // duplicate rows at `dy = period` forever. If zero displacement fits the effective region as
+    // well as or better than `best.dy` with very small absolute error, treat as unchanged.
+    let zero_stride = (eff_h / 48).max(1);
+    let zero_mae = strip_rgb_mae(
+        prev,
+        next,
+        width,
+        eff_top,
+        eff_top,
+        eff_h,
+        x_start,
+        x_end,
+        zero_stride,
+        fine_x_step.max(2),
+    );
+    if zero_mae < 12.0 && zero_mae <= best_o_mae + 0.5 {
+        return MatchResult::Unchanged;
     }
 
     MatchResult::Matched {
@@ -1102,9 +1174,9 @@ fn feather_seam(
     feather_rows: u32,
 ) {
     let row_bytes = (width as usize) * 4;
-    let denom = f32::from(feather_rows as u16 + 1);
+    let denom = f64::from(feather_rows) + 1.0;
     for k in 0..feather_rows {
-        let t = f32::from((k + 1) as u16) / denom;
+        let t = ((f64::from(k) + 1.0) / denom) as f32;
         let inv = 1.0 - t;
         let dst_row = ((canvas_height - feather_rows + k) as usize) * row_bytes;
         let src_row = ((new_start_row - feather_rows + k) as usize) * row_bytes;
@@ -1569,5 +1641,143 @@ mod tests {
             StitchStepOutcome::LowConfidence { .. }
         ));
         assert_eq!(stitcher.total_height(), 300);
+    }
+
+    #[test]
+    fn pure_white_and_repeating_table_with_minor_animation_stop_instead_of_looping() {
+        let width = 300u32;
+        let view_h = 360u32;
+
+        // 1) Pure white unscrollable page -> DuplicateIgnored then ReachedEnd.
+        let white = vec![255u8; (width as usize) * (view_h as usize) * 4];
+        let mut s_white = ScrollingStitcher::with_default_config();
+        assert_eq!(
+            s_white.push_frame(&white, width, view_h).unwrap().outcome,
+            StitchStepOutcome::InitialFrame
+        );
+        assert_eq!(
+            s_white.push_frame(&white, width, view_h).unwrap().outcome,
+            StitchStepOutcome::DuplicateIgnored {
+                consecutive_unchanged: 1
+            }
+        );
+        assert_eq!(
+            s_white.push_frame(&white, width, view_h).unwrap().outcome,
+            StitchStepOutcome::ReachedEnd
+        );
+        assert_eq!(s_white.total_height(), view_h);
+
+        // 2) Strictly periodic repeating table (period = 40px) with a small blinking badge/toast
+        //    that exceeds `region_change_metrics` (changed_ratio > 0.004) without actually scrolling.
+        let make_periodic_table = |toggle_badge: bool| -> Vec<u8> {
+            let mut buf = vec![255u8; (width as usize) * (view_h as usize) * 4];
+            for y in 0..view_h {
+                let ly = y % 40;
+                for x in 0..width {
+                    let i = ((y * width + x) * 4) as usize;
+                    let (mut r, mut g, mut b) = if ly == 39 {
+                        (180u8, 190, 205)
+                    } else if (20..120).contains(&x) && (12..24).contains(&ly) {
+                        (30, 41, 59)
+                    } else {
+                        (250, 251, 253)
+                    };
+                    if toggle_badge && (210..248).contains(&x) && (148..178).contains(&y) {
+                        r = 220;
+                        g = 38;
+                        b = 38;
+                    }
+                    buf[i] = r;
+                    buf[i + 1] = g;
+                    buf[i + 2] = b;
+                    buf[i + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        let table_a = make_periodic_table(false);
+        let table_b = make_periodic_table(true);
+        let mut s_table = ScrollingStitcher::with_default_config();
+        assert_eq!(
+            s_table.push_frame(&table_a, width, view_h).unwrap().outcome,
+            StitchStepOutcome::InitialFrame
+        );
+        assert_eq!(
+            s_table.push_frame(&table_b, width, view_h).unwrap().outcome,
+            StitchStepOutcome::DuplicateIgnored {
+                consecutive_unchanged: 1
+            }
+        );
+        assert_eq!(
+            s_table.push_frame(&table_b, width, view_h).unwrap().outcome,
+            StitchStepOutcome::ReachedEnd
+        );
+        assert_eq!(
+            s_table.total_height(),
+            view_h,
+            "periodic table with small animation must not phantom-stitch duplicate rows"
+        );
+
+        // 3) Same periodic table WITH a unique row badge that genuinely scrolls upward by 40px
+        //    must still stitch cleanly at `dy = 40`.
+        let make_periodic_with_badge_at = |badge_y: u32| -> Vec<u8> {
+            let mut buf = make_periodic_table(false);
+            for y in badge_y..(badge_y + 24).min(view_h) {
+                for x in 210..248 {
+                    let i = ((y * width + x) * 4) as usize;
+                    buf[i] = 220;
+                    buf[i + 1] = 38;
+                    buf[i + 2] = 38;
+                    buf[i + 3] = 255;
+                }
+            }
+            buf
+        };
+        let mut s_real = ScrollingStitcher::with_default_config();
+        let moved_0 = make_periodic_with_badge_at(190);
+        let moved_1 = make_periodic_with_badge_at(150);
+        s_real.push_frame(&moved_0, width, view_h).unwrap();
+        let rep_moved = s_real.push_frame(&moved_1, width, view_h).unwrap();
+        assert!(
+            matches!(
+                rep_moved.outcome,
+                StitchStepOutcome::Stitched { dy: 40, .. }
+            ),
+            "genuinely scrolled periodic table with unique badge must stitch at dy=40, got {:?}",
+            rep_moved.outcome
+        );
+    }
+
+    #[test]
+    fn sticky_footer_hit_cap_keeps_total_height_and_buffer_consistent() {
+        let width = 320u32;
+        let doc_h = 800u32;
+        let view_h = 380u32;
+        let sticky_top = 40u32;
+        let sticky_bot = 36u32;
+        let doc = make_synthetic_document(width, doc_h);
+
+        let cfg = StitchConfig {
+            max_canvas_height: 410,
+            ..StitchConfig::default()
+        };
+        let mut stitcher = ScrollingStitcher::new(cfg);
+        let f0 = capture_viewport(&doc, width, doc_h, view_h, 0, sticky_top, sticky_bot, false);
+        let f1 = capture_viewport(
+            &doc, width, doc_h, view_h, 120, sticky_top, sticky_bot, false,
+        );
+
+        stitcher.push_frame(&f0, width, view_h).unwrap();
+        let rep = stitcher.push_frame(&f1, width, view_h).unwrap();
+        assert!(matches!(
+            rep.outcome,
+            StitchStepOutcome::MaxHeightReached { .. }
+        ));
+        let (out, out_w, out_h) = stitcher.finalize().unwrap();
+        assert_eq!(out_w, width);
+        assert_eq!(out_h, stitcher.total_height());
+        assert_eq!(out.len(), (out_w as usize) * (out_h as usize) * 4);
+        assert!(stitcher.build_thumbnail(120, 200).is_some());
     }
 }
