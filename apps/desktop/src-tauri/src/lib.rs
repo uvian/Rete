@@ -31,8 +31,8 @@ use crate::commands_6b::build_auto_reply_config;
 use crate::state::DesktopAppState;
 use crate::system_win::{GlobalHotkeyManager, spawn_idle_monitor};
 use crate::tray::{
-    MAIN_WINDOW_LABEL, apply_theme_to_window, attach_close_to_tray_handler, ensure_main_window,
-    setup_tray,
+    MAIN_WINDOW_LABEL, apply_theme_to_window, apply_window_icon, attach_close_to_tray_handler,
+    ensure_main_window, setup_tray,
 };
 
 fn resolve_data_dir() -> PathBuf {
@@ -389,6 +389,7 @@ pub fn run() {
                         .general
                         .theme_mode;
                     apply_theme_to_window(&main_win, &theme_mode);
+                    apply_window_icon(&main_win);
                     attach_close_to_tray_handler(&main_win);
                 }
             }

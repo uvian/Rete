@@ -14,6 +14,28 @@ use crate::state::DesktopAppState;
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const TRAY_ID: &str = "limes-tray";
 const TRAY_ICON_PNG_BYTES: &[u8] = include_bytes!("../icons/tray.png");
+const APP_ICON_PNG_BYTES: &[u8] = include_bytes!("../icons/icon.png");
+
+/// Loads the embedded 3D folded ribbon "R" application window icon so the main window,
+/// rebuilt tray window, taskbar, and popups always display the latest brand icon.
+pub fn load_app_window_icon() -> Option<tauri::image::Image<'static>> {
+    match tauri::image::Image::from_bytes(APP_ICON_PNG_BYTES) {
+        Ok(img) => Some(img.to_owned()),
+        Err(err) => {
+            warn!(%err, "failed decoding embedded icon.png");
+            None
+        }
+    }
+}
+
+/// Explicitly binds the latest embedded `icons/icon.png` onto a `WebviewWindow`.
+pub fn apply_window_icon(window: &WebviewWindow) {
+    if let Some(icon) = load_app_window_icon()
+        && let Err(err) = window.set_icon(icon)
+    {
+        warn!(%err, label = %window.label(), "failed to apply embedded window icon");
+    }
+}
 
 /// Loads the high-contrast transparent-background ribbon "R" icon optimized for small
 /// system tray rendering on both light and dark taskbars, falling back to the window icon.
@@ -243,6 +265,7 @@ pub fn attach_close_to_tray_handler(window: &WebviewWindow) {
 
 fn focus_existing_main_window(window: &WebviewWindow, theme_mode: &str) {
     apply_theme_to_window(window, theme_mode);
+    apply_window_icon(window);
     if let Err(err) = window.unminimize() {
         warn!(%err, "failed to unminimize main window");
     }
@@ -297,6 +320,7 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     };
 
     apply_theme_to_window(&window, &theme_mode);
+    apply_window_icon(&window);
     attach_close_to_tray_handler(&window);
     if let Err(err) = window.show() {
         warn!(%err, "failed to show rebuilt main window");
@@ -471,5 +495,14 @@ mod tests {
         assert_eq!(resolve_tauri_theme("dark"), Some(Theme::Dark));
         assert_eq!(resolve_tauri_theme("light"), Some(Theme::Light));
         assert_eq!(resolve_tauri_theme("system"), None);
+    }
+
+    #[test]
+    fn embedded_icons_decode_successfully() {
+        let app_icon = load_app_window_icon().expect("embedded icon.png must decode");
+        assert!(app_icon.width() >= 128 && app_icon.height() >= 128);
+        let tray_icon =
+            tauri::image::Image::from_bytes(TRAY_ICON_PNG_BYTES).expect("embedded tray.png");
+        assert!(tray_icon.width() >= 16 && tray_icon.height() >= 16);
     }
 }

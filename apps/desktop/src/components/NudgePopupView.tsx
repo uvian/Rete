@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { BellRing, ExternalLink, Shield, X } from "lucide-react";
 import {
   applyAppearanceToDocument,
+  DEFAULT_ACCENT_COLOR,
   loadCachedAppearance,
 } from "../lib/appearance";
 import { formatShortTime } from "../lib/format";
@@ -11,7 +12,7 @@ import { Avatar } from "./ui/Avatar";
 
 function applyPopupAppearance(
   mode: ThemeMode = "system",
-  accentColor = "#3370ff",
+  accentColor = DEFAULT_ACCENT_COLOR,
   fontFamily = "system",
   fontSize = "standard",
 ) {
@@ -43,7 +44,7 @@ export function NudgePopupView() {
     })();
     applyPopupAppearance(
       savedTheme,
-      cached.accent_color || "#3370ff",
+      cached.accent_color || DEFAULT_ACCENT_COLOR,
       cached.font_family || "system",
       cached.font_size || "standard",
     );

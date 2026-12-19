@@ -2130,11 +2130,12 @@ export const ChatPane = memo(function ChatPane({
                     setWallpaperPopoverOpen((v) => !v);
                   }}
                   className={`inline-flex h-8 w-8 items-center justify-center rounded-md transition ${
-                    wallpaperPopoverOpen || convWallpaperOverride !== null
+                    wallpaperPopoverOpen
                       ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                       : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                   }`}
                   aria-label="本会话聊天背景"
+                  aria-expanded={wallpaperPopoverOpen}
                 >
                   <ImageIcon size={16} strokeWidth={1.75} />
                 </button>

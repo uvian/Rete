@@ -20,8 +20,8 @@ use tracing::{debug, warn};
 use crate::nudge::{NAVIGATE_CONV_EVENT, NUDGE_WINDOW_LABEL};
 use crate::state::DesktopAppState;
 use crate::tray::{
-    MAIN_WINDOW_LABEL, apply_theme_to_window, ensure_main_window, resolve_tauri_theme,
-    start_tray_blink, stop_tray_blink,
+    MAIN_WINDOW_LABEL, apply_theme_to_window, apply_window_icon, ensure_main_window,
+    resolve_tauri_theme, start_tray_blink, stop_tray_blink,
 };
 
 pub const NOTIFY_WINDOW_LABEL: &str = "notify";
@@ -238,6 +238,7 @@ pub fn show_desktop_notification_popup(app: &AppHandle, mut payload: DesktopNoti
 
     if let Some(existing) = existing_window {
         apply_theme_to_window(&existing, &theme_mode);
+        apply_window_icon(&existing);
         if let Err(err) = existing.emit(NOTIFY_UPDATED_EVENT, payload) {
             warn!(%err, "failed emitting update to notify popup");
         }
@@ -286,6 +287,7 @@ pub fn show_desktop_notification_popup(app: &AppHandle, mut payload: DesktopNoti
         match builder.build() {
             Ok(win) => {
                 apply_theme_to_window(&win, &theme_mode);
+                apply_window_icon(&win);
                 debug!(conv_id = %payload.conv_id, "Spawned desktop notification popup");
                 if let Err(err) = win.show() {
                     warn!(%err, "failed showing new desktop notification popup");

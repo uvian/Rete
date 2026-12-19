@@ -32,6 +32,7 @@ import {
 } from "./components/UnifiedSearchModal";
 import {
   applyAppearanceToDocument,
+  DEFAULT_ACCENT_COLOR,
   loadCachedAppearance,
   resolveIsDark,
 } from "./lib/appearance";
@@ -791,7 +792,7 @@ function buildDefaultSettings(dataDir = "D:\\LimesData"): AppSettingsDto {
     shortcut_show_main: "Ctrl+Alt+W",
     shortcut_screenshot: "Ctrl+Alt+A",
     shortcut_hide_screenshot: "Ctrl+Alt+Shift+A",
-    accent_color: cached.accent_color || "#3370ff",
+    accent_color: cached.accent_color || DEFAULT_ACCENT_COLOR,
     font_family: cached.font_family || "system",
     font_size: validSize,
     chat_wallpaper: "none",

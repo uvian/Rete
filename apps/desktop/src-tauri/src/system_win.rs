@@ -63,17 +63,78 @@ const MOD_SHIFT_BIT: u32 = 0x0004;
 const MOD_WIN_BIT: u32 = 0x0008;
 const MOD_NOREPEAT_BIT: u32 = 0x4000;
 
-/// Parses a shortcut combo like `"Ctrl+Alt+Shift+L"` into `(win32_modifiers, virtual_key)`.
+/// Tokenizes a shortcut combo while preserving `+` when it appears as part of a key name
+/// (e.g. `"Ctrl+Num+"`, `"Ctrl+NumpadAdd"`, `"Ctrl++"`).
+fn tokenize_shortcut_combo(raw: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("快捷键为空".to_string());
+    }
+
+    let mut parts = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            let seg = trimmed[start..i].trim();
+            let rest = trimmed[i + 1..].trim();
+            if seg.is_empty() {
+                if rest.is_empty() {
+                    parts.push("+".to_string());
+                    return Ok(parts);
+                }
+                return Err(format!("快捷键格式无效：{raw}"));
+            }
+            let seg_upper = seg.to_ascii_uppercase();
+            if matches!(seg_upper.as_str(), "NUM" | "NUMPAD" | "KP") {
+                if rest.is_empty() {
+                    parts.push(format!("{seg}+"));
+                    return Ok(parts);
+                }
+                return Err(format!("不支持的按键名称：{seg}"));
+            }
+            parts.push(seg.to_string());
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i == bytes.len() {
+                return Ok(parts);
+            }
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+
+    let tail = trimmed[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail.to_string());
+    }
+    Ok(parts)
+}
+
+fn is_standalone_allowed_vk(vk: u32) -> bool {
+    (0x70..=0x7B).contains(&vk) // F1..=F12
+        || vk == 0x2C // PrintScreen (VK_SNAPSHOT)
+        || vk == 0x13 // Pause (VK_PAUSE)
+}
+
+/// Parses a shortcut combo like `"Ctrl+Alt+Shift+L"`, `"Ctrl+Num*"`, `"Ctrl+Num+"`, or `"F1"`
+/// into `(win32_modifiers, virtual_key)`.
 pub fn parse_shortcut_combo(raw: &str) -> Result<(u32, u32), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("快捷键为空".to_string());
     }
 
+    let parts = tokenize_shortcut_combo(trimmed)?;
     let mut mods = 0u32;
     let mut vk: Option<u32> = None;
 
-    for part in trimmed.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+    for part in parts {
         let upper = part.to_ascii_uppercase();
         match upper.as_str() {
             "CTRL" | "CONTROL" => mods |= MOD_CONTROL_BIT,
@@ -89,10 +150,12 @@ pub fn parse_shortcut_combo(raw: &str) -> Result<(u32, u32), String> {
         }
     }
 
-    let key = vk.ok_or_else(|| format!("缺少主键（如 A-Z / 0-9 / F1-F12）：{raw}"))?;
-    if mods == 0 {
+    let key = vk.ok_or_else(|| {
+        format!("缺少主键（支持字母、数字、小键盘、标点、方向键及 F1-F12）：{raw}")
+    })?;
+    if mods == 0 && !is_standalone_allowed_vk(key) {
         return Err(format!(
-            "全局快捷键至少需要一个修饰键（Ctrl/Alt/Shift）：{raw}"
+            "常规按键至少需要一个修饰键（Ctrl/Alt/Shift/Win），仅 F1-F12 / PrintScreen / Pause 支持单键绑定：{raw}"
         ));
     }
 
@@ -107,6 +170,7 @@ fn parse_virtual_key(key: &str) -> Result<u32, String> {
         }
     }
     match key {
+        // Function keys (F1..=F12)
         "F1" => Ok(0x70),
         "F2" => Ok(0x71),
         "F3" => Ok(0x72),
@@ -119,6 +183,47 @@ fn parse_virtual_key(key: &str) -> Result<u32, String> {
         "F10" => Ok(0x79),
         "F11" => Ok(0x7A),
         "F12" => Ok(0x7B),
+        // Numpad digits & operators
+        "NUM0" | "NUMPAD0" => Ok(0x60),
+        "NUM1" | "NUMPAD1" => Ok(0x61),
+        "NUM2" | "NUMPAD2" => Ok(0x62),
+        "NUM3" | "NUMPAD3" => Ok(0x63),
+        "NUM4" | "NUMPAD4" => Ok(0x64),
+        "NUM5" | "NUMPAD5" => Ok(0x65),
+        "NUM6" | "NUMPAD6" => Ok(0x66),
+        "NUM7" | "NUMPAD7" => Ok(0x67),
+        "NUM8" | "NUMPAD8" => Ok(0x68),
+        "NUM9" | "NUMPAD9" => Ok(0x69),
+        "NUM*" | "NUMPADMULTIPLY" => Ok(0x6A),
+        "NUM+" | "NUMPADADD" => Ok(0x6B),
+        "NUM-" | "NUMPADSUBTRACT" => Ok(0x6D),
+        "NUM." | "NUMPADDECIMAL" => Ok(0x6E),
+        "NUM/" | "NUMPADDIVIDE" => Ok(0x6F),
+        // Main keyboard OEM punctuation (US layout VK codes)
+        "`" | "~" | "BACKQUOTE" | "GRAVE" | "TILDE" => Ok(0xC0),
+        "-" | "MINUS" | "UNDERSCORE" => Ok(0xBD),
+        "=" | "+" | "EQUAL" | "EQUALS" | "PLUS" => Ok(0xBB),
+        "[" | "BRACKETLEFT" => Ok(0xDB),
+        "]" | "BRACKETRIGHT" => Ok(0xDD),
+        "\\" | "BACKSLASH" => Ok(0xDC),
+        ";" | "SEMICOLON" => Ok(0xBA),
+        "'" | "QUOTE" | "APOSTROPHE" => Ok(0xDE),
+        "," | "COMMA" => Ok(0xBC),
+        "." | "PERIOD" => Ok(0xBE),
+        "/" | "SLASH" => Ok(0xBF),
+        // Navigation, editing & system keys
+        "PRINTSCREEN" | "PRTSC" | "PRINT" | "SYSRQ" | "SNAPSHOT" => Ok(0x2C),
+        "PAUSE" | "BREAK" | "PAUSEBREAK" => Ok(0x13),
+        "INSERT" | "INS" => Ok(0x2D),
+        "DELETE" | "DEL" => Ok(0x2E),
+        "HOME" => Ok(0x24),
+        "END" => Ok(0x23),
+        "PAGEUP" | "PGUP" => Ok(0x21),
+        "PAGEDOWN" | "PGDN" => Ok(0x22),
+        "LEFT" | "ARROWLEFT" => Ok(0x25),
+        "UP" | "ARROWUP" => Ok(0x26),
+        "RIGHT" | "ARROWRIGHT" => Ok(0x27),
+        "DOWN" | "ARROWDOWN" => Ok(0x28),
         "SPACE" => Ok(0x20),
         "ENTER" | "RETURN" => Ok(0x0D),
         "TAB" => Ok(0x09),
@@ -1190,10 +1295,172 @@ mod tests {
         assert_eq!(mods2, MOD_ALT_BIT | MOD_NOREPEAT_BIT);
         assert_eq!(vk2, 0x73);
 
+        // Standalone F1-F12 / PrintScreen / Pause
+        assert_eq!(
+            parse_shortcut_combo("F1").unwrap(),
+            (MOD_NOREPEAT_BIT, 0x70)
+        );
+        assert_eq!(
+            parse_shortcut_combo("F12").unwrap(),
+            (MOD_NOREPEAT_BIT, 0x7B)
+        );
+        assert_eq!(
+            parse_shortcut_combo("PrintScreen").unwrap(),
+            (MOD_NOREPEAT_BIT, 0x2C)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Pause").unwrap(),
+            (MOD_NOREPEAT_BIT, 0x13)
+        );
+
+        // Numpad keys including `+` collision handling
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+Num*").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x6A)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+NumpadMultiply").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x6A)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+Num+").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x6B)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+NumpadAdd").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x6B)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+Num-").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x6D)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+Num/").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x6F)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+Num.").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x6E)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+Num0").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x60)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Alt+Numpad9").unwrap(),
+            (MOD_ALT_BIT | MOD_NOREPEAT_BIT, 0x69)
+        );
+
+        // Main keyboard OEM punctuation and shifted combinations (e.g. Ctrl+Shift+8 for `*`)
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+Shift+8").unwrap(),
+            (
+                MOD_CONTROL_BIT | MOD_SHIFT_BIT | MOD_NOREPEAT_BIT,
+                u32::from(b'8')
+            )
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+`").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0xC0)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+Backquote").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0xC0)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+-").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0xBD)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+=").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0xBB)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl++").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0xBB)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+[").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0xDB)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+]").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0xDD)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+\\").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0xDC)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+;").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0xBA)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+'").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0xDE)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+,").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0xBC)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+.").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0xBE)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+/").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0xBF)
+        );
+
+        // Navigation / editing / arrow keys
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+Insert").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x2D)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+Delete").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x2E)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+Home").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x24)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+End").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x23)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+PageUp").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x21)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+PageDown").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x22)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Alt+Tab").unwrap(),
+            (MOD_ALT_BIT | MOD_NOREPEAT_BIT, 0x09)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+ArrowUp").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x26)
+        );
+        assert_eq!(
+            parse_shortcut_combo("Ctrl+Left").unwrap(),
+            (MOD_CONTROL_BIT | MOD_NOREPEAT_BIT, 0x25)
+        );
+
+        // Invalid / unsafe combos
         assert!(parse_shortcut_combo("").is_err());
-        assert!(parse_shortcut_combo("L").is_err()); // missing modifier
+        assert!(parse_shortcut_combo("L").is_err()); // non-standalone without modifier
+        assert!(parse_shortcut_combo("Num*").is_err());
+        assert!(parse_shortcut_combo("Num+").is_err());
+        assert!(parse_shortcut_combo("+").is_err());
+        assert!(parse_shortcut_combo("Ctrl+").is_err());
         assert!(parse_shortcut_combo("Ctrl+Alt").is_err()); // missing primary key
         assert!(parse_shortcut_combo("Ctrl+A+B").is_err()); // duplicate primary keys
+        assert!(parse_shortcut_combo("Ctrl+Num++").is_err()); // malformed trailing plus
+        assert!(parse_shortcut_combo("++Ctrl").is_err());
     }
 
     #[test]

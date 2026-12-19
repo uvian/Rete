@@ -10,7 +10,9 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tracing::{info, warn};
 
 use crate::state::DesktopAppState;
-use crate::tray::{apply_theme_to_window, ensure_main_window, resolve_tauri_theme};
+use crate::tray::{
+    apply_theme_to_window, apply_window_icon, ensure_main_window, resolve_tauri_theme,
+};
 
 pub const NUDGE_WINDOW_LABEL: &str = "nudge";
 pub const NUDGE_UPDATED_EVENT: &str = "limes://nudge-updated";
@@ -60,6 +62,7 @@ pub fn show_nudge_popup(app: &AppHandle, mut payload: ActiveNudgeDto) {
 
     if let Some(existing) = app.get_webview_window(NUDGE_WINDOW_LABEL) {
         apply_theme_to_window(&existing, &theme_mode);
+        apply_window_icon(&existing);
         if let Err(err) = existing.emit(NUDGE_UPDATED_EVENT, payload) {
             warn!(%err, "failed emitting update to nudge popup");
         }
@@ -108,6 +111,7 @@ pub fn show_nudge_popup(app: &AppHandle, mut payload: ActiveNudgeDto) {
     match builder.build() {
         Ok(win) => {
             apply_theme_to_window(&win, &theme_mode);
+            apply_window_icon(&win);
             info!(conv_id = %payload.conv_id, "Spawned always-on-top Nudge popup window");
             if let Err(err) = win.show() {
                 warn!(%err, "failed showing new Nudge popup window");

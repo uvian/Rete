@@ -336,7 +336,7 @@ pub struct AppearanceConfig {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            accent_color: "#3370ff".to_string(),
+            accent_color: "#d94826".to_string(),
             font_family: "system".to_string(),
             font_size: "standard".to_string(),
             chat_wallpaper: "none".to_string(),

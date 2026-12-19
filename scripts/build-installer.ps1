@@ -78,7 +78,32 @@ try {
         Write-Host "==> [1/3] 跳过独立 pnpm build（由 tauri build 接管）" -ForegroundColor Yellow
     }
 
-    Write-Host "==> [2/3] 编译内置前端的 Release 可执行文件（pnpm tauri build --no-bundle）..." -ForegroundColor Cyan
+    Write-Host "==> [2/3] 清理旧的 limes-desktop 资源缓存并编译 Release 可执行文件..." -ForegroundColor Cyan
+    $ReleaseBuildRoot = Join-Path $TargetDir "release\build"
+    $ReleaseFpRoot = Join-Path $TargetDir "release\.fingerprint"
+    $StalePaths = @()
+    # Cargo 新版 build-dir 布局（release\build\limes-desktop）
+    $NewLayoutDir = Join-Path $ReleaseBuildRoot "limes-desktop"
+    if (Test-Path -LiteralPath $NewLayoutDir) {
+        $StalePaths += $NewLayoutDir
+    }
+    # Cargo 经典布局（release\build\limes-desktop-* 与 release\.fingerprint\limes-desktop-*）
+    if (Test-Path -LiteralPath $ReleaseBuildRoot) {
+        Get-ChildItem -LiteralPath $ReleaseBuildRoot -Directory -Filter "limes-desktop-*" -ErrorAction SilentlyContinue |
+            ForEach-Object { $StalePaths += $_.FullName }
+    }
+    if (Test-Path -LiteralPath $ReleaseFpRoot) {
+        Get-ChildItem -LiteralPath $ReleaseFpRoot -Directory -Filter "limes-desktop-*" -ErrorAction SilentlyContinue |
+            ForEach-Object { $StalePaths += $_.FullName }
+    }
+    if (Test-Path -LiteralPath $ReleaseExePath) {
+        $StalePaths += $ReleaseExePath
+    }
+    foreach ($p in $StalePaths) {
+        Write-Host "    移除旧产物: $p" -ForegroundColor DarkGray
+        Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
     & pnpm tauri build --no-bundle
     if ($LASTEXITCODE -ne 0) {
         throw "pnpm tauri build --no-bundle 失败 (exit code: $LASTEXITCODE)"

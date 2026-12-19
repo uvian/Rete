@@ -7,7 +7,10 @@ export interface AccentPreset {
   hex: string;
 }
 
+export const DEFAULT_ACCENT_COLOR = "#d94826";
+
 export const ACCENT_PRESETS: AccentPreset[] = [
+  { id: "rete-vermilion", label: "瑞特朱红", hex: "#d94826" },
   { id: "classic-blue", label: "经典蓝", hex: "#3370ff" },
   { id: "teal-green", label: "青岚绿", hex: "#0e9f6e" },
   { id: "graphite", label: "石墨灰", hex: "#4e5969" },
@@ -163,7 +166,7 @@ export function isValidHexColor(raw: string): boolean {
 }
 
 function parseHexRgb(hex: string): [number, number, number] {
-  const clean = isValidHexColor(hex) ? hex.trim() : "#3370ff";
+  const clean = isValidHexColor(hex) ? hex.trim() : DEFAULT_ACCENT_COLOR;
   return [
     parseInt(clean.slice(1, 3), 16),
     parseInt(clean.slice(3, 5), 16),
@@ -320,9 +323,16 @@ export function applyAppearanceToDocument(
       white,
       3.4,
     );
-    const textRgb = ensureMinContrast(brandRgb, darkCanvas, lightInk, 4.5);
-    const bubbleOutRgb = mixRgb(darkCanvas, baseRgb, 0.28);
-    const activeRowRgb = mixRgb(darkCanvas, baseRgb, 0.22);
+    const softCompositeRgb = mixRgb(darkCanvas, brandRgb, 0.16);
+    const textRgb = ensureMinContrast(
+      ensureMinContrast(brandRgb, darkCanvas, lightInk, 4.5),
+      softCompositeRgb,
+      lightInk,
+      4.5,
+    );
+    // Restrained warm/neutral dark tints so vermilion and saturated hues stay calm and readable.
+    const bubbleOutRgb = mixRgb(darkCanvas, baseRgb, 0.22);
+    const activeRowRgb = mixRgb(darkCanvas, baseRgb, 0.18);
 
     root.style.setProperty("--lm-brand", rgbToHex(...brandRgb));
     root.style.setProperty("--lm-brand-hover", rgbToHex(...hoverRgb));
@@ -330,7 +340,7 @@ export function applyAppearanceToDocument(
     root.style.setProperty("--lm-brand-text", rgbToHex(...textRgb));
     root.style.setProperty(
       "--lm-brand-soft",
-      `rgba(${Math.round(brandRgb[0])}, ${Math.round(brandRgb[1])}, ${Math.round(brandRgb[2])}, 0.18)`,
+      `rgba(${Math.round(brandRgb[0])}, ${Math.round(brandRgb[1])}, ${Math.round(brandRgb[2])}, 0.16)`,
     );
     root.style.setProperty("--lm-active-row", rgbToHex(...activeRowRgb));
     root.style.setProperty("--lm-bubble-out", rgbToHex(...bubbleOutRgb));
@@ -341,9 +351,10 @@ export function applyAppearanceToDocument(
         ? mixRgb(baseRgb, darkInk, 0.35)
         : baseRgb;
     const hoverRgb = mixRgb(brandRgb, black, 0.14);
-    const softRgb = mixRgb(white, brandRgb, 0.1);
-    const activeRowRgb = mixRgb(white, brandRgb, 0.11);
-    const bubbleOutRgb = mixRgb(white, brandRgb, 0.15);
+    // Gentle light-mode tints keep vermilion and vivid presets refined for all-day office reading.
+    const softRgb = mixRgb(white, brandRgb, 0.08);
+    const activeRowRgb = mixRgb(white, brandRgb, 0.09);
+    const bubbleOutRgb = mixRgb(white, brandRgb, 0.12);
     const textRgb = ensureMinContrast(brandRgb, softRgb, darkInk, 4.5);
 
     root.style.setProperty("--lm-brand", rgbToHex(...brandRgb));

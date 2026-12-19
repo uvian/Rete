@@ -32,6 +32,7 @@ import {
 } from "lucide-react";
 import {
   ACCENT_PRESETS,
+  DEFAULT_ACCENT_COLOR,
   FONT_PRESETS,
   FONT_SIZE_OPTIONS,
   getWallpaperPresetStyle,
@@ -177,10 +178,180 @@ function mapCodeToShortcutKey(code: string): string | null {
   if (/^F([1-9]|1[0-2])$/.test(code)) {
     return code;
   }
-  if (code === "Space") return "Space";
-  if (code === "Enter" || code === "NumpadEnter") return "Enter";
-  if (code === "Tab") return "Tab";
-  return null;
+  if (/^Numpad[0-9]$/.test(code)) {
+    return `Num${code.slice(6)}`;
+  }
+  switch (code) {
+    case "NumpadMultiply":
+      return "Num*";
+    case "NumpadAdd":
+      return "Num+";
+    case "NumpadSubtract":
+      return "Num-";
+    case "NumpadDivide":
+      return "Num/";
+    case "NumpadDecimal":
+      return "Num.";
+    case "NumpadEnter":
+    case "Enter":
+      return "Enter";
+    case "Backquote":
+      return "`";
+    case "Minus":
+      return "-";
+    case "Equal":
+      return "=";
+    case "BracketLeft":
+      return "[";
+    case "BracketRight":
+      return "]";
+    case "Backslash":
+      return "\\";
+    case "Semicolon":
+      return ";";
+    case "Quote":
+      return "'";
+    case "Comma":
+      return ",";
+    case "Period":
+      return ".";
+    case "Slash":
+      return "/";
+    case "PrintScreen":
+      return "PrintScreen";
+    case "Pause":
+      return "Pause";
+    case "Insert":
+      return "Insert";
+    case "Delete":
+      return "Delete";
+    case "Home":
+      return "Home";
+    case "End":
+      return "End";
+    case "PageUp":
+      return "PageUp";
+    case "PageDown":
+      return "PageDown";
+    case "ArrowLeft":
+      return "Left";
+    case "ArrowUp":
+      return "Up";
+    case "ArrowRight":
+      return "Right";
+    case "ArrowDown":
+      return "Down";
+    case "Space":
+      return "Space";
+    case "Tab":
+      return "Tab";
+    default:
+      return null;
+  }
+}
+
+const MODIFIER_TOKEN_RE = /^(ctrl|control|alt|shift|super|win|meta|cmd)$/i;
+const STANDALONE_KEY_RE =
+  /^(f([1-9]|1[0-2])|printscreen|prtsc|print|sysrq|snapshot|pause|break|pausebreak)$/i;
+
+function isStandaloneShortcutKey(key: string): boolean {
+  return STANDALONE_KEY_RE.test(key.trim());
+}
+
+/**
+ * Mirrors backend `tokenize_shortcut_combo` so keys containing `+` (`Num+`, `Ctrl++`)
+ * parse cleanly without breaking on naive `split("+")`.
+ */
+function tokenizeShortcutCombo(raw: string): string[] | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parts: string[] = [];
+  let start = 0;
+  let i = 0;
+  while (i < trimmed.length) {
+    if (trimmed[i] === "+") {
+      const seg = trimmed.slice(start, i).trim();
+      const rest = trimmed.slice(i + 1).trim();
+      if (!seg) {
+        if (!rest) {
+          parts.push("+");
+          return parts;
+        }
+        return null;
+      }
+      const upper = seg.toUpperCase();
+      if (upper === "NUM" || upper === "NUMPAD" || upper === "KP") {
+        if (!rest) {
+          parts.push(`${seg}+`);
+          return parts;
+        }
+        return null;
+      }
+      parts.push(seg);
+      i += 1;
+      while (i < trimmed.length && /\s/.test(trimmed[i])) i += 1;
+      if (i === trimmed.length) return parts;
+      start = i;
+      continue;
+    }
+    i += 1;
+  }
+  const tail = trimmed.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function normalizeShortcutTokenForDedup(token: string): string {
+  const low = token.toLowerCase();
+  const map: Record<string, string> = {
+    control: "ctrl",
+    super: "win",
+    meta: "win",
+    cmd: "win",
+    numpadmultiply: "num*",
+    numpadadd: "num+",
+    numpadsubtract: "num-",
+    numpaddivide: "num/",
+    numpaddecimal: "num.",
+    backquote: "`",
+    grave: "`",
+    tilde: "`",
+    "~": "`",
+    minus: "-",
+    underscore: "-",
+    equal: "=",
+    equals: "=",
+    plus: "=",
+    "+": "=",
+    bracketleft: "[",
+    bracketright: "]",
+    backslash: "\\",
+    semicolon: ";",
+    quote: "'",
+    apostrophe: "'",
+    comma: ",",
+    period: ".",
+    slash: "/",
+    prtsc: "printscreen",
+    print: "printscreen",
+    sysrq: "printscreen",
+    snapshot: "printscreen",
+    break: "pause",
+    pausebreak: "pause",
+    ins: "insert",
+    del: "delete",
+    pgup: "pageup",
+    pgdn: "pagedown",
+    arrowleft: "left",
+    arrowup: "up",
+    arrowright: "right",
+    arrowdown: "down",
+    return: "enter",
+    escape: "esc",
+  };
+  if (low in map) return map[low];
+  if (/^numpad[0-9]$/.test(low)) return `num${low.slice(6)}`;
+  return low;
 }
 
 function isPureModifierCode(code: string): boolean {
@@ -256,16 +427,19 @@ function ShortcutRecorderInput({
 }: ShortcutRecorderInputProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const snapshotValueRef = useRef<string>(value);
+  const committedInKeyDownRef = useRef(false);
   const [liveMods, setLiveMods] = useState<string[]>([]);
   const [hint, setHint] = useState<string | null>(null);
 
   useEffect(() => {
     if (!recording) {
+      committedInKeyDownRef.current = false;
       setLiveMods([]);
       setHint(null);
       return;
     }
     const handleWindowBlur = () => {
+      committedInKeyDownRef.current = false;
       onChange(snapshotValueRef.current);
       setLiveMods([]);
       setHint(null);
@@ -278,15 +452,28 @@ function ShortcutRecorderInput({
 
   const handleFocus = () => {
     snapshotValueRef.current = value;
+    committedInKeyDownRef.current = false;
     setLiveMods([]);
     setHint(null);
     onStartRecording(id);
   };
 
   const handleBlur = () => {
+    committedInKeyDownRef.current = false;
     setLiveMods([]);
     setHint(null);
     onStopRecording(id);
+  };
+
+  const commitCombo = (mods: string[], mainKey: string) => {
+    const combo = mods.length > 0 ? [...mods, mainKey].join("+") : mainKey;
+    snapshotValueRef.current = combo;
+    committedInKeyDownRef.current = true;
+    onChange(combo);
+    setLiveMods([]);
+    setHint(null);
+    onStopRecording(id);
+    inputRef.current?.blur();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -296,6 +483,7 @@ function ShortcutRecorderInput({
     e.nativeEvent.stopPropagation();
 
     if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+      committedInKeyDownRef.current = true;
       onChange(snapshotValueRef.current);
       setLiveMods([]);
       setHint(null);
@@ -311,6 +499,7 @@ function ShortcutRecorderInput({
       !e.shiftKey &&
       !e.metaKey
     ) {
+      committedInKeyDownRef.current = true;
       snapshotValueRef.current = "";
       onChange("");
       setLiveMods([]);
@@ -329,28 +518,30 @@ function ShortcutRecorderInput({
 
     const mainKey = mapCodeToShortcutKey(e.code);
     if (!mainKey) {
-      setHint("暂不支持该按键，请使用 A-Z、0-9 或 F1-F12");
+      setHint("暂不支持该按键，支持字母、数字、小键盘、标点、方向键及 F1-F12");
       return;
     }
-    if (mods.length === 0) {
+    if (mods.length === 0 && !isStandaloneShortcutKey(mainKey)) {
       setLiveMods([]);
-      setHint("需配合 Ctrl / Alt / Shift 组合键");
+      setHint("常规按键需配合 Ctrl / Alt / Shift / Win，F1-F12 / PrintScreen / Pause 可单键绑定");
       return;
     }
 
-    const combo = [...mods, mainKey].join("+");
-    snapshotValueRef.current = combo;
-    onChange(combo);
-    setLiveMods([]);
-    setHint(null);
-    onStopRecording(id);
-    inputRef.current?.blur();
+    commitCombo(mods, mainKey);
   };
 
   const handleKeyUp = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (!recording) return;
     e.preventDefault();
     e.stopPropagation();
+    // On Windows WebView2, PrintScreen is often delivered only on keyup.
+    if (
+      !committedInKeyDownRef.current &&
+      (e.code === "PrintScreen" || e.key === "PrintScreen")
+    ) {
+      commitCombo(collectModifierLabels(e), "PrintScreen");
+      return;
+    }
     setLiveMods(collectModifierLabels(e));
   };
 
@@ -376,7 +567,7 @@ function ShortcutRecorderInput({
           onBlur={handleBlur}
           onKeyDown={handleKeyDown}
           onKeyUp={handleKeyUp}
-          className={`h-8 w-48 cursor-pointer rounded-md border bg-[var(--lm-canvas-bg)] pr-7 pl-2.5 text-center font-mono text-xs transition select-none focus:outline-none ${
+          className={`h-8 w-52 cursor-pointer rounded-md border bg-[var(--lm-canvas-bg)] pr-7 pl-2.5 text-center font-mono text-xs transition select-none focus:outline-none ${
             recording
               ? "border-[var(--lm-brand)] text-[var(--lm-brand-text)] ring-2 ring-[var(--lm-brand)]/20 placeholder:font-sans placeholder:text-[var(--lm-brand-text)]"
               : value
@@ -764,24 +955,34 @@ export function SettingsPane({
         // Empty shortcut disables this global hotkey (supported by backend).
         continue;
       }
-      const parts = item.raw
-        .split("+")
-        .map((p) => p.trim())
-        .filter(Boolean);
-      const hasModifier = parts.some((p) =>
-        /^(ctrl|control|alt|shift|super|win|meta|cmd)$/i.test(p),
-      );
-      const hasMainKey = parts.some(
-        (p) => !/^(ctrl|control|alt|shift|super|win|meta|cmd)$/i.test(p),
-      );
-      if (!hasModifier || !hasMainKey) {
+      const parts = tokenizeShortcutCombo(item.raw);
+      if (!parts || parts.length === 0) {
+        onNotify(`「${item.label}」快捷键格式无效：${item.raw}`, "error");
+        return;
+      }
+      const modParts = parts.filter((p) => MODIFIER_TOKEN_RE.test(p));
+      const mainParts = parts.filter((p) => !MODIFIER_TOKEN_RE.test(p));
+      if (mainParts.length !== 1) {
         onNotify(
-          `「${item.label}」快捷键格式无效，需包含 Ctrl/Alt/Shift 等组合键与主键`,
+          `「${item.label}」快捷键格式无效，需指定且仅指定一个主键`,
           "error",
         );
         return;
       }
-      const normalized = parts.map((p) => p.toLowerCase()).sort().join("+");
+      const mainKey = mainParts[0];
+      if (modParts.length === 0 && !isStandaloneShortcutKey(mainKey)) {
+        onNotify(
+          `「${item.label}」常规按键需包含 Ctrl/Alt/Shift/Win 修饰键（F1-F12 / PrintScreen / Pause 可单键绑定）`,
+          "error",
+        );
+        return;
+      }
+      const normalized = [
+        ...new Set(modParts.map(normalizeShortcutTokenForDedup)),
+      ]
+        .sort()
+        .concat(normalizeShortcutTokenForDedup(mainKey))
+        .join("+");
       const dup = seen.get(normalized);
       if (dup) {
         onNotify(`「${item.label}」与「${dup}」快捷键重复`, "error");
@@ -1287,7 +1488,7 @@ export function SettingsPane({
                           value={
                             isValidHexColor(appSettings.accent_color)
                               ? appSettings.accent_color
-                              : "#3370ff"
+                              : DEFAULT_ACCENT_COLOR
                           }
                           onChange={(e) => {
                             const hex = e.target.value.toLowerCase();
@@ -1308,7 +1509,7 @@ export function SettingsPane({
                               void onUpdateSettings({ accent_color: trimmed });
                             }
                           } else {
-                            onNotify("请输入有效的 6 位颜色代码，如 #3370ff", "error");
+                            onNotify("请输入有效的 6 位颜色代码，如 #d94826", "error");
                             setAccentHexDraft(appSettings.accent_color);
                           }
                         }}
@@ -1318,7 +1519,7 @@ export function SettingsPane({
                             if (isValidHexColor(trimmed)) {
                               void onUpdateSettings({ accent_color: trimmed });
                             } else {
-                              onNotify("请输入有效的 6 位颜色代码，如 #3370ff", "error");
+                              onNotify("请输入有效的 6 位颜色代码，如 #d94826", "error");
                               setAccentHexDraft(appSettings.accent_color);
                             }
                           }

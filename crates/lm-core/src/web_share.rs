@@ -1059,8 +1059,8 @@ const MOBILE_WEB_HTML: &str = r#"<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Rete 扫码传文件</title>
 <style>
-:root{color-scheme:light dark;--bg:#f6f7f9;--card:#ffffff;--border:#e5e7eb;--text:#111827;--muted:#6b7280;--brand:#3370ff;--brand-hover:#2558d9;--brand-soft:rgba(51,112,255,.10);--ok:#16a34a;--err:#dc2626}
-@media(prefers-color-scheme:dark){:root{--bg:#121316;--card:#1b1d22;--border:#2b2f38;--text:#f3f4f6;--muted:#9ca3af;--brand:#4c83ff;--brand-hover:#3b71f0;--brand-soft:rgba(76,131,255,.16)}}
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#ffffff;--border:#e5e7eb;--text:#111827;--muted:#6b7280;--brand:#d94826;--brand-hover:#bb3e21;--brand-fg:#ffffff;--brand-text:#bd4226;--brand-soft:rgba(217,72,38,.09);--ok:#16a34a;--err:#dc2626}
+@media(prefers-color-scheme:dark){:root{--bg:#121316;--card:#1b1d22;--border:#2b2f38;--text:#f3f4f6;--muted:#9ca3af;--brand:#df6549;--brand-hover:#e27257;--brand-fg:#1f2329;--brand-text:#e07359;--brand-soft:rgba(223,101,73,.16)}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.5;padding:16px 16px calc(24px + env(safe-area-inset-bottom))}
 .wrap{max-width:540px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
@@ -1068,12 +1068,12 @@ body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,B
 .brand{display:flex;flex-direction:column;min-width:0}
 .brand h1{margin:0;font-size:18px;font-weight:600;letter-spacing:-.01em}
 .brand p{margin:2px 0 0;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pill{flex-shrink:0;font-size:12px;font-weight:500;padding:5px 10px;border-radius:999px;background:var(--brand-soft);color:var(--brand);font-variant-numeric:tabular-nums}
+.pill{flex-shrink:0;font-size:12px;font-weight:500;padding:5px 10px;border-radius:999px;background:var(--brand-soft);color:var(--brand-text);font-variant-numeric:tabular-nums}
 .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:12px}
 .card-h{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .card-h h2{margin:0;font-size:15px;font-weight:600}
 .card-h span{font-size:12px;color:var(--muted)}
-.pick-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:46px;border:0;border-radius:10px;background:var(--brand);color:#fff;font-size:15px;font-weight:500;cursor:pointer;padding:10px 16px}
+.pick-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:46px;border:0;border-radius:10px;background:var(--brand);color:var(--brand-fg);font-size:15px;font-weight:500;cursor:pointer;padding:10px 16px}
 .pick-btn:active{background:var(--brand-hover)}
 .pick-btn:disabled{opacity:.55}
 .prog{display:none;flex-direction:column;gap:6px}
@@ -1088,7 +1088,7 @@ body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,B
 .meta{min-width:0;flex:1}
 .name{font-size:14px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sub{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
-.dl-btn{flex-shrink:0;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;min-height:34px;padding:0 12px;border-radius:8px;background:var(--brand-soft);color:var(--brand);font-size:13px;font-weight:500}
+.dl-btn{flex-shrink:0;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;min-height:34px;padding:0 12px;border-radius:8px;background:var(--brand-soft);color:var(--brand-text);font-size:13px;font-weight:500}
 .empty{text-align:center;font-size:13px;color:var(--muted);padding:14px 8px}
 .banner{display:none;padding:12px 14px;border-radius:12px;border:1px solid var(--err);color:var(--err);font-size:13px;background:var(--card)}
 .banner.show{display:block}

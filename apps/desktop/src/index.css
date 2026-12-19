@@ -11,18 +11,18 @@
   --lm-surface: #f2f3f5;
   --lm-surface-elevated: #ffffff;
   --lm-hover: #eaecef;
-  --lm-active-row: #ebf1ff;
+  --lm-active-row: #fcefeb;
   --lm-border: #e5e6eb;
   --lm-border-subtle: #eff0f3;
   --lm-text-primary: #1f2329;
   --lm-text-secondary: #646a73;
   --lm-text-muted: #8f959e;
-  --lm-brand: #3370ff;
-  --lm-brand-hover: #245bdb;
-  --lm-brand-soft: #ebf1ff;
+  --lm-brand: #d94826;
+  --lm-brand-hover: #bb3e21;
+  --lm-brand-soft: #fcf0ee;
   --lm-brand-fg: #ffffff;
-  --lm-brand-text: #245bdb;
-  --lm-bubble-out: #e1eaff;
+  --lm-brand-text: #bd4226;
+  --lm-bubble-out: #fae9e5;
   --lm-bubble-in: #f2f3f5;
   --lm-font-family:
     "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI",
@@ -39,18 +39,18 @@
   --lm-surface: #27292e;
   --lm-surface-elevated: #24262b;
   --lm-hover: #2d3036;
-  --lm-active-row: #233149;
+  --lm-active-row: #3c221f;
   --lm-border: #2e3036;
   --lm-border-subtle: #26282d;
   --lm-text-primary: #e8eaed;
   --lm-text-secondary: #9aa0a6;
   --lm-text-muted: #70757e;
-  --lm-brand: #4c82ff;
-  --lm-brand-hover: #3b71f2;
-  --lm-brand-soft: rgba(76, 130, 255, 0.16);
-  --lm-brand-fg: #ffffff;
-  --lm-brand-text: #7aa3ff;
-  --lm-bubble-out: #203a63;
+  --lm-brand: #df6549;
+  --lm-brand-hover: #e27257;
+  --lm-brand-soft: rgba(223, 101, 73, 0.16);
+  --lm-brand-fg: #1f2329;
+  --lm-brand-text: #e07359;
+  --lm-bubble-out: #43241f;
   --lm-bubble-in: #27292e;
 }
 
