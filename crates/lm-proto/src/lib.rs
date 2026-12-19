@@ -16,10 +16,10 @@ pub use codec::{
     encode_postcard, encode_udp_datagram,
 };
 pub use control::{
-    ChatMessage, ControlFrame, ControlHello, ControlHelloAck, DeliveryAck, GroupAnnouncement,
-    GroupMetaSync, HandshakeRejectReason, MessageKind, MessageReaction, MessageRecall, NudgeAck,
-    NudgeAckStatus, NudgeFrame, ProfileRequest, ProfileSync, ReadReceipt, SyncBatch, SyncRequest,
-    SyncScope,
+    CardAction, CardActionKind, ChatMessage, ControlFrame, ControlHello, ControlHelloAck,
+    DeliveryAck, GroupAnnouncement, GroupMetaSync, HandshakeRejectReason, MessageKind,
+    MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus, NudgeFrame, ProfileRequest,
+    ProfileSync, ReadReceipt, SyncBatch, SyncRequest, SyncScope,
 };
 pub use discovery::{BridgeGossip, DiscoveryBeacon, RemotePeerSummary, UdpDatagram, UdpPacketType};
 pub use ephemeral::{ClipboardPayload, ClipboardSync, EphemeralFrame, TypingIndicator};
@@ -96,6 +96,8 @@ pub const MAX_OFFLINE_NOTICE_BYTES: usize = 512;
 pub const MAX_NUDGE_MESSAGE_CHARS: usize = 200;
 pub const MAX_ANNOUNCEMENT_BYTES: usize = 4096;
 pub const MAX_REACTION_EMOJI_BYTES: usize = 32;
+pub const MAX_CARD_TEXT_CHARS: usize = 200;
+pub const MAX_POLL_OPTIONS: usize = 20;
 
 /// Protocol timing defaults from the frozen specification.
 pub const NUDGE_COOLDOWN_SECS: u64 = 15;
@@ -109,12 +111,18 @@ pub const CAP_FOLDER_STREAM: u32 = 1 << 1;
 pub const CAP_CLIPBOARD: u32 = 1 << 2;
 pub const CAP_NUDGE: u32 = 1 << 3;
 pub const CAP_REACTIONS: u32 = 1 << 4;
+pub const CAP_COLLAB_CARDS: u32 = 1 << 5;
 
 /// Default capability set for desktop clients.
-pub const CAP_DEFAULT_DESKTOP: u32 =
-    CAP_ALLOW_RELAY | CAP_FOLDER_STREAM | CAP_CLIPBOARD | CAP_NUDGE | CAP_REACTIONS;
+pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
+    | CAP_FOLDER_STREAM
+    | CAP_CLIPBOARD
+    | CAP_NUDGE
+    | CAP_REACTIONS
+    | CAP_COLLAB_CARDS;
 /// Default capability set for Android clients.
-pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM | CAP_CLIPBOARD | CAP_NUDGE | CAP_REACTIONS;
+pub const CAP_DEFAULT_ANDROID: u32 =
+    CAP_FOLDER_STREAM | CAP_CLIPBOARD | CAP_NUDGE | CAP_REACTIONS | CAP_COLLAB_CARDS;
 
 /// Checks whether all bits in `flag` are set in `capability_flags`.
 pub const fn has_capability(capability_flags: u32, flag: u32) -> bool {

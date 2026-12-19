@@ -10,6 +10,8 @@ import type {
   BackupMergeDto,
   BroadcastResultDto,
   CleanupResultDto,
+  ClipboardEntryDto,
+  ClipboardMonitorStatusDto,
   ConversationMediaItemDto,
   CustomStickerDto,
   DataDirMigrationDto,
@@ -27,6 +29,8 @@ import type {
   NetworkDiagnosticReportDto,
   NetworkStatusDto,
   PairingQrDto,
+  PollMode,
+  QuickPhraseDto,
   RecvDirMigrationDto,
   SendMessageReport,
   ShortcutStatusDto,
@@ -373,6 +377,152 @@ export const limesApi = {
 
   readCasMediaByHash(hash: string): Promise<string | null> {
     return invoke<string | null>("read_cas_media_by_hash", { hash });
+  },
+
+  // --- Fix-5: Workbench Clipboard History, Quick Phrases & Collaborative Cards ---
+
+  getClipboardMonitorStatus(): Promise<ClipboardMonitorStatusDto> {
+    return invoke<ClipboardMonitorStatusDto>("get_clipboard_monitor_status");
+  },
+
+  setClipboardMonitorConfig(payload: {
+    paused?: boolean;
+    ignoreSensitive?: boolean;
+  }): Promise<ClipboardMonitorStatusDto> {
+    return invoke<ClipboardMonitorStatusDto>("set_clipboard_monitor_config", {
+      paused: payload.paused ?? null,
+      ignoreSensitive: payload.ignoreSensitive ?? null,
+    });
+  },
+
+  listClipboardHistory(params?: {
+    query?: string | null;
+    kind?: "all" | "text" | "image" | null;
+    limit?: number;
+  }): Promise<ClipboardEntryDto[]> {
+    return invoke<ClipboardEntryDto[]>("list_clipboard_history", {
+      query: params?.query ?? null,
+      kind: params?.kind && params.kind !== "all" ? params.kind : null,
+      limit: params?.limit ?? 100,
+    });
+  },
+
+  setClipboardEntryPinned(entryId: string, pinned: boolean): Promise<boolean> {
+    return invoke<boolean>("set_clipboard_entry_pinned", { entryId, pinned });
+  },
+
+  deleteClipboardEntry(entryId: string): Promise<boolean> {
+    return invoke<boolean>("delete_clipboard_entry", { entryId });
+  },
+
+  clearClipboardHistory(keepPinned: boolean): Promise<number> {
+    return invoke<number>("clear_clipboard_history", { keepPinned });
+  },
+
+  copyClipboardEntry(entryId: string): Promise<void> {
+    return invoke<void>("copy_clipboard_entry", { entryId });
+  },
+
+  copyPlainText(text: string): Promise<void> {
+    return invoke<void>("copy_plain_text", { text });
+  },
+
+  sendClipboardImageToConversation(
+    convId: string,
+    entryId: string,
+  ): Promise<void> {
+    return invoke<void>("send_clipboard_image_to_conversation", {
+      convId,
+      entryId,
+    });
+  },
+
+  listQuickPhrases(params?: {
+    category?: string | null;
+    query?: string | null;
+  }): Promise<QuickPhraseDto[]> {
+    return invoke<QuickPhraseDto[]>("list_quick_phrases", {
+      category: params?.category ?? null,
+      query: params?.query ?? null,
+    });
+  },
+
+  listQuickPhraseCategories(): Promise<string[]> {
+    return invoke<string[]>("list_quick_phrase_categories");
+  },
+
+  upsertQuickPhrase(payload: {
+    phraseId?: string | null;
+    category: string;
+    title: string;
+    content: string;
+  }): Promise<QuickPhraseDto> {
+    return invoke<QuickPhraseDto>("upsert_quick_phrase", {
+      phraseId: payload.phraseId ?? null,
+      category: payload.category,
+      title: payload.title,
+      content: payload.content,
+    });
+  },
+
+  useQuickPhrase(phraseId: string): Promise<boolean> {
+    return invoke<boolean>("use_quick_phrase", { phraseId });
+  },
+
+  deleteQuickPhrase(phraseId: string): Promise<boolean> {
+    return invoke<boolean>("delete_quick_phrase", { phraseId });
+  },
+
+  seedDefaultQuickPhrases(): Promise<QuickPhraseDto[]> {
+    return invoke<QuickPhraseDto[]>("seed_default_quick_phrases");
+  },
+
+  sendAckNotice(
+    convId: string,
+    title: string,
+    body: string,
+    replyToId: string | null = null,
+  ): Promise<SendMessageReport> {
+    return invoke<SendMessageReport>("send_ack_notice", {
+      convId,
+      title,
+      body,
+      replyToId,
+    });
+  },
+
+  sendPollCard(payload: {
+    convId: string;
+    mode: PollMode;
+    title: string;
+    description: string;
+    options: string[];
+    replyToId?: string | null;
+  }): Promise<SendMessageReport> {
+    return invoke<SendMessageReport>("send_poll_card", {
+      convId: payload.convId,
+      mode: payload.mode,
+      title: payload.title,
+      description: payload.description,
+      options: payload.options,
+      replyToId: payload.replyToId ?? null,
+    });
+  },
+
+  confirmAckNotice(msgId: string): Promise<string> {
+    return invoke<string>("confirm_ack_notice", { msgId });
+  },
+
+  votePollCard(msgId: string, optionIds: string[]): Promise<string> {
+    return invoke<string>("vote_poll_card", { msgId, optionIds });
+  },
+
+  submitJielongEntry(msgId: string, text: string): Promise<string> {
+    return invoke<string>("submit_jielong_entry", { msgId, text });
+  },
+
+  closePollCard(msgId: string): Promise<string> {
+    return invoke<string>("close_poll_card", { msgId });
   },
 
   // --- Session 6B: Global Search, Media & Calendar Jump ---

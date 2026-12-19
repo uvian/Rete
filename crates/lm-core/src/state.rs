@@ -1,6 +1,6 @@
 //! Shared runtime state, rate limiters, auto-reply loop guard, and storage sync helpers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use lm_crypto::verify_device_cert;
 use lm_net::{DirectNetNode, FileOfferDecision};
 use lm_proto::{
-    ChatMessage, DeviceCert, DeviceId, DeviceType, GroupMetaSync, HashBytes, MessageKind,
-    MessageReaction, PresenceStatus, ProfileSync, PublicKeyBytes, ReadReceipt, SyncBatch,
-    SyncScope, UserId,
+    CardAction, CardActionKind, ChatMessage, DeviceCert, DeviceId, DeviceType, GroupMetaSync,
+    HashBytes, MAX_CARD_TEXT_CHARS, MAX_POLL_OPTIONS, MessageKind, MessageReaction, PresenceStatus,
+    ProfileSync, PublicKeyBytes, ReadReceipt, SyncBatch, SyncScope, UserId,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeviceKind, DeviceRecord, MessageReactionRecord,
@@ -606,8 +606,29 @@ impl SharedCoreState {
         let messages_inserted = if records.is_empty() {
             0
         } else {
-            self.storage.insert_messages_batch(records).await?
+            self.storage.insert_messages_batch(records.clone()).await?
         };
+
+        // For already-existing collaborative card messages, merge any newer acks/votes/entries from `batch.messages`.
+        for rec in &records {
+            if let Some(remote_extra) = rec.extra_json.as_deref()
+                && (AckNoticeExtra::parse(remote_extra).is_some()
+                    || PollCardExtra::parse(remote_extra).is_some())
+                && let Ok(Some(local_msg)) = self.storage.get_message(rec.msg_id.clone()).await
+                && let Some(local_extra) = local_msg.extra_json.as_deref()
+                && let Some(merged) = merge_card_extra_states(local_extra, remote_extra)
+            {
+                let _ = self
+                    .storage
+                    .update_message_extra_json(rec.msg_id.clone(), Some(merged.clone()))
+                    .await;
+                self.emit(CoreEvent::CardUpdated {
+                    msg_id: rec.msg_id.clone(),
+                    conv_id: local_msg.conv_id,
+                    extra_json: merged,
+                });
+            }
+        }
 
         let mut recalls_applied = 0usize;
         for recall in &batch.recalls {
@@ -658,6 +679,34 @@ impl SharedCoreState {
                         emoji: rxn.emoji.clone(),
                         removed: rxn.removed,
                         updated_at_ms: updated_at,
+                    });
+                }
+            }
+        }
+
+        for action in &batch.card_actions {
+            if action.validate().is_err() {
+                continue;
+            }
+            if let Ok(Some(msg)) = self.storage.get_message(action.msg_id.clone()).await
+                && let Some(local_extra) = msg.extra_json.as_deref()
+            {
+                let actor_hex = id_to_hex(&action.user_id);
+                if let Ok(Some(merged)) = merge_card_action_into_extra(
+                    local_extra,
+                    &msg.sender_uid,
+                    &actor_hex,
+                    &action.action,
+                    action.updated_at_ms as i64,
+                ) {
+                    let _ = self
+                        .storage
+                        .update_message_extra_json(msg.msg_id.clone(), Some(merged.clone()))
+                        .await;
+                    self.emit(CoreEvent::CardUpdated {
+                        msg_id: msg.msg_id,
+                        conv_id: msg.conv_id,
+                        extra_json: merged,
                     });
                 }
             }
@@ -716,6 +765,27 @@ impl SharedCoreState {
             })
         {
             wire.content = envelope_json;
+        } else if let Some(ack) = rec.extra_json.as_deref().and_then(AckNoticeExtra::parse)
+            && let Ok(envelope_json) = serde_json::to_string(&CardWireEnvelope::AckNotice {
+                title: ack.title,
+                body: rec.content.clone(),
+                acks: ack.acks,
+            })
+        {
+            wire.content = envelope_json;
+        } else if let Some(poll) = rec.extra_json.as_deref().and_then(PollCardExtra::parse)
+            && let Ok(envelope_json) = serde_json::to_string(&CardWireEnvelope::Poll {
+                mode: poll.mode,
+                title: poll.title,
+                description: poll.description,
+                options: poll.options,
+                closed: poll.closed,
+                closed_at: poll.closed_at,
+                votes: poll.votes,
+                entries: poll.entries,
+            })
+        {
+            wire.content = envelope_json;
         }
         Some(wire)
     }
@@ -764,6 +834,52 @@ impl SharedCoreState {
                         width: env.width,
                         height: env.height,
                         name: clean_name,
+                    };
+                    extra_json = serde_json::to_string(&extra).ok();
+                }
+            }
+        } else if msg.msg_type == MessageKind::Text
+            && let Ok(card_env) = serde_json::from_str::<CardWireEnvelope>(&msg.content)
+        {
+            match card_env {
+                CardWireEnvelope::AckNotice { title, body, acks } => {
+                    let clean_title: String = title.trim().chars().take(80).collect();
+                    content = body;
+                    let extra = AckNoticeExtra {
+                        kind: "ack_notice".to_string(),
+                        title: clean_title,
+                        require_ack: true,
+                        acks,
+                    };
+                    extra_json = serde_json::to_string(&extra).ok();
+                }
+                CardWireEnvelope::Poll {
+                    mode,
+                    title,
+                    description,
+                    options,
+                    closed,
+                    closed_at,
+                    votes,
+                    entries,
+                } => {
+                    let clean_title: String = title.trim().chars().take(120).collect();
+                    let clean_desc: String = description.trim().chars().take(300).collect();
+                    content = if clean_desc.is_empty() {
+                        clean_title.clone()
+                    } else {
+                        format!("{clean_title}\n{clean_desc}")
+                    };
+                    let extra = PollCardExtra {
+                        kind: "poll".to_string(),
+                        mode,
+                        title: clean_title,
+                        description: clean_desc,
+                        options: options.into_iter().take(MAX_POLL_OPTIONS).collect(),
+                        closed,
+                        closed_at,
+                        votes,
+                        entries,
                     };
                     extra_json = serde_json::to_string(&extra).ok();
                 }
@@ -886,6 +1002,403 @@ pub(crate) struct StickerWireEnvelope {
     #[serde(default)]
     pub name: String,
     pub data_b64: String,
+}
+
+// ---------------------------------------------------------------------------
+// Collaborative Micro-App Cards (Fix-5): Strong-Ack Notice & Poll / Jielong
+// ---------------------------------------------------------------------------
+
+/// Confirmation timestamp for a single recipient on a strong-ack notice card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AckEntry {
+    pub acked_at: i64,
+}
+
+/// Structured JSON metadata persisted in `messages.extra_json` for strong-ack notification cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AckNoticeExtra {
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "default_true")]
+    pub require_ack: bool,
+    #[serde(default)]
+    pub acks: BTreeMap<String, AckEntry>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl AckNoticeExtra {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let parsed: Self = serde_json::from_str(raw).ok()?;
+        if parsed.kind == "ack_notice" {
+            Some(parsed)
+        } else {
+            None
+        }
+    }
+}
+
+/// Mode for lightweight office Poll / Jielong collaborative cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PollMode {
+    Single,
+    Multi,
+    Jielong,
+}
+
+/// Option definition inside a single- or multi-choice poll card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollOptionItem {
+    pub id: String,
+    pub label: String,
+}
+
+/// Per-user vote record stored in `PollCardExtra.votes` (LWW by `updated_at`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollVoteEntry {
+    pub option_ids: Vec<String>,
+    pub updated_at: i64,
+}
+
+/// Per-user jielong submission stored in `PollCardExtra.entries` (LWW by `updated_at`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JielongEntry {
+    pub text: String,
+    pub updated_at: i64,
+}
+
+/// Structured JSON metadata persisted in `messages.extra_json` for Poll / Jielong cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollCardExtra {
+    pub kind: String,
+    pub mode: PollMode,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub options: Vec<PollOptionItem>,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default)]
+    pub closed_at: i64,
+    #[serde(default)]
+    pub votes: BTreeMap<String, PollVoteEntry>,
+    #[serde(default)]
+    pub entries: BTreeMap<String, JielongEntry>,
+}
+
+impl PollCardExtra {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let parsed: Self = serde_json::from_str(raw).ok()?;
+        if parsed.kind == "poll" && !parsed.title.trim().is_empty() {
+            Some(parsed)
+        } else {
+            None
+        }
+    }
+}
+
+/// Wire JSON envelope carried inside `ChatMessage.content` (`MessageKind::Text`) for Fix-5 cards.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "limes_kind", rename_all = "snake_case")]
+pub(crate) enum CardWireEnvelope {
+    AckNotice {
+        #[serde(default)]
+        title: String,
+        body: String,
+        #[serde(default)]
+        acks: BTreeMap<String, AckEntry>,
+    },
+    Poll {
+        mode: PollMode,
+        title: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        options: Vec<PollOptionItem>,
+        #[serde(default)]
+        closed: bool,
+        #[serde(default)]
+        closed_at: i64,
+        #[serde(default)]
+        votes: BTreeMap<String, PollVoteEntry>,
+        #[serde(default)]
+        entries: BTreeMap<String, JielongEntry>,
+    },
+}
+
+/// Applies a single `CardActionKind` onto a card message's `extra_json` using deterministic LWW
+/// conflict resolution. Returns `Ok(Some(updated_json))` if the state changed, or `Ok(None)` if
+/// the incoming update was older or a no-op.
+pub(crate) fn merge_card_action_into_extra(
+    extra_json: &str,
+    msg_sender_uid: &str,
+    actor_uid_hex: &str,
+    action: &CardActionKind,
+    updated_at: i64,
+) -> Result<Option<String>, CoreError> {
+    if let Some(mut ack) = AckNoticeExtra::parse(extra_json) {
+        match action {
+            CardActionKind::AckConfirm => {
+                if let Some(prev) = ack.acks.get(actor_uid_hex)
+                    && prev.acked_at >= updated_at
+                {
+                    return Ok(None);
+                }
+                ack.acks.insert(
+                    actor_uid_hex.to_string(),
+                    AckEntry {
+                        acked_at: updated_at,
+                    },
+                );
+                let serialized = serde_json::to_string(&ack)
+                    .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+                return Ok(Some(serialized));
+            }
+            _ => {
+                return Err(CoreError::InvalidArgument(
+                    "action does not match ack_notice card".to_string(),
+                ));
+            }
+        }
+    }
+
+    if let Some(mut poll) = PollCardExtra::parse(extra_json) {
+        match action {
+            CardActionKind::PollClose => {
+                if actor_uid_hex != msg_sender_uid {
+                    return Err(CoreError::InvalidArgument(
+                        "only the card author can close a poll or jielong".to_string(),
+                    ));
+                }
+                if poll.closed && poll.closed_at >= updated_at {
+                    return Ok(None);
+                }
+                poll.closed = true;
+                poll.closed_at = updated_at.max(poll.closed_at);
+                let serialized = serde_json::to_string(&poll)
+                    .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+                return Ok(Some(serialized));
+            }
+            CardActionKind::PollVote { option_ids } => {
+                if poll.mode == PollMode::Jielong {
+                    return Err(CoreError::InvalidArgument(
+                        "jielong cards accept text entries rather than option votes".to_string(),
+                    ));
+                }
+                if poll.closed {
+                    return Err(CoreError::InvalidArgument(
+                        "poll has already been closed".to_string(),
+                    ));
+                }
+                if let Some(prev) = poll.votes.get(actor_uid_hex)
+                    && prev.updated_at > updated_at
+                {
+                    return Ok(None);
+                }
+                let valid_ids: HashSet<&str> = poll.options.iter().map(|o| o.id.as_str()).collect();
+                let mut deduped = Vec::new();
+                for opt in option_ids {
+                    if valid_ids.contains(opt.as_str()) && !deduped.contains(opt) {
+                        deduped.push(opt.clone());
+                    }
+                }
+                if poll.mode == PollMode::Single && deduped.len() > 1 {
+                    deduped.truncate(1);
+                }
+                if let Some(prev) = poll.votes.get(actor_uid_hex)
+                    && prev.updated_at == updated_at
+                    && prev.option_ids == deduped
+                {
+                    return Ok(None);
+                }
+                poll.votes.insert(
+                    actor_uid_hex.to_string(),
+                    PollVoteEntry {
+                        option_ids: deduped,
+                        updated_at,
+                    },
+                );
+                let serialized = serde_json::to_string(&poll)
+                    .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+                return Ok(Some(serialized));
+            }
+            CardActionKind::JielongSubmit { text } => {
+                if poll.mode != PollMode::Jielong {
+                    return Err(CoreError::InvalidArgument(
+                        "only jielong cards accept jielong text submissions".to_string(),
+                    ));
+                }
+                if poll.closed {
+                    return Err(CoreError::InvalidArgument(
+                        "jielong has already been closed".to_string(),
+                    ));
+                }
+                let clean: String = text.trim().chars().take(MAX_CARD_TEXT_CHARS).collect();
+                if let Some(prev) = poll.entries.get(actor_uid_hex)
+                    && (prev.updated_at > updated_at
+                        || (prev.updated_at == updated_at && prev.text == clean))
+                {
+                    return Ok(None);
+                }
+                poll.entries.insert(
+                    actor_uid_hex.to_string(),
+                    JielongEntry {
+                        text: clean,
+                        updated_at,
+                    },
+                );
+                let serialized = serde_json::to_string(&poll)
+                    .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+                return Ok(Some(serialized));
+            }
+            CardActionKind::AckConfirm => {
+                return Err(CoreError::InvalidArgument(
+                    "ack action is not valid on poll/jielong card".to_string(),
+                ));
+            }
+        }
+    }
+
+    Err(CoreError::InvalidArgument(
+        "target message is not an interactive card".to_string(),
+    ))
+}
+
+/// Merges two serialized card `extra_json` payloads using per-user LWW timestamps (for `SyncBatch`).
+pub(crate) fn merge_card_extra_states(local_extra: &str, remote_extra: &str) -> Option<String> {
+    if let (Some(mut local), Some(remote)) = (
+        AckNoticeExtra::parse(local_extra),
+        AckNoticeExtra::parse(remote_extra),
+    ) {
+        let mut changed = false;
+        for (uid, entry) in remote.acks {
+            let replace = local
+                .acks
+                .get(&uid)
+                .is_none_or(|prev| entry.acked_at > prev.acked_at);
+            if replace {
+                local.acks.insert(uid, entry);
+                changed = true;
+            }
+        }
+        if changed {
+            return serde_json::to_string(&local).ok();
+        }
+        return None;
+    }
+
+    if let (Some(mut local), Some(remote)) = (
+        PollCardExtra::parse(local_extra),
+        PollCardExtra::parse(remote_extra),
+    ) {
+        let mut changed = false;
+        if remote.closed && (!local.closed || remote.closed_at > local.closed_at) {
+            local.closed = true;
+            local.closed_at = remote.closed_at.max(local.closed_at);
+            changed = true;
+        }
+        for (uid, vote) in remote.votes {
+            let replace = local
+                .votes
+                .get(&uid)
+                .is_none_or(|prev| vote.updated_at > prev.updated_at);
+            if replace {
+                local.votes.insert(uid, vote);
+                changed = true;
+            }
+        }
+        for (uid, entry) in remote.entries {
+            let replace = local
+                .entries
+                .get(&uid)
+                .is_none_or(|prev| entry.updated_at > prev.updated_at);
+            if replace {
+                local.entries.insert(uid, entry);
+                changed = true;
+            }
+        }
+        if changed {
+            return serde_json::to_string(&local).ok();
+        }
+    }
+
+    None
+}
+
+/// Extracts all collaborative card actions updated at `>= since_ts` from a stored message for
+/// incremental `SyncBatch.card_actions` catch-up.
+pub(crate) fn extract_card_actions_since(msg: &MessageRecord, since_ts: i64) -> Vec<CardAction> {
+    let Some(raw) = msg.extra_json.as_deref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+
+    if let Some(ack) = AckNoticeExtra::parse(raw) {
+        for (uid_hex, entry) in ack.acks {
+            if entry.acked_at >= since_ts
+                && let Ok(user_id) = hex_to_id(&uid_hex)
+            {
+                out.push(CardAction {
+                    msg_id: msg.msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    user_id,
+                    action: CardActionKind::AckConfirm,
+                    updated_at_ms: entry.acked_at.max(0) as u64,
+                });
+            }
+        }
+        return out;
+    }
+
+    if let Some(poll) = PollCardExtra::parse(raw) {
+        for (uid_hex, vote) in poll.votes {
+            if vote.updated_at >= since_ts
+                && let Ok(user_id) = hex_to_id(&uid_hex)
+            {
+                out.push(CardAction {
+                    msg_id: msg.msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    user_id,
+                    action: CardActionKind::PollVote {
+                        option_ids: vote.option_ids,
+                    },
+                    updated_at_ms: vote.updated_at.max(0) as u64,
+                });
+            }
+        }
+        for (uid_hex, entry) in poll.entries {
+            if entry.updated_at >= since_ts
+                && let Ok(user_id) = hex_to_id(&uid_hex)
+            {
+                out.push(CardAction {
+                    msg_id: msg.msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    user_id,
+                    action: CardActionKind::JielongSubmit { text: entry.text },
+                    updated_at_ms: entry.updated_at.max(0) as u64,
+                });
+            }
+        }
+        if poll.closed
+            && poll.closed_at >= since_ts
+            && let Ok(author_uid) = hex_to_id(&msg.sender_uid)
+        {
+            out.push(CardAction {
+                msg_id: msg.msg_id.clone(),
+                conv_id: msg.conv_id.clone(),
+                user_id: author_uid,
+                action: CardActionKind::PollClose,
+                updated_at_ms: poll.closed_at.max(0) as u64,
+            });
+        }
+    }
+
+    out
 }
 
 pub(crate) fn encode_base64(input: &[u8]) -> String {

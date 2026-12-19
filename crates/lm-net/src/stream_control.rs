@@ -349,5 +349,6 @@ fn frame_variant_name(frame: &ControlFrame) -> &'static str {
         ControlFrame::SyncBatch(_) => "SyncBatch",
         ControlFrame::DeviceRevocation(_) => "DeviceRevocation",
         ControlFrame::MessageReaction(_) => "MessageReaction",
+        ControlFrame::CardAction(_) => "CardAction",
     }
 }

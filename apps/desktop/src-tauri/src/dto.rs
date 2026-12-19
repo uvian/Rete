@@ -406,6 +406,86 @@ pub struct CustomStickerDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AckMemberDto {
+    pub user_id: String,
+    pub display_name: String,
+    pub acked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AckNoticeCardDto {
+    pub title: String,
+    pub my_acked: bool,
+    pub confirmed_count: usize,
+    pub total_target_count: usize,
+    pub confirmed_members: Vec<AckMemberDto>,
+    pub unconfirmed_members: Vec<AckMemberDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PollOptionDto {
+    pub id: String,
+    pub label: String,
+    pub vote_count: usize,
+    pub voted_by_me: bool,
+    pub voter_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PollJielongEntryDto {
+    pub user_id: String,
+    pub display_name: String,
+    pub text: String,
+    pub updated_at: i64,
+    pub is_mine: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PollCardDto {
+    pub mode: lm_core::PollMode,
+    pub title: String,
+    pub description: String,
+    pub closed: bool,
+    pub can_close: bool,
+    pub total_participants: usize,
+    pub options: Vec<PollOptionDto>,
+    pub my_vote_option_ids: Vec<String>,
+    pub jielong_entries: Vec<PollJielongEntryDto>,
+    pub my_jielong_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardEntryDto {
+    pub entry_id: String,
+    pub content_kind: String,
+    pub text_content: String,
+    pub cas_hash: Option<String>,
+    pub byte_size: u64,
+    pub is_pinned: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardMonitorStatusDto {
+    pub paused: bool,
+    pub ignore_sensitive: bool,
+    pub total_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickPhraseDto {
+    pub phrase_id: String,
+    pub category: String,
+    pub title: String,
+    pub content: String,
+    pub sort_order: i64,
+    pub use_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageDto {
     pub msg_id: String,
     pub conv_id: String,
@@ -416,6 +496,8 @@ pub struct MessageDto {
     pub content: String,
     pub extra_json: Option<String>,
     pub sticker: Option<StickerMetaDto>,
+    pub ack_card: Option<AckNoticeCardDto>,
+    pub poll_card: Option<PollCardDto>,
     pub reply_to_id: Option<String>,
     pub reply_preview: Option<ReplyPreviewDto>,
     pub status: MessageStatus,
@@ -426,6 +508,7 @@ pub struct MessageDto {
 }
 
 impl MessageDto {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_record(
         rec: MessageRecord,
         sender_name: String,
@@ -433,6 +516,8 @@ impl MessageDto {
         transfers: Vec<TransferDto>,
         reply_preview: Option<ReplyPreviewDto>,
         reactions: Vec<MessageReactionDto>,
+        ack_card: Option<AckNoticeCardDto>,
+        poll_card: Option<PollCardDto>,
     ) -> Self {
         let sticker = rec
             .extra_json
@@ -455,6 +540,8 @@ impl MessageDto {
             content: rec.content,
             extra_json: rec.extra_json,
             sticker,
+            ack_card,
+            poll_card,
             reply_to_id: rec.reply_to_id,
             reply_preview,
             status: rec.status,

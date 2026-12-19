@@ -17,10 +17,11 @@ use lm_net::{
     PairingFuture, PairingHandler, PeerCertIdentity,
 };
 use lm_proto::{
-    CAP_REACTIONS, ChatMessage, ControlFrame, DeliveryAck, DeviceId, EphemeralFrame, FileOffer,
-    FileRejectReason, HandshakeRejectReason, MessageKind, MessageReaction, MessageRecall, NudgeAck,
-    NudgeAckStatus, PairingClientHello, PairingRequest, PairingResponse, PairingServerHello,
-    PresenceStatus, SyncBatch, SyncScope, UserId, has_capability,
+    CAP_COLLAB_CARDS, CAP_REACTIONS, CardAction, ChatMessage, ControlFrame, DeliveryAck, DeviceId,
+    EphemeralFrame, FileOffer, FileRejectReason, HandshakeRejectReason, MessageKind,
+    MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus, PairingClientHello, PairingRequest,
+    PairingResponse, PairingServerHello, PresenceStatus, SyncBatch, SyncScope, UserId,
+    has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeviceRecord, FileTransferRecord, GroupMemberRecord,
@@ -34,6 +35,7 @@ use crate::events::CoreEvent;
 use crate::identity::{dm_conv_id, group_conv_id, id_to_hex, now_unix_ms};
 use crate::state::{
     PendingTransferEntry, SharedCoreState, detect_avatar_mime, device_type_to_kind,
+    extract_card_actions_since, merge_card_action_into_extra,
 };
 
 // ---------------------------------------------------------------------------
@@ -146,6 +148,10 @@ async fn handle_control_frame(
         }
         ControlFrame::MessageReaction(rxn) => {
             handle_incoming_reaction(state, peer, rxn).await;
+            None
+        }
+        ControlFrame::CardAction(action) => {
+            handle_incoming_card_action(state, peer, action).await;
             None
         }
         ControlFrame::Hello(_)
@@ -768,6 +774,20 @@ async fn handle_incoming_sync_request(
                 Vec::new()
             };
 
+            let card_actions = if has_capability(peer.capability_flags, CAP_COLLAB_CARDS) {
+                let card_rows = state
+                    .storage
+                    .list_messages_with_extra_json(None, 200)
+                    .await
+                    .unwrap_or_default();
+                card_rows
+                    .iter()
+                    .flat_map(|m| extract_card_actions_since(m, since_ts))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
             Some(SyncBatch {
                 scope: req.scope,
                 messages,
@@ -776,6 +796,7 @@ async fn handle_incoming_sync_request(
                 has_more,
                 next_since_ts_ms: next_since,
                 reactions,
+                card_actions,
             })
         }
         SyncScope::Group { group_id } => {
@@ -830,10 +851,24 @@ async fn handle_incoming_sync_request(
             let reactions = if has_capability(peer.capability_flags, CAP_REACTIONS) {
                 let reaction_rows = state
                     .storage
-                    .list_reactions_since(Some(conv_id), since_ts, 500)
+                    .list_reactions_since(Some(conv_id.clone()), since_ts, 500)
                     .await
                     .unwrap_or_default();
                 SharedCoreState::reactions_for_wire(reaction_rows)
+            } else {
+                Vec::new()
+            };
+
+            let card_actions = if has_capability(peer.capability_flags, CAP_COLLAB_CARDS) {
+                let card_rows = state
+                    .storage
+                    .list_messages_with_extra_json(Some(conv_id), 200)
+                    .await
+                    .unwrap_or_default();
+                card_rows
+                    .iter()
+                    .flat_map(|m| extract_card_actions_since(m, since_ts))
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -846,6 +881,7 @@ async fn handle_incoming_sync_request(
                 has_more,
                 next_since_ts_ms: next_since,
                 reactions,
+                card_actions,
             })
         }
     }
@@ -910,6 +946,57 @@ async fn handle_incoming_reaction(
             removed: rxn.removed,
             updated_at_ms: updated_at,
         });
+    }
+}
+
+async fn handle_incoming_card_action(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    action: CardAction,
+) {
+    if action.validate().is_err() {
+        warn!("dropped invalid CardAction frame");
+        return;
+    }
+    let local_uid = state.local_user_id();
+    if peer.peer_user_id != local_uid && action.user_id != peer.peer_user_id {
+        warn!("dropped CardAction with spoofed user_id");
+        return;
+    }
+    let Ok(Some(msg)) = state.storage.get_message(action.msg_id.clone()).await else {
+        debug!(msg_id = %action.msg_id, "ignoring CardAction for unknown local message");
+        return;
+    };
+    let Some(local_extra) = msg.extra_json.as_deref() else {
+        debug!(msg_id = %action.msg_id, "ignoring CardAction for non-card message");
+        return;
+    };
+    let actor_hex = id_to_hex(&action.user_id);
+    let updated_at = action.updated_at_ms as i64;
+    match merge_card_action_into_extra(
+        local_extra,
+        &msg.sender_uid,
+        &actor_hex,
+        &action.action,
+        updated_at,
+    ) {
+        Ok(Some(merged)) => {
+            if let Ok(true) = state
+                .storage
+                .update_message_extra_json(msg.msg_id.clone(), Some(merged.clone()))
+                .await
+            {
+                state.emit(CoreEvent::CardUpdated {
+                    msg_id: msg.msg_id,
+                    conv_id: msg.conv_id,
+                    extra_json: merged,
+                });
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            debug!(%err, msg_id = %msg.msg_id, "ignored non-applicable incoming CardAction");
+        }
     }
 }
 

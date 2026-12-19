@@ -14,8 +14,11 @@ import {
   GroupReadStatusModal,
 } from "./components/Modals";
 import { NavRail } from "./components/NavRail";
-import { SettingsPane } from "./components/SettingsPane";
-import { ToolsPane } from "./components/ToolsPane";
+import {
+  SettingsPane,
+  type SettingsCategory,
+} from "./components/SettingsPane";
+import { ToolsPane, type WorkbenchSection } from "./components/ToolsPane";
 import { TransferCenterPane } from "./components/TransferCenterPane";
 import { BrandLogo } from "./components/ui/BrandLogo";
 import {
@@ -31,6 +34,8 @@ import { primeAvatarCache } from "./lib/avatarCache";
 import { isTauriRuntime, limesApi } from "./lib/ipc";
 import type {
   AppSettingsDto,
+  ClipboardEntryDto,
+  ClipboardMonitorStatusDto,
   CustomStickerDto,
   DraftDto,
   GroupReadStatusDto,
@@ -38,6 +43,8 @@ import type {
   MessageDto,
   NavTab,
   PeerDto,
+  PollMode,
+  QuickPhraseDto,
   ThemeMode,
   UiCoreEvent,
   UiPresence,
@@ -313,6 +320,8 @@ function buildBrowserPreviewData(): {
           "昨天的归档哈希先发你备查：https://intranet.design-institute.local/projects/2026/b2-basement/rebar-review/sha256_9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
         extra_json: null,
         sticker: null,
+        ack_card: null,
+        poll_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "read",
@@ -331,6 +340,8 @@ function buildBrowserPreviewData(): {
         content: "张工，今天下午会审的地下室配筋校审意见整理好了吗？方便的话直接发一下。",
         extra_json: null,
         sticker: null,
+        ack_card: null,
+        poll_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "read",
@@ -349,6 +360,8 @@ function buildBrowserPreviewData(): {
         content: "顺便把图纸核对清单也带一下，我一起归档。",
         extra_json: null,
         sticker: null,
+        ack_card: null,
+        poll_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "read",
@@ -367,6 +380,8 @@ function buildBrowserPreviewData(): {
         content: "B2地下室配筋校审意见_20261218.pdf",
         extra_json: null,
         sticker: null,
+        ack_card: null,
+        poll_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "delivered",
@@ -400,6 +415,8 @@ function buildBrowserPreviewData(): {
         content: "收到，我这边核对完地下室配筋图马上发你。",
         extra_json: null,
         sticker: null,
+        ack_card: null,
+        poll_card: null,
         reply_to_id: "preview-m2",
         reply_preview: {
           msg_id: "preview-m2",
@@ -430,6 +447,8 @@ function buildBrowserPreviewData(): {
         content: "[群公告] 请各专业于今日 17:30 前将终版 DWG 图纸与核对清单发至本群，大文件请直接拖拽发送。",
         extra_json: null,
         sticker: null,
+        ack_card: null,
+        poll_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "delivered",
@@ -448,6 +467,8 @@ function buildBrowserPreviewData(): {
         content: "结构专业图纸已整理完毕，下午三点前通过内网直传发给大家。",
         extra_json: null,
         sticker: null,
+        ack_card: null,
+        poll_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "delivered",
@@ -463,6 +484,90 @@ function buildBrowserPreviewData(): {
             reactor_uids: [peer1Uid],
           },
         ],
+      },
+      {
+        msg_id: "preview-g3-ack",
+        conv_id: "grp:preview-group-1",
+        sender_uid: peer1Uid,
+        sender_did: "dev-p1",
+        sender_name: "张建国",
+        msg_type: "text",
+        content: "今天 16:30 在三楼会议室召开地下室配筋校审会，请各专业携带最新版图纸准时参加。",
+        extra_json: null,
+        sticker: null,
+        ack_card: {
+          title: "施工图会审通知",
+          my_acked: false,
+          confirmed_count: 1,
+          total_target_count: 2,
+          confirmed_members: [
+            { user_id: peer2Uid, display_name: "陈思雨", acked_at: now - 300_000 },
+          ],
+          unconfirmed_members: [
+            { user_id: selfUid, display_name: "我", acked_at: null },
+          ],
+        },
+        poll_card: null,
+        reply_to_id: null,
+        reply_preview: null,
+        status: "delivered",
+        created_at: now - 420_000,
+        read_count: 1,
+        transfers: [],
+        reactions: [],
+      },
+      {
+        msg_id: "preview-g4-poll",
+        conv_id: "grp:preview-group-1",
+        sender_uid: selfUid,
+        sender_did: "dev-self",
+        sender_name: "林工",
+        msg_type: "text",
+        content: "本周五图纸会审时间投票",
+        extra_json: null,
+        sticker: null,
+        ack_card: null,
+        poll_card: {
+          mode: "single",
+          title: "本周五图纸会审时间投票",
+          description: "请在今天下班前选择方便的时段",
+          closed: false,
+          can_close: true,
+          total_participants: 2,
+          options: [
+            {
+              id: "opt_1",
+              label: "周五上午 10:00",
+              vote_count: 1,
+              voted_by_me: true,
+              voter_names: ["我"],
+            },
+            {
+              id: "opt_2",
+              label: "周五下午 14:30",
+              vote_count: 1,
+              voted_by_me: false,
+              voter_names: ["张建国"],
+            },
+            {
+              id: "opt_3",
+              label: "周五下午 16:00",
+              vote_count: 0,
+              voted_by_me: false,
+              voter_names: [],
+            },
+          ],
+          my_vote_option_ids: ["opt_1"],
+          jielong_entries: [],
+          my_jielong_text: "",
+        },
+        reply_to_id: null,
+        reply_preview: null,
+        status: "delivered",
+        created_at: now - 240_000,
+        read_count: 1,
+        transfers: [],
+        reactions: [],
       },
     ],
   };
@@ -588,6 +693,25 @@ export function App() {
   const [avatarCropOpen, setAvatarCropOpen] = useState(false);
   const [customStickers, setCustomStickers] = useState<CustomStickerDto[]>([]);
   const [uploadingSticker, setUploadingSticker] = useState(false);
+  const [workbenchSection, setWorkbenchSection] =
+    useState<WorkbenchSection>("overview");
+  const [initialSettingsCategory, setInitialSettingsCategory] =
+    useState<SettingsCategory | null>(null);
+  const [clipboardEntries, setClipboardEntries] = useState<ClipboardEntryDto[]>(
+    [],
+  );
+  const [clipboardStatus, setClipboardStatus] =
+    useState<ClipboardMonitorStatusDto>({
+      paused: false,
+      ignore_sensitive: true,
+      total_count: 0,
+    });
+  const [quickPhrases, setQuickPhrases] = useState<QuickPhraseDto[]>([]);
+  const [pendingInsertText, setPendingInsertText] = useState<{
+    id: number;
+    text: string;
+  } | null>(null);
+  const insertTextSeqRef = useRef(1);
   const [groupReadModal, setGroupReadModal] = useState<{
     loading: boolean;
     status: GroupReadStatusDto | null;
@@ -725,6 +849,100 @@ export function App() {
   useEffect(() => {
     void refreshCustomStickers();
   }, [refreshCustomStickers]);
+
+  const refreshClipboardHistory = useCallback(
+    async (query?: string, kind?: "all" | "text" | "image") => {
+      if (!isTauriRuntime()) {
+        setClipboardEntries((prev) => {
+          if (prev.length > 0) return prev;
+          const now = Date.now();
+          const demo: ClipboardEntryDto[] = [
+            {
+              entry_id: "preview-clip-1",
+              content_kind: "text",
+              text_content: "\\\\192.168.10.5\\共享图纸\\2026\\B2地下室配筋终版_v3.dwg",
+              cas_hash: null,
+              byte_size: 62,
+              is_pinned: true,
+              created_at: now - 3600_000,
+              updated_at: now - 600_000,
+            },
+            {
+              entry_id: "preview-clip-2",
+              content_kind: "text",
+              text_content: "三楼会议室下午 16:30 施工图会审，请各专业准备校审清单。",
+              cas_hash: null,
+              byte_size: 84,
+              is_pinned: false,
+              created_at: now - 1200_000,
+              updated_at: now - 300_000,
+            },
+          ];
+          setClipboardStatus((s) => ({ ...s, total_count: demo.length }));
+          return demo;
+        });
+        return;
+      }
+      try {
+        const [rows, status] = await Promise.all([
+          limesApi.listClipboardHistory({
+            query: query ?? null,
+            kind: kind ?? "all",
+            limit: 100,
+          }),
+          limesApi.getClipboardMonitorStatus(),
+        ]);
+        setClipboardEntries(rows);
+        setClipboardStatus(status);
+      } catch {
+        // Ignore transient clipboard load error
+      }
+    },
+    [],
+  );
+
+  const refreshQuickPhrases = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      setQuickPhrases((prev) => {
+        if (prev.length > 0) return prev;
+        const now = Date.now();
+        return [
+          {
+            phrase_id: "preview-qp-1",
+            category: "标准回复",
+            title: "收到核对",
+            content: "已收到，正在核对图纸，确认后马上回复您。",
+            sort_order: 1,
+            use_count: 6,
+            created_at: now - 86400_000,
+            updated_at: now - 3600_000,
+          },
+          {
+            phrase_id: "preview-qp-2",
+            category: "工作路径",
+            title: "施工图共享归档",
+            content: "\\\\192.168.10.5\\项目归档\\2026\\终版施工图",
+            sort_order: 2,
+            use_count: 11,
+            created_at: now - 86400_000,
+            updated_at: now - 1800_000,
+          },
+        ];
+      });
+      return;
+    }
+    try {
+      const list = await limesApi.listQuickPhrases();
+      setQuickPhrases(list);
+    } catch {
+      // Ignore transient phrase load error
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshClipboardHistory();
+    void refreshQuickPhrases();
+  }, [refreshClipboardHistory, refreshQuickPhrases]);
 
   const refreshSnapshot = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -1049,6 +1267,16 @@ export function App() {
           }
           break;
         }
+        case "card_updated": {
+          if (activeConvIdRef.current === ev.conv_id) {
+            void loadConversationMessages(ev.conv_id, false);
+          }
+          break;
+        }
+        case "clipboard_history_updated": {
+          void refreshClipboardHistory();
+          break;
+        }
         case "peer_discovered":
         case "peer_updated":
         case "peer_offline":
@@ -1082,7 +1310,7 @@ export function App() {
       active = false;
       unlisten?.();
     };
-  }, [loadConversationMessages, notify, refreshSnapshot]);
+  }, [loadConversationMessages, notify, refreshClipboardHistory, refreshSnapshot]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1315,6 +1543,8 @@ export function App() {
         content: text,
         extra_json: null,
         sticker: null,
+        ack_card: null,
+        poll_card: null,
         reply_to_id: replyToId,
         reply_preview: quotedTarget
           ? {
@@ -1578,6 +1808,298 @@ export function App() {
       notify("已保存到自定义表情库");
     } catch (err) {
       notify(`保存到表情库失败：${String(err)}`, "error");
+    }
+  };
+
+  // --- Fix-5: Workbench & Collaborative Card Handlers ---
+
+  const handleInsertTextToActiveChat = useCallback(
+    (text: string) => {
+      if (!activeConvIdRef.current && snapshot?.conversations[0]) {
+        setActiveConvId(snapshot.conversations[0].conv_id);
+      }
+      setPendingInsertText({
+        id: insertTextSeqRef.current++,
+        text,
+      });
+      setActiveTab("messages");
+      if (isCompact) setCompactView("detail");
+    },
+    [isCompact, snapshot?.conversations],
+  );
+
+  const handleSendAckNotice = async (
+    convId: string,
+    title: string,
+    body: string,
+    replyToId: string | null,
+  ) => {
+    if (!isTauriRuntime() && snapshot) {
+      const grp = snapshot.groups.find((g) => g.conv_id === convId);
+      const targets = grp
+        ? grp.members
+            .filter((m) => m.user_id !== snapshot.self_profile.user_id)
+            .map((m) => ({
+              user_id: m.user_id,
+              display_name: m.display_name,
+              acked_at: null,
+            }))
+        : [];
+      const localMsg: MessageDto = {
+        msg_id: `preview-ack-${Date.now()}`,
+        conv_id: convId,
+        sender_uid: snapshot.self_profile.user_id,
+        sender_did: snapshot.self_profile.device_id,
+        sender_name: snapshot.self_profile.display_name,
+        msg_type: "text",
+        content: body,
+        extra_json: null,
+        sticker: null,
+        ack_card: {
+          title,
+          my_acked: false,
+          confirmed_count: 0,
+          total_target_count: targets.length,
+          confirmed_members: [],
+          unconfirmed_members: targets,
+        },
+        poll_card: null,
+        reply_to_id: replyToId,
+        reply_preview: null,
+        status: "delivered",
+        created_at: Date.now(),
+        read_count: 0,
+        transfers: [],
+        reactions: [],
+      };
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [convId]: [...(prev[convId] ?? []), localMsg],
+      }));
+      return;
+    }
+    try {
+      await limesApi.sendAckNotice(convId, title, body, replyToId);
+      await refreshSnapshot();
+      await loadConversationMessages(convId, false);
+    } catch (err) {
+      notify(`发送确认通知失败：${String(err)}`, "error");
+      throw err;
+    }
+  };
+
+  const handleSendPollCard = async (payload: {
+    convId: string;
+    mode: PollMode;
+    title: string;
+    description: string;
+    options: string[];
+    replyToId: string | null;
+  }) => {
+    if (!isTauriRuntime() && snapshot) {
+      const localMsg: MessageDto = {
+        msg_id: `preview-poll-${Date.now()}`,
+        conv_id: payload.convId,
+        sender_uid: snapshot.self_profile.user_id,
+        sender_did: snapshot.self_profile.device_id,
+        sender_name: snapshot.self_profile.display_name,
+        msg_type: "text",
+        content: payload.title,
+        extra_json: null,
+        sticker: null,
+        ack_card: null,
+        poll_card: {
+          mode: payload.mode,
+          title: payload.title,
+          description: payload.description,
+          closed: false,
+          can_close: true,
+          total_participants: 0,
+          options: payload.options.map((label, idx) => ({
+            id: `opt_${idx + 1}`,
+            label,
+            vote_count: 0,
+            voted_by_me: false,
+            voter_names: [],
+          })),
+          my_vote_option_ids: [],
+          jielong_entries: [],
+          my_jielong_text: "",
+        },
+        reply_to_id: payload.replyToId,
+        reply_preview: null,
+        status: "delivered",
+        created_at: Date.now(),
+        read_count: 0,
+        transfers: [],
+        reactions: [],
+      };
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [payload.convId]: [...(prev[payload.convId] ?? []), localMsg],
+      }));
+      return;
+    }
+    try {
+      await limesApi.sendPollCard(payload);
+      await refreshSnapshot();
+      await loadConversationMessages(payload.convId, false);
+    } catch (err) {
+      notify(`发布卡片失败：${String(err)}`, "error");
+      throw err;
+    }
+  };
+
+  const handleConfirmAck = async (msgId: string) => {
+    const cid = activeConvIdRef.current;
+    if (!isTauriRuntime() && cid && snapshot) {
+      const selfUid = snapshot.self_profile.user_id;
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [cid]: (prev[cid] ?? []).map((m) => {
+          if (m.msg_id !== msgId || !m.ack_card || m.ack_card.my_acked) return m;
+          const remaining = m.ack_card.unconfirmed_members.filter(
+            (u) => u.user_id !== selfUid,
+          );
+          return {
+            ...m,
+            ack_card: {
+              ...m.ack_card,
+              my_acked: true,
+              confirmed_count: m.ack_card.confirmed_count + 1,
+              confirmed_members: [
+                ...m.ack_card.confirmed_members,
+                { user_id: selfUid, display_name: "我", acked_at: Date.now() },
+              ],
+              unconfirmed_members: remaining,
+            },
+          };
+        }),
+      }));
+      notify("已回传确认状态");
+      return;
+    }
+    try {
+      await limesApi.confirmAckNotice(msgId);
+      if (cid) await loadConversationMessages(cid, false);
+    } catch (err) {
+      notify(`确认失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleVotePoll = async (msgId: string, optionIds: string[]) => {
+    const cid = activeConvIdRef.current;
+    if (!isTauriRuntime() && cid) {
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [cid]: (prev[cid] ?? []).map((m) => {
+          if (m.msg_id !== msgId || !m.poll_card) return m;
+          const hadVote = m.poll_card.my_vote_option_ids.length > 0;
+          const nextHasVote = optionIds.length > 0;
+          const delta = (nextHasVote ? 1 : 0) - (hadVote ? 1 : 0);
+          const nextOptions = m.poll_card.options.map((opt) => {
+            const wasMine = opt.voted_by_me;
+            const isMine = optionIds.includes(opt.id);
+            const names = opt.voter_names.filter((n) => n !== "我");
+            if (isMine) names.push("我");
+            return {
+              ...opt,
+              voted_by_me: isMine,
+              vote_count: opt.vote_count + (isMine ? 1 : 0) - (wasMine ? 1 : 0),
+              voter_names: names,
+            };
+          });
+          return {
+            ...m,
+            poll_card: {
+              ...m.poll_card,
+              my_vote_option_ids: optionIds,
+              options: nextOptions,
+              total_participants: Math.max(
+                0,
+                m.poll_card.total_participants + delta,
+              ),
+            },
+          };
+        }),
+      }));
+      return;
+    }
+    try {
+      await limesApi.votePollCard(msgId, optionIds);
+      if (cid) await loadConversationMessages(cid, false);
+    } catch (err) {
+      notify(`投票失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleSubmitJielong = async (msgId: string, text: string) => {
+    const cid = activeConvIdRef.current;
+    if (!isTauriRuntime() && cid && snapshot) {
+      const selfUid = snapshot.self_profile.user_id;
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [cid]: (prev[cid] ?? []).map((m) => {
+          if (m.msg_id !== msgId || !m.poll_card) return m;
+          const others = m.poll_card.jielong_entries.filter(
+            (e) => e.user_id !== selfUid,
+          );
+          const nextEntries = text.trim()
+            ? [
+                ...others,
+                {
+                  user_id: selfUid,
+                  display_name: "我",
+                  text: text.trim(),
+                  updated_at: Date.now(),
+                  is_mine: true,
+                },
+              ]
+            : others;
+          return {
+            ...m,
+            poll_card: {
+              ...m.poll_card,
+              jielong_entries: nextEntries,
+              my_jielong_text: text.trim(),
+              total_participants: nextEntries.length,
+            },
+          };
+        }),
+      }));
+      return;
+    }
+    try {
+      await limesApi.submitJielongEntry(msgId, text);
+      if (cid) await loadConversationMessages(cid, false);
+    } catch (err) {
+      notify(`接龙提交失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleClosePoll = async (msgId: string) => {
+    const cid = activeConvIdRef.current;
+    if (!isTauriRuntime() && cid) {
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [cid]: (prev[cid] ?? []).map((m) =>
+          m.msg_id === msgId && m.poll_card
+            ? {
+                ...m,
+                poll_card: { ...m.poll_card, closed: true, can_close: false },
+              }
+            : m,
+        ),
+      }));
+      notify("已截止该卡片");
+      return;
+    }
+    try {
+      await limesApi.closePollCard(msgId);
+      if (cid) await loadConversationMessages(cid, false);
+      notify("已截止");
+    } catch (err) {
+      notify(`截止失败：${String(err)}`, "error");
     }
   };
 
@@ -1915,6 +2437,35 @@ export function App() {
               showBackButton={isCompact}
               onBack={() => setCompactView("list")}
               onSendText={handleSendText}
+              onSendAckNotice={handleSendAckNotice}
+              onSendPollCard={handleSendPollCard}
+              onConfirmAck={handleConfirmAck}
+              onVotePoll={handleVotePoll}
+              onSubmitJielong={handleSubmitJielong}
+              onClosePoll={handleClosePoll}
+              quickPhrases={quickPhrases}
+              onUseQuickPhrase={(phraseId) => {
+                if (!isTauriRuntime()) {
+                  setQuickPhrases((prev) =>
+                    prev.map((p) =>
+                      p.phrase_id === phraseId
+                        ? { ...p, use_count: p.use_count + 1 }
+                        : p,
+                    ),
+                  );
+                  return;
+                }
+                void limesApi
+                  .useQuickPhrase(phraseId)
+                  .then(() => refreshQuickPhrases())
+                  .catch(() => {});
+              }}
+              onOpenManagePhrases={() => {
+                setWorkbenchSection("phrases");
+                setActiveTab("tools");
+              }}
+              pendingInsertText={pendingInsertText}
+              onConsumePendingInsert={() => setPendingInsertText(null)}
             onSendFiles={handleSendFiles}
             onSendPastedImage={handleSendPastedImage}
             customStickers={customStickers}
@@ -2208,9 +2759,249 @@ export function App() {
       ) : activeTab === "tools" ? (
         <ToolsPane
           isCompact={isCompact}
+          activeSection={workbenchSection}
+          onChangeSection={setWorkbenchSection}
+          selfName={snapshot.self_profile.display_name}
+          peers={snapshot.peers}
+          groups={snapshot.groups}
+          conversations={snapshot.conversations}
+          activeConvTitle={activeConversation?.title ?? null}
+          clipboardEntries={clipboardEntries}
+          clipboardStatus={clipboardStatus}
+          quickPhrases={quickPhrases}
           networkStatus={snapshot.network_status}
           onToggleRelay={handleToggleRelay}
           onRefreshDiscovery={handleRefreshDiscovery}
+          onRefreshClipboard={refreshClipboardHistory}
+          onUpdateClipboardStatus={async (patch) => {
+            if (!isTauriRuntime()) {
+              setClipboardStatus((prev) => ({
+                ...prev,
+                paused: patch.paused ?? prev.paused,
+                ignore_sensitive:
+                  patch.ignoreSensitive ?? prev.ignore_sensitive,
+              }));
+              return;
+            }
+            try {
+              const updated = await limesApi.setClipboardMonitorConfig(patch);
+              setClipboardStatus(updated);
+            } catch (err) {
+              notify(`更新剪贴板设置失败：${String(err)}`, "error");
+            }
+          }}
+          onCopyClipboardEntry={async (entry) => {
+            if (!isTauriRuntime()) {
+              await navigator.clipboard.writeText(entry.text_content);
+              notify("已复制到剪贴板");
+              return;
+            }
+            try {
+              await limesApi.copyClipboardEntry(entry.entry_id);
+              notify("已复制到系统剪贴板");
+            } catch (err) {
+              notify(`复制失败：${String(err)}`, "error");
+            }
+          }}
+          onInsertTextToChat={handleInsertTextToActiveChat}
+          onSendClipboardImageToChat={async (entryId) => {
+            const targetConv = activeConvId ?? snapshot.conversations[0]?.conv_id;
+            if (!targetConv) {
+              notify("请先选择一个会话", "error");
+              return;
+            }
+            try {
+              await limesApi.sendClipboardImageToConversation(
+                targetConv,
+                entryId,
+              );
+              setActiveTab("messages");
+              setActiveConvId(targetConv);
+              await refreshSnapshot();
+              await loadConversationMessages(targetConv, false);
+              notify("已发送剪贴板图片");
+            } catch (err) {
+              notify(`发送图片失败：${String(err)}`, "error");
+            }
+          }}
+          onToggleClipboardPin={async (entryId, pinned) => {
+            if (!isTauriRuntime()) {
+              setClipboardEntries((prev) =>
+                prev
+                  .map((e) =>
+                    e.entry_id === entryId ? { ...e, is_pinned: pinned } : e,
+                  )
+                  .sort(
+                    (a, b) =>
+                      Number(b.is_pinned) - Number(a.is_pinned) ||
+                      b.updated_at - a.updated_at,
+                  ),
+              );
+              return;
+            }
+            try {
+              await limesApi.setClipboardEntryPinned(entryId, pinned);
+              await refreshClipboardHistory();
+            } catch (err) {
+              notify(`置顶操作失败：${String(err)}`, "error");
+            }
+          }}
+          onDeleteClipboardEntry={async (entryId) => {
+            if (!isTauriRuntime()) {
+              setClipboardEntries((prev) => {
+                const next = prev.filter((e) => e.entry_id !== entryId);
+                setClipboardStatus((s) => ({ ...s, total_count: next.length }));
+                return next;
+              });
+              return;
+            }
+            try {
+              await limesApi.deleteClipboardEntry(entryId);
+              await refreshClipboardHistory();
+            } catch (err) {
+              notify(`删除失败：${String(err)}`, "error");
+            }
+          }}
+          onClearClipboardHistory={async (keepPinned) => {
+            if (!isTauriRuntime()) {
+              setClipboardEntries((prev) => {
+                const next = keepPinned ? prev.filter((e) => e.is_pinned) : [];
+                setClipboardStatus((s) => ({ ...s, total_count: next.length }));
+                return next;
+              });
+              notify("已清空剪贴板历史");
+              return;
+            }
+            try {
+              const removed = await limesApi.clearClipboardHistory(keepPinned);
+              await refreshClipboardHistory();
+              notify(`已清理 ${removed} 条剪贴板记录`);
+            } catch (err) {
+              notify(`清空失败：${String(err)}`, "error");
+            }
+          }}
+          onSaveQuickPhrase={async (payload) => {
+            if (!isTauriRuntime()) {
+              const now = Date.now();
+              setQuickPhrases((prev) => {
+                if (payload.phraseId) {
+                  return prev.map((p) =>
+                    p.phrase_id === payload.phraseId
+                      ? {
+                          ...p,
+                          category: payload.category,
+                          title: payload.title,
+                          content: payload.content,
+                          updated_at: now,
+                        }
+                      : p,
+                  );
+                }
+                return [
+                  {
+                    phrase_id: `preview-qp-${now}`,
+                    category: payload.category,
+                    title: payload.title,
+                    content: payload.content,
+                    sort_order: 0,
+                    use_count: 0,
+                    created_at: now,
+                    updated_at: now,
+                  },
+                  ...prev,
+                ];
+              });
+              notify("短语已保存");
+              return;
+            }
+            try {
+              await limesApi.upsertQuickPhrase(payload);
+              await refreshQuickPhrases();
+              notify("短语已保存");
+            } catch (err) {
+              notify(`保存短语失败：${String(err)}`, "error");
+            }
+          }}
+          onDeleteQuickPhrase={async (phraseId) => {
+            if (!isTauriRuntime()) {
+              setQuickPhrases((prev) =>
+                prev.filter((p) => p.phrase_id !== phraseId),
+              );
+              return;
+            }
+            try {
+              await limesApi.deleteQuickPhrase(phraseId);
+              await refreshQuickPhrases();
+            } catch (err) {
+              notify(`删除短语失败：${String(err)}`, "error");
+            }
+          }}
+          onSeedDefaultPhrases={async () => {
+            if (!isTauriRuntime()) {
+              const now = Date.now();
+              setQuickPhrases([
+                {
+                  phrase_id: `seed-1-${now}`,
+                  category: "标准回复",
+                  title: "收到核对",
+                  content: "已收到，正在核对资料，确认后马上回复您。",
+                  sort_order: 1,
+                  use_count: 0,
+                  created_at: now,
+                  updated_at: now,
+                },
+                {
+                  phrase_id: `seed-2-${now}`,
+                  category: "工作路径",
+                  title: "共享归档目录",
+                  content: "\\\\文件服务器\\项目归档\\2026\\终版资料",
+                  sort_order: 2,
+                  use_count: 0,
+                  created_at: now,
+                  updated_at: now,
+                },
+              ]);
+              notify("已导入办公示例模板");
+              return;
+            }
+            try {
+              const rows = await limesApi.seedDefaultQuickPhrases();
+              setQuickPhrases(rows);
+              notify("已导入办公示例模板");
+            } catch (err) {
+              notify(`导入模板失败：${String(err)}`, "error");
+            }
+          }}
+          onUseQuickPhrase={(phrase) => {
+            if (isTauriRuntime()) {
+              void limesApi
+                .useQuickPhrase(phrase.phrase_id)
+                .then(() => refreshQuickPhrases())
+                .catch(() => {});
+            } else {
+              setQuickPhrases((prev) =>
+                prev.map((p) =>
+                  p.phrase_id === phrase.phrase_id
+                    ? { ...p, use_count: p.use_count + 1 }
+                    : p,
+                ),
+              );
+            }
+            handleInsertTextToActiveChat(phrase.content);
+          }}
+          onSendRaffleResult={async (convId, text) => {
+            await handleSendText(convId, text, null);
+          }}
+          onOpenBroadcast={() => setBroadcastOpen(true)}
+          onOpenManualIp={() => {
+            setManualIpMode(true);
+            setActiveTab("contacts");
+            if (isCompact) setCompactView("detail");
+          }}
+          onOpenNetworkDiagnostic={() => {
+            setInitialSettingsCategory("network");
+            setActiveTab("settings");
+          }}
           onNotify={notify}
         />
       ) : (
@@ -2224,6 +3015,8 @@ export function App() {
           themeMode={themeMode}
           sendMode={sendMode}
           networkStatus={snapshot.network_status}
+          initialCategory={initialSettingsCategory}
+          onConsumeInitialCategory={() => setInitialSettingsCategory(null)}
           initialOpenAppLock={openAppLockOnSettings}
           onConsumeInitialOpenAppLock={() => setOpenAppLockOnSettings(false)}
           onSelectTheme={handleSelectTheme}

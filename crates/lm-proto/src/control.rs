@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     DOMAIN_GROUP_MEMBERS_V1, DeviceCert, DeviceId, DeviceRevocation, HashBytes,
-    MAX_ANNOUNCEMENT_BYTES, MAX_APP_VERSION_BYTES, MAX_DEPARTMENT_BYTES, MAX_DISPLAY_NAME_BYTES,
-    MAX_NUDGE_MESSAGE_CHARS, MAX_OFFLINE_NOTICE_BYTES, MAX_REACTION_EMOJI_BYTES,
-    MAX_STATUS_TEXT_BYTES, PresenceStatus, ProtoError, SignatureBytes, UserId,
+    MAX_ANNOUNCEMENT_BYTES, MAX_APP_VERSION_BYTES, MAX_CARD_TEXT_CHARS, MAX_DEPARTMENT_BYTES,
+    MAX_DISPLAY_NAME_BYTES, MAX_NUDGE_MESSAGE_CHARS, MAX_OFFLINE_NOTICE_BYTES, MAX_POLL_OPTIONS,
+    MAX_REACTION_EMOJI_BYTES, MAX_STATUS_TEXT_BYTES, PresenceStatus, ProtoError, SignatureBytes,
+    UserId,
 };
 
 /// Top-level enum for all frames exchanged over Stream `0x01` (Control & Chat).
@@ -29,6 +30,8 @@ pub enum ControlFrame {
     DeviceRevocation(DeviceRevocation),
     /// Appended at end for backward compatibility (gated by `CAP_REACTIONS`).
     MessageReaction(MessageReaction),
+    /// Appended at end for backward compatibility (gated by `CAP_COLLAB_CARDS`).
+    CardAction(CardAction),
 }
 
 /// Initial control handshake carrying `network_hash` isolation and `DeviceCert`.
@@ -370,7 +373,73 @@ impl MessageReaction {
     }
 }
 
-/// Batch of messages, read receipts, recalls, and reactions returned in response to `SyncRequest`.
+/// Interactive action applied to a collaborative card message (Strong Ack Notice, Poll, or Jielong).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CardActionKind {
+    /// Recipient confirms "已收到" on a strong-ack notification card.
+    AckConfirm,
+    /// Participant sets their selected option IDs on a single- or multi-choice poll (empty clears vote).
+    PollVote { option_ids: Vec<String> },
+    /// Participant submits or updates their jielong entry (empty text withdraws entry).
+    JielongSubmit { text: String },
+    /// Card author closes the poll or jielong against further submissions.
+    PollClose,
+}
+
+/// Wire frame synchronizing an interactive collaborative card action with LWW timestamp semantics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardAction {
+    pub msg_id: String,
+    pub conv_id: String,
+    pub user_id: UserId,
+    pub action: CardActionKind,
+    pub updated_at_ms: u64,
+}
+
+impl CardAction {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.msg_id.is_empty() {
+            return Err(ProtoError::InvalidField {
+                field: "msg_id",
+                reason: "must not be empty",
+            });
+        }
+        match &self.action {
+            CardActionKind::AckConfirm | CardActionKind::PollClose => Ok(()),
+            CardActionKind::PollVote { option_ids } => {
+                if option_ids.len() > MAX_POLL_OPTIONS {
+                    return Err(ProtoError::FieldTooLong {
+                        field: "option_ids",
+                        actual: option_ids.len(),
+                        max: MAX_POLL_OPTIONS,
+                    });
+                }
+                for opt in option_ids {
+                    if opt.is_empty() || opt.len() > 64 {
+                        return Err(ProtoError::InvalidField {
+                            field: "option_ids",
+                            reason: "option id must be 1..=64 bytes",
+                        });
+                    }
+                }
+                Ok(())
+            }
+            CardActionKind::JielongSubmit { text } => {
+                let count = text.chars().count();
+                if count > MAX_CARD_TEXT_CHARS {
+                    return Err(ProtoError::FieldTooLong {
+                        field: "text",
+                        actual: count,
+                        max: MAX_CARD_TEXT_CHARS,
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Batch of messages, read receipts, recalls, reactions, and card actions returned for `SyncRequest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncBatch {
     pub scope: SyncScope,
@@ -381,4 +450,6 @@ pub struct SyncBatch {
     pub next_since_ts_ms: u64,
     #[serde(default)]
     pub reactions: Vec<MessageReaction>,
+    #[serde(default)]
+    pub card_actions: Vec<CardAction>,
 }

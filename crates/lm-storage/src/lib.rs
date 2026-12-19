@@ -59,12 +59,12 @@ pub use migrations::{
     run_migrations_with_backup,
 };
 pub use models::{
-    CasObjectRecord, ConversationRecord, ConversationType, CustomStickerRecord,
-    DeliveryOutboxRecord, DeviceKind, DeviceRecord, DraftRecord, FileTransferRecord,
-    GroupMemberRecord, GroupReadMember, GroupReadStatus, GroupRecord, GroupRole, MediaKindFilter,
-    MediaQuery, MediaTransferRow, MessageReactionRecord, MessageRecord, MessageSearchFilter,
-    MessageStatus, MessageType, PeerRecord, ReadReceiptRecord, SearchHit, SyncCursorRecord,
-    TransferDirection, TransferState,
+    CasObjectRecord, ClipboardContentKind, ClipboardHistoryRecord, ConversationRecord,
+    ConversationType, CustomStickerRecord, DeliveryOutboxRecord, DeviceKind, DeviceRecord,
+    DraftRecord, FileTransferRecord, GroupMemberRecord, GroupReadMember, GroupReadStatus,
+    GroupRecord, GroupRole, MediaKindFilter, MediaQuery, MediaTransferRow, MessageReactionRecord,
+    MessageRecord, MessageSearchFilter, MessageStatus, MessageType, PeerRecord, QuickPhraseRecord,
+    ReadReceiptRecord, SearchHit, SyncCursorRecord, TransferDirection, TransferState,
 };
 pub use part_transfer::{
     PartTransferWriter, expected_chunk_len, missing_chunk_count, part_path_for,
@@ -74,6 +74,7 @@ pub use path_guard::{
     allocate_unique_path, ensure_strictly_within_root, is_windows_reserved_name,
     resolve_safe_recv_path, sanitize_file_name, sanitize_rel_path, sanitize_sender_name,
 };
+pub use repo::DEFAULT_CLIPBOARD_HISTORY_LIMIT;
 
 /// Default maximum number of pooled SQLite read connections.
 pub const DEFAULT_READ_POOL_SIZE: u32 = 8;
@@ -490,6 +491,30 @@ impl Storage {
             .await
     }
 
+    pub async fn update_message_extra_json(
+        &self,
+        msg_id: String,
+        extra_json: Option<String>,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::update_message_extra_json(conn, &msg_id, extra_json.as_deref())
+            })
+            .await
+    }
+
+    pub async fn list_messages_with_extra_json(
+        &self,
+        conv_id: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::list_messages_with_extra_json(conn, conv_id.as_deref(), limit)
+            })
+            .await
+    }
+
     pub async fn recall_message(&self, msg_id: String) -> Result<bool, StorageError> {
         self.db
             .with_writer_async(move |conn| repo::recall_message(conn, &msg_id))
@@ -712,6 +737,118 @@ impl Storage {
     ) -> Result<(), StorageError> {
         self.db
             .with_writer_async(move |conn| repo::reorder_custom_stickers(conn, &ordered_ids))
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Workbench Clipboard History & Quick Phrases (Schema v2, async)
+    // -----------------------------------------------------------------------
+
+    pub async fn upsert_clipboard_entry(
+        &self,
+        rec: ClipboardHistoryRecord,
+        max_entries: usize,
+    ) -> Result<ClipboardHistoryRecord, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::upsert_clipboard_entry(conn, &rec, max_entries))
+            .await
+    }
+
+    pub async fn get_clipboard_entry(
+        &self,
+        entry_id: String,
+    ) -> Result<Option<ClipboardHistoryRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_clipboard_entry(conn, &entry_id))
+            .await
+    }
+
+    pub async fn list_clipboard_history(
+        &self,
+        query: Option<String>,
+        kind: Option<ClipboardContentKind>,
+        limit: usize,
+    ) -> Result<Vec<ClipboardHistoryRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::list_clipboard_history(conn, query.as_deref(), kind, limit)
+            })
+            .await
+    }
+
+    pub async fn set_clipboard_pinned(
+        &self,
+        entry_id: String,
+        pinned: bool,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::set_clipboard_pinned(conn, &entry_id, pinned))
+            .await
+    }
+
+    pub async fn delete_clipboard_entry(&self, entry_id: String) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::delete_clipboard_entry(conn, &entry_id))
+            .await
+    }
+
+    pub async fn clear_clipboard_history(&self, keep_pinned: bool) -> Result<usize, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::clear_clipboard_history(conn, keep_pinned))
+            .await
+    }
+
+    pub async fn upsert_quick_phrase(
+        &self,
+        rec: QuickPhraseRecord,
+    ) -> Result<QuickPhraseRecord, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::upsert_quick_phrase(conn, &rec))
+            .await
+    }
+
+    pub async fn get_quick_phrase(
+        &self,
+        phrase_id: String,
+    ) -> Result<Option<QuickPhraseRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_quick_phrase(conn, &phrase_id))
+            .await
+    }
+
+    pub async fn list_quick_phrases(
+        &self,
+        category: Option<String>,
+        query: Option<String>,
+    ) -> Result<Vec<QuickPhraseRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::list_quick_phrases(conn, category.as_deref(), query.as_deref())
+            })
+            .await
+    }
+
+    pub async fn list_quick_phrase_categories(&self) -> Result<Vec<String>, StorageError> {
+        self.db
+            .with_reader_async(repo::list_quick_phrase_categories)
+            .await
+    }
+
+    pub async fn increment_quick_phrase_use(
+        &self,
+        phrase_id: String,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::increment_quick_phrase_use(conn, &phrase_id, now_ms)
+            })
+            .await
+    }
+
+    pub async fn delete_quick_phrase(&self, phrase_id: String) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::delete_quick_phrase(conn, &phrase_id))
             .await
     }
 

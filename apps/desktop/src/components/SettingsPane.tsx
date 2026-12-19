@@ -74,6 +74,8 @@ interface SettingsPaneProps {
   themeMode: ThemeMode;
   sendMode: "enter" | "ctrl_enter";
   networkStatus: NetworkStatusDto;
+  initialCategory?: SettingsCategory | null;
+  onConsumeInitialCategory?: () => void;
   initialOpenAppLock?: boolean;
   onConsumeInitialOpenAppLock?: () => void;
   onSelectTheme: (mode: ThemeMode) => void;
@@ -152,6 +154,8 @@ export function SettingsPane({
   themeMode,
   sendMode,
   networkStatus,
+  initialCategory = null,
+  onConsumeInitialCategory,
   initialOpenAppLock = false,
   onConsumeInitialOpenAppLock,
   onSelectTheme,
@@ -166,7 +170,15 @@ export function SettingsPane({
   onRefreshDiscovery,
   onNotify,
 }: SettingsPaneProps) {
-  const [category, setCategory] = useState<SettingsCategory>("account");
+  const [category, setCategory] = useState<SettingsCategory>(
+    initialCategory ?? "account",
+  );
+
+  useEffect(() => {
+    if (!initialCategory) return;
+    setCategory(initialCategory);
+    onConsumeInitialCategory?.();
+  }, [initialCategory, onConsumeInitialCategory]);
   const [editingProfile, setEditingProfile] = useState(false);
   const [displayName, setDisplayName] = useState(selfProfile.display_name);
   const [department, setDepartment] = useState(selfProfile.department);

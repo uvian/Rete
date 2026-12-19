@@ -1,6 +1,6 @@
 //! [`LimesCore`]: Headless application engine orchestrating `lm-crypto`, `lm-storage`, and `lm-net`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,13 +14,14 @@ use lm_net::{
     RelayStats, Route, RouteEvent, SendFileRequest,
 };
 use lm_proto::{
-    CAP_ALLOW_RELAY, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP, CAP_NUDGE, CAP_REACTIONS,
-    ChatMessage, ClipboardPayload, ClipboardSync, ControlFrame, DeliveryAck, DeviceCert, DeviceId,
-    DeviceRevocation, DeviceType, EphemeralFrame, FileRejectReason, GroupAnnouncement,
-    GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MAX_REACTION_EMOJI_BYTES, MessageKind, MessageReaction,
-    MessageRecall, NudgeAck, NudgeFrame, PROTO_VERSION, PairingQrPayload, PairingRequest,
-    PairingResponse, PresenceStatus, ProfileRequest, ProfileSync, PublicKeyBytes, ReadReceipt,
-    SYNC_OVERLAP_WINDOW_MS, SyncRequest, SyncScope, TypingIndicator, UserId,
+    CAP_ALLOW_RELAY, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP, CAP_NUDGE,
+    CAP_REACTIONS, CardAction, CardActionKind, ChatMessage, ClipboardPayload, ClipboardSync,
+    ControlFrame, DeliveryAck, DeviceCert, DeviceId, DeviceRevocation, DeviceType, EphemeralFrame,
+    FileRejectReason, GroupAnnouncement, GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS,
+    MAX_REACTION_EMOJI_BYTES, MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeFrame,
+    PROTO_VERSION, PairingQrPayload, PairingRequest, PairingResponse, PresenceStatus,
+    ProfileRequest, ProfileSync, PublicKeyBytes, ReadReceipt, SYNC_OVERLAP_WINDOW_MS, SyncRequest,
+    SyncScope, TypingIndicator, UserId,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceRecord, FileTransferRecord,
@@ -49,8 +50,10 @@ use crate::identity::{
     CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms,
 };
 use crate::state::{
-    ActivePairingSession, LocalProfileState, MAX_STICKER_BYTES, QueuedSendJob, SharedCoreState,
-    StickerExtra, StickerWireEnvelope, detect_avatar_mime, device_type_to_kind, encode_base64,
+    AckNoticeExtra, ActivePairingSession, CardWireEnvelope, LocalProfileState, MAX_STICKER_BYTES,
+    PollCardExtra, PollMode, PollOptionItem, QueuedSendJob, SharedCoreState, StickerExtra,
+    StickerWireEnvelope, detect_avatar_mime, device_type_to_kind, encode_base64,
+    merge_card_action_into_extra,
 };
 
 const OUTBOX_MAX_BACKOFF_MS: i64 = 30_000;
@@ -2585,6 +2588,471 @@ impl LimesCore {
         Err(CoreError::InvalidArgument(format!(
             "unknown conversation id: {conv_id}"
         )))
+    }
+
+    // -----------------------------------------------------------------------
+    // 6C. Collaborative Office Micro-App Cards (Fix-5: Strong-Ack & Poll/Jielong)
+    // -----------------------------------------------------------------------
+
+    /// Shared helper delivering a structured collaborative card (`MessageType::Text` + `extra_json`
+    /// + wire JSON envelope) to `self`, `dm:*`, or `grp:*` with full outbox & multi-device mirror.
+    async fn send_collab_card_inner(
+        &self,
+        conv_id: String,
+        display_content: String,
+        extra_json: String,
+        wire_content: String,
+        reply_to_id: Option<String>,
+    ) -> Result<SendMessageReport, CoreError> {
+        let now_ms = now_unix_ms();
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+        let msg_id = ulid::Ulid::new().to_string();
+
+        if conv_id == SELF_CONV_ID {
+            let cid = self.state.ensure_self_conversation(now_ms as i64).await?;
+            let rec = MessageRecord {
+                msg_id: msg_id.clone(),
+                conv_id: cid.clone(),
+                sender_uid: id_to_hex(&local_uid),
+                sender_did: id_to_hex(&local_did),
+                msg_type: MessageType::Text,
+                content: display_content,
+                reply_to_id: reply_to_id.clone(),
+                status: MessageStatus::Delivered,
+                created_at: now_ms as i64,
+                extra_json: Some(extra_json),
+            };
+            self.state.storage.insert_message(rec, None).await?;
+
+            let wire = ChatMessage {
+                msg_id: msg_id.clone(),
+                conv_id: cid.clone(),
+                group_id: None,
+                sender_uid: local_uid,
+                sender_did: local_did,
+                msg_type: MessageKind::Text,
+                content: wire_content,
+                reply_to_id,
+                mentions: Vec::new(),
+                mention_all: false,
+                is_auto_reply: false,
+                created_at_ms: now_ms,
+            };
+            let mut delivered = 0usize;
+            if let Ok(net) = self.state.net() {
+                for own_did in self.state.own_other_online_devices() {
+                    if net.send_chat_to_peer(own_did, wire.clone()).await.is_ok() {
+                        delivered += 1;
+                    }
+                }
+            }
+            return Ok(SendMessageReport {
+                msg_id,
+                conv_id: cid,
+                delivered_devices: delivered,
+                queued_offline: false,
+                offline_notice: None,
+            });
+        }
+
+        if let Some(uid_hex) = conv_id.strip_prefix("dm:") {
+            let target_uid = hex_to_id(uid_hex)?;
+            if self.state.is_user_blocked(&target_uid) {
+                return Err(CoreError::PeerBlocked);
+            }
+            let cid = self
+                .state
+                .ensure_dm_conversation(&target_uid, None, now_ms as i64)
+                .await?;
+            let rec = MessageRecord {
+                msg_id: msg_id.clone(),
+                conv_id: cid.clone(),
+                sender_uid: id_to_hex(&local_uid),
+                sender_did: id_to_hex(&local_did),
+                msg_type: MessageType::Text,
+                content: display_content,
+                reply_to_id: reply_to_id.clone(),
+                status: MessageStatus::Sending,
+                created_at: now_ms as i64,
+                extra_json: Some(extra_json),
+            };
+            self.state.storage.insert_message(rec, None).await?;
+
+            let wire = ChatMessage {
+                msg_id: msg_id.clone(),
+                conv_id: cid.clone(),
+                group_id: None,
+                sender_uid: local_uid,
+                sender_did: local_did,
+                msg_type: MessageKind::Text,
+                content: wire_content,
+                reply_to_id,
+                mentions: Vec::new(),
+                mention_all: false,
+                is_auto_reply: false,
+                created_at_ms: now_ms,
+            };
+
+            let net = self.state.net()?;
+            let target_devices = self.state.online_devices_for_user(&target_uid);
+            let mut delivered_devices = 0usize;
+            for did in &target_devices {
+                if net.send_chat_to_peer(*did, wire.clone()).await.is_ok() {
+                    delivered_devices += 1;
+                }
+            }
+            for own_did in self.state.own_other_online_devices() {
+                let _ = net.send_chat_to_peer(own_did, wire.clone()).await;
+            }
+
+            let mut queued_offline = false;
+            let mut offline_notice = None;
+            if delivered_devices > 0 {
+                let _ = self
+                    .state
+                    .storage
+                    .update_message_status(msg_id.clone(), MessageStatus::Delivered)
+                    .await;
+                self.state.emit(CoreEvent::MessageStatusUpdated {
+                    msg_id: msg_id.clone(),
+                    conv_id: cid.clone(),
+                    status: MessageStatus::Delivered,
+                });
+            } else {
+                queued_offline = true;
+                let _ = self
+                    .state
+                    .storage
+                    .update_message_status(msg_id.clone(), MessageStatus::Sent)
+                    .await;
+                self.state
+                    .storage
+                    .enqueue_outbox(DeliveryOutboxRecord {
+                        msg_id: msg_id.clone(),
+                        target_user_id: id_to_hex(&target_uid),
+                        attempts: 0,
+                        next_retry_at: now_ms as i64,
+                        created_at: now_ms as i64,
+                    })
+                    .await?;
+                if let Ok(Some(peer_rec)) =
+                    self.state.storage.get_peer(id_to_hex(&target_uid)).await
+                    && !peer_rec.offline_notice.trim().is_empty()
+                {
+                    let notice = peer_rec.offline_notice;
+                    self.state.emit(CoreEvent::OfflineNoticeShown {
+                        user_id: target_uid,
+                        notice: notice.clone(),
+                    });
+                    offline_notice = Some(notice);
+                }
+            }
+
+            return Ok(SendMessageReport {
+                msg_id,
+                conv_id: cid,
+                delivered_devices,
+                queued_offline,
+                offline_notice,
+            });
+        }
+
+        if let Some(gid) = conv_id.strip_prefix("grp:") {
+            let group_id = gid.to_string();
+            let Some(group) = self.state.storage.get_group(group_id.clone()).await? else {
+                return Err(CoreError::GroupNotFound(group_id));
+            };
+            let members = self
+                .state
+                .storage
+                .list_group_members(group_id.clone())
+                .await?;
+            let rec = MessageRecord {
+                msg_id: msg_id.clone(),
+                conv_id: group.conv_id.clone(),
+                sender_uid: id_to_hex(&local_uid),
+                sender_did: id_to_hex(&local_did),
+                msg_type: MessageType::Text,
+                content: display_content,
+                reply_to_id: reply_to_id.clone(),
+                status: MessageStatus::Sent,
+                created_at: now_ms as i64,
+                extra_json: Some(extra_json),
+            };
+            self.state.storage.insert_message(rec, None).await?;
+
+            let wire = ChatMessage {
+                msg_id: msg_id.clone(),
+                conv_id: group.conv_id.clone(),
+                group_id: Some(group_id),
+                sender_uid: local_uid,
+                sender_did: local_did,
+                msg_type: MessageKind::Text,
+                content: wire_content,
+                reply_to_id,
+                mentions: Vec::new(),
+                mention_all: false,
+                is_auto_reply: false,
+                created_at_ms: now_ms,
+            };
+
+            let net = self.state.net()?;
+            let mut delivered_devices = 0usize;
+            for m in members {
+                let Ok(member_uid) = hex_to_id(&m.user_id) else {
+                    continue;
+                };
+                if member_uid == local_uid || self.state.is_user_blocked(&member_uid) {
+                    continue;
+                }
+                for did in self.state.online_devices_for_user(&member_uid) {
+                    if net.send_chat_to_peer(did, wire.clone()).await.is_ok() {
+                        delivered_devices += 1;
+                    }
+                }
+            }
+            for own_did in self.state.own_other_online_devices() {
+                let _ = net.send_chat_to_peer(own_did, wire.clone()).await;
+            }
+            if delivered_devices > 0 {
+                let _ = self
+                    .state
+                    .storage
+                    .update_message_status(msg_id.clone(), MessageStatus::Delivered)
+                    .await;
+            }
+            return Ok(SendMessageReport {
+                msg_id,
+                conv_id: group.conv_id,
+                delivered_devices,
+                queued_offline: false,
+                offline_notice: None,
+            });
+        }
+
+        Err(CoreError::InvalidArgument(format!(
+            "unknown conversation id: {conv_id}"
+        )))
+    }
+
+    /// Sends a strong-ack notification card ("需要确认") into `conv_id`. Recipients click "已收到"
+    /// to send back an authenticated `CardActionKind::AckConfirm` frame.
+    pub async fn send_ack_notice(
+        &self,
+        conv_id: String,
+        title: String,
+        body: String,
+        reply_to_id: Option<String>,
+    ) -> Result<SendMessageReport, CoreError> {
+        let clean_body = body.trim().to_string();
+        if clean_body.is_empty() {
+            return Err(CoreError::InvalidArgument("通知正文不能为空".to_string()));
+        }
+        let clean_title: String = title.trim().chars().take(80).collect();
+        let extra = AckNoticeExtra {
+            kind: "ack_notice".to_string(),
+            title: clean_title.clone(),
+            require_ack: true,
+            acks: BTreeMap::new(),
+        };
+        let extra_json =
+            serde_json::to_string(&extra).map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+        let wire_content = serde_json::to_string(&CardWireEnvelope::AckNotice {
+            title: clean_title,
+            body: clean_body.clone(),
+            acks: BTreeMap::new(),
+        })
+        .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+
+        self.send_collab_card_inner(conv_id, clean_body, extra_json, wire_content, reply_to_id)
+            .await
+    }
+
+    /// Sends a lightweight Poll (`Single` / `Multi`) or Jielong (`Jielong`) card into `conv_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_poll_card(
+        &self,
+        conv_id: String,
+        mode: PollMode,
+        title: String,
+        description: String,
+        options: Vec<String>,
+        reply_to_id: Option<String>,
+    ) -> Result<SendMessageReport, CoreError> {
+        let clean_title: String = title.trim().chars().take(120).collect();
+        if clean_title.is_empty() {
+            return Err(CoreError::InvalidArgument("标题不能为空".to_string()));
+        }
+        let clean_desc: String = description.trim().chars().take(300).collect();
+        let option_items: Vec<PollOptionItem> = if mode == PollMode::Jielong {
+            Vec::new()
+        } else {
+            let cleaned: Vec<PollOptionItem> = options
+                .into_iter()
+                .map(|s| s.trim().chars().take(80).collect::<String>())
+                .filter(|s| !s.is_empty())
+                .take(MAX_POLL_OPTIONS)
+                .enumerate()
+                .map(|(idx, label)| PollOptionItem {
+                    id: format!("opt_{}", idx + 1),
+                    label,
+                })
+                .collect();
+            if cleaned.len() < 2 {
+                return Err(CoreError::InvalidArgument(
+                    "投票至少需要 2 个有效选项".to_string(),
+                ));
+            }
+            cleaned
+        };
+
+        let display_content = if clean_desc.is_empty() {
+            clean_title.clone()
+        } else {
+            format!("{clean_title}\n{clean_desc}")
+        };
+        let extra = PollCardExtra {
+            kind: "poll".to_string(),
+            mode,
+            title: clean_title.clone(),
+            description: clean_desc.clone(),
+            options: option_items.clone(),
+            closed: false,
+            closed_at: 0,
+            votes: BTreeMap::new(),
+            entries: BTreeMap::new(),
+        };
+        let extra_json =
+            serde_json::to_string(&extra).map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+        let wire_content = serde_json::to_string(&CardWireEnvelope::Poll {
+            mode,
+            title: clean_title,
+            description: clean_desc,
+            options: option_items,
+            closed: false,
+            closed_at: 0,
+            votes: BTreeMap::new(),
+            entries: BTreeMap::new(),
+        })
+        .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+
+        self.send_collab_card_inner(
+            conv_id,
+            display_content,
+            extra_json,
+            wire_content,
+            reply_to_id,
+        )
+        .await
+    }
+
+    /// Applies an interactive card action (`AckConfirm`, `PollVote`, `JielongSubmit`, or
+    /// `PollClose`) locally with LWW semantics, emits `CoreEvent::CardUpdated`, and broadcasts
+    /// `ControlFrame::CardAction` to all capable (`CAP_COLLAB_CARDS`) peers in the conversation.
+    pub async fn submit_card_action(
+        &self,
+        msg_id: String,
+        action: CardActionKind,
+    ) -> Result<String, CoreError> {
+        let Some(msg) = self.state.storage.get_message(msg_id.clone()).await? else {
+            return Err(CoreError::InvalidArgument(format!(
+                "message not found: {msg_id}"
+            )));
+        };
+        let Some(local_extra) = msg.extra_json.as_deref() else {
+            return Err(CoreError::InvalidArgument(
+                "target message is not an interactive card".to_string(),
+            ));
+        };
+
+        let local_uid = self.user_id();
+        let local_uid_hex = id_to_hex(&local_uid);
+        let now_ms = now_unix_ms();
+
+        let wire = CardAction {
+            msg_id: msg_id.clone(),
+            conv_id: msg.conv_id.clone(),
+            user_id: local_uid,
+            action: action.clone(),
+            updated_at_ms: now_ms,
+        };
+        wire.validate()
+            .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+
+        let updated_json = match merge_card_action_into_extra(
+            local_extra,
+            &msg.sender_uid,
+            &local_uid_hex,
+            &action,
+            now_ms as i64,
+        )? {
+            Some(merged) => {
+                self.state
+                    .storage
+                    .update_message_extra_json(msg_id.clone(), Some(merged.clone()))
+                    .await?;
+                self.state.emit(CoreEvent::CardUpdated {
+                    msg_id: msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    extra_json: merged.clone(),
+                });
+                merged
+            }
+            None => local_extra.to_string(),
+        };
+
+        let mut target_users = Vec::new();
+        if let Some(uid_hex) = msg.conv_id.strip_prefix("dm:") {
+            if let Ok(uid) = hex_to_id(uid_hex)
+                && uid != local_uid
+            {
+                target_users.push(uid);
+            }
+        } else if let Some(gid) = msg.conv_id.strip_prefix("grp:") {
+            for m in self
+                .state
+                .storage
+                .list_group_members(gid.to_string())
+                .await?
+            {
+                if let Ok(uid) = hex_to_id(&m.user_id)
+                    && uid != local_uid
+                {
+                    target_users.push(uid);
+                }
+            }
+        }
+
+        if let Ok(net) = self.state.net() {
+            for uid in target_users {
+                if self.state.is_user_blocked(&uid) {
+                    continue;
+                }
+                for did in self.state.online_devices_for_user(&uid) {
+                    let _ = net
+                        .send_control_frame_to_peer_if_capable(
+                            did,
+                            CAP_COLLAB_CARDS,
+                            ControlFrame::CardAction(wire.clone()),
+                            false,
+                        )
+                        .await;
+                }
+            }
+            for own_did in self.state.own_other_online_devices() {
+                let _ = net
+                    .send_control_frame_to_peer_if_capable(
+                        own_did,
+                        CAP_COLLAB_CARDS,
+                        ControlFrame::CardAction(wire.clone()),
+                        false,
+                    )
+                    .await;
+            }
+        }
+
+        Ok(updated_json)
     }
 
     // -----------------------------------------------------------------------

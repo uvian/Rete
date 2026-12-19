@@ -17,7 +17,7 @@
 | **Fix-2** | Telegram 风格右键交互、引用全链路修复与隐私分层通知 | `apps/desktop`、`lm-core` (`send_self_note`)、`lm-storage` (`limes.toml`) | 无 | ✅ 已完成 | `feat(desktop): add telegram-style context menus, fix reply previews end-to-end, and add privacy-aware notifications` |
 | **Fix-3** | 自定义头像全链路、微信级一体化搜索与单会话文件墙 | `apps/desktop`、`lm-core`、`lm-storage` (查询) | 无 | ✅ 已完成 | `feat(desktop): enable custom avatar sync and unified wechat-style chat search & file wall` |
 | **Fix-4** | Schema v2 无损升级地基、离线表情生态与 Telegram 表情评论 | `lm-storage` (`0002`)、`lm-proto`、`lm-core`、`apps/desktop` | **v1 → v2（自动备份+增量无损）** | ✅ 已完成 | `feat(core,desktop): add lossless schema v2 migration, offline emoji/stickers, telegram reactions, and invisible/dnd presence polish` |
-| **Fix-5** | 重构「工作台」（剪贴板历史 / 常用短语 / 抓阄）与强回执/投票卡片 | `lm-storage`、`lm-proto`、`lm-core`、`apps/desktop` | 复用 v2 表与 `extra_json` | ⬜ 待开始 | - |
+| **Fix-5** | 重构「工作台」（剪贴板历史 / 常用短语 / 抓阄）与强回执/投票卡片 | `lm-storage`、`lm-proto`、`lm-core`、`apps/desktop` | 复用 v2 表与 `extra_json` | ✅ 已完成 | `feat(desktop,core): redesign workbench with clipboard history, quick phrases, and ack/poll cards` |
 | **V1.1-A** | 局域网 P2P Ed25519 签名自动更新（最高优先级） | `lm-proto`、`lm-crypto`、`lm-net`、`lm-core`、`apps/desktop` | 无 | 🗓️ Backlog | - |
 | **V1.1-B** | 局域网“临时共享柜”（替代 Windows SMB 共享） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 按需增量 v3 | 🗓️ Backlog | - |
 | **V1.1-C** | 纯内网低延迟“看屏幕 + 画笔标注”（依赖 Session 7B 捕获底座） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 无 | 🗓️ Backlog | - |

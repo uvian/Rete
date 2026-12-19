@@ -1,5 +1,7 @@
+mod clipboard;
 mod commands;
 mod commands_6b;
+mod commands_fix5;
 mod diag_zip;
 mod dto;
 mod events;
@@ -257,6 +259,28 @@ pub fn run() {
             commands_6b::restart_app,
             commands_6b::diagnose_windows_network_cmd,
             commands_6b::export_diagnostic_logs,
+            // Fix-5 commands (Workbench Clipboard, Quick Phrases, Collaborative Cards)
+            commands_fix5::get_clipboard_monitor_status,
+            commands_fix5::set_clipboard_monitor_config,
+            commands_fix5::list_clipboard_history,
+            commands_fix5::set_clipboard_entry_pinned,
+            commands_fix5::delete_clipboard_entry,
+            commands_fix5::clear_clipboard_history,
+            commands_fix5::copy_clipboard_entry,
+            commands_fix5::copy_plain_text,
+            commands_fix5::send_clipboard_image_to_conversation,
+            commands_fix5::list_quick_phrases,
+            commands_fix5::list_quick_phrase_categories,
+            commands_fix5::upsert_quick_phrase,
+            commands_fix5::use_quick_phrase,
+            commands_fix5::delete_quick_phrase,
+            commands_fix5::seed_default_quick_phrases,
+            commands_fix5::send_ack_notice,
+            commands_fix5::send_poll_card,
+            commands_fix5::confirm_ack_notice,
+            commands_fix5::vote_poll_card,
+            commands_fix5::submit_jielong_entry,
+            commands_fix5::close_poll_card,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -272,6 +296,9 @@ pub fn run() {
 
             // Start Windows `GetLastInputInfo` idle watcher for auto-lock & auto-away.
             spawn_idle_monitor(app_handle.clone());
+
+            // Start lightweight native local clipboard history watcher (O(1) sequence polling).
+            clipboard::spawn_clipboard_monitor(app_handle.clone());
 
             // Set up persistent system tray menu & click-to-rebuild behavior.
             setup_tray(&app_handle)?;

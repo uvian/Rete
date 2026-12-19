@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 
 use lm_core::LimesCore;
@@ -33,6 +33,9 @@ pub struct DesktopAppState {
     pub pending_nav_conv: Mutex<Option<String>>,
     pub hotkeys: Mutex<Option<GlobalHotkeyManager>>,
     pub thumb_cache: Mutex<BoundedThumbCache>,
+    pub clipboard_paused: Arc<AtomicBool>,
+    pub clipboard_ignore_sensitive: Arc<AtomicBool>,
+    pub clipboard_self_seq: Arc<AtomicU32>,
 }
 
 const MAX_MEMORY_THUMB_ENTRIES: usize = 256;
@@ -81,6 +84,9 @@ impl DesktopAppState {
             pending_nav_conv: Mutex::new(None),
             hotkeys: Mutex::new(None),
             thumb_cache: Mutex::new(BoundedThumbCache::default()),
+            clipboard_paused: Arc::new(AtomicBool::new(false)),
+            clipboard_ignore_sensitive: Arc::new(AtomicBool::new(true)),
+            clipboard_self_seq: Arc::new(AtomicU32::new(0)),
         }
     }
 

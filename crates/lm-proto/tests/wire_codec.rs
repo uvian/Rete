@@ -1,21 +1,22 @@
 //! Comprehensive wire-format codec and validation tests for `lm-proto`.
 
 use lm_proto::{
-    BridgeGossip, CAP_ALLOW_RELAY, CAP_CLIPBOARD, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP,
-    CAP_FOLDER_STREAM, CAP_NUDGE, CAP_REACTIONS, ChatMessage, ClipboardPayload, ClipboardSync,
-    ControlFrame, ControlHello, ControlHelloAck, DEFAULT_CHUNK_SIZE, DEFAULT_DISCOVERY_PORT,
-    DEFAULT_QUIC_PORT, DeliveryAck, DeviceCert, DeviceRevocation, DeviceType, DiscoveryBeacon,
-    E2eeHello, E2eeHelloAck, EphemeralFrame, FileAccept, FileChunk, FileComplete, FileOffer,
-    FileReject, FileRejectReason, FileTransferFrame, GOSSIP_TTL, GroupAnnouncement, GroupMetaSync,
-    HandshakeRejectReason, MAX_CONTROL_FRAME_BYTES, MAX_UDP_DATAGRAM_BYTES, MessageKind,
-    MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus, NudgeFrame, PROTO_VERSION,
-    PairingClientHello, PairingFrame, PairingQrPayload, PairingReject, PairingRequest,
-    PairingResponse, PairingServerHello, PresenceStatus, ProfileRequest, ProfileSync, ProtoError,
-    ReadReceipt, RelayAck, RelayHeader, RelayRejectReason, RemotePeerSummary, StreamTag, SyncBatch,
-    SyncRequest, SyncScope, TypingIndicator, UDP_MAGIC, UdpDatagram, UdpPacketType,
-    bitmap_all_received, bitmap_byte_len, bitmap_has_chunk, bitmap_set_chunk, chunk_count,
-    decode_length_prefixed, decode_postcard, decode_udp_datagram, encode_length_prefixed,
-    encode_postcard, encode_udp_datagram, has_capability,
+    BridgeGossip, CAP_ALLOW_RELAY, CAP_CLIPBOARD, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID,
+    CAP_DEFAULT_DESKTOP, CAP_FOLDER_STREAM, CAP_NUDGE, CAP_REACTIONS, CardAction, CardActionKind,
+    ChatMessage, ClipboardPayload, ClipboardSync, ControlFrame, ControlHello, ControlHelloAck,
+    DEFAULT_CHUNK_SIZE, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT, DeliveryAck, DeviceCert,
+    DeviceRevocation, DeviceType, DiscoveryBeacon, E2eeHello, E2eeHelloAck, EphemeralFrame,
+    FileAccept, FileChunk, FileComplete, FileOffer, FileReject, FileRejectReason,
+    FileTransferFrame, GOSSIP_TTL, GroupAnnouncement, GroupMetaSync, HandshakeRejectReason,
+    MAX_CONTROL_FRAME_BYTES, MAX_UDP_DATAGRAM_BYTES, MessageKind, MessageReaction, MessageRecall,
+    NudgeAck, NudgeAckStatus, NudgeFrame, PROTO_VERSION, PairingClientHello, PairingFrame,
+    PairingQrPayload, PairingReject, PairingRequest, PairingResponse, PairingServerHello,
+    PresenceStatus, ProfileRequest, ProfileSync, ProtoError, ReadReceipt, RelayAck, RelayHeader,
+    RelayRejectReason, RemotePeerSummary, StreamTag, SyncBatch, SyncRequest, SyncScope,
+    TypingIndicator, UDP_MAGIC, UdpDatagram, UdpPacketType, bitmap_all_received, bitmap_byte_len,
+    bitmap_has_chunk, bitmap_set_chunk, chunk_count, decode_length_prefixed, decode_postcard,
+    decode_udp_datagram, encode_length_prefixed, encode_postcard, encode_udp_datagram,
+    has_capability,
 };
 
 fn sample_cert() -> DeviceCert {
@@ -102,9 +103,11 @@ fn protocol_constants_and_tags_match_frozen_spec() {
     assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_CLIPBOARD));
     assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_NUDGE));
     assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_REACTIONS));
+    assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_COLLAB_CARDS));
     assert!(!has_capability(CAP_DEFAULT_ANDROID, CAP_ALLOW_RELAY));
     assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_NUDGE));
     assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_REACTIONS));
+    assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_COLLAB_CARDS));
 
     for (byte, tag) in [
         (0x01, StreamTag::ControlChat),
@@ -343,6 +346,13 @@ fn control_frames_length_prefixed_roundtrip() {
                 removed: false,
                 updated_at_ms: 1_765_002_032_000,
             }],
+            card_actions: vec![CardAction {
+                msg_id: "01JF1234567890ABCDEFGHJKMN".to_string(),
+                conv_id: "grp:01JFGROUP".to_string(),
+                user_id: [0x02; 32],
+                action: CardActionKind::AckConfirm,
+                updated_at_ms: 1_765_002_033_000,
+            }],
         }),
         ControlFrame::DeviceRevocation(DeviceRevocation {
             user_pk: [0x11; 32],
@@ -357,6 +367,15 @@ fn control_frames_length_prefixed_roundtrip() {
             emoji: "❤️".to_string(),
             removed: false,
             updated_at_ms: 1_765_003_001_000,
+        }),
+        ControlFrame::CardAction(CardAction {
+            msg_id: "01JF1234567890ABCDEFGHJKMN".to_string(),
+            conv_id: "grp:01JFGROUP".to_string(),
+            user_id: [0x01; 32],
+            action: CardActionKind::PollVote {
+                option_ids: vec!["opt_1".to_string(), "opt_2".to_string()],
+            },
+            updated_at_ms: 1_765_003_002_000,
         }),
     ];
 

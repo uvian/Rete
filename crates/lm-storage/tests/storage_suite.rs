@@ -1994,3 +1994,209 @@ async fn schema_v1_to_v2_lossless_upgrade_with_auto_backup_and_v1_backup_merge()
         .expect("fts after v1 backup merge");
     assert_eq!(merged_hits.len(), 1);
 }
+
+#[tokio::test]
+async fn workbench_clipboard_fts5_eviction_and_quick_phrases_crud() {
+    let tmp = TestDir::new("fix5-workbench");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    // 1. Insert clipboard entries: verify CJK + English FTS5 search, deduplication, and pinned retention.
+    let pinned_entry = storage
+        .upsert_clipboard_entry(
+            lm_storage::ClipboardHistoryRecord {
+                entry_id: "clip_pin".into(),
+                content_kind: lm_storage::ClipboardContentKind::Text,
+                text_content: r"\\192.168.10.8\共享图纸\地下室配筋_v3.dwg".into(),
+                cas_hash: None,
+                content_hash: "h_pin".into(),
+                byte_size: 48,
+                is_pinned: true,
+                created_at: 1000,
+                updated_at: 1000,
+            },
+            3,
+        )
+        .await
+        .expect("insert pinned");
+    assert!(pinned_entry.is_pinned);
+
+    for i in 1..=5 {
+        storage
+            .upsert_clipboard_entry(
+                lm_storage::ClipboardHistoryRecord {
+                    entry_id: format!("clip_{i}"),
+                    content_kind: lm_storage::ClipboardContentKind::Text,
+                    text_content: format!("会审纪要第{i}条：结构专业复核 report_v{i}.pdf"),
+                    cas_hash: None,
+                    content_hash: format!("h_{i}"),
+                    byte_size: 64,
+                    is_pinned: false,
+                    created_at: 2000 + i * 10,
+                    updated_at: 2000 + i * 10,
+                },
+                3,
+            )
+            .await
+            .expect("insert rolling");
+    }
+
+    // Cap = 3 non-pinned + 1 pinned = 4 total rows.
+    let all_clips = storage
+        .list_clipboard_history(None, None, 100)
+        .await
+        .expect("list all clips");
+    assert_eq!(all_clips.len(), 4);
+    assert_eq!(all_clips[0].entry_id, "clip_pin");
+    assert_eq!(all_clips[1].entry_id, "clip_5");
+    assert_eq!(all_clips[2].entry_id, "clip_4");
+    assert_eq!(all_clips[3].entry_id, "clip_3");
+
+    // Deduplication by content_hash floats existing item to top instead of creating duplicate.
+    let dedup = storage
+        .upsert_clipboard_entry(
+            lm_storage::ClipboardHistoryRecord {
+                entry_id: "clip_3_dup".into(),
+                content_kind: lm_storage::ClipboardContentKind::Text,
+                text_content: "会审纪要第3条：结构专业复核 report_v3.pdf".into(),
+                cas_hash: None,
+                content_hash: "h_3".into(),
+                byte_size: 64,
+                is_pinned: false,
+                created_at: 9000,
+                updated_at: 9000,
+            },
+            3,
+        )
+        .await
+        .expect("dedup");
+    assert_eq!(dedup.entry_id, "clip_3");
+    assert_eq!(dedup.updated_at, 9000);
+
+    // FTS5 CJK + English prefix search works instantaneously.
+    let cjk_hits = storage
+        .list_clipboard_history(Some("地下室配筋".into()), None, 20)
+        .await
+        .expect("fts cjk");
+    assert_eq!(cjk_hits.len(), 1);
+    assert_eq!(cjk_hits[0].entry_id, "clip_pin");
+
+    let eng_hits = storage
+        .list_clipboard_history(Some("report_v5".into()), None, 20)
+        .await
+        .expect("fts eng");
+    assert_eq!(eng_hits.len(), 1);
+    assert_eq!(eng_hits[0].entry_id, "clip_5");
+
+    // Clear unpinned keeps pinned entry intact.
+    let cleared = storage
+        .clear_clipboard_history(true)
+        .await
+        .expect("clear unpinned");
+    assert_eq!(cleared, 3);
+    assert_eq!(
+        storage
+            .list_clipboard_history(None, None, 20)
+            .await
+            .expect("after clear")
+            .len(),
+        1
+    );
+
+    // 2. Quick phrases CRUD, category filtering, usage counter, and search.
+    let p1 = storage
+        .upsert_quick_phrase(lm_storage::QuickPhraseRecord {
+            phrase_id: "qp_1".into(),
+            category: "工作路径".into(),
+            title: "图纸归档目录".into(),
+            content: r"\\192.168.10.5\Projects\2026\施工图终版".into(),
+            sort_order: 1,
+            use_count: 0,
+            created_at: 100,
+            updated_at: 100,
+        })
+        .await
+        .expect("upsert qp1");
+    assert_eq!(p1.category, "工作路径");
+
+    storage
+        .upsert_quick_phrase(lm_storage::QuickPhraseRecord {
+            phrase_id: "qp_2".into(),
+            category: "标准回复".into(),
+            title: "收到核对".into(),
+            content: "已收到，正在核对图纸，稍后回复您。".into(),
+            sort_order: 2,
+            use_count: 0,
+            created_at: 200,
+            updated_at: 200,
+        })
+        .await
+        .expect("upsert qp2");
+
+    assert!(
+        storage
+            .increment_quick_phrase_use("qp_2".into(), 300)
+            .await
+            .expect("inc use")
+    );
+    let cats = storage
+        .list_quick_phrase_categories()
+        .await
+        .expect("list categories");
+    assert_eq!(cats, vec!["工作路径".to_string(), "标准回复".to_string()]);
+
+    let filtered = storage
+        .list_quick_phrases(Some("标准回复".into()), Some("核对".into()))
+        .await
+        .expect("filter phrases");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].use_count, 1);
+
+    assert!(
+        storage
+            .delete_quick_phrase("qp_1".into())
+            .await
+            .expect("delete qp1")
+    );
+    assert_eq!(
+        storage
+            .list_quick_phrases(None, None)
+            .await
+            .expect("list remaining")
+            .len(),
+        1
+    );
+
+    // 3. Message extra_json update & query helper.
+    storage
+        .upsert_conversation(make_conv("grp:g_cards", ConversationType::Group, "会审群"))
+        .await
+        .expect("conv");
+    storage
+        .insert_message(
+            make_text_msg("m_card_1", "grp:g_cards", "u_a", "请确认今天下午例会", 5000),
+            None,
+        )
+        .await
+        .expect("insert msg");
+    assert!(
+        storage
+            .update_message_extra_json(
+                "m_card_1".into(),
+                Some(r#"{"kind":"ack_notice","title":"例会","require_ack":true}"#.into()),
+            )
+            .await
+            .expect("update extra_json")
+    );
+    let with_extra = storage
+        .list_messages_with_extra_json(Some("grp:g_cards".into()), 50)
+        .await
+        .expect("list extra");
+    assert_eq!(with_extra.len(), 1);
+    assert!(
+        with_extra[0]
+            .extra_json
+            .as_deref()
+            .unwrap()
+            .contains("ack_notice")
+    );
+}

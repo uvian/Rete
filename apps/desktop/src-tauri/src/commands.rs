@@ -18,10 +18,11 @@ use tauri::{AppHandle, Emitter, State};
 use tracing::{info, warn};
 
 use crate::dto::{
-    AppLockStatusDto, BroadcastOutcomeDto, BroadcastResultDto, ConversationDto, CustomStickerDto,
-    DraftDto, DroppedItemInfoDto, GroupDto, GroupReadStatusDto, MessageDto, MessageReactionDto,
-    NetworkStatusDto, PeerDto, ReplyPreviewDto, SelfProfileDto, TransferDto, UiConnectionKind,
-    UiPresence, WorkbenchSnapshotDto, is_image_file_name, mime_for_image_name,
+    AckMemberDto, AckNoticeCardDto, AppLockStatusDto, BroadcastOutcomeDto, BroadcastResultDto,
+    ConversationDto, CustomStickerDto, DraftDto, DroppedItemInfoDto, GroupDto, GroupReadStatusDto,
+    MessageDto, MessageReactionDto, NetworkStatusDto, PeerDto, PollCardDto, PollJielongEntryDto,
+    PollOptionDto, ReplyPreviewDto, SelfProfileDto, TransferDto, UiConnectionKind, UiPresence,
+    WorkbenchSnapshotDto, is_image_file_name, mime_for_image_name,
 };
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::state::DesktopAppState;
@@ -129,6 +130,28 @@ fn message_preview_text(msg: &MessageRecord) -> String {
             return "[表情]".to_string();
         }
         return format!("[表情] {}", extra.name.trim());
+    }
+    if let Some(ack) = msg
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::AckNoticeExtra::parse)
+    {
+        if ack.title.trim().is_empty() {
+            return format!("[确认通知] {}", msg.content);
+        }
+        return format!("[确认通知] {}", ack.title.trim());
+    }
+    if let Some(poll) = msg
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::PollCardExtra::parse)
+    {
+        let tag = if poll.mode == lm_core::PollMode::Jielong {
+            "[接龙]"
+        } else {
+            "[投票]"
+        };
+        return format!("{tag} {}", poll.title.trim());
     }
     match msg.msg_type {
         MessageType::Text | MessageType::System => msg.content.clone(),
@@ -395,6 +418,30 @@ pub(crate) fn format_reply_summary(msg: &MessageRecord) -> (String, Option<Strin
         };
         return (label, None);
     }
+    if let Some(ack) = msg
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::AckNoticeExtra::parse)
+    {
+        let label = if ack.title.trim().is_empty() {
+            format!("[确认通知] {}", msg.content.trim())
+        } else {
+            format!("[确认通知] {}", ack.title.trim())
+        };
+        return (label, None);
+    }
+    if let Some(poll) = msg
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::PollCardExtra::parse)
+    {
+        let tag = if poll.mode == lm_core::PollMode::Jielong {
+            "[接龙]"
+        } else {
+            "[投票]"
+        };
+        return (format!("{tag} {}", poll.title.trim()), None);
+    }
     match msg.msg_type {
         MessageType::Text | MessageType::System => {
             let collapsed = msg.content.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -592,6 +639,36 @@ pub(crate) async fn hydrate_messages(
         }
     }
 
+    // Preload group member lists for any group conversations appearing in this page (for Ack targets).
+    let mut group_members_cache: HashMap<String, Vec<String>> = HashMap::new();
+    for rec in &records {
+        if let Some(gid) = rec.conv_id.strip_prefix("grp:")
+            && !group_members_cache.contains_key(gid)
+            && rec.extra_json.is_some()
+        {
+            let members = core
+                .storage()
+                .list_group_members(gid.to_string())
+                .await
+                .unwrap_or_default();
+            group_members_cache.insert(
+                gid.to_string(),
+                members.into_iter().map(|m| m.user_id).collect(),
+            );
+        }
+    }
+
+    let resolve_user_name = |uid: &str| -> String {
+        if uid == self_uid_hex {
+            "我".to_string()
+        } else {
+            peer_names
+                .get(uid)
+                .cloned()
+                .unwrap_or_else(|| uid.chars().take(10).collect())
+        }
+    };
+
     let mut out = Vec::with_capacity(records.len());
     for rec in records {
         let sender_name = peer_names
@@ -634,6 +711,150 @@ pub(crate) async fn hydrate_messages(
             .and_then(|rid| reply_cache.get(rid).cloned());
         let reactions = reactions_by_msg.remove(&rec.msg_id).unwrap_or_default();
 
+        let ack_card = if rec.status != MessageStatus::Recalled {
+            rec.extra_json
+                .as_deref()
+                .and_then(lm_core::AckNoticeExtra::parse)
+                .map(|ack| {
+                    let mut target_uids: Vec<String> =
+                        if let Some(gid) = rec.conv_id.strip_prefix("grp:") {
+                            group_members_cache
+                                .get(gid)
+                                .cloned()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|u| u != &rec.sender_uid)
+                                .collect()
+                        } else if let Some(peer_uid) = rec.conv_id.strip_prefix("dm:") {
+                            if rec.sender_uid == self_uid_hex {
+                                vec![peer_uid.to_string()]
+                            } else {
+                                vec![self_uid_hex.clone()]
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                    // Include any ackers who may have confirmed even if membership changed.
+                    for uid in ack.acks.keys() {
+                        if uid != &rec.sender_uid && !target_uids.contains(uid) {
+                            target_uids.push(uid.clone());
+                        }
+                    }
+
+                    let mut confirmed_members = Vec::new();
+                    let mut unconfirmed_members = Vec::new();
+                    for uid in &target_uids {
+                        if let Some(entry) = ack.acks.get(uid) {
+                            confirmed_members.push(AckMemberDto {
+                                display_name: resolve_user_name(uid),
+                                user_id: uid.clone(),
+                                acked_at: Some(entry.acked_at),
+                            });
+                        } else {
+                            unconfirmed_members.push(AckMemberDto {
+                                display_name: resolve_user_name(uid),
+                                user_id: uid.clone(),
+                                acked_at: None,
+                            });
+                        }
+                    }
+                    confirmed_members.sort_by_key(|m| m.acked_at.unwrap_or(i64::MAX));
+                    let my_acked = ack.acks.contains_key(&self_uid_hex);
+                    let confirmed_count = confirmed_members.len();
+                    let total_target_count = target_uids.len();
+
+                    AckNoticeCardDto {
+                        title: ack.title,
+                        my_acked,
+                        confirmed_count,
+                        total_target_count,
+                        confirmed_members,
+                        unconfirmed_members,
+                    }
+                })
+        } else {
+            None
+        };
+
+        let poll_card = if rec.status != MessageStatus::Recalled {
+            rec.extra_json
+                .as_deref()
+                .and_then(lm_core::PollCardExtra::parse)
+                .map(|poll| {
+                    let my_vote_option_ids = poll
+                        .votes
+                        .get(&self_uid_hex)
+                        .map(|v| v.option_ids.clone())
+                        .unwrap_or_default();
+
+                    let options = poll
+                        .options
+                        .iter()
+                        .map(|opt| {
+                            let mut voters: Vec<(i64, String)> = poll
+                                .votes
+                                .iter()
+                                .filter(|(_, v)| v.option_ids.iter().any(|id| id == &opt.id))
+                                .map(|(uid, v)| (v.updated_at, resolve_user_name(uid)))
+                                .collect();
+                            voters.sort_by_key(|(ts, _)| *ts);
+                            let voted_by_me = my_vote_option_ids.iter().any(|id| id == &opt.id);
+                            PollOptionDto {
+                                id: opt.id.clone(),
+                                label: opt.label.clone(),
+                                vote_count: voters.len(),
+                                voted_by_me,
+                                voter_names: voters.into_iter().map(|(_, n)| n).collect(),
+                            }
+                        })
+                        .collect();
+
+                    let mut jielong_entries: Vec<PollJielongEntryDto> = poll
+                        .entries
+                        .iter()
+                        .filter(|(_, e)| !e.text.trim().is_empty())
+                        .map(|(uid, e)| PollJielongEntryDto {
+                            user_id: uid.clone(),
+                            display_name: resolve_user_name(uid),
+                            text: e.text.clone(),
+                            updated_at: e.updated_at,
+                            is_mine: uid == &self_uid_hex,
+                        })
+                        .collect();
+                    jielong_entries.sort_by_key(|e| e.updated_at);
+
+                    let my_jielong_text = poll
+                        .entries
+                        .get(&self_uid_hex)
+                        .map(|e| e.text.clone())
+                        .unwrap_or_default();
+
+                    let total_participants = if poll.mode == lm_core::PollMode::Jielong {
+                        jielong_entries.len()
+                    } else {
+                        poll.votes
+                            .values()
+                            .filter(|v| !v.option_ids.is_empty())
+                            .count()
+                    };
+
+                    PollCardDto {
+                        mode: poll.mode,
+                        title: poll.title,
+                        description: poll.description,
+                        closed: poll.closed,
+                        can_close: rec.sender_uid == self_uid_hex && !poll.closed,
+                        total_participants,
+                        options,
+                        my_vote_option_ids,
+                        jielong_entries,
+                        my_jielong_text,
+                    }
+                })
+        } else {
+            None
+        };
+
         out.push(MessageDto::from_record(
             rec,
             sender_name,
@@ -641,6 +862,8 @@ pub(crate) async fn hydrate_messages(
             transfers,
             reply_preview,
             reactions,
+            ack_card,
+            poll_card,
         ));
     }
 
@@ -1199,7 +1422,7 @@ async fn record_local_self_file(core: &LimesCore, path: &Path) -> Result<(), Str
     Ok(())
 }
 
-async fn send_single_path_to_conv(
+pub(crate) async fn send_single_path_to_conv(
     core: &LimesCore,
     conv_id: &str,
     path: PathBuf,

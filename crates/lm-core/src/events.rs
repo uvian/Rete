@@ -69,6 +69,12 @@ pub enum CoreEvent {
         removed: bool,
         updated_at_ms: i64,
     },
+    /// Emitted when a collaborative card (strong-ack notice, poll, or jielong) updates its state.
+    CardUpdated {
+        msg_id: String,
+        conv_id: String,
+        extra_json: String,
+    },
     /// Emitted when sending a DM to a currently offline colleague who pre-synced an `offline_notice`.
     OfflineNoticeShown {
         user_id: UserId,

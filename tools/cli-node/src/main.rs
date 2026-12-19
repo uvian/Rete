@@ -361,6 +361,11 @@ fn print_core_event(ev: CoreEvent, last_pct: &AtomicU64, started: Instant) {
                 short_id_hex(&user_id)
             );
         }
+        CoreEvent::CardUpdated {
+            msg_id, conv_id, ..
+        } => {
+            println!("[CARD] updated conv={conv_id} msg_id={msg_id}");
+        }
         CoreEvent::OfflineNoticeShown { user_id, notice } => {
             println!("[OFFLINE NOTICE] uid={}: {notice}", short_id_hex(&user_id));
         }

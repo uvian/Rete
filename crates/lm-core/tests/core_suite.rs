@@ -1924,3 +1924,224 @@ async fn fix4_custom_stickers_telegram_reactions_and_invisible_presence() {
     alice.shutdown().await;
     bob.shutdown().await;
 }
+
+#[tokio::test]
+async fn fix5_group_strong_ack_poll_jielong_realtime_and_sync_catchup() {
+    let dir_a = TempDir::new("fix5-card-a");
+    let dir_b = TempDir::new("fix5-card-b");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "Alice",
+            "PC-A",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_b.path(),
+            "Bob",
+            "PC-B",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    let alice_uid = alice.user_id();
+    let bob_uid = bob.user_id();
+    let bob_uid_hex = id_to_hex(&bob_uid);
+
+    wait_for_user_online(&alice, bob_uid, Duration::from_secs(6)).await;
+    wait_for_user_online(&bob, alice_uid, Duration::from_secs(6)).await;
+
+    let mut alice_ev = alice.subscribe();
+    let mut bob_ev = bob.subscribe();
+
+    // 1. Alice creates a group with Bob.
+    let group = alice
+        .create_group("项目协调群".into(), vec![bob_uid])
+        .await
+        .expect("create group");
+    let _ = wait_event(&mut bob_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::GroupUpdated { group: g, .. } if g.group_id == group.group_id => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // 2. Alice sends a strong-ack notice card; Bob receives it and clicks "已收到".
+    let ack_report = alice
+        .send_ack_notice(
+            group.conv_id.clone(),
+            "图纸提交节点".into(),
+            "请于今天 17:00 前提交终版施工图".into(),
+            None,
+        )
+        .await
+        .expect("send ack notice");
+    let bob_ack_msg = wait_event(&mut bob_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == ack_report.msg_id => {
+            Some(message)
+        }
+        _ => None,
+    })
+    .await;
+    let parsed_ack = lm_core::AckNoticeExtra::parse(
+        bob_ack_msg
+            .extra_json
+            .as_deref()
+            .expect("bob received ack extra_json"),
+    )
+    .expect("valid ack extra");
+    assert_eq!(parsed_ack.title, "图纸提交节点");
+    assert_eq!(bob_ack_msg.content, "请于今天 17:00 前提交终版施工图");
+
+    bob.submit_card_action(
+        ack_report.msg_id.clone(),
+        lm_proto::CardActionKind::AckConfirm,
+    )
+    .await
+    .expect("bob confirms ack");
+
+    let alice_ack_extra = wait_event(&mut alice_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::CardUpdated {
+            msg_id, extra_json, ..
+        } if msg_id == ack_report.msg_id => Some(extra_json),
+        _ => None,
+    })
+    .await;
+    let alice_ack_parsed =
+        lm_core::AckNoticeExtra::parse(&alice_ack_extra).expect("alice ack extra");
+    assert!(alice_ack_parsed.acks.contains_key(&bob_uid_hex));
+
+    // 3. Alice sends a multi-choice Poll card; Bob votes; Alice closes it; Bob's subsequent vote is rejected.
+    let poll_report = alice
+        .send_poll_card(
+            group.conv_id.clone(),
+            lm_core::PollMode::Multi,
+            "本周例会时间".into(),
+            "请选择方便参加的时段".into(),
+            vec!["周四下午 14:00".into(), "周五上午 10:00".into()],
+            None,
+        )
+        .await
+        .expect("send poll");
+    let _ = wait_event(&mut bob_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == poll_report.msg_id => {
+            Some(message)
+        }
+        _ => None,
+    })
+    .await;
+
+    bob.submit_card_action(
+        poll_report.msg_id.clone(),
+        lm_proto::CardActionKind::PollVote {
+            option_ids: vec!["opt_1".into(), "opt_2".into()],
+        },
+    )
+    .await
+    .expect("bob votes");
+
+    let alice_poll_extra = wait_event(&mut alice_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::CardUpdated {
+            msg_id, extra_json, ..
+        } if msg_id == poll_report.msg_id => Some(extra_json),
+        _ => None,
+    })
+    .await;
+    let parsed_poll = lm_core::PollCardExtra::parse(&alice_poll_extra).expect("poll extra");
+    assert_eq!(
+        parsed_poll
+            .votes
+            .get(&bob_uid_hex)
+            .map(|v| v.option_ids.clone()),
+        Some(vec!["opt_1".to_string(), "opt_2".to_string()])
+    );
+
+    // Non-author (Bob) cannot close the poll.
+    assert!(
+        bob.submit_card_action(
+            poll_report.msg_id.clone(),
+            lm_proto::CardActionKind::PollClose,
+        )
+        .await
+        .is_err()
+    );
+
+    // Author (Alice) closes the poll; Bob receives closed state and cannot vote again.
+    alice
+        .submit_card_action(
+            poll_report.msg_id.clone(),
+            lm_proto::CardActionKind::PollClose,
+        )
+        .await
+        .expect("alice closes poll");
+    let _ = wait_event(&mut bob_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::CardUpdated {
+            msg_id, extra_json, ..
+        } if msg_id == poll_report.msg_id
+            && lm_core::PollCardExtra::parse(&extra_json).is_some_and(|p| p.closed) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert!(
+        bob.submit_card_action(
+            poll_report.msg_id.clone(),
+            lm_proto::CardActionKind::PollVote {
+                option_ids: vec!["opt_1".into()],
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    // 4. Alice sends a Jielong card; Bob submits his entry; Alice receives it live.
+    let jielong_report = alice
+        .send_poll_card(
+            group.conv_id.clone(),
+            lm_core::PollMode::Jielong,
+            "周五加班晚餐接龙".into(),
+            "请填姓名和餐品".into(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .expect("send jielong");
+    let _ = wait_event(&mut bob_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == jielong_report.msg_id => {
+            Some(message)
+        }
+        _ => None,
+    })
+    .await;
+
+    bob.submit_card_action(
+        jielong_report.msg_id.clone(),
+        lm_proto::CardActionKind::JielongSubmit {
+            text: "Bob - 红烧牛肉面".into(),
+        },
+    )
+    .await
+    .expect("bob submits jielong");
+    let alice_jl_extra = wait_event(&mut alice_ev, Duration::from_secs(4), |ev| match ev {
+        CoreEvent::CardUpdated {
+            msg_id, extra_json, ..
+        } if msg_id == jielong_report.msg_id => Some(extra_json),
+        _ => None,
+    })
+    .await;
+    let parsed_jl = lm_core::PollCardExtra::parse(&alice_jl_extra).expect("jielong extra");
+    assert_eq!(
+        parsed_jl.entries.get(&bob_uid_hex).map(|e| e.text.as_str()),
+        Some("Bob - 红烧牛肉面")
+    );
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+}

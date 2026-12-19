@@ -182,6 +182,80 @@ export interface CustomStickerDto {
   created_at: number;
 }
 
+export type PollMode = "single" | "multi" | "jielong";
+
+export interface AckMemberDto {
+  user_id: string;
+  display_name: string;
+  acked_at: number | null;
+}
+
+export interface AckNoticeCardDto {
+  title: string;
+  my_acked: boolean;
+  confirmed_count: number;
+  total_target_count: number;
+  confirmed_members: AckMemberDto[];
+  unconfirmed_members: AckMemberDto[];
+}
+
+export interface PollOptionDto {
+  id: string;
+  label: string;
+  vote_count: number;
+  voted_by_me: boolean;
+  voter_names: string[];
+}
+
+export interface PollJielongEntryDto {
+  user_id: string;
+  display_name: string;
+  text: string;
+  updated_at: number;
+  is_mine: boolean;
+}
+
+export interface PollCardDto {
+  mode: PollMode;
+  title: string;
+  description: string;
+  closed: boolean;
+  can_close: boolean;
+  total_participants: number;
+  options: PollOptionDto[];
+  my_vote_option_ids: string[];
+  jielong_entries: PollJielongEntryDto[];
+  my_jielong_text: string;
+}
+
+export interface ClipboardEntryDto {
+  entry_id: string;
+  content_kind: "text" | "image";
+  text_content: string;
+  cas_hash: string | null;
+  byte_size: number;
+  is_pinned: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ClipboardMonitorStatusDto {
+  paused: boolean;
+  ignore_sensitive: boolean;
+  total_count: number;
+}
+
+export interface QuickPhraseDto {
+  phrase_id: string;
+  category: string;
+  title: string;
+  content: string;
+  sort_order: number;
+  use_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface MessageDto {
   msg_id: string;
   conv_id: string;
@@ -192,6 +266,8 @@ export interface MessageDto {
   content: string;
   extra_json: string | null;
   sticker: StickerMetaDto | null;
+  ack_card: AckNoticeCardDto | null;
+  poll_card: PollCardDto | null;
   reply_to_id: string | null;
   reply_preview: ReplyPreviewDto | null;
   status: MessageStatus;
@@ -369,6 +445,15 @@ export type UiCoreEvent =
       emoji: string;
       removed: boolean;
       updated_at_ms: number;
+    }
+  | {
+      type: "card_updated";
+      msg_id: string;
+      conv_id: string;
+      extra_json: string;
+    }
+  | {
+      type: "clipboard_history_updated";
     }
   | {
       type: "offline_notice_shown";

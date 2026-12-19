@@ -390,7 +390,13 @@ pub fn restore_backup_full_sync(
 
     // Open restored DB, ensure migrations + rebuild FTS5 for guaranteed consistency.
     let db = DbHandle::open(&db_path, 2)?;
-    let rebuilt_fts_entries = db.with_writer(repo::rebuild_fts_index)?;
+    let rebuilt_fts_entries = db.with_writer(|conn| {
+        let count = repo::rebuild_fts_index(conn)?;
+        let tx = conn.transaction()?;
+        let _ = repo::rebuild_clipboard_fts_in_tx(&tx)?;
+        tx.commit()?;
+        Ok(count)
+    })?;
 
     let (peers, devices, convs, groups, msgs, fts_count, receipts) = db.with_reader(|conn| {
         let count = |table: &str| -> Result<usize, StorageError> {
@@ -628,6 +634,7 @@ pub fn merge_backup_sync(
             )?;
 
             let rebuilt_fts_entries = repo::rebuild_fts_in_tx(&tx)?;
+            let _ = repo::rebuild_clipboard_fts_in_tx(&tx)?;
             tx.commit()?;
 
             Ok(BackupMergeReport {

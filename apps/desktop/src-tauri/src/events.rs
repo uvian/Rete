@@ -73,6 +73,12 @@ pub enum UiCoreEvent {
         removed: bool,
         updated_at_ms: i64,
     },
+    CardUpdated {
+        msg_id: String,
+        conv_id: String,
+        extra_json: String,
+    },
+    ClipboardHistoryUpdated,
     OfflineNoticeShown {
         user_id: String,
         notice: String,
@@ -296,6 +302,15 @@ fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
             emoji,
             removed,
             updated_at_ms,
+        }),
+        CoreEvent::CardUpdated {
+            msg_id,
+            conv_id,
+            extra_json,
+        } => Some(UiCoreEvent::CardUpdated {
+            msg_id,
+            conv_id,
+            extra_json,
         }),
         CoreEvent::OfflineNoticeShown { user_id, notice } => {
             Some(UiCoreEvent::OfflineNoticeShown {
@@ -760,6 +775,30 @@ fn format_notification_message_preview(msg: &MessageRecord) -> String {
         .is_some()
     {
         return "[表情]".to_string();
+    }
+    if let Some(ack) = msg
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::AckNoticeExtra::parse)
+    {
+        let label = if ack.title.trim().is_empty() {
+            truncate_single_line(&msg.content, 36)
+        } else {
+            truncate_single_line(&ack.title, 36)
+        };
+        return format!("[确认通知] {label}");
+    }
+    if let Some(poll) = msg
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::PollCardExtra::parse)
+    {
+        let prefix = if poll.mode == lm_core::PollMode::Jielong {
+            "[接龙]"
+        } else {
+            "[投票]"
+        };
+        return format!("{prefix} {}", truncate_single_line(&poll.title, 36));
     }
     match msg.msg_type {
         MessageType::Text | MessageType::System => truncate_single_line(&msg.content, 44),

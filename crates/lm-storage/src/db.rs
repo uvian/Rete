@@ -70,6 +70,7 @@ impl DbHandle {
         )?;
         apply_writer_pragmas(&writer_conn)?;
         run_migrations_with_backup(&mut writer_conn, Some(db_path))?;
+        crate::repo::ensure_workbench_fts(&mut writer_conn)?;
 
         let manager = SqliteConnectionManager::file(db_path);
         let readers = Pool::builder()

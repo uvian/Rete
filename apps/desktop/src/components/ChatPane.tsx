@@ -15,11 +15,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   AlertCircle,
   ArrowDown,
+  BarChart3,
   Bell,
+  BookMarked,
   BookmarkPlus,
   Check,
   CheckCheck,
   ChevronLeft,
+  ClipboardCheck,
   Copy,
   CornerUpLeft,
   ExternalLink,
@@ -77,13 +80,21 @@ import type {
   LiveTransferProgress,
   MessageDto,
   PeerDto,
+  PollMode,
+  QuickPhraseDto,
   ReplyPreviewDto,
   StickerMetaDto,
   TransferDto,
 } from "../types/limes";
+import {
+  AckNoticeCard,
+  CreatePollModal,
+  PollJielongCard,
+} from "./CollabCards";
 import { EmojiStickerPicker } from "./EmojiStickerPicker";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox";
 import { DropConfirmModal, PasteImageModal } from "./Modals";
+import { QuickPhrasePopover } from "./QuickPhrasePopover";
 import {
   FloatingReactionPopover,
   QuickReactionCapsule,
@@ -145,6 +156,29 @@ interface ChatPaneProps {
     text: string,
     replyToId: string | null,
   ) => Promise<void>;
+  onSendAckNotice: (
+    convId: string,
+    title: string,
+    body: string,
+    replyToId: string | null,
+  ) => Promise<void>;
+  onSendPollCard: (payload: {
+    convId: string;
+    mode: PollMode;
+    title: string;
+    description: string;
+    options: string[];
+    replyToId: string | null;
+  }) => Promise<void>;
+  onConfirmAck: (msgId: string) => Promise<void>;
+  onVotePoll: (msgId: string, optionIds: string[]) => Promise<void>;
+  onSubmitJielong: (msgId: string, text: string) => Promise<void>;
+  onClosePoll: (msgId: string) => Promise<void>;
+  quickPhrases: QuickPhraseDto[];
+  onUseQuickPhrase: (phraseId: string) => void;
+  onOpenManagePhrases: () => void;
+  pendingInsertText: { id: number; text: string } | null;
+  onConsumePendingInsert: () => void;
   onSendFiles: (convId: string, paths: string[]) => Promise<void>;
   onSendPastedImage: (
     convId: string,
@@ -254,6 +288,12 @@ function buildReplyPreviewFromMessage(msg: MessageDto): ReplyPreviewDto {
   if (msg.sticker) {
     resolvedType = "image";
     summary = msg.sticker.name ? `[表情] ${msg.sticker.name}` : "[表情]";
+  } else if (msg.ack_card) {
+    summary = msg.ack_card.title
+      ? `[确认通知] ${msg.ack_card.title}`
+      : `[确认通知] ${msg.content.replace(/\s+/g, " ").trim()}`;
+  } else if (msg.poll_card) {
+    summary = `${msg.poll_card.mode === "jielong" ? "[接龙]" : "[投票]"} ${msg.poll_card.title}`;
   } else if (msg.msg_type === "folder") {
     const info = parseFolderSummary(msg.content);
     fileName = info.folderName;
@@ -325,6 +365,17 @@ export function ChatPane({
   showBackButton = false,
   onBack,
   onSendText,
+  onSendAckNotice,
+  onSendPollCard,
+  onConfirmAck,
+  onVotePoll,
+  onSubmitJielong,
+  onClosePoll,
+  quickPhrases,
+  onUseQuickPhrase,
+  onOpenManagePhrases,
+  pendingInsertText,
+  onConsumePendingInsert,
   onSendFiles,
   onSendPastedImage,
   customStickers,
@@ -384,6 +435,10 @@ export function ChatPane({
   } | null>(null);
   const [contextReactionExpanded, setContextReactionExpanded] = useState(false);
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const [phrasePopoverOpen, setPhrasePopoverOpen] = useState(false);
+  const [ackMode, setAckMode] = useState(false);
+  const [ackTitle, setAckTitle] = useState("");
+  const [createPollOpen, setCreatePollOpen] = useState(false);
   const [floatingReaction, setFloatingReaction] = useState<{
     msgId: string;
     rect: { left: number; top: number; right: number; bottom: number };
@@ -403,6 +458,7 @@ export function ChatPane({
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const wallpaperPopoverRef = useRef<HTMLDivElement>(null);
   const emojiBtnRef = useRef<HTMLButtonElement>(null);
+  const phraseBtnRef = useRef<HTMLButtonElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const draftTimerRef = useRef<number | null>(null);
   const activeConvIdRef = useRef<string | null>(null);
@@ -713,15 +769,22 @@ export function ChatPane({
     return () => cancelAnimationFrame(rafId);
   }, [fontSize, fontFamily, remeasureVisibleRows]);
 
-  // Re-measure virtualized rows whenever reaction badges change height
+  // Re-measure virtualized rows whenever reaction badges or interactive card states change height
   const reactionsSignature = useMemo(
     () =>
       messages
-        .map((m) =>
-          m.reactions.length > 0
-            ? `${m.msg_id}:${m.reactions.map((r) => `${r.emoji}${r.count}`).join(",")}`
-            : "",
-        )
+        .map((m) => {
+          const rxnPart =
+            m.reactions.length > 0
+              ? m.reactions.map((r) => `${r.emoji}${r.count}`).join(",")
+              : "";
+          const cardPart = m.ack_card
+            ? `ack:${m.ack_card.confirmed_count}`
+            : m.poll_card
+              ? `poll:${m.poll_card.total_participants}:${m.poll_card.closed ? 1 : 0}:${m.poll_card.jielong_entries.length}`
+              : "";
+          return rxnPart || cardPart ? `${m.msg_id}:${rxnPart}:${cardPart}` : "";
+        })
         .filter(Boolean)
         .join("|"),
     [messages],
@@ -921,13 +984,50 @@ export function ChatPane({
     }
   };
 
+  // Insert text pushed from Workbench (Clipboard History / Quick Phrases) into the composer
+  useEffect(() => {
+    if (!pendingInsertText || !conversation) return;
+    const textToInsert = pendingInsertText.text;
+    onConsumePendingInsert();
+    const ta = textareaRef.current;
+    const start = ta?.selectionStart ?? inputText.length;
+    const end = ta?.selectionEnd ?? inputText.length;
+    const next = `${inputText.slice(0, start)}${textToInsert}${inputText.slice(end)}`;
+    setInputText(next);
+    persistDraftDebounced(conversation.conv_id, next, replyTo?.msg_id ?? null);
+    requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        const pos = start + textToInsert.length;
+        textareaRef.current.focus();
+        textareaRef.current.setSelectionRange(pos, pos);
+      }
+    });
+  }, [
+    pendingInsertText,
+    conversation,
+    inputText,
+    replyTo,
+    onConsumePendingInsert,
+  ]);
+
   const handleSubmit = async () => {
     if (!conversation) return;
     const trimmed = inputText.trim();
     if (!trimmed || sending) return;
     setSending(true);
     try {
-      await onSendText(conversation.conv_id, trimmed, replyTo?.msg_id ?? null);
+      if (ackMode) {
+        await onSendAckNotice(
+          conversation.conv_id,
+          ackTitle.trim(),
+          trimmed,
+          replyTo?.msg_id ?? null,
+        );
+        setAckMode(false);
+        setAckTitle("");
+      } else {
+        await onSendText(conversation.conv_id, trimmed, replyTo?.msg_id ?? null);
+      }
       setInputText("");
       setReplyTo(null);
       onSaveDraftLocal(conversation.conv_id, "", null);
@@ -1941,11 +2041,75 @@ export function ChatPane({
                               {/* Bubble container with strict narrow-window constraints */}
                               <div
                                 className={`flex min-w-0 max-w-full items-end gap-1.5 ${
-                                  isSelf ? "flex-row-reverse" : "flex-row"
-                                }`}
+                                  msg.ack_card || msg.poll_card ? "w-full" : ""
+                                } ${isSelf ? "flex-row-reverse" : "flex-row"}`}
                               >
-                                <div className="relative min-w-0 max-w-[calc(100%-28px)] sm:max-w-[82%]">
-                                  {msg.msg_type === "text" ? (
+                                <div
+                                  className={`relative min-w-0 max-w-[calc(100%-28px)] sm:max-w-[82%] ${
+                                    msg.ack_card || msg.poll_card
+                                      ? "w-full sm:w-auto"
+                                      : ""
+                                  }`}
+                                >
+                                  {msg.ack_card ? (
+                                    <div
+                                      className={`flex min-w-0 max-w-full flex-col ${
+                                        isSelf ? "items-end" : "items-start"
+                                      }`}
+                                    >
+                                      {msg.reply_to_id ? (
+                                        <div className="w-full max-w-[320px]">
+                                          <ReplyQuoteCard
+                                            replyToId={msg.reply_to_id}
+                                            preview={replyPreview}
+                                            onJump={() => {
+                                              if (replyPreview?.is_deleted) {
+                                                onNotify("原消息已被删除");
+                                                return;
+                                              }
+                                              jumpToMessage(msg.reply_to_id!);
+                                            }}
+                                          />
+                                        </div>
+                                      ) : null}
+                                      <AckNoticeCard
+                                        msgId={msg.msg_id}
+                                        body={msg.content}
+                                        card={msg.ack_card}
+                                        isSelf={isSelf}
+                                        onConfirm={onConfirmAck}
+                                      />
+                                    </div>
+                                  ) : msg.poll_card ? (
+                                    <div
+                                      className={`flex min-w-0 max-w-full flex-col ${
+                                        isSelf ? "items-end" : "items-start"
+                                      }`}
+                                    >
+                                      {msg.reply_to_id ? (
+                                        <div className="w-full max-w-[340px]">
+                                          <ReplyQuoteCard
+                                            replyToId={msg.reply_to_id}
+                                            preview={replyPreview}
+                                            onJump={() => {
+                                              if (replyPreview?.is_deleted) {
+                                                onNotify("原消息已被删除");
+                                                return;
+                                              }
+                                              jumpToMessage(msg.reply_to_id!);
+                                            }}
+                                          />
+                                        </div>
+                                      ) : null}
+                                      <PollJielongCard
+                                        msgId={msg.msg_id}
+                                        card={msg.poll_card}
+                                        onVote={onVotePoll}
+                                        onSubmitJielong={onSubmitJielong}
+                                        onClosePoll={onClosePoll}
+                                      />
+                                    </div>
+                                  ) : msg.msg_type === "text" ? (
                                     <div
                                       style={{
                                         fontSize: "var(--lm-chat-font-size)",
@@ -2532,7 +2696,10 @@ export function ChatPane({
                 <button
                   ref={emojiBtnRef}
                   type="button"
-                  onClick={() => setEmojiPickerOpen((v) => !v)}
+                  onClick={() => {
+                    setPhrasePopoverOpen(false);
+                    setEmojiPickerOpen((v) => !v);
+                  }}
                   className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition ${
                     emojiPickerOpen
                       ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
@@ -2541,6 +2708,29 @@ export function ChatPane({
                   aria-label="表情与自定义表情"
                 >
                   <Smile size={16} strokeWidth={1.75} />
+                </button>
+              </Tooltip>
+
+              <Tooltip
+                label="常用短语"
+                side="top"
+                disabled={phrasePopoverOpen}
+              >
+                <button
+                  ref={phraseBtnRef}
+                  type="button"
+                  onClick={() => {
+                    setEmojiPickerOpen(false);
+                    setPhrasePopoverOpen((v) => !v);
+                  }}
+                  className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition ${
+                    phrasePopoverOpen
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                  }`}
+                  aria-label="常用短语"
+                >
+                  <BookMarked size={16} strokeWidth={1.75} />
                 </button>
               </Tooltip>
 
@@ -2638,6 +2828,40 @@ export function ChatPane({
                 ) : null}
               </div>
 
+              <Tooltip label="发起投票或接龙" side="top">
+                <button
+                  type="button"
+                  onClick={() => setCreatePollOpen(true)}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                  aria-label="发起投票或接龙"
+                >
+                  <BarChart3 size={16} strokeWidth={1.75} />
+                </button>
+              </Tooltip>
+
+              <Tooltip
+                label={
+                  ackMode
+                    ? "取消「需要确认」通知模式"
+                    : "切换「需要确认」模式（接收方点击“已收到”回执）"
+                }
+                side="top"
+              >
+                <button
+                  type="button"
+                  onClick={() => setAckMode((v) => !v)}
+                  className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
+                    ackMode
+                      ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
+                      : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                  }`}
+                  aria-label="需要确认模式"
+                >
+                  <ClipboardCheck size={15} strokeWidth={1.75} />
+                  <span className="hidden sm:inline">需确认</span>
+                </button>
+              </Tooltip>
+
               <Tooltip label="屏幕截图" shortcut="Ctrl+Alt+A" side="top">
                 <button
                   type="button"
@@ -2650,6 +2874,34 @@ export function ChatPane({
               </Tooltip>
             </div>
           </div>
+
+          {/* Optional Strong-Ack Mode Strip */}
+          {ackMode ? (
+            <div className="flex flex-wrap items-center gap-2 border-y border-[var(--lm-border-subtle)] bg-[var(--lm-brand-soft)]/55 px-4 py-1.5 text-xs">
+              <span className="inline-flex shrink-0 items-center gap-1 font-medium text-[var(--lm-brand)]">
+                <ClipboardCheck size={13} strokeWidth={1.75} />
+                确认通知
+              </span>
+              <input
+                value={ackTitle}
+                onChange={(e) => setAckTitle(e.target.value)}
+                maxLength={80}
+                placeholder="可选：输入通知标题（如：图纸提交节点）"
+                className="h-6 min-w-0 flex-1 rounded bg-[var(--lm-canvas-bg)]/90 px-2 text-[11.5px] text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:ring-1 focus:ring-[var(--lm-brand)] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setAckMode(false);
+                  setAckTitle("");
+                }}
+                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--lm-text-muted)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                aria-label="退出确认通知模式"
+              >
+                <X size={12} strokeWidth={1.75} />
+              </button>
+            </div>
+          ) : null}
 
           {/* Borderless transparent textarea with resizable height */}
           <div className="px-4">
@@ -2671,7 +2923,11 @@ export function ChatPane({
                 height: `${composerHeight}px`,
                 fontSize: "var(--lm-chat-font-size)",
               }}
-              placeholder={`发送给 ${conversation.title}...`}
+              placeholder={
+                ackMode
+                  ? `输入需要「${conversation.title}」确认收到的通知正文...`
+                  : `发送给 ${conversation.title}...`
+              }
               className="w-full resize-none border-0 bg-transparent p-0 leading-relaxed text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:outline-none"
             />
           </div>
@@ -2700,7 +2956,7 @@ export function ChatPane({
               onClick={() => void handleSubmit()}
               className="inline-flex h-7 shrink-0 items-center justify-center whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-white transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
             >
-              发送
+              {ackMode ? "发送确认通知" : "发送"}
             </button>
           </div>
         </footer>
@@ -2759,6 +3015,37 @@ export function ChatPane({
         onDeleteSticker={onDeleteSticker}
         onReorderStickers={onReorderStickers}
       />
+
+      <QuickPhrasePopover
+        open={phrasePopoverOpen}
+        anchorRef={phraseBtnRef}
+        phrases={quickPhrases}
+        onClose={() => setPhrasePopoverOpen(false)}
+        onSelect={(phrase) => {
+          handleInsertEmojiAtCursor(phrase.content);
+          onUseQuickPhrase(phrase.phrase_id);
+        }}
+        onOpenManage={onOpenManagePhrases}
+      />
+
+      {createPollOpen ? (
+        <CreatePollModal
+          targetTitle={conversation.title}
+          onClose={() => setCreatePollOpen(false)}
+          onSubmit={async (payload) => {
+            await onSendPollCard({
+              convId: conversation.conv_id,
+              mode: payload.mode,
+              title: payload.title,
+              description: payload.description,
+              options: payload.options,
+              replyToId: replyTo?.msg_id ?? null,
+            });
+            setReplyTo(null);
+            onSaveDraftLocal(conversation.conv_id, inputText, null);
+          }}
+        />
+      ) : null}
 
       <FloatingReactionPopover
         open={floatingReaction !== null}

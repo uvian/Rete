@@ -478,3 +478,58 @@ pub struct CustomStickerRecord {
     pub sort_order: i64,
     pub created_at: i64,
 }
+
+/// Content kind stored in `clipboard_history.content_kind` (Schema v2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardContentKind {
+    Text,
+    Image,
+}
+
+impl ClipboardContentKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Result<Self, StorageError> {
+        match s {
+            "text" => Ok(Self::Text),
+            "image" => Ok(Self::Image),
+            other => Err(StorageError::InvalidDbEnum {
+                column: "clipboard_history.content_kind",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
+/// Local workbench clipboard history entry (`clipboard_history` table, Schema v2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardHistoryRecord {
+    pub entry_id: String,
+    pub content_kind: ClipboardContentKind,
+    pub text_content: String,
+    pub cas_hash: Option<String>,
+    pub content_hash: String,
+    pub byte_size: u64,
+    pub is_pinned: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Local workbench reusable text template (`quick_phrases` table, Schema v2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickPhraseRecord {
+    pub phrase_id: String,
+    pub category: String,
+    pub title: String,
+    pub content: String,
+    pub sort_order: i64,
+    pub use_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
