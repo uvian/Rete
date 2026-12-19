@@ -3410,7 +3410,7 @@ export function App() {
           className="mb-3 text-[#D83931] dark:text-[#FF827D]"
         />
         <h1 className="text-sm font-semibold text-[var(--lm-text-primary)]">
-          无法连接到 Limes 本地服务
+          无法连接到 Rete 本地服务
         </h1>
         <p className="mt-1 min-w-0 max-w-full [overflow-wrap:anywhere] text-xs text-[var(--lm-text-muted)] sm:max-w-md">
           {loadError}
@@ -3430,7 +3430,7 @@ export function App() {
     return (
       <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-[var(--lm-canvas-bg)] text-xs text-[var(--lm-text-muted)]">
         <BrandLogo size="md" />
-        <span>正在启动 Limes...</span>
+        <span>正在启动 Rete...</span>
       </div>
     );
   }

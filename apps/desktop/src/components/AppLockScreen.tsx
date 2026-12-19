@@ -129,7 +129,7 @@ export function AppLockScreen({
             </span>
           </div>
           <h1 className="mt-3 text-base font-semibold text-[var(--lm-text-primary)]">
-            Limes 已锁定
+            Rete 已锁定
           </h1>
           <p className="mt-1 text-xs text-[var(--lm-text-muted)]">
             {displayName} · {deviceName}
@@ -171,7 +171,7 @@ export function AppLockScreen({
               className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-md bg-[var(--lm-brand)] text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)]"
             >
               <Unlock size={14} strokeWidth={1.75} />
-              我已妥善保存，进入 Limes
+              我已妥善保存，进入 Rete
             </button>
           </div>
         ) : mode === "password" ? (

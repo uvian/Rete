@@ -730,7 +730,7 @@ pub fn preview_nudge_popup(
             nudge_id: format!("preview-{now_ms}"),
             conv_id: SELF_CONV_ID.to_string(),
             sender_uid: id_to_hex(&state.core.user_id()),
-            sender_name: "Limes 提醒预览".to_string(),
+            sender_name: "Rete 提醒预览".to_string(),
             message: body,
             masked,
             sent_at_ms: now_ms,

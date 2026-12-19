@@ -1057,7 +1057,7 @@ const MOBILE_WEB_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Limes 扫码传文件</title>
+<title>Rete 扫码传文件</title>
 <style>
 :root{color-scheme:light dark;--bg:#f6f7f9;--card:#ffffff;--border:#e5e7eb;--text:#111827;--muted:#6b7280;--brand:#3370ff;--brand-hover:#2558d9;--brand-soft:rgba(51,112,255,.10);--ok:#16a34a;--err:#dc2626}
 @media(prefers-color-scheme:dark){:root{--bg:#121316;--card:#1b1d22;--border:#2b2f38;--text:#f3f4f6;--muted:#9ca3af;--brand:#4c83ff;--brand-hover:#3b71f0;--brand-soft:rgba(76,131,255,.16)}}
@@ -1098,7 +1098,7 @@ body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,B
 <div class="wrap">
   <header class="hdr">
     <div class="brand">
-      <h1>扫码传文件</h1>
+      <h1>Rete 扫码传文件</h1>
       <p>已连接到 __HOST_NAME__</p>
     </div>
     <div id="ttl" class="pill">--:--</div>

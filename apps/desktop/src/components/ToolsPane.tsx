@@ -187,7 +187,7 @@ export function ToolsPane({
         <ToolCard
           icon={Scissors}
           title="隐藏主窗截图"
-          desc="自动隐藏 Limes 主窗口并等待画面刷新后截取桌面，完成后自动恢复窗口。"
+          desc="自动隐藏 Rete 主窗口并等待画面刷新后截取桌面，完成后自动恢复窗口。"
           meta="全局热键 Ctrl+Alt+Shift+A"
           onClick={() => onStartScreenshot(true)}
         />

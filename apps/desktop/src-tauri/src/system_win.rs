@@ -616,7 +616,7 @@ fn build_non_win_statuses(cfg: &ShortcutsConfig) -> Vec<ShortcutStatusDto> {
         },
         ShortcutStatusDto {
             id: "show_main_window".to_string(),
-            label: "唤起 / 显示 Limes 主窗口".to_string(),
+            label: "唤起 / 显示 Rete 主窗口".to_string(),
             shortcut: cfg.show_main_window.clone(),
             registered: false,
             conflict_reason: Some("仅在 Windows 桌面环境支持系统级全局热键".to_string()),
@@ -682,7 +682,7 @@ fn run_win32_hotkey_loop(
             (
                 HOTKEY_ID_SHOW_MAIN,
                 "show_main_window",
-                "唤起 Limes 主窗口",
+                "唤起 Rete 主窗口",
                 cfg.show_main_window.as_str(),
                 false,
             ),
@@ -988,7 +988,7 @@ fn inspect_windows_net_and_firewall(
         "$ErrorActionPreference='SilentlyContinue'; \
          $profiles = @(Get-NetConnectionProfile | Select-Object Name,InterfaceAlias,NetworkCategory); \
          $fw = @(Get-NetFirewallProfile | Select-Object Name,Enabled); \
-         $rules = @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow | Where-Object {{ $_.DisplayName -match 'Limes' }} | Select-Object -First 5 DisplayName,Profile); \
+         $rules = @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow | Where-Object {{ $_.DisplayName -match 'Limes|Rete' }} | Select-Object -First 5 DisplayName,Profile); \
          $portRules = @(Get-NetFirewallPortFilter | Where-Object {{ $_.Protocol -eq 'UDP' -and ($_.LocalPort -eq '{discovery_port}' -or $_.LocalPort -eq '{quic_port}') }} | Select-Object -First 5 LocalPort); \
          [PSCustomObject]@{{ profiles=$profiles; fw=$fw; rules=$rules; portRules=$portRules }} | ConvertTo-Json -Depth 4 -Compress"
     );
@@ -1116,7 +1116,7 @@ fn inspect_windows_net_and_firewall(
             title: "Windows Defender 防火墙".to_string(),
             status: "ok".to_string(),
             detail: format!(
-                "防火墙已开启（{}），已检测到 Limes / UDP 端口放行规则",
+                "防火墙已开启（{}），已检测到 Rete / UDP 端口放行规则",
                 enabled_profiles.join("/")
             ),
             suggestion: None,
@@ -1126,7 +1126,7 @@ fn inspect_windows_net_and_firewall(
             title: "Windows Defender 防火墙".to_string(),
             status: "warn".to_string(),
             detail: format!(
-                "防火墙已开启（{}），暂未检测到 Limes 或 UDP {discovery_port}/{quic_port} 入站放行规则",
+                "防火墙已开启（{}），暂未检测到 Rete 或 UDP {discovery_port}/{quic_port} 入站放行规则",
                 enabled_profiles.join("/")
             ),
             suggestion: Some(format!(

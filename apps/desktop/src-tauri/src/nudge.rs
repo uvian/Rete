@@ -80,7 +80,7 @@ pub fn show_nudge_popup(app: &AppHandle, mut payload: ActiveNudgeDto) {
         NUDGE_WINDOW_LABEL,
         WebviewUrl::App("index.html?view=nudge".into()),
     )
-    .title("Limes 紧急提醒")
+    .title("Rete 紧急提醒")
     .inner_size(width, height)
     .resizable(false)
     .decorations(false)

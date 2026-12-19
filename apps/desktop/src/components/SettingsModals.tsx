@@ -679,7 +679,7 @@ export function AppLockManageModal({
                   启动软件时要求输入密码
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--lm-text-muted)]">
-                  开启后每次启动 Limes 将先展示锁屏界面
+                  开启后每次启动 Rete 将先展示锁屏界面
                 </div>
               </div>
               <input
@@ -1034,7 +1034,7 @@ export function StorageAndBackupModal({
       const outPath = await limesApi.pickSaveWithFilter(
         `limes-backup-${day}.limes-backup`,
         "导出聊天记录备份包",
-        "Limes 备份包",
+        "Rete 备份包",
         ["limes-backup"],
       );
       if (!outPath) return;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -254,6 +254,28 @@ export function SettingsPane({
   const [importPackagePath, setImportPackagePath] = useState("");
   const [importManifestPath, setImportManifestPath] = useState("");
   const [importingRelease, setImportingRelease] = useState(false);
+
+  // About page 5-click "LO" tribute easter egg state
+  const logoClickTimesRef = useRef<number[]>([]);
+  const [showLoEasterEgg, setShowLoEasterEgg] = useState(false);
+
+  useEffect(() => {
+    if (category !== "about") {
+      logoClickTimesRef.current = [];
+      setShowLoEasterEgg(false);
+    }
+  }, [category]);
+
+  const handleAboutLogoClick = () => {
+    const now = Date.now();
+    const recent = logoClickTimesRef.current.filter((t) => now - t <= 2000);
+    recent.push(now);
+    logoClickTimesRef.current = recent;
+    if (recent.length >= 5) {
+      logoClickTimesRef.current = [];
+      setShowLoEasterEgg(true);
+    }
+  };
 
   // Appearance customization local drafts
   const [accentHexDraft, setAccentHexDraft] = useState(appSettings.accent_color);
@@ -1544,7 +1566,7 @@ export function SettingsPane({
                       开机自动启动
                     </div>
                     <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-                      登录系统后自动启动 Limes
+                      登录系统后自动启动 Rete
                     </p>
                   </div>
                   <Switch
@@ -2357,11 +2379,18 @@ export function SettingsPane({
           <div className="space-y-8">
             <section className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--lm-border-subtle)] pb-6">
               <div className="flex min-w-0 items-center gap-4">
-                <BrandLogo size="lg" />
+                <button
+                  type="button"
+                  onClick={handleAboutLogoClick}
+                  aria-label="Rete"
+                  className="inline-flex shrink-0 items-center justify-center rounded-2xl transition-transform active:scale-[0.95] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lm-brand)]/40"
+                >
+                  <BrandLogo size="lg" />
+                </button>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <h2 className="text-base font-semibold text-[var(--lm-text-primary)]">
-                      Limes
+                      Rete
                     </h2>
                     <span className="rounded bg-[var(--lm-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--lm-text-secondary)]">
                       v{currentVer}
@@ -2708,6 +2737,35 @@ export function SettingsPane({
                 </div>
               </div>
             </section>
+
+            {/* Minimalist Tribute Quote (1969 ARPANET) */}
+            <footer className="pt-4 pb-6">
+              <figure
+                className="mx-auto max-w-md"
+                style={{
+                  fontFamily:
+                    'Georgia, "Kaiti SC", "STKaiti", "KaiTi", "Songti SC", serif',
+                }}
+              >
+                <blockquote className="text-center text-[13.5px] leading-7 text-[var(--lm-text-secondary)] italic">
+                  “1969 年，加州大学洛杉矶分校与斯坦福研究院通过电话专线实现了第一次计算机通讯。这是现代互联网的开端。”
+                </blockquote>
+                <figcaption className="mt-3 text-right text-[12px] tracking-wide text-[var(--lm-text-muted)] italic">
+                  Rete · by Z
+                </figcaption>
+              </figure>
+              {showLoEasterEgg ? (
+                <p
+                  className="animate-lm-fade-in mt-5 text-center text-[12px] tracking-wide text-[var(--lm-text-muted)] italic"
+                  style={{
+                    fontFamily:
+                      'Georgia, "Kaiti SC", "STKaiti", "KaiTi", "Songti SC", serif',
+                  }}
+                >
+                  1969.10.29 · &ldquo;LO&rdquo; — 致敬每一次纯粹的连接
+                </p>
+              ) : null}
+            </footer>
           </div>
         );
       }

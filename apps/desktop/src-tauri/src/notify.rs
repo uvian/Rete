@@ -253,7 +253,7 @@ pub fn show_desktop_notification_popup(app: &AppHandle, mut payload: DesktopNoti
             NOTIFY_WINDOW_LABEL,
             WebviewUrl::App("index.html?view=notify".into()),
         )
-        .title("Limes 新消息")
+        .title("Rete 新消息")
         .inner_size(width, height)
         .resizable(false)
         .decorations(false)

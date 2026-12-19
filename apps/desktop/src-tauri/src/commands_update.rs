@@ -199,7 +199,7 @@ fn launch_installer_detached(package_path: &std::path::Path) -> Result<(), Strin
             .spawn()
             .map_err(|err| {
                 warn!(%err, path = %clean_path.display(), "spawn installer failed");
-                "本地数据已安全保存，但未能拉起安装程序（可能被安全软件拦截），请重启 Limes 或手动运行已下载的安装包".to_string()
+                "本地数据已安全保存，但未能拉起安装程序（可能被安全软件拦截），请重启 Rete 或手动运行已下载的安装包".to_string()
             })?;
         Ok(())
     }

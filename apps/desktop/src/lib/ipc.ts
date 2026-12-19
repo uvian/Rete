@@ -1126,8 +1126,8 @@ export const limesApi = {
     const selected = await open({
       multiple: false,
       directory: false,
-      title: "选择 Limes 备份文件 (.limes-backup)",
-      filters: [{ name: "Limes 加密备份", extensions: ["limes-backup"] }],
+      title: "选择 Rete 备份文件 (.limes-backup)",
+      filters: [{ name: "Rete 加密备份", extensions: ["limes-backup"] }],
     });
     if (!selected || Array.isArray(selected)) return null;
     return selected;

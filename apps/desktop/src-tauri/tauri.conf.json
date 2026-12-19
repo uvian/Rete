@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Limes",
+  "productName": "Rete",
   "version": "0.1.0",
   "identifier": "com.limes.desktop",
   "build": {
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Limes",
+        "title": "Rete",
         "width": 1200,
         "height": 760,
         "minWidth": 420,

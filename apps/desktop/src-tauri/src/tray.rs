@@ -258,7 +258,7 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     info!("Rebuilding main WebView2 window from tray / single-instance activation");
     let build_res =
         WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
-            .title("Limes")
+            .title("Rete")
             .inner_size(1200.0, 760.0)
             .min_inner_size(420.0, 540.0)
             .center()
@@ -304,7 +304,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
     let hide_screenshot_label =
         format_tray_shortcut_label("隐藏主窗截图", &shortcuts.hide_screenshot);
 
-    let show_item = MenuItemBuilder::with_id(MENU_SHOW, "显示 Limes 主窗口").build(app)?;
+    let show_item = MenuItemBuilder::with_id(MENU_SHOW, "显示 Rete 主窗口").build(app)?;
     let screenshot_item = MenuItemBuilder::with_id(MENU_SCREENSHOT, screenshot_label).build(app)?;
     let hide_screenshot_item =
         MenuItemBuilder::with_id(MENU_HIDE_SCREENSHOT, hide_screenshot_label).build(app)?;
@@ -314,7 +314,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
     let refresh_item =
         MenuItemBuilder::with_id(MENU_REFRESH_NET, "重新发现局域网节点").build(app)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItemBuilder::with_id(MENU_QUIT, "彻底退出 Limes").build(app)?;
+    let quit_item = MenuItemBuilder::with_id(MENU_QUIT, "彻底退出 Rete").build(app)?;
 
     state.set_relay_menu_item(relay_item.clone());
     state.set_shortcut_menu_items(screenshot_item.clone(), hide_screenshot_item.clone());
@@ -335,7 +335,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
 
     let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip("Limes — 局域网办公即时通讯")
+        .tooltip("Rete — 局域网办公即时通讯")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| {
             let state = app.state::<DesktopAppState>();
