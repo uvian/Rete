@@ -18,6 +18,11 @@ use crate::models::{
 };
 use crate::part_transfer::part_path_for;
 
+/// Hidden system conversation ID used solely as the foreign-key anchor for Shared Cabinet
+/// (`V1.1-B`) `file_transfers` records so they integrate cleanly into Transfer Center without
+/// requiring a schema migration or polluting chat conversations/search/sync.
+pub const SHARE_CABINET_CONV_ID: &str = "__share_cabinet__";
+
 // ---------------------------------------------------------------------------
 // Row mappers
 // ---------------------------------------------------------------------------
@@ -481,9 +486,11 @@ pub fn get_conversation(
 pub fn list_conversations(conn: &Connection) -> Result<Vec<ConversationRecord>, StorageError> {
     let stmt = conn.prepare(
         "SELECT conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at
-         FROM conversations ORDER BY is_pinned DESC, last_msg_at DESC",
+         FROM conversations
+         WHERE conv_id != ?1
+         ORDER BY is_pinned DESC, last_msg_at DESC",
     )?;
-    collect_rows(stmt, [], map_conversation)
+    collect_rows(stmt, params![SHARE_CABINET_CONV_ID], map_conversation)
 }
 
 pub fn set_conversation_pinned(
@@ -762,7 +769,7 @@ pub fn insert_message(
             params![msg.msg_id, msg.created_at, msg.conv_id],
         )?;
 
-        if msg.status != MessageStatus::Recalled {
+        if msg.status != MessageStatus::Recalled && msg.conv_id != SHARE_CABINET_CONV_ID {
             let source = match searchable_override {
                 Some(s) => s.to_string(),
                 None => extract_searchable_source(msg.msg_type.as_str(), &msg.content),
@@ -906,11 +913,15 @@ pub fn list_all_messages_since(
     let stmt = conn.prepare(
         "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
          FROM messages
-         WHERE created_at >= ?1
+         WHERE created_at >= ?1 AND conv_id != ?2
          ORDER BY created_at ASC, msg_id ASC
-         LIMIT ?2",
+         LIMIT ?3",
     )?;
-    collect_rows(stmt, params![since_ts, limit_i64], map_message)
+    collect_rows(
+        stmt,
+        params![since_ts, SHARE_CABINET_CONV_ID, limit_i64],
+        map_message,
+    )
 }
 
 pub fn list_messages_in_range(
@@ -1300,10 +1311,10 @@ pub fn list_active_dates_in_month_scope(
         None => {
             let mut stmt = conn.prepare(
                 "SELECT created_at FROM messages
-                 WHERE created_at >= ?1 AND created_at < ?2
+                 WHERE created_at >= ?1 AND created_at < ?2 AND conv_id != ?3
                  ORDER BY created_at ASC",
             )?;
-            let mut rows = stmt.query(params![start_ms, end_ms])?;
+            let mut rows = stmt.query(params![start_ms, end_ms, SHARE_CABINET_CONV_ID])?;
             while let Some(row) = rows.next()? {
                 let ts: i64 = row.get(0)?;
                 days.insert(day_of_month_local(ts, tz_offset_minutes));
@@ -1572,16 +1583,21 @@ pub fn search_file_transfers(
                  FROM file_transfers ft
                  INNER JOIN messages m ON m.msg_id = ft.msg_id
                  WHERE m.status != 'recalled'
+                   AND m.conv_id != ?3
                    AND (ft.file_name LIKE ?1 OR ft.rel_path LIKE ?1)
                  ORDER BY m.created_at DESC, ft.updated_at DESC
                  LIMIT ?2",
             )?;
-            collect_rows(stmt, params![pattern, limit_i64], |row| {
-                let ft = map_file_transfer(row)?;
-                let cid: String = row.get(14)?;
-                let created_at: i64 = row.get(15)?;
-                Ok((ft, cid, created_at))
-            })
+            collect_rows(
+                stmt,
+                params![pattern, limit_i64, SHARE_CABINET_CONV_ID],
+                |row| {
+                    let ft = map_file_transfer(row)?;
+                    let cid: String = row.get(14)?;
+                    let created_at: i64 = row.get(15)?;
+                    Ok((ft, cid, created_at))
+                },
+            )
         }
     }
 }
@@ -1612,6 +1628,9 @@ pub fn query_media_transfers(
     if let Some(cid) = filter.conv_id.as_deref().filter(|s| !s.is_empty()) {
         values.push(SqlValue::Text(cid.to_string()));
         conditions.push(format!("m.conv_id = ?{}", values.len()));
+    } else {
+        values.push(SqlValue::Text(SHARE_CABINET_CONV_ID.to_string()));
+        conditions.push(format!("m.conv_id != ?{}", values.len()));
     }
 
     match filter.media_kind {
@@ -1707,11 +1726,11 @@ pub fn list_media_senders(
                 "SELECT m.sender_uid
                  FROM file_transfers ft
                  INNER JOIN messages m ON m.msg_id = ft.msg_id
-                 WHERE m.status != 'recalled'
+                 WHERE m.status != 'recalled' AND m.conv_id != ?1
                  GROUP BY m.sender_uid
                  ORDER BY MAX(m.created_at) DESC",
             )?;
-            collect_rows(stmt, [], |row| Ok(row.get(0)?))
+            collect_rows(stmt, params![SHARE_CABINET_CONV_ID], |row| Ok(row.get(0)?))
         }
     }
 }

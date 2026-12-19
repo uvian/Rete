@@ -584,7 +584,9 @@ fn print_core_event(ev: CoreEvent, last_pct: &AtomicU64, started: Instant) {
         CoreEvent::UpdateDownloadFailed { version, reason } => {
             println!("[UPDATE] failed v{version}: {reason}");
         }
-        CoreEvent::UpdateStatusChanged => {}
+        CoreEvent::UpdateStatusChanged
+        | CoreEvent::ShareCabinetsChanged
+        | CoreEvent::RemoteShareCabinetsUpdated => {}
     }
 }
 

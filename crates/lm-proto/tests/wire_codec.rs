@@ -814,3 +814,119 @@ fn signed_update_manifest_frames_semver_and_validation() {
     bad_ver.version = "latest".to_string();
     assert!(bad_ver.validate().is_err());
 }
+
+#[test]
+fn share_cabinet_frames_roundtrip_and_path_validation() {
+    use lm_proto::{
+        CAP_SHARE_ACTIVE, CAP_SHARE_CABINET, ShareCabinetSummary, ShareEntry, ShareErrorCode,
+        ShareListRequest, ShareListResponse, ShareMetaRequest, ShareMetaResponse, SharePullRequest,
+        SharePullResponse, ShareSearchRequest, ShareSearchResponse, validate_share_rel_path,
+    };
+
+    assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_SHARE_CABINET));
+    assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_SHARE_CABINET));
+    assert!(!has_capability(CAP_DEFAULT_DESKTOP, CAP_SHARE_ACTIVE));
+
+    let frames = vec![
+        ControlFrame::ShareMetaRequest(ShareMetaRequest { share_id: None }),
+        ControlFrame::ShareMetaRequest(ShareMetaRequest {
+            share_id: Some("01JSHARE00001".to_string()),
+        }),
+        ControlFrame::ShareMetaResponse(ShareMetaResponse {
+            cabinets: vec![ShareCabinetSummary {
+                share_id: "01JSHARE00001".to_string(),
+                name: "控规图纸共享".to_string(),
+                requires_passcode: true,
+                file_count: 42,
+                total_bytes: 128_000_000,
+                updated_at_ms: 1_766_000_000_000,
+            }],
+        }),
+        ControlFrame::ShareListRequest(ShareListRequest {
+            share_id: "01JSHARE00001".to_string(),
+            rel_path: "图纸/2026".to_string(),
+            passcode: Some("123456".to_string()),
+        }),
+        ControlFrame::ShareListResponse(ShareListResponse {
+            share_id: "01JSHARE00001".to_string(),
+            rel_path: "图纸/2026".to_string(),
+            entries: vec![
+                ShareEntry {
+                    name: "总平面".to_string(),
+                    rel_path: "图纸/2026/总平面".to_string(),
+                    is_dir: true,
+                    size: 0,
+                    modified_at_ms: 1_766_000_000_000,
+                },
+                ShareEntry {
+                    name: "控规总图_v3.dwg".to_string(),
+                    rel_path: "图纸/2026/控规总图_v3.dwg".to_string(),
+                    is_dir: false,
+                    size: 4_500_000,
+                    modified_at_ms: 1_766_000_001_000,
+                },
+            ],
+            truncated: false,
+            error: None,
+        }),
+        ControlFrame::ShareSearchRequest(ShareSearchRequest {
+            share_id: "01JSHARE00001".to_string(),
+            query: "总图".to_string(),
+            base_rel_path: String::new(),
+            passcode: None,
+            limit: 50,
+        }),
+        ControlFrame::ShareSearchResponse(ShareSearchResponse {
+            share_id: "01JSHARE00001".to_string(),
+            query: "总图".to_string(),
+            entries: Vec::new(),
+            truncated: false,
+            error: Some(ShareErrorCode::RateLimited {
+                retry_after_secs: 60,
+            }),
+        }),
+        ControlFrame::SharePullRequest(SharePullRequest {
+            share_id: "01JSHARE00001".to_string(),
+            rel_path: "图纸/2026/控规总图_v3.dwg".to_string(),
+            transfer_id: "01JTR00001".to_string(),
+            passcode: Some("123456".to_string()),
+        }),
+        ControlFrame::SharePullResponse(SharePullResponse {
+            share_id: "01JSHARE00001".to_string(),
+            rel_path: "图纸/2026/控规总图_v3.dwg".to_string(),
+            transfer_id: "01JTR00001".to_string(),
+            accepted: true,
+            file_name: "控规总图_v3.dwg".to_string(),
+            file_size: 4_500_000,
+            error: None,
+        }),
+    ];
+
+    for frame in frames {
+        let wire = encode_length_prefixed(&frame, MAX_CONTROL_FRAME_BYTES).unwrap();
+        let (decoded, consumed): (ControlFrame, usize) =
+            decode_length_prefixed(&wire, MAX_CONTROL_FRAME_BYTES).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert_eq!(decoded, frame);
+    }
+
+    // Strict wire path rejection checks.
+    for bad in [
+        "../secret.txt",
+        "a/../../b",
+        "/etc/passwd",
+        "\\Windows\\win.ini",
+        "C:\\Windows\\win.ini",
+        "file.txt:ads",
+        "bad\0file",
+        "bad*glob.txt",
+    ] {
+        assert!(
+            validate_share_rel_path(bad, true).is_err(),
+            "expected error for '{bad}'"
+        );
+    }
+    assert!(validate_share_rel_path("", true).is_ok());
+    assert!(validate_share_rel_path("", false).is_err());
+    assert!(validate_share_rel_path("图纸/2026/总图.dwg", false).is_ok());
+}

@@ -399,6 +399,41 @@ pub struct UpdateSettingsConfig {
     pub trusted_publisher_pks: Vec<String>,
 }
 
+/// Access visibility scope for a local read-only Shared Cabinet (V1.1-B).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareVisibility {
+    /// Visible to all non-blocked colleagues on the LAN.
+    #[default]
+    AllPeers,
+    /// Visible only to explicitly selected colleagues and/or members of selected groups.
+    SelectedTargets,
+}
+
+/// Single persisted read-only Shared Cabinet definition stored under `[share]` in `limes.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShareCabinetConfig {
+    pub share_id: String,
+    pub name: String,
+    pub root_path: PathBuf,
+    pub enabled: bool,
+    pub visibility: ShareVisibility,
+    pub allowed_user_ids: Vec<String>,
+    pub allowed_group_ids: Vec<String>,
+    /// Salted verification hash (`v1:<salt_hex>:<blake3_hex>`); plaintext passcode is NEVER stored.
+    pub passcode_hash: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// `[share]` section persisted in `<DataDir>/limes.toml` (V1.1-B LAN read-only Shared Cabinet).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShareSettingsConfig {
+    pub cabinets: Vec<ShareCabinetConfig>,
+}
+
 /// Root configuration stored in `<DataDir>/limes.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -414,6 +449,7 @@ pub struct LimesConfig {
     pub shortcuts: ShortcutsConfig,
     pub ocr: OcrSettingsConfig,
     pub update: UpdateSettingsConfig,
+    pub share: ShareSettingsConfig,
 }
 
 impl LimesConfig {
@@ -628,6 +664,46 @@ hide_preview = true
         let reloaded = LimesConfig::load_or_default(&layout.config_path()).expect("reload config");
         assert_eq!(reloaded.profile, cfg.profile);
         assert_eq!(reloaded.update, cfg.update);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn share_settings_roundtrip_and_legacy_defaults() {
+        let legacy_toml = "[general]\ntheme_mode = \"light\"\n";
+        let legacy: LimesConfig = toml::from_str(legacy_toml).expect("parse legacy");
+        assert!(legacy.share.cabinets.is_empty());
+
+        let base = if Path::new("D:\\").exists() {
+            PathBuf::from("D:\\Cache\\limes\\test-tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!("limes-cfg-share-{}", ulid::Ulid::new()));
+        let layout = DataDirLayout::new(&dir);
+        layout.ensure_dirs().expect("ensure dirs");
+
+        let cfg = LimesConfig {
+            share: ShareSettingsConfig {
+                cabinets: vec![ShareCabinetConfig {
+                    share_id: "01JSHARE000000000000000001".to_string(),
+                    name: "项目图纸".to_string(),
+                    root_path: dir.clone(),
+                    enabled: true,
+                    visibility: ShareVisibility::SelectedTargets,
+                    allowed_user_ids: vec!["a".repeat(64)],
+                    allowed_group_ids: vec!["grp-01".to_string()],
+                    passcode_hash: Some(format!("v1:{}:{}", "1".repeat(32), "2".repeat(64))),
+                    created_at_ms: 1_766_000_000_000,
+                    updated_at_ms: 1_766_000_000_500,
+                }],
+            },
+            ..Default::default()
+        };
+
+        cfg.save_atomic(&layout.config_path()).expect("save config");
+        let reloaded = LimesConfig::load_or_default(&layout.config_path()).expect("reload config");
+        assert_eq!(reloaded.share, cfg.share);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

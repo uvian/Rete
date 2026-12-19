@@ -3164,3 +3164,520 @@ async fn v11a_signed_lan_p2p_auto_update_e2e_and_security_guards() {
     seeder.shutdown().await;
     newer.shutdown().await;
 }
+
+// ===========================================================================
+// Test 15: V1.1-B Shared Cabinet (ACL, Passcode Rate-Limit, Sandbox, Stream 0x02 Pull)
+// ===========================================================================
+
+#[tokio::test]
+async fn v1_1_b_shared_cabinet_acl_passcode_sandbox_and_stream02_pull() {
+    use lm_core::{PasscodeUpdate, UpsertShareCabinetInput};
+    use lm_proto::ShareErrorCode;
+    use lm_storage::{ShareVisibility, TransferState};
+
+    let dir_a = TempDir::new("v11b-alice");
+    let dir_b = TempDir::new("v11b-bob");
+    let dir_c = TempDir::new("v11b-charlie");
+    let dir_share_parent = TempDir::new("v11b-share-fs");
+
+    let shared_root = dir_share_parent.path().join("project_docs");
+    let nested_dir = shared_root.join("图纸");
+    let outside_secret = dir_share_parent.path().join("outside_secret");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    std::fs::create_dir_all(&outside_secret).unwrap();
+
+    let payload_bytes: Vec<u8> = (0..(1536 * 1024))
+        .map(|i| ((i * 73 + 19) % 251) as u8)
+        .collect();
+    std::fs::write(nested_dir.join("控规总图_v3.bin"), &payload_bytes).unwrap();
+    std::fs::write(shared_root.join("说明.txt"), b"readonly cabinet readme").unwrap();
+    std::fs::write(outside_secret.join("机密工资表.txt"), b"DO_NOT_LEAK").unwrap();
+
+    // Plant an escaping Windows Junction / Unix symlink inside the shared directory.
+    let escape_link = shared_root.join("escape_link");
+    let created_link = {
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &escape_link.to_string_lossy(),
+                    &outside_secret.to_string_lossy(),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_secret, &escape_link).is_ok()
+        }
+    };
+    assert!(
+        created_link,
+        "failed to create test escape junction/symlink"
+    );
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "Alice",
+            "Alice-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_b.path(),
+            "Bob",
+            "Bob-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_c.path(),
+            "Charlie",
+            "Charlie-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let charlie = nodes.pop().unwrap();
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    let alice_uid = alice.user_id();
+    let alice_did = alice.device_id();
+    let bob_uid = bob.user_id();
+    let charlie_uid = charlie.user_id();
+
+    wait_for_user_online(&alice, bob_uid, Duration::from_secs(6)).await;
+    wait_for_user_online(&alice, charlie_uid, Duration::from_secs(6)).await;
+    wait_for_user_online(&bob, alice_uid, Duration::from_secs(6)).await;
+    wait_for_user_online(&charlie, alice_uid, Duration::from_secs(6)).await;
+
+    // 1. Alice configures a password-protected cabinet visible ONLY to Bob.
+    let cab = alice
+        .upsert_local_share_cabinet(UpsertShareCabinetInput {
+            share_id: None,
+            name: "规划图纸柜".to_string(),
+            root_path: shared_root.clone(),
+            enabled: true,
+            visibility: ShareVisibility::SelectedTargets,
+            allowed_user_ids: vec![lm_core::id_to_hex(&bob_uid)],
+            allowed_group_ids: Vec::new(),
+            passcode: PasscodeUpdate::Set("Office#2026".to_string()),
+        })
+        .await
+        .expect("alice create cabinet");
+    assert!(cab.enabled);
+    assert!(cab.has_passcode);
+    assert_eq!(
+        cab.file_count, 2,
+        "must not count files inside escaping junction"
+    );
+
+    // Verify limes.toml persisted cabinet WITHOUT plaintext passcode!
+    let raw_toml =
+        std::fs::read_to_string(alice.storage().layout().config_path()).expect("read limes.toml");
+    assert!(raw_toml.contains("规划图纸柜"));
+    assert!(!raw_toml.contains("Office#2026"));
+
+    // 2. Discovery respects access visibility: Bob sees it; Charlie does NOT.
+    let bob_cabs = bob
+        .discover_remote_share_cabinets()
+        .await
+        .expect("bob discover");
+    assert_eq!(bob_cabs.len(), 1);
+    assert_eq!(bob_cabs[0].summary.share_id, cab.share_id);
+    assert!(bob_cabs[0].summary.requires_passcode);
+
+    let charlie_cabs = charlie
+        .discover_remote_share_cabinets()
+        .await
+        .expect("charlie discover");
+    assert!(
+        charlie_cabs.is_empty(),
+        "unauthorized Charlie must not see Bob-only cabinet"
+    );
+    let charlie_probe = charlie
+        .browse_remote_share_dir(
+            alice_did,
+            cab.share_id.clone(),
+            String::new(),
+            Some("Office#2026".to_string()),
+        )
+        .await
+        .expect("charlie probe reply");
+    assert_eq!(charlie_probe.error, Some(ShareErrorCode::AccessDenied));
+
+    // 3. Passcode auth & constant-time verification + failure rate-limiting.
+    let no_code = bob
+        .browse_remote_share_dir(alice_did, cab.share_id.clone(), String::new(), None)
+        .await
+        .expect("no code reply");
+    assert_eq!(no_code.error, Some(ShareErrorCode::AuthRequired));
+
+    // Create a second cabinet to test 5-failure lockout independently so Bob can still browse `cab`.
+    let lock_cab = alice
+        .upsert_local_share_cabinet(UpsertShareCabinetInput {
+            share_id: None,
+            name: "限频测试柜".to_string(),
+            root_path: shared_root.clone(),
+            enabled: true,
+            visibility: ShareVisibility::AllPeers,
+            allowed_user_ids: Vec::new(),
+            allowed_group_ids: Vec::new(),
+            passcode: PasscodeUpdate::Set("RightPass".to_string()),
+        })
+        .await
+        .expect("create lock_cab");
+
+    for _ in 0..4 {
+        let bad = bob
+            .browse_remote_share_dir(
+                alice_did,
+                lock_cab.share_id.clone(),
+                String::new(),
+                Some("WrongPass".to_string()),
+            )
+            .await
+            .expect("wrong pass reply");
+        assert_eq!(bad.error, Some(ShareErrorCode::InvalidPasscode));
+    }
+    let locked = bob
+        .browse_remote_share_dir(
+            alice_did,
+            lock_cab.share_id.clone(),
+            String::new(),
+            Some("WrongPass".to_string()),
+        )
+        .await
+        .expect("5th failure locks out");
+    assert!(matches!(
+        locked.error,
+        Some(ShareErrorCode::RateLimited {
+            retry_after_secs
+        }) if retry_after_secs > 0
+    ));
+    // Even the RIGHT password is blocked while locked out!
+    let still_locked = bob
+        .browse_remote_share_dir(
+            alice_did,
+            lock_cab.share_id.clone(),
+            String::new(),
+            Some("RightPass".to_string()),
+        )
+        .await
+        .expect("locked out reply");
+    assert!(matches!(
+        still_locked.error,
+        Some(ShareErrorCode::RateLimited { .. })
+    ));
+
+    // 4. Bob browses & searches `cab` with correct passcode; escaping junction MUST be invisible & blocked.
+    let list_root = bob
+        .browse_remote_share_dir(
+            alice_did,
+            cab.share_id.clone(),
+            String::new(),
+            Some("Office#2026".to_string()),
+        )
+        .await
+        .expect("bob list root");
+    assert_eq!(list_root.error, None);
+    let names: Vec<&str> = list_root.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["图纸", "说明.txt"]);
+
+    // Direct escape via junction MUST fail with InvalidPath!
+    let escape_browse = bob
+        .browse_remote_share_dir(
+            alice_did,
+            cab.share_id.clone(),
+            "escape_link".to_string(),
+            Some("Office#2026".to_string()),
+        )
+        .await
+        .expect("escape browse reply");
+    assert_eq!(escape_browse.error, Some(ShareErrorCode::InvalidPath));
+
+    let escape_pull = bob
+        .pull_remote_share_file(
+            alice_did,
+            cab.share_id.clone(),
+            "escape_link/机密工资表.txt".to_string(),
+            Some("Office#2026".to_string()),
+        )
+        .await;
+    assert!(
+        escape_pull.is_err(),
+        "pulling through escaping junction MUST be rejected"
+    );
+
+    // Search finds nested Chinese file and never leaks outside secrets.
+    let search_hit = bob
+        .search_remote_share_files(
+            alice_did,
+            cab.share_id.clone(),
+            "总图".to_string(),
+            String::new(),
+            Some("Office#2026".to_string()),
+            20,
+        )
+        .await
+        .expect("bob search");
+    assert_eq!(search_hit.error, None);
+    assert_eq!(search_hit.entries.len(), 1);
+    assert_eq!(search_hit.entries[0].rel_path, "图纸/控规总图_v3.bin");
+
+    let search_secret = bob
+        .search_remote_share_files(
+            alice_did,
+            cab.share_id.clone(),
+            "工资".to_string(),
+            String::new(),
+            Some("Office#2026".to_string()),
+            20,
+        )
+        .await
+        .expect("bob search secret");
+    assert!(search_secret.entries.is_empty());
+
+    // 5. Bob pulls 1.5 MiB nested file over QUIC Stream 0x02 -> verified atomic rename + Transfer Center record.
+    let mut bob_ev = bob.subscribe();
+    let started = bob
+        .pull_remote_share_file(
+            alice_did,
+            cab.share_id.clone(),
+            "图纸/控规总图_v3.bin".to_string(),
+            Some("Office#2026".to_string()),
+        )
+        .await
+        .expect("bob pull file");
+    assert_eq!(started.file_name, "控规总图_v3.bin");
+    assert_eq!(started.file_size, payload_bytes.len() as u64);
+
+    let saved_path = wait_event(&mut bob_ev, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            local_path,
+            ..
+        } if transfer_id == started.transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert!(saved_path.is_file());
+    assert_eq!(std::fs::read(&saved_path).unwrap(), payload_bytes);
+
+    // Unified into Transfer Center (`file_transfers` table) WITHOUT polluting chat conversations!
+    let bob_transfers = bob
+        .storage()
+        .list_all_file_transfers_with_conv()
+        .await
+        .unwrap();
+    let matched_ft = bob_transfers
+        .iter()
+        .find(|(ft, _)| ft.transfer_id == started.transfer_id)
+        .expect("shared cabinet pull must appear in Transfer Center");
+    assert_eq!(matched_ft.0.state, TransferState::Done);
+
+    let bob_convs = bob.storage().list_conversations().await.unwrap();
+    assert!(
+        bob_convs
+            .iter()
+            .all(|c| c.conv_id != lm_storage::SHARE_CABINET_CONV_ID),
+        "hidden share anchor conversation must never appear in chat sidebar"
+    );
+
+    // 6. Pausing cabinet blocks further access; removing cleans config while keeping disk intact.
+    alice
+        .set_local_share_cabinet_enabled(&cab.share_id, false)
+        .await
+        .expect("pause cabinet");
+    let paused_resp = bob
+        .browse_remote_share_dir(
+            alice_did,
+            cab.share_id.clone(),
+            String::new(),
+            Some("Office#2026".to_string()),
+        )
+        .await
+        .expect("paused reply");
+    assert_eq!(paused_resp.error, Some(ShareErrorCode::Paused));
+
+    assert!(
+        alice
+            .remove_local_share_cabinet(&cab.share_id)
+            .await
+            .expect("remove cabinet")
+    );
+    assert!(shared_root.join("说明.txt").is_file());
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+    charlie.shutdown().await;
+}
+
+// ===========================================================================
+// Test 16: V1.1-B Cross-Subnet Relayed Shared Cabinet Browse & Stream 0x02 Pull
+// ===========================================================================
+
+#[tokio::test]
+async fn v1_1_b_shared_cabinet_cross_subnet_relayed_browse_and_pull() {
+    use lm_core::{PasscodeUpdate, UpsertShareCabinetInput};
+    use lm_storage::ShareVisibility;
+
+    let dir_a = TempDir::new("xshare-host");
+    let dir_b = TempDir::new("xshare-bridge");
+    let dir_c = TempDir::new("xshare-client");
+    let dir_docs = TempDir::new("xshare-docs");
+
+    let file_bytes: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 29 + 7) % 251) as u8)
+        .collect();
+    std::fs::write(dir_docs.path().join("跨网段方案.pdf"), &file_bytes).unwrap();
+
+    let ports = reserve_free_udp_ports(4);
+    let (p_a, p_b1, p_b2, p_c) = (ports[0], ports[1], ports[2], ports[3]);
+    let bind_ip = test_bind_ip();
+    let addr_a = SocketAddr::new(IpAddr::V4(bind_ip), p_a);
+    let addr_b1 = SocketAddr::new(IpAddr::V4(bind_ip), p_b1);
+    let addr_b2 = SocketAddr::new(IpAddr::V4(bind_ip), p_b2);
+    let addr_c = SocketAddr::new(IpAddr::V4(bind_ip), p_c);
+
+    let sub_a = SimulatedSubnet::with_port(
+        "wired",
+        Ipv4Addr::new(192, 168, 10, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_a,
+    )
+    .with_targets(vec![addr_b1]);
+    let sub_b1 = SimulatedSubnet::with_port(
+        "wired",
+        Ipv4Addr::new(192, 168, 10, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_b1,
+    )
+    .with_targets(vec![addr_a]);
+    let sub_b2 = SimulatedSubnet::with_port(
+        "wifi",
+        Ipv4Addr::new(10, 20, 0, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_b2,
+    )
+    .with_targets(vec![addr_c]);
+    let sub_c = SimulatedSubnet::with_port(
+        "wifi",
+        Ipv4Addr::new(10, 20, 0, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_c,
+    )
+    .with_targets(vec![addr_b2]);
+
+    let cfg_a = fast_loopback_config(
+        dir_a.path(),
+        "WiredHost",
+        "PC-A",
+        DeviceType::Desktop,
+        sub_a,
+    );
+    let mut cfg_b = fast_loopback_config(
+        dir_b.path(),
+        "Bridge",
+        "Bridge-PC",
+        DeviceType::Desktop,
+        sub_b1,
+    );
+    cfg_b.simulated_subnets.push(sub_b2);
+    let cfg_c = fast_loopback_config(
+        dir_c.path(),
+        "WifiColleague",
+        "PC-C",
+        DeviceType::Desktop,
+        sub_c,
+    );
+
+    let node_a = LimesCore::start(cfg_a).await.expect("start host A");
+    let node_b = LimesCore::start(cfg_b).await.expect("start bridge B");
+    let node_c = LimesCore::start(cfg_c).await.expect("start client C");
+
+    let uid_a = node_a.user_id();
+    let did_a = node_a.device_id();
+    let uid_c = node_c.user_id();
+
+    // Wait for Bridge Gossip to make A reachable from C via Route::Relayed!
+    wait_for_user_online(&node_c, uid_a, Duration::from_secs(8)).await;
+    wait_for_user_online(&node_a, uid_c, Duration::from_secs(8)).await;
+
+    let route_to_a = node_c
+        .routes()
+        .into_iter()
+        .find(|r| r.device_id == did_a)
+        .expect("C has route to A");
+    assert!(
+        route_to_a.route.is_relayed(),
+        "C must reach A via dual-NIC bridge relay"
+    );
+
+    let cab = node_a
+        .upsert_local_share_cabinet(UpsertShareCabinetInput {
+            share_id: None,
+            name: "跨网段共享资料".to_string(),
+            root_path: dir_docs.path().to_path_buf(),
+            enabled: true,
+            visibility: ShareVisibility::AllPeers,
+            allowed_user_ids: Vec::new(),
+            allowed_group_ids: Vec::new(),
+            passcode: PasscodeUpdate::Clear,
+        })
+        .await
+        .expect("A opens shared cabinet");
+
+    let discovered = node_c
+        .discover_remote_share_cabinets()
+        .await
+        .expect("C discovers relayed cabinet");
+    assert_eq!(discovered.len(), 1);
+    assert!(discovered[0].route.is_relayed());
+    assert_eq!(discovered[0].summary.share_id, cab.share_id);
+
+    let listing = node_c
+        .browse_remote_share_dir(did_a, cab.share_id.clone(), String::new(), None)
+        .await
+        .expect("C browses relayed cabinet");
+    assert_eq!(listing.error, None);
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].name, "跨网段方案.pdf");
+
+    let mut c_ev = node_c.subscribe();
+    let started = node_c
+        .pull_remote_share_file(
+            did_a,
+            cab.share_id.clone(),
+            "跨网段方案.pdf".to_string(),
+            None,
+        )
+        .await
+        .expect("C pulls relayed file");
+
+    let saved = wait_event(&mut c_ev, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            local_path,
+            ..
+        } if transfer_id == started.transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert_eq!(std::fs::read(&saved).unwrap(), file_bytes);
+
+    // Bridge relayed bytes without writing anything to Bridge's RecvFiles!
+    let bridge_stats = node_b.relay_stats().expect("bridge relay stats");
+    assert!(bridge_stats.total_bytes_relayed >= file_bytes.len() as u64);
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+    node_c.shutdown().await;
+}

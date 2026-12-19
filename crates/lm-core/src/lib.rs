@@ -9,6 +9,7 @@ pub mod events;
 pub mod handlers;
 pub mod identity;
 pub mod raffle;
+pub mod share;
 pub mod state;
 pub mod update;
 pub mod web_share;
@@ -29,6 +30,11 @@ pub use raffle::{
     compute_blind_box_deck, compute_signup_outcome, compute_signup_seed,
     deterministic_shuffle_indices, next_unclaimed_blind_box_slot, sanitize_blind_box_pool,
     verify_blind_box,
+};
+pub use share::{
+    LocalShareCabinetSnapshot, PasscodeUpdate, RemoteShareCabinetInfo, ShareBatchPullItemResult,
+    SharePullStartResult, UpsertShareCabinetInput, hash_share_passcode, humanize_share_error,
+    verify_share_passcode,
 };
 pub use state::{
     AckEntry, AckNoticeExtra, JielongEntry, MAX_STICKER_BYTES, PollCardExtra, PollMode,

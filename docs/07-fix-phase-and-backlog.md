@@ -21,7 +21,7 @@
 | **Fix-5B** | 群聊实时互动抓阄 / 盲盒抽签卡片（可复验公平性 & 离线同步补偿） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 无（复用 v2 `messages.extra_json`） | ✅ 已完成 | `feat(desktop,core): add live interactive group raffle cards with verifiable fairness` |
 | **Fix-6** | 全链路「直达文件所在位置」、传输中心检索/清理/消息溯源与离线无黑边 Emoji | `lm-storage`、`lm-core`、`apps/desktop` | 无 | ✅ 已完成 | `fix(desktop,storage): add transfer history search/cleanup, reliable file reveal, and clean offline emoji` |
 | **V1.1-A** | 局域网 P2P Ed25519 签名自动更新 & 同账号多端资料实时双向同步 | `lm-proto`、`lm-crypto`、`lm-storage`、`lm-net`、`lm-core`、`tools/cli-node`、`apps/desktop` | 无 | ✅ 已完成 | `feat(core,desktop): add signed lan p2p auto-update and same-account profile live sync` |
-| **V1.1-B** | 局域网“临时共享柜”（替代 Windows SMB 共享） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 按需增量 v3 | 🗓️ Backlog | - |
+| **V1.1-B** | 局域网“临时共享柜”（替代 Windows SMB 共享） | `lm-proto`、`lm-storage`、`lm-net`、`lm-core`、`apps/desktop` | 无（`limes.toml` 持久化，复用既有 `file_transfers`） | ✅ 已完成 | `feat(core,desktop): add read-only lan shared cabinet with sandbox, acl, passcode rate-limiting, and stream 0x02 pull` |
 | **V1.1-C** | 纯内网低延迟“看屏幕 + 画笔标注”（依赖 Session 7B 捕获底座） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 无 | 🗓️ Backlog | - |
 
 ---
@@ -238,11 +238,13 @@
   - **同账号多端资料热同步**：`lm-core` 统一基于 `(profile_version, updated_at_ms)` LWW 合并并热更新内存 `local_profile`、`identity.key`、UDP `DiscoveryBeacon` 与 `SelfProfileUpdated` 事件；桌面端同步原子落盘 `limes.toml` `[profile]` 并即时刷新左上角头像与资料展示。
   - **验收 Commit**：`feat(core,desktop): add signed lan p2p auto-update and same-account profile live sync`。
 
-### V1.1-B：局域网“临时共享柜”（替代 Windows SMB 共享）
+### V1.1-B：局域网“临时共享柜”（替代 Windows SMB 共享）（✅ 已完成）
 - **定位**：零系统权限配置、跨有线/Wi-Fi 网段可用的只读文件共享。
-- **核心设计**：
-  - 在「工作台」允许用户将任意本地文件夹设为只读共享柜，可设置访问密码或限定指定群组/同事可见。
-  - 远端同事在 Limes 内实时浏览目录树、按文件名检索并按需拉取单文件，传输通道直接复用 QUIC Stream `0x02` 分片断点续传与双网卡跃点中继。
+- **已落地实现**：
+  - **只读共享协议与向后兼容**：`lm-proto` 在 `ControlFrame` 末尾追加 `ShareMetaRequest`/`ShareMetaResponse`、`ShareListRequest`/`ShareListResponse`、`ShareSearchRequest`/`ShareSearchResponse`、`SharePullRequest`/`SharePullResponse` 并新增 `CAP_SHARE_CABINET` / `CAP_SHARE_ACTIVE` 能力位，不向旧版节点误发新帧。
+  - **绝对只读与防逃逸防护**：`lm-core/src/share.rs` 对远端相对路径严格拦截 `..`、盘符、绝对/UNC 路径、`:` 与非法字符，并以 `canonicalize()` 穿透符号链接与 Windows Junction 后强校验真实路径位于共享根目录内（列表、检索与统计同步过滤越界链接）。
+  - **权限范围、口令限频与零迁移持久化**：共享柜配置通过 `#[serde(default)]` 持久化至 `limes.toml` `[share]`（不改 SQLite 表结构）；支持全体同事或指定群组/同事可见、可选加盐口令恒定时间校验（`ct_eq_hash`）及 5 次错误触发 60 秒限频冷却。
+  - **高速传输与工作台界面**：文件拉取直接复用 Stream `0x02` 分片断点续传、512MB 磁盘余量预检、`.part` 原子落盘及双网卡 Stream `0x03` 跃点中继，统一纳入「传输中心」管理且不污染聊天会话；工作台新增「文件共享柜」（我的共享柜 / 发现共享柜、面包屑浏览、关键词检索、单文件及批量下载与本地定位）。
 
 ### V1.1-C：纯内网低延迟“看屏幕 + 画笔标注”（轻量远程协助）
 - **前置依赖**：依赖 **Session 7B** 的 Win32 高性能屏幕捕获与 `tiny-skia` 原生透明窗口底座，排在 Session 7B 之后可最大化复用底层代码。

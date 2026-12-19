@@ -216,6 +216,10 @@ pub enum CoreEvent {
     },
     /// Emitted when local release sharing state changes (imported / cleared).
     UpdateStatusChanged,
+    /// Emitted when local Shared Cabinet configuration or stats change (V1.1-B).
+    ShareCabinetsChanged,
+    /// Emitted when discovered remote peers' Shared Cabinets list changes (V1.1-B).
+    RemoteShareCabinetsUpdated,
 }
 
 /// Outcome of sending a direct message (including offline outbox & pre-synced notice info).

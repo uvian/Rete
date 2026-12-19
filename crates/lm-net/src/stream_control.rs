@@ -354,5 +354,13 @@ fn frame_variant_name(frame: &ControlFrame) -> &'static str {
         ControlFrame::UpdateAnnounce(_) => "UpdateAnnounce",
         ControlFrame::UpdateQuery(_) => "UpdateQuery",
         ControlFrame::UpdatePackageRequest(_) => "UpdatePackageRequest",
+        ControlFrame::ShareMetaRequest(_) => "ShareMetaRequest",
+        ControlFrame::ShareMetaResponse(_) => "ShareMetaResponse",
+        ControlFrame::ShareListRequest(_) => "ShareListRequest",
+        ControlFrame::ShareListResponse(_) => "ShareListResponse",
+        ControlFrame::ShareSearchRequest(_) => "ShareSearchRequest",
+        ControlFrame::ShareSearchResponse(_) => "ShareSearchResponse",
+        ControlFrame::SharePullRequest(_) => "SharePullRequest",
+        ControlFrame::SharePullResponse(_) => "SharePullResponse",
     }
 }

@@ -21,13 +21,15 @@ use lm_proto::{
     DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceId, EphemeralFrame, FileOffer, FileRejectReason,
     HandshakeRejectReason, MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus,
     PairingClientHello, PairingRequest, PairingResponse, PairingServerHello, PresenceStatus,
-    RaffleAction, RaffleActionKind, SyncBatch, SyncScope, UpdateAnnounce, UpdatePackageRequest,
-    UpdateQuery, UserId, has_capability,
+    RaffleAction, RaffleActionKind, ShareErrorCode, ShareListRequest, ShareListResponse,
+    ShareMetaRequest, ShareMetaResponse, SharePullRequest, SharePullResponse, ShareSearchRequest,
+    ShareSearchResponse, SyncBatch, SyncScope, UpdateAnnounce, UpdatePackageRequest, UpdateQuery,
+    UserId, has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeviceRecord, FileTransferRecord, GroupMemberRecord,
     GroupRecord, GroupRole, MessageReactionRecord, MessageRecord, MessageStatus, MessageType,
-    TransferDirection, TransferState,
+    ShareCabinetConfig, ShareVisibility, TransferDirection, TransferState, sanitize_sender_name,
 };
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
@@ -37,6 +39,10 @@ use crate::identity::{dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_
 use crate::raffle::{
     BlindBoxRevealMode, RaffleCardExtra, RaffleCardMode, compute_blind_box_deck,
     extract_raffle_actions_since, merge_raffle_action_into_extra, next_unclaimed_blind_box_slot,
+};
+use crate::share::{
+    list_sandboxed_dir_sync, resolve_sandboxed_file_sync, search_sandboxed_dir_sync,
+    verify_share_passcode,
 };
 use crate::state::{
     PendingTransferEntry, SharedCoreState, device_type_to_kind, extract_card_actions_since,
@@ -173,11 +179,30 @@ async fn handle_control_frame(
             handle_incoming_update_package_request(state, peer, req).await;
             None
         }
+        ControlFrame::ShareMetaRequest(req) => Some(ControlFrame::ShareMetaResponse(
+            handle_incoming_share_meta_request(state, peer, req).await,
+        )),
+        ControlFrame::ShareMetaResponse(resp) => {
+            handle_incoming_share_meta_push(state, peer, resp);
+            None
+        }
+        ControlFrame::ShareListRequest(req) => Some(ControlFrame::ShareListResponse(
+            handle_incoming_share_list_request(state, peer, req).await,
+        )),
+        ControlFrame::ShareSearchRequest(req) => Some(ControlFrame::ShareSearchResponse(
+            handle_incoming_share_search_request(state, peer, req).await,
+        )),
+        ControlFrame::SharePullRequest(req) => Some(ControlFrame::SharePullResponse(
+            handle_incoming_share_pull_request(state, peer, req).await,
+        )),
         ControlFrame::Hello(_)
         | ControlFrame::HelloAck(_)
         | ControlFrame::DeliveryAck(_)
         | ControlFrame::NudgeAck(_)
-        | ControlFrame::SyncBatch(_) => None,
+        | ControlFrame::SyncBatch(_)
+        | ControlFrame::ShareListResponse(_)
+        | ControlFrame::ShareSearchResponse(_)
+        | ControlFrame::SharePullResponse(_) => None,
     }
 }
 
@@ -607,6 +632,435 @@ async fn handle_incoming_update_package_request(
             }
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// V1.1-B Shared Cabinet Read-Only Request Handlers
+// ---------------------------------------------------------------------------
+
+pub(crate) async fn is_peer_allowed_for_cabinet(
+    state: &Arc<SharedCoreState>,
+    peer_user_id: UserId,
+    cabinet: &ShareCabinetConfig,
+) -> bool {
+    if peer_user_id == state.local_user_id() {
+        return true;
+    }
+    if state.is_user_blocked(&peer_user_id) {
+        return false;
+    }
+    match cabinet.visibility {
+        ShareVisibility::AllPeers => true,
+        ShareVisibility::SelectedTargets => {
+            let peer_uid_hex = id_to_hex(&peer_user_id);
+            if cabinet
+                .allowed_user_ids
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(&peer_uid_hex))
+            {
+                return true;
+            }
+            for gid in &cabinet.allowed_group_ids {
+                if let Ok(members) = state.storage.list_group_members(gid.clone()).await
+                    && members
+                        .iter()
+                        .any(|m| m.user_id.eq_ignore_ascii_case(&peer_uid_hex))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+async fn authorize_share_cabinet_request(
+    state: &Arc<SharedCoreState>,
+    peer_user_id: UserId,
+    share_id: &str,
+    passcode: Option<&str>,
+) -> Result<ShareCabinetConfig, ShareErrorCode> {
+    let cabinet_cfg = {
+        let mgr = match state.share_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(rt) = mgr.find_local(share_id) else {
+            return Err(ShareErrorCode::NotFound);
+        };
+        if !rt.config.enabled {
+            return Err(ShareErrorCode::Paused);
+        }
+        rt.config.clone()
+    };
+
+    if !is_peer_allowed_for_cabinet(state, peer_user_id, &cabinet_cfg).await {
+        return Err(ShareErrorCode::AccessDenied);
+    }
+
+    if let Some(stored_hash) = cabinet_cfg.passcode_hash.as_deref() {
+        let now = std::time::Instant::now();
+        {
+            let mut mgr = match state.share_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(retry_after_secs) =
+                mgr.rate_limiter.check_locked(peer_user_id, share_id, now)
+            {
+                return Err(ShareErrorCode::RateLimited { retry_after_secs });
+            }
+        }
+
+        let Some(candidate) = passcode.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(ShareErrorCode::AuthRequired);
+        };
+
+        if !verify_share_passcode(candidate, stored_hash) {
+            let mut mgr = match state.share_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(retry_after_secs) =
+                mgr.rate_limiter.record_failure(peer_user_id, share_id, now)
+            {
+                return Err(ShareErrorCode::RateLimited { retry_after_secs });
+            }
+            return Err(ShareErrorCode::InvalidPasscode);
+        }
+
+        let mut mgr = match state.share_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        mgr.rate_limiter.record_success(peer_user_id, share_id);
+    }
+
+    Ok(cabinet_cfg)
+}
+
+async fn handle_incoming_share_meta_request(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    req: ShareMetaRequest,
+) -> ShareMetaResponse {
+    if req.validate().is_err() {
+        return ShareMetaResponse {
+            cabinets: Vec::new(),
+        };
+    }
+
+    let snapshot = {
+        let mgr = match state.share_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        mgr.local_cabinets.clone()
+    };
+
+    let mut visible = Vec::new();
+    for rt in snapshot {
+        if !rt.config.enabled || !rt.root_available || !rt.config.root_path.is_dir() {
+            continue;
+        }
+        if let Some(filter_id) = req.share_id.as_deref()
+            && rt.config.share_id != filter_id
+        {
+            continue;
+        }
+        if is_peer_allowed_for_cabinet(state, peer.peer_user_id, &rt.config).await {
+            visible.push(rt.to_summary());
+        }
+    }
+
+    ShareMetaResponse { cabinets: visible }
+}
+
+fn handle_incoming_share_meta_push(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    resp: ShareMetaResponse,
+) {
+    if resp.validate().is_err() {
+        warn!("dropped invalid pushed ShareMetaResponse");
+        return;
+    }
+    let changed = {
+        let mut mgr = match state.share_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        mgr.update_remote_cabinets(peer.peer_device_id, resp.cabinets)
+    };
+    if changed {
+        state.emit(CoreEvent::RemoteShareCabinetsUpdated);
+    }
+}
+
+async fn handle_incoming_share_list_request(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    req: ShareListRequest,
+) -> ShareListResponse {
+    if req.validate().is_err() {
+        return ShareListResponse {
+            share_id: req.share_id,
+            rel_path: String::new(),
+            entries: Vec::new(),
+            truncated: false,
+            error: Some(ShareErrorCode::InvalidPath),
+        };
+    }
+
+    let cabinet = match authorize_share_cabinet_request(
+        state,
+        peer.peer_user_id,
+        &req.share_id,
+        req.passcode.as_deref(),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(code) => {
+            return ShareListResponse {
+                share_id: req.share_id,
+                rel_path: req.rel_path,
+                entries: Vec::new(),
+                truncated: false,
+                error: Some(code),
+            };
+        }
+    };
+
+    let root = cabinet.root_path.clone();
+    let rel = req.rel_path.clone();
+    let list_res = tokio::task::spawn_blocking(move || list_sandboxed_dir_sync(&root, &rel)).await;
+    match list_res {
+        Ok(Ok((canonical_rel, entries, truncated))) => ShareListResponse {
+            share_id: req.share_id,
+            rel_path: canonical_rel,
+            entries,
+            truncated,
+            error: None,
+        },
+        Ok(Err(code)) => ShareListResponse {
+            share_id: req.share_id,
+            rel_path: req.rel_path,
+            entries: Vec::new(),
+            truncated: false,
+            error: Some(code),
+        },
+        Err(_) => ShareListResponse {
+            share_id: req.share_id,
+            rel_path: req.rel_path,
+            entries: Vec::new(),
+            truncated: false,
+            error: Some(ShareErrorCode::InternalError),
+        },
+    }
+}
+
+async fn handle_incoming_share_search_request(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    req: ShareSearchRequest,
+) -> ShareSearchResponse {
+    if req.validate().is_err() {
+        return ShareSearchResponse {
+            share_id: req.share_id,
+            query: req.query,
+            entries: Vec::new(),
+            truncated: false,
+            error: Some(ShareErrorCode::InvalidPath),
+        };
+    }
+
+    let cabinet = match authorize_share_cabinet_request(
+        state,
+        peer.peer_user_id,
+        &req.share_id,
+        req.passcode.as_deref(),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(code) => {
+            return ShareSearchResponse {
+                share_id: req.share_id,
+                query: req.query,
+                entries: Vec::new(),
+                truncated: false,
+                error: Some(code),
+            };
+        }
+    };
+
+    let root = cabinet.root_path.clone();
+    let base_rel = req.base_rel_path.clone();
+    let query_bg = req.query.clone();
+    let limit = req.limit.clamp(1, 200) as usize;
+    let search_res = tokio::task::spawn_blocking(move || {
+        search_sandboxed_dir_sync(&root, &base_rel, &query_bg, limit)
+    })
+    .await;
+
+    match search_res {
+        Ok(Ok((entries, truncated))) => ShareSearchResponse {
+            share_id: req.share_id,
+            query: req.query,
+            entries,
+            truncated,
+            error: None,
+        },
+        Ok(Err(code)) => ShareSearchResponse {
+            share_id: req.share_id,
+            query: req.query,
+            entries: Vec::new(),
+            truncated: false,
+            error: Some(code),
+        },
+        Err(_) => ShareSearchResponse {
+            share_id: req.share_id,
+            query: req.query,
+            entries: Vec::new(),
+            truncated: false,
+            error: Some(ShareErrorCode::InternalError),
+        },
+    }
+}
+
+async fn handle_incoming_share_pull_request(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    req: SharePullRequest,
+) -> SharePullResponse {
+    if req.validate().is_err() {
+        return SharePullResponse {
+            share_id: req.share_id,
+            rel_path: req.rel_path,
+            transfer_id: req.transfer_id,
+            accepted: false,
+            file_name: String::new(),
+            file_size: 0,
+            error: Some(ShareErrorCode::InvalidPath),
+        };
+    }
+
+    let cabinet = match authorize_share_cabinet_request(
+        state,
+        peer.peer_user_id,
+        &req.share_id,
+        req.passcode.as_deref(),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(code) => {
+            return SharePullResponse {
+                share_id: req.share_id,
+                rel_path: req.rel_path,
+                transfer_id: req.transfer_id,
+                accepted: false,
+                file_name: String::new(),
+                file_size: 0,
+                error: Some(code),
+            };
+        }
+    };
+
+    let root = cabinet.root_path.clone();
+    let rel = req.rel_path.clone();
+    let resolved =
+        tokio::task::spawn_blocking(move || resolve_sandboxed_file_sync(&root, &rel)).await;
+
+    let (canon_file_path, file_name, canonical_rel, file_size) = match resolved {
+        Ok(Ok(info)) => info,
+        Ok(Err(code)) => {
+            return SharePullResponse {
+                share_id: req.share_id,
+                rel_path: req.rel_path,
+                transfer_id: req.transfer_id,
+                accepted: false,
+                file_name: String::new(),
+                file_size: 0,
+                error: Some(code),
+            };
+        }
+        Err(_) => {
+            return SharePullResponse {
+                share_id: req.share_id,
+                rel_path: req.rel_path,
+                transfer_id: req.transfer_id,
+                accepted: false,
+                file_name: String::new(),
+                file_size: 0,
+                error: Some(ShareErrorCode::InternalError),
+            };
+        }
+    };
+
+    let Ok(net) = state.net() else {
+        return SharePullResponse {
+            share_id: req.share_id,
+            rel_path: canonical_rel,
+            transfer_id: req.transfer_id,
+            accepted: false,
+            file_name: String::new(),
+            file_size: 0,
+            error: Some(ShareErrorCode::InternalError),
+        };
+    };
+
+    let safe_cabinet_folder = sanitize_sender_name(&cabinet.name);
+    let wire_rel_path = format!("{safe_cabinet_folder}/{canonical_rel}");
+    let target_did = peer.peer_device_id;
+    let transfer_id_clone = req.transfer_id.clone();
+    let file_name_clone = file_name.clone();
+
+    let send_req = SendFileRequest {
+        source_path: canon_file_path,
+        transfer_id: transfer_id_clone.clone(),
+        msg_id: format!("__limes_share__:{transfer_id_clone}"),
+        file_id: transfer_id_clone.clone(),
+        file_name: file_name_clone.clone(),
+        rel_path: wire_rel_path,
+        chunk_size: DEFAULT_CHUNK_SIZE,
+        is_cas_media: false,
+        mime_type: "application/octet-stream".to_string(),
+    };
+
+    tokio::spawn(async move {
+        match net.send_file_to_peer(target_did, send_req, |_| {}).await {
+            Ok(res) => {
+                info!(
+                    transfer_id = %res.transfer_id,
+                    file = %res.file_name,
+                    size = res.total_size,
+                    sent = res.bytes_sent,
+                    resumed = res.resumed_bytes,
+                    "completed Shared Cabinet read-only file stream over Stream 0x02"
+                );
+            }
+            Err(err) => {
+                debug!(
+                    transfer_id = %transfer_id_clone,
+                    file = %file_name_clone,
+                    %err,
+                    "Shared Cabinet read-only file stream ended with error"
+                );
+            }
+        }
+    });
+
+    SharePullResponse {
+        share_id: req.share_id,
+        rel_path: canonical_rel,
+        transfer_id: req.transfer_id,
+        accepted: true,
+        file_name,
+        file_size,
+        error: None,
+    }
 }
 
 async fn handle_incoming_group_meta(
@@ -1633,6 +2087,14 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                     Err(p) => p.into_inner(),
                 };
                 return mgr.decide_incoming_update_offer(peer_device_id, &offer);
+            }
+
+            if offer.msg_id.starts_with("__limes_share__:") {
+                let mut mgr = match state.share_manager.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                return mgr.decide_incoming_share_offer(peer_device_id, &offer);
             }
 
             if is_resumed {

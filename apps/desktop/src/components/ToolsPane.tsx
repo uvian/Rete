@@ -4,6 +4,7 @@ import {
   BookMarked,
   ClipboardList,
   Dices,
+  HardDrive,
   LayoutGrid,
   Megaphone,
   Pin,
@@ -17,19 +18,23 @@ import type {
   ClipboardMonitorStatusDto,
   ConversationDto,
   GroupDto,
+  LiveTransferProgress,
   NetworkStatusDto,
   PeerDto,
   QuickPhraseDto,
+  TransferDto,
 } from "../types/limes";
 import { NetworkCapsule } from "./NetworkCapsule";
 import type { CreateRaffleSubmitPayload } from "./CollabCards";
 import { ClipboardHistoryPanel } from "./workbench/ClipboardHistoryPanel";
 import { QuickPhrasesPanel } from "./workbench/QuickPhrasesPanel";
 import { RaffleToolPanel } from "./workbench/RaffleToolPanel";
+import { ShareCabinetPanel } from "./workbench/ShareCabinetPanel";
 import { WebSharePanel } from "./workbench/WebSharePanel";
 
 export type WorkbenchSection =
   | "overview"
+  | "share"
   | "clipboard"
   | "phrases"
   | "raffle"
@@ -47,7 +52,14 @@ interface ToolsPaneProps {
   clipboardEntries: ClipboardEntryDto[];
   clipboardStatus: ClipboardMonitorStatusDto;
   quickPhrases: QuickPhraseDto[];
+  transfers: TransferDto[];
+  liveProgress: Record<string, LiveTransferProgress>;
+  shareRefreshSignal: number;
   networkStatus: NetworkStatusDto;
+  onRefreshTransfers: () => Promise<void>;
+  onOpenTransferCenter: () => void;
+  onRevealFile: (path: string) => Promise<void>;
+  onOpenFile: (path: string) => Promise<void>;
   onToggleRelay: (enabled: boolean) => Promise<void>;
   onRefreshDiscovery: () => Promise<void>;
   onRefreshClipboard: (
@@ -96,7 +108,14 @@ export function ToolsPane({
   clipboardEntries,
   clipboardStatus,
   quickPhrases,
+  transfers,
+  liveProgress,
+  shareRefreshSignal,
   networkStatus,
+  onRefreshTransfers,
+  onOpenTransferCenter,
+  onRevealFile,
+  onOpenFile,
   onToggleRelay,
   onRefreshDiscovery,
   onRefreshClipboard,
@@ -128,6 +147,7 @@ export function ToolsPane({
     badge?: number;
   }> = [
     { id: "overview", label: "全部工具", icon: LayoutGrid },
+    { id: "share", label: "文件共享柜", icon: HardDrive },
     {
       id: "clipboard",
       label: "剪贴板历史",
@@ -204,6 +224,13 @@ export function ToolsPane({
           onClick={() => onChangeSection("raffle")}
         />
         <ToolCard
+          icon={HardDrive}
+          title="文件共享柜"
+          desc="免系统设置，将本地文件夹设为局域网只读共享，供同事按需搜索与高速下载。"
+          meta="只读访问 · 支持口令与范围控制"
+          onClick={() => onChangeSection("share")}
+        />
+        <ToolCard
           icon={QrCode}
           title="扫码传文件"
           desc="开启临时局域网网页，手机扫码免装应用即可与电脑双向传文件。"
@@ -249,6 +276,19 @@ export function ToolsPane({
   const activeWorkspace =
     activeSection === "overview" ? (
       overviewContent
+    ) : activeSection === "share" ? (
+      <ShareCabinetPanel
+        peers={peers}
+        groups={groups}
+        transfers={transfers}
+        liveProgress={liveProgress}
+        refreshSignal={shareRefreshSignal}
+        onRefreshTransfers={onRefreshTransfers}
+        onOpenTransferCenter={onOpenTransferCenter}
+        onRevealFile={onRevealFile}
+        onOpenFile={onOpenFile}
+        onNotify={onNotify}
+      />
     ) : activeSection === "clipboard" ? (
       <ClipboardHistoryPanel
         entries={clipboardEntries}
@@ -301,8 +341,6 @@ export function ToolsPane({
                   type="button"
                   onClick={() => onChangeSection(item.id)}
                   className={`inline-flex h-8 min-w-0 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium transition ${
-                    item.id === "overview" ? "col-span-2" : ""
-                  } ${
                     active
                       ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
                       : "bg-[var(--lm-surface)]/70 text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"

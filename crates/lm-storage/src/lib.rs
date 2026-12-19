@@ -40,8 +40,9 @@ pub use config::{
     DEFAULT_ANDROID_AUTO_ACCEPT_MAX_MB, DEFAULT_CAS_MAX_BYTES, DEFAULT_CAS_RETENTION_DAYS,
     DEFAULT_DESKTOP_AUTO_ACCEPT_MAX_MB, DataDirLayout, GeneralConfig, LimesConfig,
     NetworkSettingsConfig, NotificationsConfig, OcrSettingsConfig, PrivacyConfig, ProfileConfig,
-    ShortcutsConfig, StorageConfig, UpdateSettingsConfig, disable_app_lock, is_app_lock_enabled,
-    reset_app_lock_with_recovery_code, setup_app_lock, verify_app_lock_password,
+    ShareCabinetConfig, ShareSettingsConfig, ShareVisibility, ShortcutsConfig, StorageConfig,
+    UpdateSettingsConfig, disable_app_lock, is_app_lock_enabled, reset_app_lock_with_recovery_code,
+    setup_app_lock, verify_app_lock_password,
 };
 pub use db::DbHandle;
 pub use disk::{
@@ -74,7 +75,7 @@ pub use path_guard::{
     allocate_unique_path, ensure_strictly_within_root, is_windows_reserved_name,
     resolve_safe_recv_path, sanitize_file_name, sanitize_rel_path, sanitize_sender_name,
 };
-pub use repo::DEFAULT_CLIPBOARD_HISTORY_LIMIT;
+pub use repo::{DEFAULT_CLIPBOARD_HISTORY_LIMIT, SHARE_CABINET_CONV_ID};
 
 /// Default maximum number of pooled SQLite read connections.
 pub const DEFAULT_READ_POOL_SIZE: u32 = 8;

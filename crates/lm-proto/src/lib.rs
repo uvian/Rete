@@ -10,6 +10,7 @@ pub mod file;
 pub mod identity;
 pub mod pairing;
 pub mod relay;
+pub mod share;
 pub mod update;
 
 pub use codec::{
@@ -38,6 +39,11 @@ pub use pairing::{
 pub use relay::{
     E2eeHello, E2eeHelloAck, RelayAck, RelayHeader, RelayRejectReason, StreamTag,
     e2ee_hello_ack_signing_bytes, e2ee_hello_signing_bytes,
+};
+pub use share::{
+    ShareCabinetSummary, ShareEntry, ShareErrorCode, ShareListRequest, ShareListResponse,
+    ShareMetaRequest, ShareMetaResponse, SharePullRequest, SharePullResponse, ShareSearchRequest,
+    ShareSearchResponse, validate_share_rel_path,
 };
 pub use update::{
     ReleaseManifest, ReleaseManifestJson, SemVer, UpdateAnnounce, UpdatePackageRequest,
@@ -112,6 +118,14 @@ pub const MAX_RELEASE_PLATFORM_BYTES: usize = 64;
 pub const MAX_RELEASE_FILE_NAME_BYTES: usize = 255;
 pub const MAX_RELEASE_CHANGELOG_BYTES: usize = 16 * 1024;
 pub const MAX_RELEASE_PACKAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_SHARE_ID_BYTES: usize = 64;
+pub const MAX_SHARE_NAME_BYTES: usize = 96;
+pub const MAX_SHARE_PATH_BYTES: usize = 1024;
+pub const MAX_SHARE_QUERY_BYTES: usize = 128;
+pub const MAX_SHARE_PASSCODE_BYTES: usize = 64;
+pub const MAX_SHARE_LIST_ENTRIES: usize = 1000;
+pub const MAX_SHARE_SEARCH_RESULTS: usize = 200;
+pub const MAX_SHARE_CABINETS_PER_NODE: usize = 16;
 
 /// Protocol timing defaults from the frozen specification.
 pub const NUDGE_COOLDOWN_SECS: u64 = 15;
@@ -130,6 +144,10 @@ pub const CAP_INTERACTIVE_RAFFLE: u32 = 1 << 6;
 pub const CAP_SIGNED_UPDATE: u32 = 1 << 7;
 /// Dynamic capability bit advertised when this node holds a verified, shareable update package.
 pub const CAP_UPDATE_SEEDER: u32 = 1 << 8;
+/// Protocol capability bit indicating support for V1.1-B read-only Shared Cabinet control frames.
+pub const CAP_SHARE_CABINET: u32 = 1 << 9;
+/// Dynamic capability bit advertised when this node currently has at least one active Shared Cabinet.
+pub const CAP_SHARE_ACTIVE: u32 = 1 << 10;
 
 /// Default capability set for desktop clients.
 pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
@@ -139,7 +157,8 @@ pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
     | CAP_REACTIONS
     | CAP_COLLAB_CARDS
     | CAP_INTERACTIVE_RAFFLE
-    | CAP_SIGNED_UPDATE;
+    | CAP_SIGNED_UPDATE
+    | CAP_SHARE_CABINET;
 /// Default capability set for Android clients.
 pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
     | CAP_CLIPBOARD
@@ -147,7 +166,8 @@ pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
     | CAP_REACTIONS
     | CAP_COLLAB_CARDS
     | CAP_INTERACTIVE_RAFFLE
-    | CAP_SIGNED_UPDATE;
+    | CAP_SIGNED_UPDATE
+    | CAP_SHARE_CABINET;
 
 /// Checks whether all bits in `flag` are set in `capability_flags`.
 pub const fn has_capability(capability_flags: u32, flag: u32) -> bool {

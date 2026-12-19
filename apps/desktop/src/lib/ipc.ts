@@ -23,6 +23,7 @@ import type {
   GlobalSearchResultDto,
   GroupDto,
   GroupReadStatusDto,
+  LocalShareCabinetDto,
   MediaKindFilter,
   MediaWallResultDto,
   MessageDto,
@@ -37,8 +38,13 @@ import type {
   QuickPhraseDto,
   RaffleSubMode,
   RecvDirMigrationDto,
+  RemoteShareCabinetDto,
   RevealFileResultDto,
   SendMessageReport,
+  ShareBatchPullItemResultDto,
+  ShareListResponseDto,
+  SharePullStartResultDto,
+  ShareSearchResponseDto,
   ShortcutStatusDto,
   StorageStatsDto,
   TransferCleanupScope,
@@ -47,6 +53,7 @@ import type {
   UiPresence,
   UpdateAppSettingsPatch,
   UpdateStatusDto,
+  UpsertLocalShareCabinetPayload,
   WebShareStatusDto,
   WorkbenchSnapshotDto,
 } from "../types/limes";
@@ -1182,5 +1189,114 @@ export const limesApi = {
       title: "另存为...",
     });
     return selected ?? null;
+  },
+
+  // -------------------------------------------------------------------------
+  // V1.1-B: LAN Read-Only Shared Cabinet
+  // -------------------------------------------------------------------------
+
+  listLocalShareCabinets(): Promise<LocalShareCabinetDto[]> {
+    return invoke<LocalShareCabinetDto[]>("list_local_share_cabinets");
+  },
+
+  upsertLocalShareCabinet(
+    payload: UpsertLocalShareCabinetPayload,
+  ): Promise<LocalShareCabinetDto> {
+    return invoke<LocalShareCabinetDto>("upsert_local_share_cabinet", {
+      payload,
+    });
+  },
+
+  setLocalShareCabinetEnabled(
+    shareId: string,
+    enabled: boolean,
+  ): Promise<LocalShareCabinetDto> {
+    return invoke<LocalShareCabinetDto>("set_local_share_cabinet_enabled", {
+      shareId,
+      enabled,
+    });
+  },
+
+  removeLocalShareCabinet(shareId: string): Promise<boolean> {
+    return invoke<boolean>("remove_local_share_cabinet", { shareId });
+  },
+
+  refreshLocalShareCabinetStats(
+    shareId: string,
+  ): Promise<LocalShareCabinetDto> {
+    return invoke<LocalShareCabinetDto>("refresh_local_share_cabinet_stats", {
+      shareId,
+    });
+  },
+
+  listRemoteShareCabinets(): Promise<RemoteShareCabinetDto[]> {
+    return invoke<RemoteShareCabinetDto[]>("list_remote_share_cabinets");
+  },
+
+  discoverRemoteShareCabinets(): Promise<RemoteShareCabinetDto[]> {
+    return invoke<RemoteShareCabinetDto[]>("discover_remote_share_cabinets");
+  },
+
+  browseRemoteShareDir(payload: {
+    peerDeviceId: string;
+    shareId: string;
+    relPath: string;
+    passcode?: string | null;
+  }): Promise<ShareListResponseDto> {
+    return invoke<ShareListResponseDto>("browse_remote_share_dir", {
+      peerDeviceId: payload.peerDeviceId,
+      shareId: payload.shareId,
+      relPath: payload.relPath,
+      passcode: payload.passcode ?? null,
+    });
+  },
+
+  searchRemoteShareFiles(payload: {
+    peerDeviceId: string;
+    shareId: string;
+    query: string;
+    baseRelPath?: string;
+    passcode?: string | null;
+    limit?: number;
+  }): Promise<ShareSearchResponseDto> {
+    return invoke<ShareSearchResponseDto>("search_remote_share_files", {
+      peerDeviceId: payload.peerDeviceId,
+      shareId: payload.shareId,
+      query: payload.query,
+      baseRelPath: payload.baseRelPath ?? "",
+      passcode: payload.passcode ?? null,
+      limit: payload.limit ?? 100,
+    });
+  },
+
+  pullRemoteShareFile(payload: {
+    peerDeviceId: string;
+    shareId: string;
+    relPath: string;
+    passcode?: string | null;
+  }): Promise<SharePullStartResultDto> {
+    return invoke<SharePullStartResultDto>("pull_remote_share_file", {
+      peerDeviceId: payload.peerDeviceId,
+      shareId: payload.shareId,
+      relPath: payload.relPath,
+      passcode: payload.passcode ?? null,
+    });
+  },
+
+  pullRemoteShareFilesBatch(payload: {
+    peerDeviceId: string;
+    shareId: string;
+    relPaths: string[];
+    passcode?: string | null;
+  }): Promise<ShareBatchPullItemResultDto[]> {
+    return invoke<ShareBatchPullItemResultDto[]>(
+      "pull_remote_share_files_batch",
+      {
+        peerDeviceId: payload.peerDeviceId,
+        shareId: payload.shareId,
+        relPaths: payload.relPaths,
+        passcode: payload.passcode ?? null,
+      },
+    );
   },
 };

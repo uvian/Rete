@@ -17,21 +17,25 @@ use lm_net::{
 };
 use lm_proto::{
     CAP_ALLOW_RELAY, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP,
-    CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_REACTIONS, CAP_SIGNED_UPDATE, CAP_UPDATE_SEEDER,
-    CardAction, CardActionKind, ChatMessage, ClipboardPayload, ClipboardSync, ControlFrame,
-    DeliveryAck, DeviceCert, DeviceId, DeviceRevocation, DeviceType, EphemeralFrame,
-    FileRejectReason, GroupAnnouncement, GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS,
-    MAX_RAFFLE_PARTICIPANTS, MAX_REACTION_EMOJI_BYTES, MessageKind, MessageReaction, MessageRecall,
-    NudgeAck, NudgeFrame, PROTO_VERSION, PairingQrPayload, PairingRequest, PairingResponse,
-    PresenceStatus, ProfileRequest, ProfileSync, PublicKeyBytes, RaffleAction, RaffleActionKind,
-    ReadReceipt, ReleaseManifest, SYNC_OVERLAP_WINDOW_MS, SyncRequest, SyncScope, TypingIndicator,
-    UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId, has_capability,
+    CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_REACTIONS, CAP_SHARE_ACTIVE, CAP_SHARE_CABINET,
+    CAP_SIGNED_UPDATE, CAP_UPDATE_SEEDER, CardAction, CardActionKind, ChatMessage,
+    ClipboardPayload, ClipboardSync, ControlFrame, DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceCert,
+    DeviceId, DeviceRevocation, DeviceType, EphemeralFrame, FileRejectReason, GroupAnnouncement,
+    GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS, MAX_RAFFLE_PARTICIPANTS,
+    MAX_REACTION_EMOJI_BYTES, MAX_SHARE_CABINETS_PER_NODE, MessageKind, MessageReaction,
+    MessageRecall, NudgeAck, NudgeFrame, PROTO_VERSION, PairingQrPayload, PairingRequest,
+    PairingResponse, PresenceStatus, ProfileRequest, ProfileSync, PublicKeyBytes, RaffleAction,
+    RaffleActionKind, ReadReceipt, ReleaseManifest, SYNC_OVERLAP_WINDOW_MS, ShareListRequest,
+    ShareListResponse, ShareMetaRequest, ShareMetaResponse, SharePullRequest, ShareSearchRequest,
+    ShareSearchResponse, SyncRequest, SyncScope, TypingIndicator, UpdateAnnounce,
+    UpdatePackageRequest, UpdateQuery, UserId, has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceRecord, FileTransferRecord,
     GroupMemberRecord, GroupReadStatus, GroupRecord, GroupRole, MessageReactionRecord,
-    MessageRecord, MessageStatus, MessageType, PeerRecord, ReadReceiptRecord, Storage,
-    StorageError, TransferDirection, TransferState, disable_app_lock as storage_disable_app_lock,
+    MessageRecord, MessageStatus, MessageType, PeerRecord, ReadReceiptRecord,
+    SHARE_CABINET_CONV_ID, ShareCabinetConfig, Storage, StorageError, TransferDirection,
+    TransferState, disable_app_lock as storage_disable_app_lock,
     is_app_lock_enabled as storage_is_app_lock_enabled,
     reset_app_lock_with_recovery_code as storage_reset_app_lock,
     setup_app_lock as storage_setup_app_lock, verify_app_lock_password as storage_verify_app_lock,
@@ -48,7 +52,7 @@ use crate::events::{
 };
 use crate::handlers::{
     CoreControlHandler, CoreEphemeralHandler, CoreFileOfferPolicy, CoreHandshakePolicy,
-    CorePairingHandler,
+    CorePairingHandler, is_peer_allowed_for_cabinet,
 };
 use crate::identity::{
     CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms,
@@ -57,6 +61,12 @@ use crate::raffle::{
     BlindBoxRevealMode, RaffleCardExtra, RaffleCardMode, RaffleSubMode, compute_blind_box_commit,
     compute_blind_box_deck, merge_raffle_action_into_extra, next_unclaimed_blind_box_slot,
     sanitize_blind_box_pool, select_canonical_signup_participants,
+};
+use crate::share::{
+    LocalShareCabinetRuntime, LocalShareCabinetSnapshot, PasscodeUpdate, RemoteShareCabinetInfo,
+    ShareBatchPullItemResult, ShareManagerState, SharePullStartResult, UpsertShareCabinetInput,
+    hash_share_passcode, humanize_share_error, sanitize_share_rel_path, scan_cabinet_stats_sync,
+    validate_cabinet_input,
 };
 use crate::state::{
     AckNoticeExtra, ActivePairingSession, CardWireEnvelope, LocalProfileState, MAX_STICKER_BYTES,
@@ -249,6 +259,10 @@ impl LimesCore {
         }
         let has_initial_shared_release = update_mgr.shared_release.is_some();
 
+        let limes_cfg = storage.load_config()?;
+        let share_mgr = ShareManagerState::from_configs(limes_cfg.share.cabinets.clone());
+        let has_initial_active_share = share_mgr.has_any_active_cabinet();
+
         let state = Arc::new(SharedCoreState {
             auto_reply_cfg: RwLock::new(config.auto_reply.clone()),
             file_policy: RwLock::new(config.file_policy.clone()),
@@ -273,6 +287,7 @@ impl LimesCore {
             canceled_transfers: Mutex::new(HashSet::new()),
             raffle_lock: tokio::sync::Mutex::new(()),
             update_manager: Mutex::new(update_mgr),
+            share_manager: Mutex::new(share_mgr),
             app_locked: AtomicBool::new(app_lock_enabled && config.lock_on_startup),
             events_tx,
             outbox_wake_tx,
@@ -294,6 +309,9 @@ impl LimesCore {
         }
         if has_initial_shared_release {
             capability_flags |= CAP_UPDATE_SEEDER;
+        }
+        if has_initial_active_share {
+            capability_flags |= CAP_SHARE_ACTIVE;
         }
 
         // Build `lm-net` configuration wired to `lm-core` handlers & policies.
@@ -332,7 +350,6 @@ impl LimesCore {
             profile_version: profile_state.profile_version,
         };
 
-        let limes_cfg = storage.load_config()?;
         let recv_root = storage
             .layout()
             .recv_files_dir(limes_cfg.storage.recv_dir.as_deref());
@@ -375,6 +392,14 @@ impl LimesCore {
         );
         let send_queue_task =
             spawn_send_queue_worker(Arc::clone(&state), send_queue_rx, shutdown_rx);
+
+        // Warm cached file counts/sizes for persisted Shared Cabinets off the async runtime.
+        if !limes_cfg.share.cabinets.is_empty() {
+            let st_stats = Arc::clone(&state);
+            tokio::spawn(async move {
+                refresh_all_local_share_stats(&st_stats).await;
+            });
+        }
 
         info!(
             quic = %net_node.quic_addr(),
@@ -4652,6 +4677,628 @@ impl LimesCore {
     }
 
     // -----------------------------------------------------------------------
+    // 14. V1.1-B LAN Read-Only Shared Cabinet (`临时共享柜`)
+    // -----------------------------------------------------------------------
+
+    /// Lists all configured local Shared Cabinets with their live status and cached file counts.
+    pub fn list_local_share_cabinets(&self) -> Vec<LocalShareCabinetSnapshot> {
+        let mgr = match self.state.share_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        mgr.local_cabinets
+            .iter()
+            .map(LocalShareCabinetRuntime::to_snapshot)
+            .collect()
+    }
+
+    /// Creates a new local read-only Shared Cabinet or updates an existing one, persists to
+    /// `limes.toml`, refreshes file counts, updates `CAP_SHARE_ACTIVE`, and notifies online peers.
+    pub async fn upsert_local_share_cabinet(
+        &self,
+        input: UpsertShareCabinetInput,
+    ) -> Result<LocalShareCabinetSnapshot, CoreError> {
+        let (final_name, display_root) = validate_cabinet_input(&input)?;
+        let now_ms = now_unix_ms();
+
+        let mut allowed_user_ids = Vec::new();
+        for uid in &input.allowed_user_ids {
+            let trimmed = uid.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && !allowed_user_ids.contains(&trimmed) {
+                allowed_user_ids.push(trimmed);
+            }
+        }
+        let mut allowed_group_ids = Vec::new();
+        for gid in &input.allowed_group_ids {
+            let trimmed = gid.trim().to_string();
+            if !trimmed.is_empty() && !allowed_group_ids.contains(&trimmed) {
+                allowed_group_ids.push(trimmed);
+            }
+        }
+
+        let new_passcode_hash_opt = match &input.passcode {
+            PasscodeUpdate::Keep => None,
+            PasscodeUpdate::Clear => Some(None),
+            PasscodeUpdate::Set(raw) => {
+                if raw.trim().is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(hash_share_passcode(raw)?))
+                }
+            }
+        };
+
+        let scan_root = display_root.clone();
+        let (file_count, total_bytes, root_available) =
+            tokio::task::spawn_blocking(move || scan_cabinet_stats_sync(&scan_root))
+                .await
+                .map_err(|e| CoreError::TaskJoin(e.to_string()))?;
+
+        let (snapshot, persisted_list, has_active) = {
+            let mut mgr = match self.state.share_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+
+            let snap = if let Some(target_id) = input.share_id.as_deref().filter(|s| !s.is_empty())
+            {
+                let Some(existing) = mgr.find_local_mut(target_id) else {
+                    return Err(CoreError::InvalidArgument("未找到指定的共享柜".to_string()));
+                };
+                existing.config.name = final_name;
+                existing.config.root_path = display_root;
+                existing.config.enabled = input.enabled;
+                existing.config.visibility = input.visibility;
+                existing.config.allowed_user_ids = allowed_user_ids;
+                existing.config.allowed_group_ids = allowed_group_ids;
+                if let Some(updated_hash) = new_passcode_hash_opt {
+                    existing.config.passcode_hash = updated_hash;
+                }
+                existing.config.updated_at_ms = now_ms;
+                existing.file_count = file_count;
+                existing.total_bytes = total_bytes;
+                existing.root_available = root_available;
+                existing.to_snapshot()
+            } else {
+                if mgr.local_cabinets.len() >= MAX_SHARE_CABINETS_PER_NODE {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "最多可同时配置 {MAX_SHARE_CABINETS_PER_NODE} 个共享柜"
+                    )));
+                }
+                let share_id = ulid::Ulid::new().to_string();
+                let passcode_hash = new_passcode_hash_opt.flatten();
+                let cfg = ShareCabinetConfig {
+                    share_id,
+                    name: final_name,
+                    root_path: display_root,
+                    enabled: input.enabled,
+                    visibility: input.visibility,
+                    allowed_user_ids,
+                    allowed_group_ids,
+                    passcode_hash,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                };
+                let rt = LocalShareCabinetRuntime {
+                    config: cfg,
+                    file_count,
+                    total_bytes,
+                    root_available,
+                };
+                let snap = rt.to_snapshot();
+                mgr.local_cabinets.push(rt);
+                snap
+            };
+
+            (snap, mgr.persisted_configs(), mgr.has_any_active_cabinet())
+        };
+
+        persist_share_cabinets_to_config(&self.state, persisted_list)?;
+        set_share_active_capability(&self.state, has_active);
+        self.state.emit(CoreEvent::ShareCabinetsChanged);
+
+        let st_bg = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            broadcast_share_meta_to_online_peers(&st_bg).await;
+        });
+
+        Ok(snapshot)
+    }
+
+    /// Toggles a local Shared Cabinet between active (`enabled = true`) and paused (`enabled = false`).
+    pub async fn set_local_share_cabinet_enabled(
+        &self,
+        share_id: &str,
+        enabled: bool,
+    ) -> Result<LocalShareCabinetSnapshot, CoreError> {
+        let now_ms = now_unix_ms();
+        let (snapshot, persisted_list, has_active) = {
+            let mut mgr = match self.state.share_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let Some(existing) = mgr.find_local_mut(share_id) else {
+                return Err(CoreError::InvalidArgument("未找到指定的共享柜".to_string()));
+            };
+            existing.config.enabled = enabled;
+            existing.config.updated_at_ms = now_ms;
+            existing.root_available = existing.config.root_path.is_dir();
+            let snap = existing.to_snapshot();
+            (snap, mgr.persisted_configs(), mgr.has_any_active_cabinet())
+        };
+
+        persist_share_cabinets_to_config(&self.state, persisted_list)?;
+        set_share_active_capability(&self.state, has_active);
+        self.state.emit(CoreEvent::ShareCabinetsChanged);
+
+        let st_bg = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            broadcast_share_meta_to_online_peers(&st_bg).await;
+        });
+
+        Ok(snapshot)
+    }
+
+    /// Permanently removes a local Shared Cabinet configuration (never touches files on disk).
+    pub async fn remove_local_share_cabinet(&self, share_id: &str) -> Result<bool, CoreError> {
+        let (removed, persisted_list, has_active) = {
+            let mut mgr = match self.state.share_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let before = mgr.local_cabinets.len();
+            mgr.local_cabinets.retain(|c| c.config.share_id != share_id);
+            let removed = mgr.local_cabinets.len() != before;
+            (
+                removed,
+                mgr.persisted_configs(),
+                mgr.has_any_active_cabinet(),
+            )
+        };
+
+        if removed {
+            persist_share_cabinets_to_config(&self.state, persisted_list)?;
+            set_share_active_capability(&self.state, has_active);
+            self.state.emit(CoreEvent::ShareCabinetsChanged);
+
+            let st_bg = Arc::clone(&self.state);
+            tokio::spawn(async move {
+                broadcast_share_meta_to_online_peers(&st_bg).await;
+            });
+        }
+
+        Ok(removed)
+    }
+
+    /// Re-scans file count and total size for a local Shared Cabinet off the async runtime.
+    pub async fn refresh_local_share_cabinet_stats(
+        &self,
+        share_id: &str,
+    ) -> Result<LocalShareCabinetSnapshot, CoreError> {
+        let root_path = {
+            let mgr = match self.state.share_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            mgr.find_local(share_id)
+                .map(|c| c.config.root_path.clone())
+                .ok_or_else(|| CoreError::InvalidArgument("未找到指定的共享柜".to_string()))?
+        };
+
+        let (file_count, total_bytes, root_available) =
+            tokio::task::spawn_blocking(move || scan_cabinet_stats_sync(&root_path))
+                .await
+                .map_err(|e| CoreError::TaskJoin(e.to_string()))?;
+
+        let (snap, has_active) = {
+            let mut mgr = match self.state.share_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let Some(existing) = mgr.find_local_mut(share_id) else {
+                return Err(CoreError::InvalidArgument("未找到指定的共享柜".to_string()));
+            };
+            existing.file_count = file_count;
+            existing.total_bytes = total_bytes;
+            existing.root_available = root_available;
+            (existing.to_snapshot(), mgr.has_any_active_cabinet())
+        };
+
+        set_share_active_capability(&self.state, has_active);
+        self.state.emit(CoreEvent::ShareCabinetsChanged);
+        Ok(snap)
+    }
+
+    /// Returns cached remote Shared Cabinets across currently online colleagues (Direct & Relayed).
+    pub fn list_remote_share_cabinets(&self) -> Vec<RemoteShareCabinetInfo> {
+        let Ok(net) = self.state.net() else {
+            return Vec::new();
+        };
+        let local_did = self.device_id();
+        let routes_by_did: HashMap<DeviceId, PeerRoute> = net
+            .routes()
+            .into_iter()
+            .filter(|r| {
+                r.device_id != local_did
+                    && !self.state.is_user_blocked(&r.user_id)
+                    && !self.state.is_device_revoked(&r.device_id)
+            })
+            .map(|r| (r.device_id, r))
+            .collect();
+
+        let mgr = match self.state.share_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+
+        let mut out = Vec::new();
+        for (did, summaries) in &mgr.remote_cabinets {
+            let Some(route) = routes_by_did.get(did) else {
+                continue;
+            };
+            for summary in summaries {
+                out.push(RemoteShareCabinetInfo {
+                    peer_user_id: route.user_id,
+                    peer_device_id: route.device_id,
+                    peer_display_name: route.display_name.clone(),
+                    peer_device_name: route.device_name.clone(),
+                    route: route.route.clone(),
+                    summary: summary.clone(),
+                });
+            }
+        }
+
+        out.sort_by(|a, b| {
+            a.peer_display_name
+                .to_lowercase()
+                .cmp(&b.peer_display_name.to_lowercase())
+                .then_with(|| {
+                    a.summary
+                        .name
+                        .to_lowercase()
+                        .cmp(&b.summary.name.to_lowercase())
+                })
+        });
+        out
+    }
+
+    /// Actively queries all currently online capable LAN peers (both direct and bridged/relayed)
+    /// for their visible Shared Cabinets and returns the refreshed list.
+    pub async fn discover_remote_share_cabinets(
+        &self,
+    ) -> Result<Vec<RemoteShareCabinetInfo>, CoreError> {
+        let net = self.state.net()?;
+        let local_did = self.device_id();
+        let mut target_dids = Vec::new();
+        let mut online_set = HashSet::new();
+
+        for route in net.routes() {
+            if route.device_id == local_did
+                || self.state.is_user_blocked(&route.user_id)
+                || self.state.is_device_revoked(&route.device_id)
+            {
+                continue;
+            }
+            online_set.insert(route.device_id);
+            target_dids.push(route.device_id);
+        }
+
+        // Prune any stale offline devices from cache first.
+        {
+            let mut mgr = match self.state.share_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            mgr.remote_cabinets
+                .retain(|did, _| online_set.contains(did));
+        }
+
+        let mut handles = Vec::with_capacity(target_dids.len());
+        for did in target_dids {
+            let st = Arc::clone(&self.state);
+            handles.push(tokio::spawn(async move {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(4), query_peer_share_meta(&st, did))
+                        .await;
+            }));
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+
+        Ok(self.list_remote_share_cabinets())
+    }
+
+    /// Lists files and subdirectories inside a remote peer's Shared Cabinet (read-only).
+    pub async fn browse_remote_share_dir(
+        &self,
+        peer_device_id: DeviceId,
+        share_id: String,
+        rel_path: String,
+        passcode: Option<String>,
+    ) -> Result<ShareListResponse, CoreError> {
+        let req = ShareListRequest {
+            share_id,
+            rel_path,
+            passcode,
+        };
+        req.validate()?;
+        let net = self.state.net()?;
+        let reply = net
+            .send_control_frame_to_peer_if_capable(
+                peer_device_id,
+                CAP_SHARE_CABINET,
+                ControlFrame::ShareListRequest(req),
+                true,
+            )
+            .await?;
+
+        match reply {
+            Some(ControlFrame::ShareListResponse(resp)) => {
+                resp.validate()?;
+                Ok(resp)
+            }
+            None => Err(CoreError::InvalidArgument(
+                "对方当前版本暂不支持文件共享柜".to_string(),
+            )),
+            other => Err(CoreError::UnexpectedReply {
+                expected: "ShareListResponse",
+                actual: format!("{other:?}"),
+            }),
+        }
+    }
+
+    /// Searches files and folders by filename keyword inside a remote peer's Shared Cabinet.
+    pub async fn search_remote_share_files(
+        &self,
+        peer_device_id: DeviceId,
+        share_id: String,
+        query: String,
+        base_rel_path: String,
+        passcode: Option<String>,
+        limit: u32,
+    ) -> Result<ShareSearchResponse, CoreError> {
+        let req = ShareSearchRequest {
+            share_id,
+            query,
+            base_rel_path,
+            passcode,
+            limit: limit.clamp(1, 200),
+        };
+        req.validate()?;
+        let net = self.state.net()?;
+        let reply = net
+            .send_control_frame_to_peer_if_capable(
+                peer_device_id,
+                CAP_SHARE_CABINET,
+                ControlFrame::ShareSearchRequest(req),
+                true,
+            )
+            .await?;
+
+        match reply {
+            Some(ControlFrame::ShareSearchResponse(resp)) => {
+                resp.validate()?;
+                Ok(resp)
+            }
+            None => Err(CoreError::InvalidArgument(
+                "对方当前版本暂不支持文件共享柜".to_string(),
+            )),
+            other => Err(CoreError::UnexpectedReply {
+                expected: "ShareSearchResponse",
+                actual: format!("{other:?}"),
+            }),
+        }
+    }
+
+    /// Initiates a high-speed read-only file pull from a remote colleague's Shared Cabinet over
+    /// QUIC Stream `0x02` (reusing chunked `.part` resume, 512 MiB disk guard, BLAKE3 integrity
+    /// verification, dual-NIC Stream `0x03` E2EE relay, and Transfer Center tracking).
+    pub async fn pull_remote_share_file(
+        &self,
+        peer_device_id: DeviceId,
+        share_id: String,
+        rel_path: String,
+        passcode: Option<String>,
+    ) -> Result<SharePullStartResult, CoreError> {
+        let (_, canonical_rel) = sanitize_share_rel_path(&rel_path, false)
+            .map_err(|code| CoreError::InvalidArgument(humanize_share_error(code)))?;
+
+        let transfer_id = ulid::Ulid::new().to_string();
+        let msg_id = format!("__limes_share__:{transfer_id}");
+        let file_name_hint = canonical_rel
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("shared_file")
+            .to_string();
+
+        let now_ms = now_unix_ms() as i64;
+        let peer_did_hex = id_to_hex(&peer_device_id);
+        let peer_uid_hex = self
+            .state
+            .user_for_device(&peer_device_id)
+            .map(|u| id_to_hex(&u))
+            .unwrap_or_else(|| peer_did_hex.clone());
+
+        // Ensure hidden FK anchor conversation & placeholder message exist so `file_transfers`
+        // tracks progress/resume in Transfer Center without polluting chat lists or requiring v3.
+        ensure_share_cabinet_hidden_conv(&self.state, now_ms).await?;
+        self.state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: msg_id.clone(),
+                    conv_id: SHARE_CABINET_CONV_ID.to_string(),
+                    sender_uid: peer_uid_hex,
+                    sender_did: peer_did_hex.clone(),
+                    msg_type: MessageType::File,
+                    content: file_name_hint.clone(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: now_ms,
+                    extra_json: None,
+                },
+                Some(String::new()),
+            )
+            .await?;
+
+        self.state
+            .storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: transfer_id.clone(),
+                msg_id: msg_id.clone(),
+                direction: TransferDirection::Recv,
+                peer_did: peer_did_hex.clone(),
+                file_name: file_name_hint.clone(),
+                rel_path: canonical_rel.clone(),
+                total_size: 0,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                blake3_hash: None,
+                local_path: String::new(),
+                chunk_bitmap: Vec::new(),
+                transferred: 0,
+                state: TransferState::Queued,
+                updated_at: now_ms,
+            })
+            .await?;
+
+        // Authorize the forthcoming Stream 0x02 FileOffer BEFORE sending SharePullRequest.
+        {
+            let mut mgr = match self.state.share_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            mgr.register_requested_download(
+                transfer_id.clone(),
+                peer_device_id,
+                share_id.clone(),
+                canonical_rel.clone(),
+            );
+        }
+
+        let req = SharePullRequest {
+            share_id,
+            rel_path: canonical_rel,
+            transfer_id: transfer_id.clone(),
+            passcode,
+        };
+        let net = self.state.net()?;
+        let reply_res = net
+            .send_control_frame_to_peer_if_capable(
+                peer_device_id,
+                CAP_SHARE_CABINET,
+                ControlFrame::SharePullRequest(req),
+                true,
+            )
+            .await;
+
+        let resp = match reply_res {
+            Ok(Some(ControlFrame::SharePullResponse(resp))) => resp,
+            Ok(None) => {
+                cleanup_failed_share_pull_placeholder(&self.state, &transfer_id, &msg_id).await;
+                return Err(CoreError::InvalidArgument(
+                    "对方当前版本暂不支持文件共享柜".to_string(),
+                ));
+            }
+            Ok(other) => {
+                cleanup_failed_share_pull_placeholder(&self.state, &transfer_id, &msg_id).await;
+                return Err(CoreError::UnexpectedReply {
+                    expected: "SharePullResponse",
+                    actual: format!("{other:?}"),
+                });
+            }
+            Err(err) => {
+                cleanup_failed_share_pull_placeholder(&self.state, &transfer_id, &msg_id).await;
+                return Err(CoreError::Net(err));
+            }
+        };
+
+        if !resp.accepted {
+            cleanup_failed_share_pull_placeholder(&self.state, &transfer_id, &msg_id).await;
+            let msg = resp
+                .error
+                .map(humanize_share_error)
+                .unwrap_or_else(|| "对方拒绝了文件下载请求".to_string());
+            return Err(CoreError::InvalidArgument(msg));
+        }
+
+        // Update queued placeholder with authoritative filename/size ONLY if Stream 0x02 hasn't
+        // already transitioned it to Transferring/Done.
+        if let Ok(Some(mut existing)) = self
+            .state
+            .storage
+            .get_file_transfer(transfer_id.clone())
+            .await
+            && existing.state == TransferState::Queued
+        {
+            existing.file_name = resp.file_name.clone();
+            existing.total_size = resp.file_size;
+            existing.updated_at = now_unix_ms() as i64;
+            let _ = self.state.storage.upsert_file_transfer(existing).await;
+        }
+
+        Ok(SharePullStartResult {
+            transfer_id,
+            file_name: resp.file_name,
+            file_size: resp.file_size,
+        })
+    }
+
+    /// Initiates batch read-only file pulls from a remote colleague's Shared Cabinet.
+    pub async fn pull_remote_share_files_batch(
+        &self,
+        peer_device_id: DeviceId,
+        share_id: String,
+        rel_paths: Vec<String>,
+        passcode: Option<String>,
+    ) -> Result<Vec<ShareBatchPullItemResult>, CoreError> {
+        let mut seen = HashSet::new();
+        let mut deduped = Vec::new();
+        for p in rel_paths {
+            let trimmed = p.trim().to_string();
+            if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+                deduped.push(trimmed);
+            }
+            if deduped.len() >= 100 {
+                break;
+            }
+        }
+        if deduped.is_empty() {
+            return Err(CoreError::InvalidArgument("请至少选择一个文件".to_string()));
+        }
+
+        let mut results = Vec::with_capacity(deduped.len());
+        for rel_path in deduped {
+            match self
+                .pull_remote_share_file(
+                    peer_device_id,
+                    share_id.clone(),
+                    rel_path.clone(),
+                    passcode.clone(),
+                )
+                .await
+            {
+                Ok(started) => results.push(ShareBatchPullItemResult {
+                    rel_path,
+                    transfer_id: Some(started.transfer_id),
+                    file_name: Some(started.file_name),
+                    file_size: started.file_size,
+                    error: None,
+                }),
+                Err(err) => results.push(ShareBatchPullItemResult {
+                    rel_path,
+                    transfer_id: None,
+                    file_name: None,
+                    file_size: 0,
+                    error: Some(err.to_string()),
+                }),
+            }
+        }
+        Ok(results)
+    }
+
+    // -----------------------------------------------------------------------
     // Graceful Shutdown & Safe Installer Handoff
     // -----------------------------------------------------------------------
 
@@ -4839,12 +5486,43 @@ async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent) {
                     });
                 }
             }
+
+            if has_capability(peer.capability_flags, CAP_SHARE_ACTIVE) {
+                let already_tracked = state
+                    .share_manager
+                    .lock()
+                    .map(|m| m.remote_cabinets.contains_key(&peer.device_id))
+                    .unwrap_or(false);
+                if !already_tracked {
+                    let st = Arc::clone(state);
+                    tokio::spawn(async move {
+                        let _ = query_peer_share_meta(&st, peer.device_id).await;
+                    });
+                }
+            } else {
+                let removed = state
+                    .share_manager
+                    .lock()
+                    .map(|mut m| m.remove_remote_device(&peer.device_id))
+                    .unwrap_or(false);
+                if removed {
+                    state.emit(CoreEvent::RemoteShareCabinetsUpdated);
+                }
+            }
         }
         NetEvent::Discovery(DiscoveryEvent::PeerOffline {
             device_id,
             user_id,
             display_name,
         }) => {
+            let removed = state
+                .share_manager
+                .lock()
+                .map(|mut m| m.remove_remote_device(&device_id))
+                .unwrap_or(false);
+            if removed {
+                state.emit(CoreEvent::RemoteShareCabinetsUpdated);
+            }
             state.emit(CoreEvent::PeerOffline {
                 user_id,
                 device_id,
@@ -4916,6 +5594,14 @@ async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent) {
                 user_id,
                 display_name,
             } => {
+                let removed = state
+                    .share_manager
+                    .lock()
+                    .map(|mut m| m.remove_remote_device(&device_id))
+                    .unwrap_or(false);
+                if removed {
+                    state.emit(CoreEvent::RemoteShareCabinetsUpdated);
+                }
                 state.emit(CoreEvent::PeerOffline {
                     user_id,
                     device_id,
@@ -4986,6 +5672,9 @@ async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent) {
                     finalize_downloaded_update(st, dl, final_path).await;
                 });
             } else {
+                if let Ok(mut mgr) = state.share_manager.lock() {
+                    mgr.remove_requested_download(&result.transfer_id);
+                }
                 state.emit(CoreEvent::FileTransferCompleted {
                     transfer_id: result.transfer_id,
                     direction: TransferDirection::Recv,
@@ -5077,6 +5766,14 @@ fn on_peer_device_online(
                     .await;
             }
             let _ = query_peer_for_update(&st, peer_did).await;
+        });
+    }
+
+    // 2c. V1.1-B Shared Cabinet discovery: query capable peer for visible active cabinets.
+    {
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            let _ = query_peer_share_meta(&st, peer_did).await;
         });
     }
 
@@ -5646,6 +6343,203 @@ fn set_update_seeder_capability(state: &Arc<SharedCoreState>, seeding: bool) {
             }
         });
     }
+}
+
+fn set_share_active_capability(state: &Arc<SharedCoreState>, active: bool) {
+    if let Ok(net) = state.net() {
+        net.update_local_profile(|p| {
+            if active {
+                p.capability_flags |= CAP_SHARE_ACTIVE;
+            } else {
+                p.capability_flags &= !CAP_SHARE_ACTIVE;
+            }
+        });
+        net.update_discovery_profile(|p| {
+            if active {
+                p.capability_flags |= CAP_SHARE_ACTIVE;
+            } else {
+                p.capability_flags &= !CAP_SHARE_ACTIVE;
+            }
+        });
+    }
+}
+
+fn persist_share_cabinets_to_config(
+    state: &Arc<SharedCoreState>,
+    cabinets: Vec<ShareCabinetConfig>,
+) -> Result<(), CoreError> {
+    let mut cfg = state.storage.load_config()?;
+    cfg.share.cabinets = cabinets;
+    state.storage.save_config(&cfg)?;
+    Ok(())
+}
+
+async fn refresh_all_local_share_stats(state: &Arc<SharedCoreState>) {
+    let items: Vec<(String, PathBuf)> = {
+        let mgr = match state.share_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        mgr.local_cabinets
+            .iter()
+            .map(|c| (c.config.share_id.clone(), c.config.root_path.clone()))
+            .collect()
+    };
+
+    let mut changed = false;
+    for (share_id, path) in items {
+        let Ok((file_count, total_bytes, root_available)) =
+            tokio::task::spawn_blocking(move || scan_cabinet_stats_sync(&path)).await
+        else {
+            continue;
+        };
+        let mut mgr = match state.share_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(rt) = mgr.find_local_mut(&share_id)
+            && (rt.file_count != file_count
+                || rt.total_bytes != total_bytes
+                || rt.root_available != root_available)
+        {
+            rt.file_count = file_count;
+            rt.total_bytes = total_bytes;
+            rt.root_available = root_available;
+            changed = true;
+        }
+    }
+
+    if changed {
+        let has_active = state
+            .share_manager
+            .lock()
+            .map(|m| m.has_any_active_cabinet())
+            .unwrap_or(false);
+        set_share_active_capability(state, has_active);
+        state.emit(CoreEvent::ShareCabinetsChanged);
+    }
+}
+
+async fn broadcast_share_meta_to_online_peers(state: &Arc<SharedCoreState>) {
+    let Ok(net) = state.net() else {
+        return;
+    };
+    let local_did = state.local_device_id();
+    let local_snapshot = {
+        let mgr = match state.share_manager.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        mgr.local_cabinets.clone()
+    };
+
+    for route in net.routes() {
+        if route.device_id == local_did
+            || state.is_user_blocked(&route.user_id)
+            || state.is_device_revoked(&route.device_id)
+        {
+            continue;
+        }
+        let mut visible = Vec::new();
+        for rt in &local_snapshot {
+            if !rt.config.enabled || !rt.root_available || !rt.config.root_path.is_dir() {
+                continue;
+            }
+            if is_peer_allowed_for_cabinet(state, route.user_id, &rt.config).await {
+                visible.push(rt.to_summary());
+            }
+        }
+        let _ = net
+            .send_control_frame_to_peer_if_capable(
+                route.device_id,
+                CAP_SHARE_CABINET,
+                ControlFrame::ShareMetaResponse(ShareMetaResponse { cabinets: visible }),
+                false,
+            )
+            .await;
+    }
+}
+
+async fn query_peer_share_meta(
+    state: &Arc<SharedCoreState>,
+    peer_device_id: DeviceId,
+) -> Result<(), CoreError> {
+    let net = state.net()?;
+    let reply = net
+        .send_control_frame_to_peer_if_capable(
+            peer_device_id,
+            CAP_SHARE_CABINET,
+            ControlFrame::ShareMetaRequest(ShareMetaRequest { share_id: None }),
+            true,
+        )
+        .await?;
+
+    if let Some(ControlFrame::ShareMetaResponse(resp)) = reply
+        && resp.validate().is_ok()
+    {
+        let changed = {
+            let mut mgr = match state.share_manager.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            mgr.update_remote_cabinets(peer_device_id, resp.cabinets)
+        };
+        if changed {
+            state.emit(CoreEvent::RemoteShareCabinetsUpdated);
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_share_cabinet_hidden_conv(
+    state: &Arc<SharedCoreState>,
+    now_ms: i64,
+) -> Result<(), CoreError> {
+    if state
+        .storage
+        .get_conversation(SHARE_CABINET_CONV_ID.to_string())
+        .await?
+        .is_none()
+    {
+        state
+            .storage
+            .upsert_conversation(ConversationRecord {
+                conv_id: SHARE_CABINET_CONV_ID.to_string(),
+                conv_type: ConversationType::SelfChat,
+                title: "文件共享柜".to_string(),
+                is_pinned: false,
+                is_muted: true,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: now_ms,
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+async fn cleanup_failed_share_pull_placeholder(
+    state: &Arc<SharedCoreState>,
+    transfer_id: &str,
+    msg_id: &str,
+) {
+    if let Ok(mut mgr) = state.share_manager.lock() {
+        mgr.remove_requested_download(transfer_id);
+    }
+    let _ = state
+        .storage
+        .update_transfer_state(
+            transfer_id.to_string(),
+            TransferState::Failed,
+            None,
+            now_unix_ms() as i64,
+        )
+        .await;
+    let _ = state
+        .storage
+        .delete_ended_file_transfer(transfer_id.to_string())
+        .await;
+    let _ = state.storage.delete_message(msg_id.to_string()).await;
 }
 
 async fn broadcast_update_announce(state: &Arc<SharedCoreState>, manifest: ReleaseManifest) {

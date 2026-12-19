@@ -865,6 +865,7 @@ export function App() {
   const [uploadingSticker, setUploadingSticker] = useState(false);
   const [workbenchSection, setWorkbenchSection] =
     useState<WorkbenchSection>("overview");
+  const [shareRefreshSignal, setShareRefreshSignal] = useState(0);
   const [workbenchOcrTarget, setWorkbenchOcrTarget] =
     useState<OcrTargetRequest | null>(null);
   const [initialSettingsCategory, setInitialSettingsCategory] =
@@ -1606,6 +1607,11 @@ export function App() {
         }
         case "update_status_changed": {
           void refreshUpdateStatus();
+          break;
+        }
+        case "share_cabinets_changed":
+        case "remote_share_cabinets_updated": {
+          setShareRefreshSignal((n) => n + 1);
           break;
         }
         case "peer_discovered":
@@ -3639,7 +3645,14 @@ export function App() {
           clipboardEntries={clipboardEntries}
           clipboardStatus={clipboardStatus}
           quickPhrases={quickPhrases}
+          transfers={snapshot.transfers}
+          liveProgress={liveProgress}
+          shareRefreshSignal={shareRefreshSignal}
           networkStatus={snapshot.network_status}
+          onRefreshTransfers={refreshSnapshot}
+          onOpenTransferCenter={() => setActiveTab("transfers")}
+          onRevealFile={handleRevealFile}
+          onOpenFile={handleOpenFile}
           onToggleRelay={handleToggleRelay}
           onRefreshDiscovery={handleRefreshDiscovery}
           onRefreshClipboard={refreshClipboardHistory}

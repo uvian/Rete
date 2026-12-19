@@ -269,9 +269,10 @@ async fn list_all_transfers_inner(core: &LimesCore) -> Result<Vec<TransferDto>, 
             rec.peer_did.chars().take(10).collect()
         };
         let local_exists = exist_flags.get(idx).copied().unwrap_or(false);
+        let visible_conv_id = conv_id.filter(|cid| cid != lm_storage::SHARE_CABINET_CONV_ID);
         out.push(TransferDto::from_record(
             rec,
-            conv_id,
+            visible_conv_id,
             peer_name,
             conn_kind,
             local_exists,

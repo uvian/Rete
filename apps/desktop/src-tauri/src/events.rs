@@ -226,6 +226,8 @@ pub enum UiCoreEvent {
         reason: String,
     },
     UpdateStatusChanged,
+    ShareCabinetsChanged,
+    RemoteShareCabinetsUpdated,
 }
 
 fn route_summary(route: &Route) -> (UiConnectionKind, String) {
@@ -568,6 +570,8 @@ fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
             Some(UiCoreEvent::UpdateDownloadFailed { version, reason })
         }
         CoreEvent::UpdateStatusChanged => Some(UiCoreEvent::UpdateStatusChanged),
+        CoreEvent::ShareCabinetsChanged => Some(UiCoreEvent::ShareCabinetsChanged),
+        CoreEvent::RemoteShareCabinetsUpdated => Some(UiCoreEvent::RemoteShareCabinetsUpdated),
         CoreEvent::NudgeAcked { .. } | CoreEvent::ClipboardReceived { .. } => None,
     }
 }
@@ -622,6 +626,11 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
             let config_path = DataDirLayout::new(&state.data_dir).config_path();
             if let Err(err) = next_cfg.save_atomic(&config_path) {
                 debug!(%err, "failed persisting synced [profile] to limes.toml");
+            }
+        }
+        CoreEvent::ShareCabinetsChanged => {
+            if let Ok(reloaded) = state.core.storage().load_config() {
+                state.replace_config(reloaded);
             }
         }
         CoreEvent::NudgeReceived {

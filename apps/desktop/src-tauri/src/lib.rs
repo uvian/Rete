@@ -4,6 +4,7 @@ mod commands_6b;
 mod commands_7a;
 mod commands_7b;
 mod commands_fix5;
+mod commands_share;
 mod commands_update;
 mod diag_zip;
 mod dto;
@@ -331,6 +332,18 @@ pub fn run() {
             commands_update::download_available_update,
             commands_update::cancel_update_download,
             commands_update::apply_verified_update,
+            // V1.1-B commands (LAN Read-Only Shared Cabinet)
+            commands_share::list_local_share_cabinets,
+            commands_share::upsert_local_share_cabinet,
+            commands_share::set_local_share_cabinet_enabled,
+            commands_share::remove_local_share_cabinet,
+            commands_share::refresh_local_share_cabinet_stats,
+            commands_share::list_remote_share_cabinets,
+            commands_share::discover_remote_share_cabinets,
+            commands_share::browse_remote_share_dir,
+            commands_share::search_remote_share_files,
+            commands_share::pull_remote_share_file,
+            commands_share::pull_remote_share_files_batch,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();

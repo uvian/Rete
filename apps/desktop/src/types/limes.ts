@@ -702,6 +702,12 @@ export type UiCoreEvent =
     }
   | {
       type: "update_status_changed";
+    }
+  | {
+      type: "share_cabinets_changed";
+    }
+  | {
+      type: "remote_share_cabinets_updated";
     };
 
 export type UpdateDownloadPhase =
@@ -1115,4 +1121,94 @@ export interface WebShareStatusDto {
   recv_dir: string;
   shared_files: SharedDownloadFileDto[];
   received_files: ReceivedWebFileDto[];
+}
+
+// ---------------------------------------------------------------------------
+// V1.1-B DTOs: LAN Read-Only Shared Cabinet
+// ---------------------------------------------------------------------------
+
+export type ShareVisibility = "all_peers" | "selected_targets";
+
+export interface LocalShareCabinetDto {
+  share_id: string;
+  name: string;
+  root_path: string;
+  enabled: boolean;
+  root_available: boolean;
+  visibility: ShareVisibility;
+  allowed_user_ids: string[];
+  allowed_group_ids: string[];
+  has_passcode: boolean;
+  file_count: number;
+  total_bytes: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface UpsertLocalShareCabinetPayload {
+  share_id?: string | null;
+  name: string;
+  root_path: string;
+  enabled: boolean;
+  visibility: ShareVisibility;
+  allowed_user_ids: string[];
+  allowed_group_ids: string[];
+  passcode_mode: "keep" | "clear" | "set";
+  passcode_value?: string | null;
+}
+
+export interface RemoteShareCabinetDto {
+  peer_user_id: string;
+  peer_device_id: string;
+  peer_display_name: string;
+  peer_device_name: string;
+  connection_kind: UiConnectionKind;
+  share_id: string;
+  name: string;
+  requires_passcode: boolean;
+  file_count: number;
+  total_bytes: number;
+  updated_at_ms: number;
+}
+
+export interface ShareEntryDto {
+  name: string;
+  rel_path: string;
+  is_dir: boolean;
+  size: number;
+  modified_at_ms: number;
+}
+
+export interface ShareListResponseDto {
+  share_id: string;
+  rel_path: string;
+  entries: ShareEntryDto[];
+  truncated: boolean;
+  error_code: string | null;
+  error_message: string | null;
+  retry_after_secs: number | null;
+}
+
+export interface ShareSearchResponseDto {
+  share_id: string;
+  query: string;
+  entries: ShareEntryDto[];
+  truncated: boolean;
+  error_code: string | null;
+  error_message: string | null;
+  retry_after_secs: number | null;
+}
+
+export interface SharePullStartResultDto {
+  transfer_id: string;
+  file_name: string;
+  file_size: number;
+}
+
+export interface ShareBatchPullItemResultDto {
+  rel_path: string;
+  transfer_id: string | null;
+  file_name: string | null;
+  file_size: number;
+  error: string | null;
 }

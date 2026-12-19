@@ -7,8 +7,10 @@ use crate::{
     MAX_ANNOUNCEMENT_BYTES, MAX_APP_VERSION_BYTES, MAX_CARD_TEXT_CHARS, MAX_DEPARTMENT_BYTES,
     MAX_DISPLAY_NAME_BYTES, MAX_NUDGE_MESSAGE_CHARS, MAX_OFFLINE_NOTICE_BYTES, MAX_POLL_OPTIONS,
     MAX_RAFFLE_ITEM_CHARS, MAX_RAFFLE_PARTICIPANTS, MAX_RAFFLE_POOL_ITEMS,
-    MAX_REACTION_EMOJI_BYTES, MAX_STATUS_TEXT_BYTES, PresenceStatus, ProtoError, SignatureBytes,
-    UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId,
+    MAX_REACTION_EMOJI_BYTES, MAX_STATUS_TEXT_BYTES, PresenceStatus, ProtoError, ShareListRequest,
+    ShareListResponse, ShareMetaRequest, ShareMetaResponse, SharePullRequest, SharePullResponse,
+    ShareSearchRequest, ShareSearchResponse, SignatureBytes, UpdateAnnounce, UpdatePackageRequest,
+    UpdateQuery, UserId,
 };
 
 /// Top-level enum for all frames exchanged over Stream `0x01` (Control & Chat).
@@ -41,6 +43,22 @@ pub enum ControlFrame {
     UpdateQuery(UpdateQuery),
     /// Appended at end for backward compatibility (gated by `CAP_SIGNED_UPDATE`).
     UpdatePackageRequest(UpdatePackageRequest),
+    /// Appended at end for backward compatibility (gated by `CAP_SHARE_CABINET`).
+    ShareMetaRequest(ShareMetaRequest),
+    /// Appended at end for backward compatibility (gated by `CAP_SHARE_CABINET`).
+    ShareMetaResponse(ShareMetaResponse),
+    /// Appended at end for backward compatibility (gated by `CAP_SHARE_CABINET`).
+    ShareListRequest(ShareListRequest),
+    /// Appended at end for backward compatibility (gated by `CAP_SHARE_CABINET`).
+    ShareListResponse(ShareListResponse),
+    /// Appended at end for backward compatibility (gated by `CAP_SHARE_CABINET`).
+    ShareSearchRequest(ShareSearchRequest),
+    /// Appended at end for backward compatibility (gated by `CAP_SHARE_CABINET`).
+    ShareSearchResponse(ShareSearchResponse),
+    /// Appended at end for backward compatibility (gated by `CAP_SHARE_CABINET`).
+    SharePullRequest(SharePullRequest),
+    /// Appended at end for backward compatibility (gated by `CAP_SHARE_CABINET`).
+    SharePullResponse(SharePullResponse),
 }
 
 /// Initial control handshake carrying `network_hash` isolation and `DeviceCert`.

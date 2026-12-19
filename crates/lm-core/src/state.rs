@@ -29,6 +29,7 @@ use crate::identity::{
     CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms,
 };
 use crate::raffle::{RaffleCardExtra, merge_raffle_action_into_extra, merge_raffle_extra_states};
+use crate::share::ShareManagerState;
 use crate::update::UpdateManagerState;
 
 /// Mutable local user profile broadcast via UDP beacons and Stream `0x01` `ProfileSync`.
@@ -107,6 +108,7 @@ pub struct SharedCoreState {
     pub canceled_transfers: Mutex<HashSet<String>>,
     pub raffle_lock: tokio::sync::Mutex<()>,
     pub update_manager: Mutex<UpdateManagerState>,
+    pub share_manager: Mutex<ShareManagerState>,
     pub app_locked: AtomicBool,
     pub events_tx: broadcast::Sender<CoreEvent>,
     pub outbox_wake_tx: mpsc::Sender<Option<UserId>>,
