@@ -21,7 +21,10 @@ import com.limes.android.MainActivity
 import com.limes.android.R
 import com.limes.android.core.EnginePhase
 import com.limes.android.core.ReteEngineHolder
+import com.limes.android.ffi.FfiConversationType
 import com.limes.android.ffi.FfiCoreEvent
+import com.limes.android.ffi.FfiMessageType
+import com.limes.android.ui.screens.SELF_CONV_ID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -67,18 +70,64 @@ class ReteForegroundService : Service() {
                 when (ev) {
                     is FfiCoreEvent.MessageReceived -> {
                         if (!ev.isAutoReply) {
-                            postMessageNotification(
-                                title = "新消息",
-                                content = ev.message.content.ifBlank { "[媒体/文件消息]" },
-                            )
+                            val state = ReteEngineHolder.uiState.value
+                            val convId = ev.message.convId
+                            val convTitle = resolveConversationTitle(convId)
+                            val senderName = resolveSenderName(ev.message.senderUid, convId)
+                            val preview = when (ev.message.msgType) {
+                                FfiMessageType.IMAGE -> "[图片]"
+                                FfiMessageType.FILE -> "[文件] ${ev.message.content.ifBlank { "附件" }}"
+                                FfiMessageType.FOLDER -> "[文件夹] ${ev.message.content.ifBlank { "文件夹" }}"
+                                else -> ev.message.content.ifBlank { "[媒体/文件消息]" }
+                            }
+                            if (state.isAppLocked) {
+                                postMessageNotification(
+                                    title = "Rete",
+                                    content = "收到一条新消息",
+                                    convId = convId,
+                                    convTitle = "",
+                                    isPrivate = true,
+                                )
+                            } else {
+                                postMessageNotification(
+                                    title = senderName,
+                                    content = preview,
+                                    convId = convId,
+                                    convTitle = convTitle,
+                                    isPrivate = false,
+                                )
+                            }
                         }
                     }
 
                     is FfiCoreEvent.NudgeReceived -> {
-                        postNudgeNotification(
-                            message = ev.message.ifBlank { "呼唤了你" },
-                            silenced = ev.silenced,
-                        )
+                        val state = ReteEngineHolder.uiState.value
+                        val convTitle = resolveConversationTitle(ev.convId)
+                        val senderName = resolveSenderName(ev.senderUid, ev.convId)
+                        if (state.isAppLocked) {
+                            postNudgeNotification(
+                                title = "Rete",
+                                message = "收到一条新提醒",
+                                silenced = ev.silenced,
+                                convId = ev.convId,
+                                convTitle = "",
+                                isPrivate = true,
+                            )
+                        } else {
+                            val title = if (ev.silenced) {
+                                "$senderName 发来呼唤（静音）"
+                            } else {
+                                "$senderName 发来呼唤"
+                            }
+                            postNudgeNotification(
+                                title = title,
+                                message = ev.message.ifBlank { "呼唤了你" },
+                                silenced = ev.silenced,
+                                convId = ev.convId,
+                                convTitle = convTitle,
+                                isPrivate = false,
+                            )
+                        }
                     }
 
                     else -> Unit
@@ -147,29 +196,99 @@ class ReteForegroundService : Service() {
             .build()
     }
 
-    private fun postMessageNotification(title: String, content: String) {
-        val nm = getSystemService(NotificationManager::class.java) ?: return
+    private fun resolveConversationTitle(convId: String): String {
+        if (convId == SELF_CONV_ID) return "我的设备（文件传输助手）"
+        val state = ReteEngineHolder.uiState.value
+        val conv = state.conversations.firstOrNull { it.convId == convId }
+        if (conv != null && conv.convType == FfiConversationType.GROUP) {
+            return conv.title.ifBlank { "群聊" }
+        }
+        val uid = convId.removePrefix("dm:")
+        val peer = state.peers.firstOrNull { it.userId == uid }
+        if (peer != null) {
+            return peer.remark.ifBlank { peer.displayName.ifBlank { conv?.title.orEmpty() } }
+                .ifBlank { "同事" }
+        }
+        return conv?.title?.ifBlank { "会话" } ?: "会话"
+    }
+
+    private fun resolveSenderName(senderUid: String, convId: String): String {
+        if (convId == SELF_CONV_ID) return "我的设备"
+        val state = ReteEngineHolder.uiState.value
+        val peer = state.peers.firstOrNull { it.userId == senderUid }
+        val senderLabel = peer?.remark?.ifBlank { peer.displayName }?.ifBlank { null }
+        val conv = state.conversations.firstOrNull { it.convId == convId }
+        if (conv != null && conv.convType == FfiConversationType.GROUP) {
+            val grp = conv.title.ifBlank { "群聊" }
+            return if (senderLabel != null) "$senderLabel · $grp" else grp
+        }
+        return senderLabel ?: conv?.title?.ifBlank { null } ?: "同事"
+    }
+
+    private fun allocateNotifyId(): Int {
         val id = nextNotifyId++
+        if (nextNotifyId > 99_999) nextNotifyId = 2_000
+        return id
+    }
+
+    private fun buildChatPendingIntent(convId: String, convTitle: String, requestCode: Int): PendingIntent =
+        PendingIntent.getActivity(
+            this,
+            requestCode,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_CONV_ID, convId)
+                if (convTitle.isNotBlank()) {
+                    putExtra(EXTRA_CONV_TITLE, convTitle)
+                }
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+    private fun postMessageNotification(
+        title: String,
+        content: String,
+        convId: String,
+        convTitle: String,
+        isPrivate: Boolean,
+    ) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val id = allocateNotifyId()
         val n = NotificationCompat.Builder(this, CHANNEL_MESSAGES_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
             .setContentText(content)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setVisibility(
+                if (isPrivate) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_PUBLIC,
+            )
+            .setContentIntent(buildChatPendingIntent(convId, convTitle, id))
             .build()
         nm.notify(id, n)
     }
 
-    private fun postNudgeNotification(message: String, silenced: Boolean) {
+    private fun postNudgeNotification(
+        title: String,
+        message: String,
+        silenced: Boolean,
+        convId: String,
+        convTitle: String,
+        isPrivate: Boolean,
+    ) {
         val nm = getSystemService(NotificationManager::class.java) ?: return
-        val id = nextNotifyId++
+        val id = allocateNotifyId()
         val n = NotificationCompat.Builder(this, CHANNEL_NUDGE_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(if (silenced) "收到呼唤（当前状态静音）" else "震动呼唤")
+            .setContentTitle(title)
             .setContentText(message)
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(if (silenced) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(
+                if (isPrivate) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_PUBLIC,
+            )
+            .setContentIntent(buildChatPendingIntent(convId, convTitle, id))
             .build()
         nm.notify(id, n)
         if (!silenced) {
@@ -221,6 +340,8 @@ class ReteForegroundService : Service() {
         private const val STATUS_NOTIFICATION_ID = 1001
 
         const val ACTION_STOP = "com.limes.android.action.STOP_SERVICE"
+        const val EXTRA_CONV_ID = "com.limes.android.extra.CONV_ID"
+        const val EXTRA_CONV_TITLE = "com.limes.android.extra.CONV_TITLE"
         const val CHANNEL_SERVICE_ID = "rete_service_status"
         const val CHANNEL_MESSAGES_ID = "rete_messages"
         const val CHANNEL_NUDGE_ID = "rete_nudge"

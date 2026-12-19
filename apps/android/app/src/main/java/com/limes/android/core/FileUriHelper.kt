@@ -18,6 +18,13 @@ object FileUriHelper {
     private val INVALID_FILENAME_CHARS = Regex("""[\\/:*?"<>|\u0000-\u001F]""")
     private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
 
+    fun peekDisplayName(context: Context, uri: Uri): String {
+        val raw = queryDisplayName(context, uri)
+            ?: uri.lastPathSegment?.substringAfterLast('/')
+            ?: "共享文件"
+        return sanitizeFilename(raw, runCatching { context.contentResolver.getType(uri) }.getOrNull())
+    }
+
     fun copyUriToCache(context: Context, uri: Uri): Result<File> = runCatching {
         val resolver = context.contentResolver
         val rawName = queryDisplayName(context, uri)

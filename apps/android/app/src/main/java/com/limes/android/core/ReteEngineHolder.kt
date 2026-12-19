@@ -9,6 +9,8 @@ import android.net.NetworkRequest
 import android.os.Build
 import android.util.Log
 import com.limes.android.ffi.CoreEventListener
+import com.limes.android.ffi.FfiAppLockResetResult
+import com.limes.android.ffi.FfiAppLockStatus
 import com.limes.android.ffi.FfiConversation
 import com.limes.android.ffi.FfiCoreEvent
 import com.limes.android.ffi.FfiException
@@ -19,6 +21,7 @@ import com.limes.android.ffi.FfiMessageReaction
 import com.limes.android.ffi.FfiNetworkStatus
 import com.limes.android.ffi.FfiNudgeAck
 import com.limes.android.ffi.FfiOwnDevice
+import com.limes.android.ffi.FfiPairingQrInfo
 import com.limes.android.ffi.FfiPeerInfo
 import com.limes.android.ffi.FfiPeerRoute
 import com.limes.android.ffi.FfiPresenceStatus
@@ -69,7 +72,16 @@ data class ReteUiState(
     val wifiHintInterface: String? = null,
     val eventCount: Long = 0L,
     val defaultSaveDir: String = "",
-)
+    val appLockEnabled: Boolean = false,
+    val appLockCoreLocked: Boolean = false,
+    val appLockBiometricUnlocked: Boolean = false,
+    val appLockBiometricEnabled: Boolean = false,
+    val appLockTimeoutSeconds: Int = AppLockPrefs.DEFAULT_TIMEOUT_SECONDS,
+) {
+    /** True when the UI must stay shielded and notifications must hide message previews. */
+    val isAppLocked: Boolean
+        get() = appLockEnabled && appLockCoreLocked && !appLockBiometricUnlocked
+}
 
 /**
  * Process-wide singleton hosting [ReteMobileEngine], bridging UniFFI [CoreEventListener] callbacks
@@ -95,6 +107,9 @@ object ReteEngineHolder {
 
     @Volatile
     private var defaultSaveDirPath: String = ""
+
+    @Volatile
+    private var appContextRef: Context? = null
 
     private val activeLanNetworks = ConcurrentHashMap<Network, LinkProperties>()
 
@@ -156,6 +171,21 @@ object ReteEngineHolder {
                     _userNotices.tryEmit("收到来自其他设备的剪贴板内容")
                 }
 
+                is FfiCoreEvent.AppLockChanged -> {
+                    appContextRef?.let { ctx -> AppLockPrefs.setCachedLockEnabled(ctx, event.enabled) }
+                    _uiState.update { st ->
+                        st.copy(
+                            appLockEnabled = event.enabled,
+                            appLockCoreLocked = event.locked,
+                            appLockBiometricUnlocked = if (!event.enabled || event.locked) {
+                                false
+                            } else {
+                                st.appLockBiometricUnlocked
+                            },
+                        )
+                    }
+                }
+
                 else -> Unit
             }
         }
@@ -182,10 +212,29 @@ object ReteEngineHolder {
 
     fun ensureStarted(context: Context) {
         val appContext = context.applicationContext
+        appContextRef = appContext
+        val bioEnabled = AppLockPrefs.isBiometricEnabled(appContext)
+        val timeoutSecs = AppLockPrefs.getLockTimeoutSeconds(appContext)
+        val cachedLockEnabled = AppLockPrefs.isCachedLockEnabled(appContext)
         if (defaultSaveDirPath.isEmpty()) {
             val saveDir = File(appContext.filesDir, "rete_data/files").apply { mkdirs() }
             defaultSaveDirPath = saveDir.absolutePath
-            _uiState.update { it.copy(defaultSaveDir = defaultSaveDirPath) }
+            _uiState.update {
+                it.copy(
+                    defaultSaveDir = defaultSaveDirPath,
+                    appLockBiometricEnabled = bioEnabled,
+                    appLockTimeoutSeconds = timeoutSecs,
+                    appLockEnabled = if (engine == null) cachedLockEnabled else it.appLockEnabled,
+                    appLockCoreLocked = if (engine == null) cachedLockEnabled else it.appLockCoreLocked,
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    appLockBiometricEnabled = bioEnabled,
+                    appLockTimeoutSeconds = timeoutSecs,
+                )
+            }
         }
         if (engine != null && _uiState.value.phase == EnginePhase.Running) {
             registerNetworkCallback(appContext)
@@ -443,12 +492,157 @@ object ReteEngineHolder {
     suspend fun pushClipboardText(text: String): Result<UInt> =
         ioCall { it.pushClipboardText(text) }
 
+    suspend fun parsePairingQr(payload: String): Result<FfiPairingQrInfo> =
+        ioCall { it.parsePairingQr(payload) }
+
     suspend fun confirmPairingPayload(payload: String): Result<String> =
         ioCall {
             val res = it.confirmPairing(payload)
             refreshSnapshot()
-            "已绑定至 ${res.displayName}（${res.deviceName}）"
+            "已绑定至 ${res.displayName}（${res.deviceName}），正在后台同步"
         }
+
+    // -----------------------------------------------------------------------
+    // App Lock (Argon2id PIN in lm-core + local biometric UI unlock preference)
+    // -----------------------------------------------------------------------
+
+    suspend fun getAppLockStatus(): Result<FfiAppLockStatus> =
+        ioCall {
+            val status = it.getAppLockStatus()
+            syncAppLockStatus(status)
+            status
+        }
+
+    suspend fun setAppLockPin(pin: String): Result<String> =
+        ioCall {
+            val recoveryCode = it.setAppLockPin(pin)
+            syncAppLockStatus(it.getAppLockStatus())
+            recoveryCode
+        }
+
+    suspend fun verifyAppLockPin(pin: String): Result<Boolean> =
+        ioCall {
+            val ok = it.verifyAppLockPin(pin)
+            if (ok) {
+                syncAppLockStatus(it.getAppLockStatus(), clearBiometricFlag = true)
+            }
+            ok
+        }
+
+    suspend fun lockApp(): Result<Unit> =
+        ioCall {
+            it.lockApp()
+            appContextRef?.let { ctx -> AppLockPrefs.setCachedLockEnabled(ctx, true) }
+            _uiState.update { st ->
+                st.copy(
+                    appLockEnabled = true,
+                    appLockCoreLocked = true,
+                    appLockBiometricUnlocked = false,
+                )
+            }
+        }
+
+    suspend fun disableAppLockPin(pin: String): Result<Boolean> =
+        ioCall {
+            val ok = it.disableAppLockPin(pin)
+            if (ok) {
+                appContextRef?.let { ctx ->
+                    AppLockPrefs.setCachedLockEnabled(ctx, false)
+                    AppLockPrefs.setBiometricEnabled(ctx, false)
+                }
+                _uiState.update { st ->
+                    st.copy(
+                        appLockEnabled = false,
+                        appLockCoreLocked = false,
+                        appLockBiometricUnlocked = false,
+                        appLockBiometricEnabled = false,
+                    )
+                }
+            }
+            ok
+        }
+
+    suspend fun resetAppLockWithRecovery(
+        recoveryCode: String,
+        newPin: String?,
+    ): Result<FfiAppLockResetResult> = ioCall {
+        val result = it.resetAppLockWithRecovery(recoveryCode.trim(), newPin?.takeIf { p -> p.isNotEmpty() })
+        if (result.valid) {
+            val status = it.getAppLockStatus()
+            syncAppLockStatus(status, clearBiometricFlag = true)
+            if (!status.enabled) {
+                appContextRef?.let { ctx -> AppLockPrefs.setBiometricEnabled(ctx, false) }
+                _uiState.update { st -> st.copy(appLockBiometricEnabled = false) }
+            }
+        }
+        result
+    }
+
+    /**
+     * Marks the local UI overlay unlocked after a verified system [androidx.biometric.BiometricPrompt]
+     * callback. Never persisted across process restart; `lm-core` PIN lock remains authoritative.
+     */
+    fun unlockLocallyWithBiometric() {
+        _uiState.update { st ->
+            if (st.appLockEnabled && st.appLockBiometricEnabled) {
+                st.copy(appLockBiometricUnlocked = true)
+            } else {
+                st
+            }
+        }
+    }
+
+    fun setBiometricEnabled(context: Context, enabled: Boolean) {
+        AppLockPrefs.setBiometricEnabled(context, enabled)
+        _uiState.update { it.copy(appLockBiometricEnabled = enabled) }
+    }
+
+    fun setLockTimeoutSeconds(context: Context, seconds: Int) {
+        AppLockPrefs.setLockTimeoutSeconds(context, seconds)
+        _uiState.update { it.copy(appLockTimeoutSeconds = seconds) }
+    }
+
+    fun onAppEnteredBackground(context: Context) {
+        AppLockPrefs.setLastBackgroundAtMs(context, System.currentTimeMillis())
+    }
+
+    fun onAppReturnedToForeground(context: Context) {
+        val state = _uiState.value
+        if (!state.appLockEnabled) {
+            AppLockPrefs.setLastBackgroundAtMs(context, 0L)
+            return
+        }
+        val lastBg = AppLockPrefs.getLastBackgroundAtMs(context)
+        if (lastBg <= 0L) return
+        AppLockPrefs.setLastBackgroundAtMs(context, 0L)
+        val elapsedMs = (System.currentTimeMillis() - lastBg).coerceAtLeast(0L)
+        val timeoutMs = state.appLockTimeoutSeconds.toLong() * 1000L
+        if (elapsedMs >= timeoutMs) {
+            _uiState.update {
+                it.copy(
+                    appLockCoreLocked = true,
+                    appLockBiometricUnlocked = false,
+                )
+            }
+            scope.launch {
+                runCatching { engine?.lockApp() }
+            }
+        }
+    }
+
+    private fun syncAppLockStatus(status: FfiAppLockStatus, clearBiometricFlag: Boolean = false) {
+        appContextRef?.let { ctx -> AppLockPrefs.setCachedLockEnabled(ctx, status.enabled) }
+        _uiState.update { st ->
+            st.copy(
+                appLockEnabled = status.enabled,
+                appLockCoreLocked = status.locked,
+                appLockBiometricUnlocked = when {
+                    clearBiometricFlag || !status.enabled || !status.locked -> false
+                    else -> st.appLockBiometricUnlocked
+                },
+            )
+        }
+    }
 
     suspend fun discoverRemoteCabinets(): Result<List<FfiRemoteShareCabinet>> =
         ioCall {
@@ -531,6 +725,8 @@ object ReteEngineHolder {
             val convs = active.listConversations()
             val transfers = active.listTransfers()
             val cabinets = active.listRemoteShareCabinets()
+            val lockStatus = active.getAppLockStatus()
+            appContextRef?.let { ctx -> AppLockPrefs.setCachedLockEnabled(ctx, lockStatus.enabled) }
             _uiState.update {
                 it.copy(
                     profile = profile,
@@ -540,6 +736,13 @@ object ReteEngineHolder {
                     conversations = convs,
                     transfers = transfers,
                     remoteCabinets = cabinets,
+                    appLockEnabled = lockStatus.enabled,
+                    appLockCoreLocked = lockStatus.locked,
+                    appLockBiometricUnlocked = if (!lockStatus.enabled || !lockStatus.locked) {
+                        false
+                    } else {
+                        it.appLockBiometricUnlocked
+                    },
                 )
             }
         }.onFailure { err ->

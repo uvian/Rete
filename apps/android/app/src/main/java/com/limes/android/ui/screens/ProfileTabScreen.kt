@@ -1,12 +1,18 @@
 package com.limes.android.ui.screens
 
+import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentPasteGo
@@ -27,10 +34,12 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lan
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -39,12 +48,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,15 +68,22 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.limes.android.BuildConfig
+import com.limes.android.core.AppLockPrefs
+import com.limes.android.core.BiometricAvailability
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
 import com.limes.android.ffi.FfiOwnDevice
+import com.limes.android.ffi.FfiPairingQrInfo
 import com.limes.android.ffi.FfiPresenceStatus
 import com.limes.android.ui.components.AvatarBadge
 import com.limes.android.ui.components.DeviceTypeBadge
+import com.limes.android.ui.components.RecoveryCodeSavedCard
 import com.limes.android.ui.components.SectionCard
 import com.limes.android.ui.components.presenceLabel
 import com.limes.android.ui.components.shortHexId
@@ -74,7 +93,12 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ProfileTabScreen(uiState: ReteUiState) {
+fun ProfileTabScreen(
+    uiState: ReteUiState,
+    onOpenQrScanner: () -> Unit,
+    openPastePairingSignal: Int = 0,
+    refreshDevicesSignal: Int = 0,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val profile = uiState.profile
@@ -84,13 +108,43 @@ fun ProfileTabScreen(uiState: ReteUiState) {
     var showPairingSheet by remember { mutableStateOf(false) }
     var showDevicesSheet by remember { mutableStateOf(false) }
     var showClipboardSheet by remember { mutableStateOf(false) }
-    var showAppLockDialog by remember { mutableStateOf(false) }
+    var showAppLockSheet by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var ownDevices by remember { mutableStateOf<List<FfiOwnDevice>>(emptyList()) }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            onOpenQrScanner()
+        } else {
+            Toast.makeText(context, "未授予相机权限，可粘贴电脑端配对码完成绑定", Toast.LENGTH_LONG).show()
+            showPairingSheet = true
+        }
+    }
+
+    LaunchedEffect(openPastePairingSignal) {
+        if (openPastePairingSignal > 0) {
+            showPairingSheet = true
+        }
+    }
+
+    LaunchedEffect(refreshDevicesSignal) {
+        if (refreshDevicesSignal > 0) {
+            ReteEngineHolder.listOwnDevices().onSuccess { ownDevices = it }
+            showDevicesSheet = true
+        }
+    }
 
     val activeNic = net?.nics?.firstOrNull()
     val activeIp = activeNic?.ip ?: uiState.wifiHintIp ?: "等待连接局域网"
     val nicLabel = activeNic?.name ?: uiState.wifiHintInterface ?: "未检测到无线/有线网口"
+
+    val appLockSubtitle = when {
+        !uiState.appLockEnabled -> "设置本地 PIN 与生物识别，保护聊天隐私"
+        uiState.appLockBiometricEnabled -> "已开启 · 指纹/人脸与 PIN（${AppLockPrefs.timeoutLabel(uiState.appLockTimeoutSeconds)}后锁定）"
+        else -> "已开启 · ${AppLockPrefs.timeoutLabel(uiState.appLockTimeoutSeconds)}后自动锁定"
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -243,15 +297,25 @@ fun ProfileTabScreen(uiState: ReteUiState) {
             }
         }
 
-        // Cross-device & Session 8C entry group
+        // Cross-device entry group
         item {
             SectionCard {
                 Column {
                     ProfileMenuRow(
                         icon = Icons.Rounded.QrCodeScanner,
                         title = "扫码绑定电脑",
-                        subtitle = "相机扫码即将上线，可先粘贴配对码",
-                        onClick = { showPairingSheet = true },
+                        subtitle = "纯离线扫描桌面端二维码，绑定同账号设备",
+                        onClick = {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.CAMERA,
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                onOpenQrScanner()
+                            } else {
+                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                            }
+                        },
                     )
                     HorizontalDivider(
                         color = MaterialTheme.reteColors.subtleDivider,
@@ -295,8 +359,8 @@ fun ProfileTabScreen(uiState: ReteUiState) {
                     ProfileMenuRow(
                         icon = Icons.Rounded.Fingerprint,
                         title = "应用锁",
-                        subtitle = "指纹/面容与 PIN 锁屏保护即将上线",
-                        onClick = { showAppLockDialog = true },
+                        subtitle = appLockSubtitle,
+                        onClick = { showAppLockSheet = true },
                     )
                     HorizontalDivider(
                         color = MaterialTheme.reteColors.subtleDivider,
@@ -341,58 +405,86 @@ fun ProfileTabScreen(uiState: ReteUiState) {
 
     if (showPairingSheet) {
         var rawPayload by remember { mutableStateOf("") }
+        var previewInfo by remember { mutableStateOf<FfiPairingQrInfo?>(null) }
+        var isConfirming by remember { mutableStateOf(false) }
+
         ModalBottomSheet(
-            onDismissRequest = { showPairingSheet = false },
+            onDismissRequest = { if (!isConfirming) showPairingSheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text("绑定我的电脑", style = MaterialTheme.typography.titleLarge)
-                Text(
-                    text = "相机扫码功能将在下个更新接入。当前你可以先复制电脑端生成的配对内容并粘贴到下方完成绑定。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+            val info = previewInfo
+            if (info != null) {
+                PairingConfirmSheetContent(
+                    info = info,
+                    isConfirming = isConfirming,
+                    rescanLabel = "返回修改",
+                    onRescan = { if (!isConfirming) previewInfo = null },
+                    onConfirm = {
+                        if (isConfirming) return@PairingConfirmSheetContent
+                        isConfirming = true
+                        scope.launch {
+                            ReteEngineHolder.confirmPairingPayload(rawPayload.trim())
+                                .onSuccess { msg ->
+                                    isConfirming = false
+                                    showPairingSheet = false
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    ReteEngineHolder.listOwnDevices().onSuccess { ownDevices = it }
+                                    showDevicesSheet = true
+                                }
+                                .onFailure { err ->
+                                    isConfirming = false
+                                    Toast.makeText(context, err.message ?: "绑定失败", Toast.LENGTH_LONG).show()
+                                }
+                        }
+                    },
                 )
-                OutlinedTextField(
-                    value = rawPayload,
-                    onValueChange = { rawPayload = it },
-                    label = { Text("配对码内容") },
-                    maxLines = 5,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    TextButton(onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                        if (clip.isNotBlank()) rawPayload = clip
-                    }) {
-                        Text("从剪贴板粘贴")
+                    Text("绑定我的电脑", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = "你也可以复制电脑端「我的设备 → 扫码绑定」生成的配对码内容并粘贴到下方，解析核对后完成绑定。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = rawPayload,
+                        onValueChange = { rawPayload = it },
+                        label = { Text("配对码内容") },
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        TextButton(onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                            if (clip.isNotBlank()) rawPayload = clip
+                        }) {
+                            Text("从剪贴板粘贴")
+                        }
+                        Spacer(modifier = Modifier.weight(1f))
+                        Button(
+                            enabled = rawPayload.isNotBlank(),
+                            onClick = {
+                                scope.launch {
+                                    ReteEngineHolder.parsePairingQr(rawPayload.trim())
+                                        .onSuccess { parsed -> previewInfo = parsed }
+                                        .onFailure { err ->
+                                            Toast.makeText(context, err.message ?: "配对码格式无效", Toast.LENGTH_LONG).show()
+                                        }
+                                }
+                            },
+                        ) { Text("解析并核对") }
                     }
-                    Spacer(modifier = Modifier.weight(1f))
-                    Button(
-                        enabled = rawPayload.isNotBlank(),
-                        onClick = {
-                            scope.launch {
-                                ReteEngineHolder.confirmPairingPayload(rawPayload.trim())
-                                    .onSuccess { msg ->
-                                        showPairingSheet = false
-                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                    }
-                                    .onFailure { err ->
-                                        Toast.makeText(context, err.message ?: "绑定失败", Toast.LENGTH_LONG).show()
-                                    }
-                            }
-                        },
-                    ) { Text("确认绑定") }
                 }
             }
         }
@@ -522,19 +614,10 @@ fun ProfileTabScreen(uiState: ReteUiState) {
         }
     }
 
-    if (showAppLockDialog) {
-        AlertDialog(
-            onDismissRequest = { showAppLockDialog = false },
-            title = { Text("应用锁") },
-            text = {
-                Text(
-                    text = "指纹/面容解锁与本地 PIN 锁屏界面将在下一版本开放。锁屏时仅隐藏聊天界面与通知预览，后台收发文件不受影响。",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { showAppLockDialog = false }) { Text("知道了") }
-            },
+    if (showAppLockSheet) {
+        AppLockSettingsSheet(
+            uiState = uiState,
+            onDismiss = { showAppLockSheet = false },
         )
     }
 
@@ -565,6 +648,400 @@ fun ProfileTabScreen(uiState: ReteUiState) {
                 TextButton(onClick = { showAboutDialog = false }) { Text("关闭") }
             },
         )
+    }
+}
+
+private enum class AppLockSheetMode {
+    SetupNew,
+    Manage,
+    ChangePin,
+    DisablePin,
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun AppLockSettingsSheet(
+    uiState: ReteUiState,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val biometricAvailability = remember(context) {
+        AppLockPrefs.checkBiometricAvailability(context)
+    }
+
+    var mode by remember {
+        mutableStateOf(if (uiState.appLockEnabled) AppLockSheetMode.Manage else AppLockSheetMode.SetupNew)
+    }
+    var currentPin by remember { mutableStateOf("") }
+    var newPin by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    var generatedRecoveryCode by remember { mutableStateOf<String?>(null) }
+    var recoveryAck by remember { mutableStateOf(false) }
+
+    fun resetFields() {
+        currentPin = ""
+        newPin = ""
+        confirmPin = ""
+        errorMsg = null
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = {
+            if (generatedRecoveryCode == null && !busy) {
+                onDismiss()
+            }
+        },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            val recovery = generatedRecoveryCode
+            if (recovery != null) {
+                RecoveryCodeSavedCard(
+                    code = recovery,
+                    acknowledged = recoveryAck,
+                    onAckChange = { recoveryAck = it },
+                    onDone = {
+                        generatedRecoveryCode = null
+                        recoveryAck = false
+                        mode = AppLockSheetMode.Manage
+                        resetFields()
+                    },
+                )
+            } else when (mode) {
+                AppLockSheetMode.SetupNew -> {
+                    Text("启用应用锁", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = "锁定后仅遮蔽界面并隐藏通知预览，后台消息接收与文件传输不受影响。启用时将生成一次性 24 位恢复码。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = newPin,
+                        onValueChange = { newPin = it; errorMsg = null },
+                        label = { Text("设置 PIN 或密码（至少 4 位）") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = confirmPin,
+                        onValueChange = { confirmPin = it; errorMsg = null },
+                        label = { Text("再次确认 PIN 或密码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (errorMsg != null) {
+                        Text(errorMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = StatusBusy)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("取消") }
+                        Button(
+                            enabled = !busy,
+                            onClick = {
+                                if (newPin.length < 4) {
+                                    errorMsg = "PIN 或密码至少需要 4 位"
+                                    return@Button
+                                }
+                                if (newPin != confirmPin) {
+                                    errorMsg = "两次输入的密码不一致"
+                                    return@Button
+                                }
+                                busy = true
+                                scope.launch {
+                                    ReteEngineHolder.setAppLockPin(newPin)
+                                        .onSuccess { code ->
+                                            busy = false
+                                            recoveryAck = false
+                                            generatedRecoveryCode = code
+                                        }
+                                        .onFailure { err ->
+                                            busy = false
+                                            errorMsg = err.message ?: "启用失败"
+                                        }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            if (busy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            } else {
+                                Text("启用应用锁")
+                            }
+                        }
+                    }
+                }
+
+                AppLockSheetMode.Manage -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "应用锁设置",
+                            style = MaterialTheme.typography.titleLarge,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    ReteEngineHolder.lockApp()
+                                        .onSuccess { onDismiss() }
+                                        .onFailure { err ->
+                                            Toast.makeText(context, err.message ?: "锁屏失败", Toast.LENGTH_SHORT).show()
+                                        }
+                                }
+                            },
+                        ) {
+                            Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("立即锁屏")
+                        }
+                    }
+
+                    // Biometric quick unlock switch (local preference, backed by lm-core PIN lock)
+                    SectionCard {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text("指纹 / 人脸快捷解锁", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = when (biometricAvailability) {
+                                        BiometricAvailability.Available -> "仅本机偏好，底层仍由 PIN 锁保护"
+                                        BiometricAvailability.NoneEnrolled -> "设备未录入指纹或人脸，当前仅支持 PIN"
+                                        BiometricAvailability.Unavailable -> "此设备暂不支持生物识别，自动使用 PIN"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Switch(
+                                checked = uiState.appLockBiometricEnabled && biometricAvailability == BiometricAvailability.Available,
+                                enabled = biometricAvailability == BiometricAvailability.Available,
+                                onCheckedChange = { enabled ->
+                                    ReteEngineHolder.setBiometricEnabled(context, enabled)
+                                    Toast.makeText(
+                                        context,
+                                        if (enabled) "已开启生物识别快捷解锁" else "已关闭生物识别快捷解锁",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                },
+                            )
+                        }
+                    }
+
+                    // Auto-lock background timeout chips
+                    Text(
+                        text = "退到后台自动锁定时间",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AppLockPrefs.TIMEOUT_OPTIONS.forEach { (secs, label) ->
+                            FilterChip(
+                                selected = uiState.appLockTimeoutSeconds == secs,
+                                onClick = { ReteEngineHolder.setLockTimeoutSeconds(context, secs) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.primary,
+                                ),
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { resetFields(); mode = AppLockSheetMode.ChangePin },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("修改 PIN 密码") }
+                        TextButton(
+                            onClick = { resetFields(); mode = AppLockSheetMode.DisablePin },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("关闭应用锁", color = StatusBusy) }
+                    }
+                }
+
+                AppLockSheetMode.ChangePin -> {
+                    Text("修改 PIN 密码", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = "验证当前密码后可设置新密码，并自动轮换生成新的 24 位一次性恢复码。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = currentPin,
+                        onValueChange = { currentPin = it; errorMsg = null },
+                        label = { Text("当前 PIN 或密码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = newPin,
+                        onValueChange = { newPin = it; errorMsg = null },
+                        label = { Text("新 PIN 或密码（至少 4 位）") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = confirmPin,
+                        onValueChange = { confirmPin = it; errorMsg = null },
+                        label = { Text("确认新 PIN 或密码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (errorMsg != null) {
+                        Text(errorMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = StatusBusy)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { resetFields(); mode = AppLockSheetMode.Manage },
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("返回") }
+                        Button(
+                            enabled = !busy,
+                            onClick = {
+                                if (currentPin.isEmpty()) {
+                                    errorMsg = "请输入当前密码"
+                                    return@Button
+                                }
+                                if (newPin.length < 4) {
+                                    errorMsg = "新 PIN 或密码至少需要 4 位"
+                                    return@Button
+                                }
+                                if (newPin != confirmPin) {
+                                    errorMsg = "两次输入的新密码不一致"
+                                    return@Button
+                                }
+                                busy = true
+                                scope.launch {
+                                    val verify = ReteEngineHolder.verifyAppLockPin(currentPin)
+                                    val validOld = verify.getOrNull()
+                                    if (validOld != true) {
+                                        busy = false
+                                        errorMsg = verify.exceptionOrNull()?.message ?: "当前密码不正确"
+                                        return@launch
+                                    }
+                                    ReteEngineHolder.setAppLockPin(newPin)
+                                        .onSuccess { code ->
+                                            busy = false
+                                            recoveryAck = false
+                                            generatedRecoveryCode = code
+                                        }
+                                        .onFailure { err ->
+                                            busy = false
+                                            errorMsg = err.message ?: "修改失败"
+                                        }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(if (busy) "保存中…" else "确认修改") }
+                    }
+                }
+
+                AppLockSheetMode.DisablePin -> {
+                    Text("关闭应用锁", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = "请输入当前 PIN 或密码以关闭应用锁保护。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = currentPin,
+                        onValueChange = { currentPin = it; errorMsg = null },
+                        label = { Text("当前 PIN 或密码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (errorMsg != null) {
+                        Text(errorMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = StatusBusy)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { resetFields(); mode = AppLockSheetMode.Manage },
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("返回") }
+                        Button(
+                            enabled = !busy && currentPin.isNotEmpty(),
+                            onClick = {
+                                busy = true
+                                scope.launch {
+                                    ReteEngineHolder.disableAppLockPin(currentPin)
+                                        .onSuccess { ok ->
+                                            busy = false
+                                            if (ok) {
+                                                Toast.makeText(context, "应用锁已关闭", Toast.LENGTH_SHORT).show()
+                                                onDismiss()
+                                            } else {
+                                                errorMsg = "当前密码不正确"
+                                            }
+                                        }
+                                        .onFailure { err ->
+                                            busy = false
+                                            errorMsg = err.message ?: "关闭失败"
+                                        }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(if (busy) "验证中…" else "确认关闭") }
+                    }
+                }
+            }
+        }
     }
 }
 

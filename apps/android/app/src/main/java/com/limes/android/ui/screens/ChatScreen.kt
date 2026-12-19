@@ -38,8 +38,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.Reply
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.AddCircleOutline
-import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -49,14 +53,10 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Reply
-import androidx.compose.material.icons.rounded.Send
-import androidx.compose.material.icons.rounded.Undo
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -262,7 +262,7 @@ fun ChatScreen(
                 TopAppBar(
                     navigationIcon = {
                         IconButton(onClick = onBack) {
-                            Icon(Icons.Rounded.ArrowBack, contentDescription = "返回")
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
                         }
                     },
                     title = {
@@ -609,7 +609,7 @@ fun ChatScreen(
                     }
                     HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
 
-                    SheetActionRow(Icons.Rounded.Reply, "引用回复") {
+                    SheetActionRow(Icons.AutoMirrored.Rounded.Reply, "引用回复") {
                         replyTarget = target
                         actionTarget = null
                     }
@@ -622,7 +622,7 @@ fun ChatScreen(
                         }
                     }
                     if (isMine) {
-                        SheetActionRow(Icons.Rounded.Undo, "撤回消息") {
+                        SheetActionRow(Icons.AutoMirrored.Rounded.Undo, "撤回消息") {
                             actionTarget = null
                             scope.launch {
                                 ReteEngineHolder.recallMessage(target.msgId)
@@ -667,7 +667,7 @@ fun ChatScreen(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                     )
                 }
-                AttachmentOption(Icons.Rounded.InsertDriveFile, "选择文件") {
+                AttachmentOption(Icons.AutoMirrored.Rounded.InsertDriveFile, "选择文件") {
                     showAttachmentSheet = false
                     filePicker.launch(arrayOf("*/*"))
                 }
@@ -1493,7 +1493,7 @@ private fun ChatComposerBar(
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Rounded.Send,
+                            imageVector = Icons.AutoMirrored.Rounded.Send,
                             contentDescription = "发送",
                             tint = if (text.isNotBlank()) {
                                 MaterialTheme.colorScheme.onPrimary

@@ -14,19 +14,53 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+    }
 
-        ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+    val releaseKeystorePath = (project.findProperty("RETE_KEYSTORE_PATH") as String?)
+        ?: System.getenv("RETE_KEYSTORE_PATH")
+    val releaseKeystorePassword = (project.findProperty("RETE_KEYSTORE_PASSWORD") as String?)
+        ?: System.getenv("RETE_KEYSTORE_PASSWORD")
+    val releaseKeyAlias = (project.findProperty("RETE_KEY_ALIAS") as String?)
+        ?: System.getenv("RETE_KEY_ALIAS")
+    val releaseKeyPassword = (project.findProperty("RETE_KEY_PASSWORD") as String?)
+        ?: System.getenv("RETE_KEY_PASSWORD")
+    val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
+        file(releaseKeystorePath).isFile &&
+        !releaseKeystorePassword.isNullOrBlank() &&
+        !releaseKeyAlias.isNullOrBlank() &&
+        !releaseKeyPassword.isNullOrBlank()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "x86_64")
+            isUniversalApk = false
         }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         debug {
             isMinifyEnabled = false
@@ -77,6 +111,20 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.navigation:navigation-compose:2.8.5")
+
+    // 100% offline QR scanning (CameraX + pure-Java ZXing; zero Google Play / ML Kit dependency)
+    val cameraXVersion = "1.4.1"
+    implementation("androidx.camera:camera-core:$cameraXVersion")
+    implementation("androidx.camera:camera-camera2:$cameraXVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
+    implementation("androidx.camera:camera-view:$cameraXVersion")
+    implementation("com.google.zxing:core:3.5.3")
+
+    // System biometric prompt (fingerprint / face unlock on top of lm-core PIN lock)
+    implementation("androidx.biometric:biometric:1.1.0")
+    // Explicit modern Fragment version (biometric 1.1.0 transitively pulls fragment 1.2.x, which
+    // triggers InvalidFragmentVersionForActivityResult with registerForActivityResult).
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
