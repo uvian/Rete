@@ -281,6 +281,13 @@ pub fn run() {
             commands_fix5::vote_poll_card,
             commands_fix5::submit_jielong_entry,
             commands_fix5::close_poll_card,
+            // Fix-5B commands (Live Interactive Group Raffle Cards)
+            commands_fix5::send_signup_raffle_card,
+            commands_fix5::send_blind_box_raffle_card,
+            commands_fix5::join_signup_raffle,
+            commands_fix5::finalize_signup_raffle,
+            commands_fix5::draw_blind_box_lot,
+            commands_fix5::reveal_blind_box_raffle,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();

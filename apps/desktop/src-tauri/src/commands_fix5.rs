@@ -6,7 +6,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lm_core::{PollMode, SendMessageReport};
+use lm_core::{BlindBoxRevealMode, PollMode, RaffleSubMode, SendMessageReport};
 use lm_proto::CardActionKind;
 use lm_storage::{ClipboardContentKind, ClipboardHistoryRecord, QuickPhraseRecord};
 use tauri::{AppHandle, Emitter, State};
@@ -513,6 +513,126 @@ pub async fn close_poll_card(
     state
         .core
         .submit_card_action(msg_id, CardActionKind::PollClose)
+        .await
+        .map_err(err_str)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live Interactive Group Raffle Cards (Fix-5B)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn send_signup_raffle_card(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+    title: String,
+    description: String,
+    sub_mode: String,
+    draw_count: u16,
+    group_count: u16,
+    max_participants: Option<u16>,
+    reply_to_id: Option<String>,
+) -> Result<SendMessageReport, String> {
+    let parsed_sub = match sub_mode.trim() {
+        "draw" => RaffleSubMode::Draw,
+        "order" => RaffleSubMode::Order,
+        "group" => RaffleSubMode::Group,
+        other => return Err(format!("不支持的抓阄子模式: {other}")),
+    };
+    let report = state
+        .core
+        .send_signup_raffle_card(
+            conv_id,
+            title,
+            description,
+            parsed_sub,
+            draw_count,
+            group_count,
+            max_participants,
+            reply_to_id,
+        )
+        .await
+        .map_err(err_str)?;
+    let _ = state
+        .core
+        .storage()
+        .delete_draft(report.conv_id.clone())
+        .await;
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn send_blind_box_raffle_card(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+    title: String,
+    description: String,
+    pool: Vec<String>,
+    reveal_mode: String,
+    reply_to_id: Option<String>,
+) -> Result<SendMessageReport, String> {
+    let parsed_reveal = match reveal_mode.trim() {
+        "immediate" => BlindBoxRevealMode::Immediate,
+        "after_all_drawn" => BlindBoxRevealMode::AfterAllDrawn,
+        other => return Err(format!("不支持的揭晓方式: {other}")),
+    };
+    let report = state
+        .core
+        .send_blind_box_raffle_card(
+            conv_id,
+            title,
+            description,
+            pool,
+            parsed_reveal,
+            reply_to_id,
+        )
+        .await
+        .map_err(err_str)?;
+    let _ = state
+        .core
+        .storage()
+        .delete_draft(report.conv_id.clone())
+        .await;
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn join_signup_raffle(
+    state: State<'_, DesktopAppState>,
+    msg_id: String,
+) -> Result<String, String> {
+    state.core.join_signup_raffle(msg_id).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn finalize_signup_raffle(
+    state: State<'_, DesktopAppState>,
+    msg_id: String,
+) -> Result<String, String> {
+    state
+        .core
+        .finalize_signup_raffle(msg_id)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn draw_blind_box_lot(
+    state: State<'_, DesktopAppState>,
+    msg_id: String,
+) -> Result<String, String> {
+    state.core.draw_blind_box_lot(msg_id).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn reveal_blind_box_raffle(
+    state: State<'_, DesktopAppState>,
+    msg_id: String,
+) -> Result<String, String> {
+    state
+        .core
+        .reveal_blind_box_raffle(msg_id)
         .await
         .map_err(err_str)
 }

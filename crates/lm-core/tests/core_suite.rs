@@ -2145,3 +2145,399 @@ async fn fix5_group_strong_ack_poll_jielong_realtime_and_sync_catchup() {
     alice.shutdown().await;
     bob.shutdown().await;
 }
+
+// ===========================================================================
+// 13. Live Interactive Group Raffle Cards (Fix-5B): Determinism, Fairness,
+//     Blind Box Commitment Verification & Offline SyncBatch Compensation
+// ===========================================================================
+
+#[test]
+fn raffle_signup_seed_and_blindbox_verification_determinism_and_fairness() {
+    use std::collections::{BTreeMap, HashSet};
+
+    // 1. Signup seed is strictly order-independent wrt arrival order (sorted by user_id).
+    let p1 = ([0x11; 32], [0xA1; 32]);
+    let p2 = ([0x22; 32], [0xB2; 32]);
+    let p3 = ([0x33; 32], [0xC3; 32]);
+    let seed_abc = lm_core::compute_signup_seed("msg-raffle-01", &[p1, p2, p3]);
+    let seed_cba = lm_core::compute_signup_seed("msg-raffle-01", &[p3, p1, p2]);
+    assert_eq!(seed_abc, seed_cba);
+
+    // Changing any single participant's nonce MUST alter the combined seed (anti-bias).
+    let p2_tweaked = ([0x22; 32], [0xB3; 32]);
+    let seed_tweaked = lm_core::compute_signup_seed("msg-raffle-01", &[p1, p2_tweaked, p3]);
+    assert_ne!(seed_abc, seed_tweaked);
+
+    // 2. Balanced group partitioning produces groups differing in size by at most 1 and covers all members.
+    let mut participants = BTreeMap::new();
+    for (idx, (uid, nonce)) in [
+        ([0x01; 32], [0x10; 32]),
+        ([0x02; 32], [0x20; 32]),
+        ([0x03; 32], [0x30; 32]),
+        ([0x04; 32], [0x40; 32]),
+        ([0x05; 32], [0x50; 32]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        participants.insert(
+            id_to_hex(&uid),
+            lm_core::RaffleSignupParticipant {
+                nonce_hex: id_to_hex(&nonce),
+                joined_at: 1000 + idx as i64,
+            },
+        );
+    }
+    let finalized_uids: Vec<String> = participants.keys().cloned().collect();
+    let extra = lm_core::RaffleCardExtra {
+        kind: "raffle".into(),
+        mode: lm_core::RaffleCardMode::Signup,
+        title: "平均分组测试".into(),
+        description: String::new(),
+        sub_mode: Some(lm_core::RaffleSubMode::Group),
+        draw_count: 0,
+        group_count: 2,
+        max_participants: Some(5),
+        participants,
+        finalized_participants: finalized_uids.clone(),
+        reveal_mode: None,
+        pool: Vec::new(),
+        seed_commit: String::new(),
+        host_seed_local: None,
+        revealed_seed: None,
+        draws: BTreeMap::new(),
+        finalized: true,
+        finalized_at: 2000,
+    };
+    let out1 = lm_core::compute_signup_outcome("msg-grp-1", &extra).expect("group outcome");
+    let out2 = lm_core::compute_signup_outcome("msg-grp-1", &extra).expect("group outcome 2");
+    assert_eq!(out1, out2);
+    assert!(out1.verified);
+    assert_eq!(out1.groups.len(), 2);
+    assert_eq!(out1.groups[0].len(), 3);
+    assert_eq!(out1.groups[1].len(), 2);
+    let union: HashSet<String> = out1.groups.into_iter().flatten().collect();
+    let expected: HashSet<String> = finalized_uids.into_iter().collect();
+    assert_eq!(union, expected);
+
+    // 3. Blind box deck commitment verification catches tampered host_seed or mismatched lot_text.
+    let host_seed = [0x7Au8; 32];
+    let commit = lm_core::compute_blind_box_commit(&host_seed);
+    let pool = vec!["一等奖".into(), "二等奖".into(), "三等奖".into()];
+    let deck = lm_core::compute_blind_box_deck("msg-bb-1", &host_seed, &pool);
+    assert_eq!(deck.len(), 3);
+    let mut draws = BTreeMap::new();
+    draws.insert(
+        id_to_hex(&[0x01; 32]),
+        lm_core::BlindBoxDrawEntry {
+            drawer_uid: id_to_hex(&[0x01; 32]),
+            slot_index: 0,
+            lot_text: Some(deck[0].clone()),
+            drawn_at: 100,
+        },
+    );
+    let valid_bb = lm_core::RaffleCardExtra {
+        kind: "raffle".into(),
+        mode: lm_core::RaffleCardMode::BlindBox,
+        title: "盲盒校验".into(),
+        description: String::new(),
+        sub_mode: None,
+        draw_count: 0,
+        group_count: 0,
+        max_participants: None,
+        participants: BTreeMap::new(),
+        finalized_participants: Vec::new(),
+        reveal_mode: Some(lm_core::BlindBoxRevealMode::Immediate),
+        pool: pool.clone(),
+        seed_commit: commit.clone(),
+        host_seed_local: None,
+        revealed_seed: Some(id_to_hex(&host_seed)),
+        draws: draws.clone(),
+        finalized: true,
+        finalized_at: 200,
+    };
+    let ver_ok = lm_core::verify_blind_box("msg-bb-1", &valid_bb);
+    assert!(ver_ok.verified);
+    assert!(ver_ok.commit_matched);
+    assert_eq!(ver_ok.unclaimed_lots.len(), 2);
+
+    // Tampering with revealed_seed must fail verification.
+    let mut bad_seed_bb = valid_bb.clone();
+    bad_seed_bb.revealed_seed = Some(id_to_hex(&[0x7Bu8; 32]));
+    let ver_bad_seed = lm_core::verify_blind_box("msg-bb-1", &bad_seed_bb);
+    assert!(!ver_bad_seed.verified);
+    assert!(!ver_bad_seed.commit_matched);
+
+    // Tampering with a disclosed lot_text must also fail verification.
+    let mut bad_lot_bb = valid_bb;
+    bad_lot_bb.draws.values_mut().next().unwrap().lot_text = Some("伪造特等奖".into());
+    let ver_bad_lot = lm_core::verify_blind_box("msg-bb-1", &bad_lot_bb);
+    assert!(!ver_bad_lot.verified);
+    assert!(!ver_bad_lot.all_lots_matched);
+}
+
+#[tokio::test]
+async fn live_group_raffle_signup_blindbox_and_offline_sync() {
+    let dir_a = TempDir::new("raffle-a");
+    let dir_b = TempDir::new("raffle-b");
+    let dir_c = TempDir::new("raffle-c");
+
+    let bind_ip = test_bind_ip();
+    let ports = reserve_free_udp_ports(3);
+    let addrs: Vec<SocketAddr> = ports
+        .iter()
+        .map(|&p| SocketAddr::new(IpAddr::V4(bind_ip), p))
+        .collect();
+
+    let make_node = |idx: usize, dir: &Path, name: &str| {
+        let targets: Vec<SocketAddr> = addrs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != idx)
+            .map(|(_, &a)| a)
+            .collect();
+        let sub = SimulatedSubnet::with_port(
+            "lan-raffle",
+            Ipv4Addr::new(192, 168, 95, 0),
+            Ipv4Addr::new(255, 255, 255, 0),
+            ports[idx],
+        )
+        .with_targets(targets);
+        let mut cfg =
+            fast_loopback_config(dir, name, &format!("{name}-PC"), DeviceType::Desktop, sub);
+        cfg.peer_offline_timeout = Duration::from_millis(700);
+        cfg.gossip_peer_timeout = Duration::from_millis(800);
+        cfg
+    };
+
+    let alice = LimesCore::start(make_node(0, dir_a.path(), "Alice"))
+        .await
+        .expect("start alice");
+    let bob = LimesCore::start(make_node(1, dir_b.path(), "Bob"))
+        .await
+        .expect("start bob");
+    let charlie = LimesCore::start(make_node(2, dir_c.path(), "Charlie"))
+        .await
+        .expect("start charlie");
+
+    let alice_uid = alice.user_id();
+    let bob_uid = bob.user_id();
+    let charlie_uid = charlie.user_id();
+
+    for (node, others) in [
+        (&alice, vec![bob_uid, charlie_uid]),
+        (&bob, vec![alice_uid, charlie_uid]),
+        (&charlie, vec![alice_uid, bob_uid]),
+    ] {
+        for other in others {
+            wait_for_user_online(node, other, Duration::from_secs(6)).await;
+        }
+    }
+
+    let mut alice_ev = alice.subscribe();
+    let mut bob_ev = bob.subscribe();
+    let mut charlie_ev = charlie.subscribe();
+
+    // 1. Alice creates a 3-person group with Bob and Charlie.
+    let group = alice
+        .create_group("抽签测试群".into(), vec![bob_uid, charlie_uid])
+        .await
+        .expect("create group");
+    for ev in [&mut bob_ev, &mut charlie_ev] {
+        let _ = wait_event(ev, Duration::from_secs(4), |e| match e {
+            CoreEvent::GroupUpdated { group: g, .. } if g.group_id == group.group_id => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+
+    // 2. Mode 1 (Signup Joint Draw, max_participants = 3, Order): Alice, Bob, Charlie join live.
+    //    Once 3rd member joins, all 3 nodes auto-finalize & compute the exact same deterministic order!
+    let signup_rep = alice
+        .send_signup_raffle_card(
+            group.conv_id.clone(),
+            "周会汇报顺序".into(),
+            "满 3 人自动开奖".into(),
+            lm_core::RaffleSubMode::Order,
+            0,
+            0,
+            Some(3),
+            None,
+        )
+        .await
+        .expect("send signup raffle");
+    for ev in [&mut bob_ev, &mut charlie_ev] {
+        let _ = wait_event(ev, Duration::from_secs(4), |e| match e {
+            CoreEvent::MessageReceived { message, .. } if message.msg_id == signup_rep.msg_id => {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    }
+
+    alice
+        .join_signup_raffle(signup_rep.msg_id.clone())
+        .await
+        .expect("alice joins");
+    bob.join_signup_raffle(signup_rep.msg_id.clone())
+        .await
+        .expect("bob joins");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    charlie
+        .join_signup_raffle(signup_rep.msg_id.clone())
+        .await
+        .expect("charlie joins");
+
+    // Wait until all 3 nodes have the finalized state in SQLite.
+    let mut outcomes = Vec::new();
+    for node in [&alice, &bob, &charlie] {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let outcome = loop {
+            if let Ok(Some(msg)) = node.storage().get_message(signup_rep.msg_id.clone()).await
+                && let Some(extra) = msg
+                    .extra_json
+                    .as_deref()
+                    .and_then(lm_core::RaffleCardExtra::parse)
+                && extra.finalized
+                && extra.participants.len() == 3
+                && let Some(out) = lm_core::compute_signup_outcome(&signup_rep.msg_id, &extra)
+            {
+                break out;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for signup raffle finalization convergence"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(outcome.verified);
+        assert_eq!(outcome.shuffled_uids.len(), 3);
+        outcomes.push(outcome);
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+    assert_eq!(outcomes[1], outcomes[2]);
+
+    // 3. Mode 2 (Blind Box, AfterAllDrawn, 2 lots) + Offline SyncBatch Compensation:
+    //    Charlie goes offline before the Blind Box is published; Alice & Bob draw all 2 lots,
+    //    auto-revealing `host_seed`. Then Charlie comes back online and syncs via `sync_group`,
+    //    receiving the Blind Box + all draw assignments + `host_seed` and verifying commitment!
+    charlie.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let bb_rep = alice
+        .send_blind_box_raffle_card(
+            group.conv_id.clone(),
+            "双人值班盲盒".into(),
+            "抽完统一揭晓".into(),
+            vec!["周六值班".into(), "周日值班".into()],
+            lm_core::BlindBoxRevealMode::AfterAllDrawn,
+            None,
+        )
+        .await
+        .expect("send blind box");
+
+    // Verify Bob receives `seed_commit` WITHOUT `host_seed_local` or `revealed_seed` before reveal!
+    let bob_bb_msg = wait_event(&mut bob_ev, Duration::from_secs(4), |e| match e {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == bb_rep.msg_id => {
+            Some(message)
+        }
+        _ => None,
+    })
+    .await;
+    let bob_bb_initial =
+        lm_core::RaffleCardExtra::parse(bob_bb_msg.extra_json.as_deref().expect("bob bb extra"))
+            .expect("parsed bob bb");
+    assert!(!bob_bb_initial.seed_commit.is_empty());
+    assert!(bob_bb_initial.host_seed_local.is_none());
+    assert!(bob_bb_initial.revealed_seed.is_none());
+
+    // Bob draws 1st lot -> AfterAllDrawn keeps lot_text hidden until all slots are drawn.
+    let bob_after_draw_json = bob
+        .draw_blind_box_lot(bb_rep.msg_id.clone())
+        .await
+        .expect("bob draws blind box lot");
+    let bob_after_draw = lm_core::RaffleCardExtra::parse(&bob_after_draw_json).unwrap();
+    assert_eq!(bob_after_draw.draws.len(), 1);
+    assert!(
+        bob_after_draw
+            .draws
+            .values()
+            .next()
+            .unwrap()
+            .lot_text
+            .is_none()
+    );
+    assert!(bob_after_draw.revealed_seed.is_none());
+
+    // Alice (host) draws 2nd (final) lot -> automatically reveals `host_seed` to the whole group!
+    let alice_final_json = alice
+        .draw_blind_box_lot(bb_rep.msg_id.clone())
+        .await
+        .expect("alice draws final lot");
+    let alice_final = lm_core::RaffleCardExtra::parse(&alice_final_json).unwrap();
+    assert!(alice_final.finalized);
+    assert!(alice_final.revealed_seed.is_some());
+    assert!(lm_core::verify_blind_box(&bb_rep.msg_id, &alice_final).verified);
+
+    // Wait for Bob to receive the auto-reveal and verify exact match with Alice!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let bob_final = loop {
+        if let Ok(Some(m)) = bob.storage().get_message(bb_rep.msg_id.clone()).await
+            && let Some(e) = m
+                .extra_json
+                .as_deref()
+                .and_then(lm_core::RaffleCardExtra::parse)
+            && e.finalized
+            && e.revealed_seed.is_some()
+        {
+            break e;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for blind box auto-reveal on Bob"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(lm_core::verify_blind_box(&bb_rep.msg_id, &bob_final).verified);
+    assert_eq!(bob_final.draws, alice_final.draws);
+    // Strict no-replacement: the 2 drawers MUST hold distinct slot indices (0 and 1).
+    let slot_set: std::collections::HashSet<u16> =
+        bob_final.draws.values().map(|d| d.slot_index).collect();
+    assert_eq!(slot_set.len(), 2);
+
+    // Charlie restarts on the SAME data_dir and syncs the group -> receives Blind Box + draws + reveal via SyncBatch!
+    let charlie_back = LimesCore::start(make_node(2, dir_c.path(), "Charlie"))
+        .await
+        .expect("restart charlie");
+    wait_for_user_online(&charlie_back, alice_uid, Duration::from_secs(6)).await;
+    wait_for_user_online(&alice, charlie_uid, Duration::from_secs(6)).await;
+
+    let _ = charlie_back
+        .sync_group(group.group_id.clone())
+        .await
+        .expect("charlie sync_group");
+
+    let charlie_bb_msg = charlie_back
+        .storage()
+        .get_message(bb_rep.msg_id.clone())
+        .await
+        .unwrap()
+        .expect("charlie synced blind box message");
+    let charlie_bb = lm_core::RaffleCardExtra::parse(
+        charlie_bb_msg
+            .extra_json
+            .as_deref()
+            .expect("charlie bb extra"),
+    )
+    .expect("parsed charlie bb");
+    assert!(charlie_bb.finalized);
+    assert_eq!(charlie_bb.revealed_seed, alice_final.revealed_seed);
+    assert_eq!(charlie_bb.draws, alice_final.draws);
+    assert!(lm_core::verify_blind_box(&bb_rep.msg_id, &charlie_bb).verified);
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+    charlie_back.shutdown().await;
+    let _ = alice_ev.try_recv();
+}

@@ -28,6 +28,7 @@ use crate::events::CoreEvent;
 use crate::identity::{
     CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms,
 };
+use crate::raffle::{RaffleCardExtra, merge_raffle_action_into_extra, merge_raffle_extra_states};
 
 /// Mutable local user profile broadcast via UDP beacons and Stream `0x01` `ProfileSync`.
 #[derive(Debug, Clone)]
@@ -95,6 +96,7 @@ pub struct SharedCoreState {
     pub auto_reply_cooldown: Mutex<HashMap<UserId, Instant>>,
     pub pending_transfers: Mutex<HashMap<String, PendingTransferEntry>>,
     pub canceled_transfers: Mutex<HashSet<String>>,
+    pub raffle_lock: tokio::sync::Mutex<()>,
     pub app_locked: AtomicBool,
     pub events_tx: broadcast::Sender<CoreEvent>,
     pub outbox_wake_tx: mpsc::Sender<Option<UserId>>,
@@ -609,14 +611,16 @@ impl SharedCoreState {
             self.storage.insert_messages_batch(records.clone()).await?
         };
 
-        // For already-existing collaborative card messages, merge any newer acks/votes/entries from `batch.messages`.
+        // For already-existing collaborative card messages, merge any newer acks/votes/entries/raffle states from `batch.messages`.
         for rec in &records {
             if let Some(remote_extra) = rec.extra_json.as_deref()
                 && (AckNoticeExtra::parse(remote_extra).is_some()
-                    || PollCardExtra::parse(remote_extra).is_some())
+                    || PollCardExtra::parse(remote_extra).is_some()
+                    || RaffleCardExtra::parse(remote_extra).is_some())
                 && let Ok(Some(local_msg)) = self.storage.get_message(rec.msg_id.clone()).await
                 && let Some(local_extra) = local_msg.extra_json.as_deref()
                 && let Some(merged) = merge_card_extra_states(local_extra, remote_extra)
+                    .or_else(|| merge_raffle_extra_states(&rec.msg_id, local_extra, remote_extra))
             {
                 let _ = self
                     .storage
@@ -712,6 +716,38 @@ impl SharedCoreState {
             }
         }
 
+        if !batch.raffle_actions.is_empty() {
+            let _guard = self.raffle_lock.lock().await;
+            for action in &batch.raffle_actions {
+                if action.validate().is_err() {
+                    continue;
+                }
+                if let Ok(Some(msg)) = self.storage.get_message(action.msg_id.clone()).await
+                    && let Some(local_extra) = msg.extra_json.as_deref()
+                {
+                    let actor_hex = id_to_hex(&action.user_id);
+                    if let Ok(Some(merged)) = merge_raffle_action_into_extra(
+                        &msg.msg_id,
+                        local_extra,
+                        &msg.sender_uid,
+                        &actor_hex,
+                        &action.action,
+                        action.updated_at_ms as i64,
+                    ) {
+                        let _ = self
+                            .storage
+                            .update_message_extra_json(msg.msg_id.clone(), Some(merged.clone()))
+                            .await;
+                        self.emit(CoreEvent::CardUpdated {
+                            msg_id: msg.msg_id,
+                            conv_id: msg.conv_id,
+                            extra_json: merged,
+                        });
+                    }
+                }
+            }
+        }
+
         let cursor_ts = max_ts.max(batch.next_since_ts_ms as i64);
         if cursor_ts > 0 {
             self.storage
@@ -784,6 +820,12 @@ impl SharedCoreState {
                 votes: poll.votes,
                 entries: poll.entries,
             })
+        {
+            wire.content = envelope_json;
+        } else if let Some(raffle) = rec.extra_json.as_deref().and_then(RaffleCardExtra::parse)
+            && let Ok(envelope_json) = serde_json::to_string(&CardWireEnvelope::Raffle(Box::new(
+                raffle.sanitized_for_wire(),
+            )))
         {
             wire.content = envelope_json;
         }
@@ -882,6 +924,18 @@ impl SharedCoreState {
                         entries,
                     };
                     extra_json = serde_json::to_string(&extra).ok();
+                }
+                CardWireEnvelope::Raffle(mut raffle) => {
+                    raffle.kind = "raffle".to_string();
+                    raffle.title = raffle.title.trim().chars().take(120).collect();
+                    raffle.description = raffle.description.trim().chars().take(300).collect();
+                    raffle.host_seed_local = None;
+                    content = if raffle.description.is_empty() {
+                        raffle.title.clone()
+                    } else {
+                        format!("{}\n{}", raffle.title, raffle.description)
+                    };
+                    extra_json = serde_json::to_string(&*raffle).ok();
                 }
             }
         }
@@ -1129,6 +1183,7 @@ pub(crate) enum CardWireEnvelope {
         #[serde(default)]
         entries: BTreeMap<String, JielongEntry>,
     },
+    Raffle(Box<RaffleCardExtra>),
 }
 
 /// Applies a single `CardActionKind` onto a card message's `extra_json` using deterministic LWW

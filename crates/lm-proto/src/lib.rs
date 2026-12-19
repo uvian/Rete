@@ -19,7 +19,7 @@ pub use control::{
     CardAction, CardActionKind, ChatMessage, ControlFrame, ControlHello, ControlHelloAck,
     DeliveryAck, GroupAnnouncement, GroupMetaSync, HandshakeRejectReason, MessageKind,
     MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus, NudgeFrame, ProfileRequest,
-    ProfileSync, ReadReceipt, SyncBatch, SyncRequest, SyncScope,
+    ProfileSync, RaffleAction, RaffleActionKind, ReadReceipt, SyncBatch, SyncRequest, SyncScope,
 };
 pub use discovery::{BridgeGossip, DiscoveryBeacon, RemotePeerSummary, UdpDatagram, UdpPacketType};
 pub use ephemeral::{ClipboardPayload, ClipboardSync, EphemeralFrame, TypingIndicator};
@@ -98,6 +98,9 @@ pub const MAX_ANNOUNCEMENT_BYTES: usize = 4096;
 pub const MAX_REACTION_EMOJI_BYTES: usize = 32;
 pub const MAX_CARD_TEXT_CHARS: usize = 200;
 pub const MAX_POLL_OPTIONS: usize = 20;
+pub const MAX_RAFFLE_POOL_ITEMS: usize = 64;
+pub const MAX_RAFFLE_PARTICIPANTS: usize = 256;
+pub const MAX_RAFFLE_ITEM_CHARS: usize = 80;
 
 /// Protocol timing defaults from the frozen specification.
 pub const NUDGE_COOLDOWN_SECS: u64 = 15;
@@ -112,6 +115,7 @@ pub const CAP_CLIPBOARD: u32 = 1 << 2;
 pub const CAP_NUDGE: u32 = 1 << 3;
 pub const CAP_REACTIONS: u32 = 1 << 4;
 pub const CAP_COLLAB_CARDS: u32 = 1 << 5;
+pub const CAP_INTERACTIVE_RAFFLE: u32 = 1 << 6;
 
 /// Default capability set for desktop clients.
 pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
@@ -119,10 +123,15 @@ pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
     | CAP_CLIPBOARD
     | CAP_NUDGE
     | CAP_REACTIONS
-    | CAP_COLLAB_CARDS;
+    | CAP_COLLAB_CARDS
+    | CAP_INTERACTIVE_RAFFLE;
 /// Default capability set for Android clients.
-pub const CAP_DEFAULT_ANDROID: u32 =
-    CAP_FOLDER_STREAM | CAP_CLIPBOARD | CAP_NUDGE | CAP_REACTIONS | CAP_COLLAB_CARDS;
+pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
+    | CAP_CLIPBOARD
+    | CAP_NUDGE
+    | CAP_REACTIONS
+    | CAP_COLLAB_CARDS
+    | CAP_INTERACTIVE_RAFFLE;
 
 /// Checks whether all bits in `flag` are set in `capability_flags`.
 pub const fn has_capability(capability_flags: u32, flag: u32) -> bool {

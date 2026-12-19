@@ -25,6 +25,7 @@ import {
   ClipboardCheck,
   Copy,
   CornerUpLeft,
+  Dices,
   ExternalLink,
   FileText,
   Folder,
@@ -89,7 +90,10 @@ import type {
 import {
   AckNoticeCard,
   CreatePollModal,
+  CreateRaffleModal,
+  LiveRaffleCard,
   PollJielongCard,
+  type CreateRaffleSubmitPayload,
 } from "./CollabCards";
 import { EmojiStickerPicker } from "./EmojiStickerPicker";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox";
@@ -174,6 +178,13 @@ interface ChatPaneProps {
   onVotePoll: (msgId: string, optionIds: string[]) => Promise<void>;
   onSubmitJielong: (msgId: string, text: string) => Promise<void>;
   onClosePoll: (msgId: string) => Promise<void>;
+  onSendRaffleCard: (
+    payload: CreateRaffleSubmitPayload & { replyToId?: string | null },
+  ) => Promise<void>;
+  onJoinSignupRaffle: (msgId: string) => Promise<void>;
+  onFinalizeSignupRaffle: (msgId: string) => Promise<void>;
+  onDrawBlindBoxLot: (msgId: string) => Promise<void>;
+  onRevealBlindBoxRaffle: (msgId: string) => Promise<void>;
   quickPhrases: QuickPhraseDto[];
   onUseQuickPhrase: (phraseId: string) => void;
   onOpenManagePhrases: () => void;
@@ -294,6 +305,8 @@ function buildReplyPreviewFromMessage(msg: MessageDto): ReplyPreviewDto {
       : `[确认通知] ${msg.content.replace(/\s+/g, " ").trim()}`;
   } else if (msg.poll_card) {
     summary = `${msg.poll_card.mode === "jielong" ? "[接龙]" : "[投票]"} ${msg.poll_card.title}`;
+  } else if (msg.raffle_card) {
+    summary = `${msg.raffle_card.mode === "blind_box" ? "[盲盒抽签]" : "[互动抓阄]"} ${msg.raffle_card.title}`;
   } else if (msg.msg_type === "folder") {
     const info = parseFolderSummary(msg.content);
     fileName = info.folderName;
@@ -371,6 +384,11 @@ export function ChatPane({
   onVotePoll,
   onSubmitJielong,
   onClosePoll,
+  onSendRaffleCard,
+  onJoinSignupRaffle,
+  onFinalizeSignupRaffle,
+  onDrawBlindBoxLot,
+  onRevealBlindBoxRaffle,
   quickPhrases,
   onUseQuickPhrase,
   onOpenManagePhrases,
@@ -439,6 +457,7 @@ export function ChatPane({
   const [ackMode, setAckMode] = useState(false);
   const [ackTitle, setAckTitle] = useState("");
   const [createPollOpen, setCreatePollOpen] = useState(false);
+  const [createRaffleOpen, setCreateRaffleOpen] = useState(false);
   const [floatingReaction, setFloatingReaction] = useState<{
     msgId: string;
     rect: { left: number; top: number; right: number; bottom: number };
@@ -782,7 +801,9 @@ export function ChatPane({
             ? `ack:${m.ack_card.confirmed_count}`
             : m.poll_card
               ? `poll:${m.poll_card.total_participants}:${m.poll_card.closed ? 1 : 0}:${m.poll_card.jielong_entries.length}`
-              : "";
+              : m.raffle_card
+                ? `raffle:${m.raffle_card.participants.length}:${m.raffle_card.draws.length}:${m.raffle_card.finalized ? 1 : 0}`
+                : "";
           return rxnPart || cardPart ? `${m.msg_id}:${rxnPart}:${cardPart}` : "";
         })
         .filter(Boolean)
@@ -2041,12 +2062,14 @@ export function ChatPane({
                               {/* Bubble container with strict narrow-window constraints */}
                               <div
                                 className={`flex min-w-0 max-w-full items-end gap-1.5 ${
-                                  msg.ack_card || msg.poll_card ? "w-full" : ""
+                                  msg.ack_card || msg.poll_card || msg.raffle_card
+                                    ? "w-full"
+                                    : ""
                                 } ${isSelf ? "flex-row-reverse" : "flex-row"}`}
                               >
                                 <div
                                   className={`relative min-w-0 max-w-[calc(100%-28px)] sm:max-w-[82%] ${
-                                    msg.ack_card || msg.poll_card
+                                    msg.ack_card || msg.poll_card || msg.raffle_card
                                       ? "w-full sm:w-auto"
                                       : ""
                                   }`}
@@ -2107,6 +2130,36 @@ export function ChatPane({
                                         onVote={onVotePoll}
                                         onSubmitJielong={onSubmitJielong}
                                         onClosePoll={onClosePoll}
+                                      />
+                                    </div>
+                                  ) : msg.raffle_card ? (
+                                    <div
+                                      className={`flex min-w-0 max-w-full flex-col ${
+                                        isSelf ? "items-end" : "items-start"
+                                      }`}
+                                    >
+                                      {msg.reply_to_id ? (
+                                        <div className="w-full max-w-[340px]">
+                                          <ReplyQuoteCard
+                                            replyToId={msg.reply_to_id}
+                                            preview={replyPreview}
+                                            onJump={() => {
+                                              if (replyPreview?.is_deleted) {
+                                                onNotify("原消息已被删除");
+                                                return;
+                                              }
+                                              jumpToMessage(msg.reply_to_id!);
+                                            }}
+                                          />
+                                        </div>
+                                      ) : null}
+                                      <LiveRaffleCard
+                                        msgId={msg.msg_id}
+                                        card={msg.raffle_card}
+                                        onJoinSignup={onJoinSignupRaffle}
+                                        onFinalizeSignup={onFinalizeSignupRaffle}
+                                        onDrawBlindBox={onDrawBlindBoxLot}
+                                        onRevealBlindBox={onRevealBlindBoxRaffle}
                                       />
                                     </div>
                                   ) : msg.msg_type === "text" ? (
@@ -2839,6 +2892,19 @@ export function ChatPane({
                 </button>
               </Tooltip>
 
+              {conversation.conv_type === "group" ? (
+                <Tooltip label="发起群互动抓阄 / 盲盒抽签" side="top">
+                  <button
+                    type="button"
+                    onClick={() => setCreateRaffleOpen(true)}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                    aria-label="发起群互动抓阄"
+                  >
+                    <Dices size={16} strokeWidth={1.75} />
+                  </button>
+                </Tooltip>
+              ) : null}
+
               <Tooltip
                 label={
                   ackMode
@@ -3039,6 +3105,22 @@ export function ChatPane({
               title: payload.title,
               description: payload.description,
               options: payload.options,
+              replyToId: replyTo?.msg_id ?? null,
+            });
+            setReplyTo(null);
+            onSaveDraftLocal(conversation.conv_id, inputText, null);
+          }}
+        />
+      ) : null}
+
+      {createRaffleOpen ? (
+        <CreateRaffleModal
+          fixedConvId={conversation.conv_id}
+          fixedTargetTitle={conversation.title}
+          onClose={() => setCreateRaffleOpen(false)}
+          onSubmit={async (payload) => {
+            await onSendRaffleCard({
+              ...payload,
               replyToId: replyTo?.msg_id ?? null,
             });
             setReplyTo(null);

@@ -14,14 +14,15 @@ use lm_net::{
     RelayStats, Route, RouteEvent, SendFileRequest,
 };
 use lm_proto::{
-    CAP_ALLOW_RELAY, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP, CAP_NUDGE,
-    CAP_REACTIONS, CardAction, CardActionKind, ChatMessage, ClipboardPayload, ClipboardSync,
-    ControlFrame, DeliveryAck, DeviceCert, DeviceId, DeviceRevocation, DeviceType, EphemeralFrame,
-    FileRejectReason, GroupAnnouncement, GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS,
+    CAP_ALLOW_RELAY, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP,
+    CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_REACTIONS, CardAction, CardActionKind, ChatMessage,
+    ClipboardPayload, ClipboardSync, ControlFrame, DeliveryAck, DeviceCert, DeviceId,
+    DeviceRevocation, DeviceType, EphemeralFrame, FileRejectReason, GroupAnnouncement,
+    GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS, MAX_RAFFLE_PARTICIPANTS,
     MAX_REACTION_EMOJI_BYTES, MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeFrame,
     PROTO_VERSION, PairingQrPayload, PairingRequest, PairingResponse, PresenceStatus,
-    ProfileRequest, ProfileSync, PublicKeyBytes, ReadReceipt, SYNC_OVERLAP_WINDOW_MS, SyncRequest,
-    SyncScope, TypingIndicator, UserId,
+    ProfileRequest, ProfileSync, PublicKeyBytes, RaffleAction, RaffleActionKind, ReadReceipt,
+    SYNC_OVERLAP_WINDOW_MS, SyncRequest, SyncScope, TypingIndicator, UserId,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceRecord, FileTransferRecord,
@@ -48,6 +49,11 @@ use crate::handlers::{
 };
 use crate::identity::{
     CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms,
+};
+use crate::raffle::{
+    BlindBoxRevealMode, RaffleCardExtra, RaffleCardMode, RaffleSubMode, compute_blind_box_commit,
+    compute_blind_box_deck, merge_raffle_action_into_extra, next_unclaimed_blind_box_slot,
+    sanitize_blind_box_pool, select_canonical_signup_participants,
 };
 use crate::state::{
     AckNoticeExtra, ActivePairingSession, CardWireEnvelope, LocalProfileState, MAX_STICKER_BYTES,
@@ -201,6 +207,7 @@ impl LimesCore {
             auto_reply_cooldown: Mutex::new(HashMap::new()),
             pending_transfers: Mutex::new(HashMap::new()),
             canceled_transfers: Mutex::new(HashSet::new()),
+            raffle_lock: tokio::sync::Mutex::new(()),
             app_locked: AtomicBool::new(app_lock_enabled && config.lock_on_startup),
             events_tx,
             outbox_wake_tx,
@@ -3052,6 +3059,713 @@ impl LimesCore {
             }
         }
 
+        Ok(updated_json)
+    }
+
+    // -----------------------------------------------------------------------
+    // 6D. Live Interactive Group Raffle / Draw Cards (Fix-5B)
+    // -----------------------------------------------------------------------
+
+    async fn broadcast_raffle_action(
+        &self,
+        conv_id: &str,
+        wire: RaffleAction,
+    ) -> Result<(), CoreError> {
+        let local_uid = self.user_id();
+        let mut target_users = Vec::new();
+        if let Some(uid_hex) = conv_id.strip_prefix("dm:") {
+            if let Ok(uid) = hex_to_id(uid_hex)
+                && uid != local_uid
+            {
+                target_users.push(uid);
+            }
+        } else if let Some(gid) = conv_id.strip_prefix("grp:") {
+            for m in self
+                .state
+                .storage
+                .list_group_members(gid.to_string())
+                .await?
+            {
+                if let Ok(uid) = hex_to_id(&m.user_id)
+                    && uid != local_uid
+                {
+                    target_users.push(uid);
+                }
+            }
+        }
+
+        if let Ok(net) = self.state.net() {
+            for uid in target_users {
+                if self.state.is_user_blocked(&uid) {
+                    continue;
+                }
+                for did in self.state.online_devices_for_user(&uid) {
+                    let _ = net
+                        .send_control_frame_to_peer_if_capable(
+                            did,
+                            CAP_INTERACTIVE_RAFFLE,
+                            ControlFrame::RaffleAction(wire.clone()),
+                            false,
+                        )
+                        .await;
+                }
+            }
+            for own_did in self.state.own_other_online_devices() {
+                let _ = net
+                    .send_control_frame_to_peer_if_capable(
+                        own_did,
+                        CAP_INTERACTIVE_RAFFLE,
+                        ControlFrame::RaffleAction(wire.clone()),
+                        false,
+                    )
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends a Mode-1 Live Signup Joint Draw card into `conv_id`.
+    /// Members click "参与抽签" to contribute 32B random nonces; when full or triggered by the host,
+    /// every node deterministically shuffles via `BLAKE3(msg_id || sorted(user_id || nonce))`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_signup_raffle_card(
+        &self,
+        conv_id: String,
+        title: String,
+        description: String,
+        sub_mode: RaffleSubMode,
+        draw_count: u16,
+        group_count: u16,
+        max_participants: Option<u16>,
+        reply_to_id: Option<String>,
+    ) -> Result<SendMessageReport, CoreError> {
+        let clean_title: String = title.trim().chars().take(120).collect();
+        if clean_title.is_empty() {
+            return Err(CoreError::InvalidArgument("抓阄主题不能为空".to_string()));
+        }
+        let clean_desc: String = description.trim().chars().take(300).collect();
+
+        let safe_draw = draw_count.clamp(1, 64);
+        let safe_group = group_count.clamp(2, 32);
+        let safe_max = match max_participants {
+            Some(m) => {
+                if m < 2 || usize::from(m) > MAX_RAFFLE_PARTICIPANTS {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "人数上限需在 2 到 {MAX_RAFFLE_PARTICIPANTS} 之间"
+                    )));
+                }
+                if sub_mode == RaffleSubMode::Draw && safe_draw > m {
+                    return Err(CoreError::InvalidArgument(
+                        "抽取人数不能超过报名人数上限".to_string(),
+                    ));
+                }
+                if sub_mode == RaffleSubMode::Group && safe_group > m {
+                    return Err(CoreError::InvalidArgument(
+                        "分组数量不能超过报名人数上限".to_string(),
+                    ));
+                }
+                Some(m)
+            }
+            None => None,
+        };
+
+        let display_content = if clean_desc.is_empty() {
+            clean_title.clone()
+        } else {
+            format!("{clean_title}\n{clean_desc}")
+        };
+        let extra = RaffleCardExtra {
+            kind: "raffle".to_string(),
+            mode: RaffleCardMode::Signup,
+            title: clean_title,
+            description: clean_desc,
+            sub_mode: Some(sub_mode),
+            draw_count: if sub_mode == RaffleSubMode::Draw {
+                safe_draw
+            } else {
+                0
+            },
+            group_count: if sub_mode == RaffleSubMode::Group {
+                safe_group
+            } else {
+                0
+            },
+            max_participants: safe_max,
+            participants: BTreeMap::new(),
+            finalized_participants: Vec::new(),
+            reveal_mode: None,
+            pool: Vec::new(),
+            seed_commit: String::new(),
+            host_seed_local: None,
+            revealed_seed: None,
+            draws: BTreeMap::new(),
+            finalized: false,
+            finalized_at: 0,
+        };
+        let extra_json =
+            serde_json::to_string(&extra).map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+        let wire_content = serde_json::to_string(&CardWireEnvelope::Raffle(Box::new(
+            extra.sanitized_for_wire(),
+        )))
+        .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+
+        self.send_collab_card_inner(
+            conv_id,
+            display_content,
+            extra_json,
+            wire_content,
+            reply_to_id,
+        )
+        .await
+    }
+
+    /// Sends a Mode-2 Blind Box Lot Cylinder card into `conv_id`.
+    /// Publishes `seed_commit = BLAKE3(host_seed)` while keeping `host_seed` strictly local until reveal.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_blind_box_raffle_card(
+        &self,
+        conv_id: String,
+        title: String,
+        description: String,
+        pool: Vec<String>,
+        reveal_mode: BlindBoxRevealMode,
+        reply_to_id: Option<String>,
+    ) -> Result<SendMessageReport, CoreError> {
+        let clean_title: String = title.trim().chars().take(120).collect();
+        if clean_title.is_empty() {
+            return Err(CoreError::InvalidArgument("盲盒主题不能为空".to_string()));
+        }
+        let clean_desc: String = description.trim().chars().take(300).collect();
+        let clean_pool = sanitize_blind_box_pool(pool)?;
+
+        let host_seed = *generate_pairing_secret();
+        let seed_commit = compute_blind_box_commit(&host_seed);
+        let host_seed_hex = id_to_hex(&host_seed);
+
+        let display_content = if clean_desc.is_empty() {
+            clean_title.clone()
+        } else {
+            format!("{clean_title}\n{clean_desc}")
+        };
+        let extra = RaffleCardExtra {
+            kind: "raffle".to_string(),
+            mode: RaffleCardMode::BlindBox,
+            title: clean_title,
+            description: clean_desc,
+            sub_mode: None,
+            draw_count: 0,
+            group_count: 0,
+            max_participants: None,
+            participants: BTreeMap::new(),
+            finalized_participants: Vec::new(),
+            reveal_mode: Some(reveal_mode),
+            pool: clean_pool,
+            seed_commit,
+            host_seed_local: Some(host_seed_hex),
+            revealed_seed: None,
+            draws: BTreeMap::new(),
+            finalized: false,
+            finalized_at: 0,
+        };
+        let extra_json =
+            serde_json::to_string(&extra).map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+        let wire_content = serde_json::to_string(&CardWireEnvelope::Raffle(Box::new(
+            extra.sanitized_for_wire(),
+        )))
+        .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+
+        self.send_collab_card_inner(
+            conv_id,
+            display_content,
+            extra_json,
+            wire_content,
+            reply_to_id,
+        )
+        .await
+    }
+
+    /// Joins a Mode-1 Signup Joint Draw card, contributing a fresh 32-byte random nonce.
+    pub async fn join_signup_raffle(&self, msg_id: String) -> Result<String, CoreError> {
+        let _guard = self.state.raffle_lock.lock().await;
+        let Some(msg) = self.state.storage.get_message(msg_id.clone()).await? else {
+            return Err(CoreError::InvalidArgument(format!(
+                "message not found: {msg_id}"
+            )));
+        };
+        let Some(local_extra) = msg.extra_json.as_deref() else {
+            return Err(CoreError::InvalidArgument(
+                "目标消息不是互动抓阄卡片".to_string(),
+            ));
+        };
+        let Some(before) = RaffleCardExtra::parse(local_extra) else {
+            return Err(CoreError::InvalidArgument(
+                "目标消息不是互动抓阄卡片".to_string(),
+            ));
+        };
+        if before.mode != RaffleCardMode::Signup {
+            return Err(CoreError::InvalidArgument(
+                "当前卡片不是报名联合开奖模式".to_string(),
+            ));
+        }
+
+        let local_uid = self.user_id();
+        let local_uid_hex = id_to_hex(&local_uid);
+        if before.participants.contains_key(&local_uid_hex) {
+            return Ok(local_extra.to_string());
+        }
+
+        let nonce = *generate_pairing_secret();
+        let now_ms = now_unix_ms();
+        let join_action = RaffleActionKind::SignupJoin { nonce };
+        let wire = RaffleAction {
+            msg_id: msg_id.clone(),
+            conv_id: msg.conv_id.clone(),
+            user_id: local_uid,
+            action: join_action.clone(),
+            updated_at_ms: now_ms,
+        };
+        wire.validate()
+            .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+
+        let updated_json = match merge_raffle_action_into_extra(
+            &msg_id,
+            local_extra,
+            &msg.sender_uid,
+            &local_uid_hex,
+            &join_action,
+            now_ms as i64,
+        )? {
+            Some(merged) => {
+                self.state
+                    .storage
+                    .update_message_extra_json(msg_id.clone(), Some(merged.clone()))
+                    .await?;
+                self.state.emit(CoreEvent::CardUpdated {
+                    msg_id: msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    extra_json: merged.clone(),
+                });
+                merged
+            }
+            None => local_extra.to_string(),
+        };
+
+        let mut extra_finalize_wire: Option<RaffleAction> = None;
+        if !before.finalized
+            && msg.sender_uid == local_uid_hex
+            && let Some(after) = RaffleCardExtra::parse(&updated_json)
+            && after.finalized
+        {
+            let mut pairs = Vec::new();
+            for uid_hex in &after.finalized_participants {
+                if let Some(p) = after.participants.get(uid_hex)
+                    && let (Ok(uid), Ok(n)) = (hex_to_id(uid_hex), hex_to_id(&p.nonce_hex))
+                {
+                    pairs.push((uid, n));
+                }
+            }
+            if !pairs.is_empty() {
+                extra_finalize_wire = Some(RaffleAction {
+                    msg_id: msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    user_id: local_uid,
+                    action: RaffleActionKind::SignupFinalize {
+                        participants: pairs,
+                    },
+                    updated_at_ms: now_unix_ms(),
+                });
+            }
+        }
+        drop(_guard);
+
+        self.broadcast_raffle_action(&msg.conv_id, wire).await?;
+        if let Some(fin) = extra_finalize_wire {
+            self.broadcast_raffle_action(&msg.conv_id, fin).await?;
+        }
+        Ok(updated_json)
+    }
+
+    /// Manually finalizes a Mode-1 Signup Joint Draw card (host only).
+    pub async fn finalize_signup_raffle(&self, msg_id: String) -> Result<String, CoreError> {
+        let _guard = self.state.raffle_lock.lock().await;
+        let Some(msg) = self.state.storage.get_message(msg_id.clone()).await? else {
+            return Err(CoreError::InvalidArgument(format!(
+                "message not found: {msg_id}"
+            )));
+        };
+        let Some(local_extra) = msg.extra_json.as_deref() else {
+            return Err(CoreError::InvalidArgument(
+                "目标消息不是互动抓阄卡片".to_string(),
+            ));
+        };
+        let Some(raffle) = RaffleCardExtra::parse(local_extra) else {
+            return Err(CoreError::InvalidArgument(
+                "目标消息不是互动抓阄卡片".to_string(),
+            ));
+        };
+        if raffle.mode != RaffleCardMode::Signup {
+            return Err(CoreError::InvalidArgument(
+                "当前卡片不是报名联合开奖模式".to_string(),
+            ));
+        }
+        let local_uid = self.user_id();
+        let local_uid_hex = id_to_hex(&local_uid);
+        if msg.sender_uid != local_uid_hex {
+            return Err(CoreError::InvalidArgument(
+                "仅发起人可点击立即开奖".to_string(),
+            ));
+        }
+        if raffle.participants.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "尚无成员参与抽签，无法开奖".to_string(),
+            ));
+        }
+        if raffle.sub_mode == Some(RaffleSubMode::Group) && raffle.participants.len() < 2 {
+            return Err(CoreError::InvalidArgument(
+                "平均分组至少需要 2 人参与".to_string(),
+            ));
+        }
+
+        let selected =
+            select_canonical_signup_participants(&raffle, raffle.max_participants.map(usize::from));
+        let mut pairs = Vec::with_capacity(selected.len());
+        for (uid_hex, nonce_hex) in selected {
+            let uid = hex_to_id(&uid_hex)?;
+            let nonce = hex_to_id(&nonce_hex)?;
+            pairs.push((uid, nonce));
+        }
+
+        let now_ms = now_unix_ms();
+        let fin_kind = RaffleActionKind::SignupFinalize {
+            participants: pairs,
+        };
+        let wire = RaffleAction {
+            msg_id: msg_id.clone(),
+            conv_id: msg.conv_id.clone(),
+            user_id: local_uid,
+            action: fin_kind.clone(),
+            updated_at_ms: now_ms,
+        };
+        wire.validate()
+            .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+
+        let updated_json = match merge_raffle_action_into_extra(
+            &msg_id,
+            local_extra,
+            &msg.sender_uid,
+            &local_uid_hex,
+            &fin_kind,
+            now_ms as i64,
+        )? {
+            Some(merged) => {
+                self.state
+                    .storage
+                    .update_message_extra_json(msg_id.clone(), Some(merged.clone()))
+                    .await?;
+                self.state.emit(CoreEvent::CardUpdated {
+                    msg_id: msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    extra_json: merged.clone(),
+                });
+                merged
+            }
+            None => local_extra.to_string(),
+        };
+        drop(_guard);
+
+        self.broadcast_raffle_action(&msg.conv_id, wire).await?;
+        Ok(updated_json)
+    }
+
+    /// Draws one unique lot (without replacement) from a Mode-2 Blind Box card.
+    /// When called on the host, assigns locally and broadcasts; when called on a member,
+    /// requests assignment from the host over Stream `0x01` in 1 RTT.
+    pub async fn draw_blind_box_lot(&self, msg_id: String) -> Result<String, CoreError> {
+        let local_uid = self.user_id();
+        let local_uid_hex = id_to_hex(&local_uid);
+
+        // First inspect state under lock; if host, assign directly.
+        let (conv_id, host_uid_hex, is_host) = {
+            let _guard = self.state.raffle_lock.lock().await;
+            let Some(msg) = self.state.storage.get_message(msg_id.clone()).await? else {
+                return Err(CoreError::InvalidArgument(format!(
+                    "message not found: {msg_id}"
+                )));
+            };
+            let Some(local_extra) = msg.extra_json.as_deref() else {
+                return Err(CoreError::InvalidArgument(
+                    "目标消息不是互动抓阄卡片".to_string(),
+                ));
+            };
+            let Some(raffle) = RaffleCardExtra::parse(local_extra) else {
+                return Err(CoreError::InvalidArgument(
+                    "目标消息不是互动抓阄卡片".to_string(),
+                ));
+            };
+            if raffle.mode != RaffleCardMode::BlindBox {
+                return Err(CoreError::InvalidArgument(
+                    "当前卡片不是盲盒签筒模式".to_string(),
+                ));
+            }
+            if raffle.draws.contains_key(&local_uid_hex) {
+                return Ok(local_extra.to_string());
+            }
+            if raffle.finalized || next_unclaimed_blind_box_slot(&raffle).is_none() {
+                return Err(CoreError::InvalidArgument("盲盒签位已全部抽完".to_string()));
+            }
+
+            if msg.sender_uid == local_uid_hex {
+                let Some(seed_hex) = raffle.host_seed_local.as_deref() else {
+                    return Err(CoreError::InvalidArgument(
+                        "当前设备未持有发起人原始种子，无法在本地派签".to_string(),
+                    ));
+                };
+                let host_seed = hex_to_id(seed_hex)?;
+                let Some(slot_index) = next_unclaimed_blind_box_slot(&raffle) else {
+                    return Err(CoreError::InvalidArgument("盲盒签位已全部抽完".to_string()));
+                };
+                let deck = compute_blind_box_deck(&msg_id, &host_seed, &raffle.pool);
+                let lot_text = if raffle.reveal_mode == Some(BlindBoxRevealMode::Immediate) {
+                    deck.get(slot_index as usize).cloned()
+                } else {
+                    None
+                };
+                let now_ms = now_unix_ms();
+                let assign_kind = RaffleActionKind::BlindBoxDrawAssign {
+                    drawer_uid: local_uid,
+                    slot_index,
+                    lot_text,
+                    drawn_at_ms: now_ms,
+                };
+                let mut latest_json = merge_raffle_action_into_extra(
+                    &msg_id,
+                    local_extra,
+                    &msg.sender_uid,
+                    &local_uid_hex,
+                    &assign_kind,
+                    now_ms as i64,
+                )?
+                .unwrap_or_else(|| local_extra.to_string());
+
+                let assign_wire = RaffleAction {
+                    msg_id: msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    user_id: local_uid,
+                    action: assign_kind,
+                    updated_at_ms: now_ms,
+                };
+                let mut reveal_wire: Option<RaffleAction> = None;
+
+                if let Some(after) = RaffleCardExtra::parse(&latest_json)
+                    && after.draws.len() >= after.pool.len()
+                    && after.revealed_seed.is_none()
+                {
+                    let reveal_ms = now_unix_ms().max(now_ms + 1);
+                    let reveal_kind = RaffleActionKind::BlindBoxReveal { host_seed };
+                    if let Some(rev_json) = merge_raffle_action_into_extra(
+                        &msg_id,
+                        &latest_json,
+                        &msg.sender_uid,
+                        &local_uid_hex,
+                        &reveal_kind,
+                        reveal_ms as i64,
+                    )? {
+                        latest_json = rev_json;
+                        reveal_wire = Some(RaffleAction {
+                            msg_id: msg_id.clone(),
+                            conv_id: msg.conv_id.clone(),
+                            user_id: local_uid,
+                            action: reveal_kind,
+                            updated_at_ms: reveal_ms,
+                        });
+                    }
+                }
+
+                self.state
+                    .storage
+                    .update_message_extra_json(msg_id.clone(), Some(latest_json.clone()))
+                    .await?;
+                self.state.emit(CoreEvent::CardUpdated {
+                    msg_id: msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    extra_json: latest_json.clone(),
+                });
+                drop(_guard);
+
+                self.broadcast_raffle_action(&msg.conv_id, assign_wire)
+                    .await?;
+                if let Some(rev) = reveal_wire {
+                    self.broadcast_raffle_action(&msg.conv_id, rev).await?;
+                }
+                return Ok(latest_json);
+            }
+
+            (msg.conv_id, msg.sender_uid, false)
+        };
+
+        let _ = is_host;
+        let host_uid = hex_to_id(&host_uid_hex)?;
+        let host_devices = self.state.online_devices_for_user(&host_uid);
+        if host_devices.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "发起人当前离线，待对方上线后再抽签".to_string(),
+            ));
+        }
+
+        let draw_nonce = *generate_pairing_secret();
+        let req_frame = RaffleAction {
+            msg_id: msg_id.clone(),
+            conv_id: conv_id.clone(),
+            user_id: local_uid,
+            action: RaffleActionKind::BlindBoxDrawRequest { draw_nonce },
+            updated_at_ms: now_unix_ms(),
+        };
+
+        let net = self.state.net()?;
+        let mut reply_action: Option<RaffleAction> = None;
+        for did in host_devices {
+            match net
+                .send_control_frame_to_peer_if_capable(
+                    did,
+                    CAP_INTERACTIVE_RAFFLE,
+                    ControlFrame::RaffleAction(req_frame.clone()),
+                    true,
+                )
+                .await
+            {
+                Ok(Some(ControlFrame::RaffleAction(act))) => {
+                    reply_action = Some(act);
+                    break;
+                }
+                _ => continue,
+            }
+        }
+
+        let Some(reply) = reply_action else {
+            return Err(CoreError::InvalidArgument(
+                "未收到发起人签位响应（可能签已抽完或发起人刚离线）".to_string(),
+            ));
+        };
+        reply
+            .validate()
+            .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+        if id_to_hex(&reply.user_id) != host_uid_hex {
+            return Err(CoreError::InvalidArgument(
+                "签位响应来源校验失败".to_string(),
+            ));
+        }
+
+        let _guard = self.state.raffle_lock.lock().await;
+        let Some(msg) = self.state.storage.get_message(msg_id.clone()).await? else {
+            return Err(CoreError::InvalidArgument(format!(
+                "message not found: {msg_id}"
+            )));
+        };
+        let Some(local_extra) = msg.extra_json.as_deref() else {
+            return Err(CoreError::InvalidArgument(
+                "目标消息不是互动抓阄卡片".to_string(),
+            ));
+        };
+        let updated_json = match merge_raffle_action_into_extra(
+            &msg_id,
+            local_extra,
+            &msg.sender_uid,
+            &host_uid_hex,
+            &reply.action,
+            reply.updated_at_ms as i64,
+        )? {
+            Some(merged) => {
+                self.state
+                    .storage
+                    .update_message_extra_json(msg_id.clone(), Some(merged.clone()))
+                    .await?;
+                self.state.emit(CoreEvent::CardUpdated {
+                    msg_id: msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    extra_json: merged.clone(),
+                });
+                merged
+            }
+            None => local_extra.to_string(),
+        };
+
+        Ok(updated_json)
+    }
+
+    /// Publishes `host_seed` for a Mode-2 Blind Box card (host only), revealing all lots and enabling
+    /// independent commitment verification across the group.
+    pub async fn reveal_blind_box_raffle(&self, msg_id: String) -> Result<String, CoreError> {
+        let _guard = self.state.raffle_lock.lock().await;
+        let Some(msg) = self.state.storage.get_message(msg_id.clone()).await? else {
+            return Err(CoreError::InvalidArgument(format!(
+                "message not found: {msg_id}"
+            )));
+        };
+        let Some(local_extra) = msg.extra_json.as_deref() else {
+            return Err(CoreError::InvalidArgument(
+                "目标消息不是互动抓阄卡片".to_string(),
+            ));
+        };
+        let Some(raffle) = RaffleCardExtra::parse(local_extra) else {
+            return Err(CoreError::InvalidArgument(
+                "目标消息不是互动抓阄卡片".to_string(),
+            ));
+        };
+        if raffle.mode != RaffleCardMode::BlindBox {
+            return Err(CoreError::InvalidArgument(
+                "当前卡片不是盲盒签筒模式".to_string(),
+            ));
+        }
+        let local_uid = self.user_id();
+        let local_uid_hex = id_to_hex(&local_uid);
+        if msg.sender_uid != local_uid_hex {
+            return Err(CoreError::InvalidArgument(
+                "仅盲盒发起人可公布种子揭晓".to_string(),
+            ));
+        }
+        let seed_hex = raffle
+            .host_seed_local
+            .as_deref()
+            .or(raffle.revealed_seed.as_deref())
+            .ok_or_else(|| {
+                CoreError::InvalidArgument("当前设备未持有发起人原始种子".to_string())
+            })?;
+        let host_seed = hex_to_id(seed_hex)?;
+        let now_ms = now_unix_ms();
+        let reveal_kind = RaffleActionKind::BlindBoxReveal { host_seed };
+        let wire = RaffleAction {
+            msg_id: msg_id.clone(),
+            conv_id: msg.conv_id.clone(),
+            user_id: local_uid,
+            action: reveal_kind.clone(),
+            updated_at_ms: now_ms,
+        };
+
+        let updated_json = match merge_raffle_action_into_extra(
+            &msg_id,
+            local_extra,
+            &msg.sender_uid,
+            &local_uid_hex,
+            &reveal_kind,
+            now_ms as i64,
+        )? {
+            Some(merged) => {
+                self.state
+                    .storage
+                    .update_message_extra_json(msg_id.clone(), Some(merged.clone()))
+                    .await?;
+                self.state.emit(CoreEvent::CardUpdated {
+                    msg_id: msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    extra_json: merged.clone(),
+                });
+                merged
+            }
+            None => local_extra.to_string(),
+        };
+        drop(_guard);
+
+        self.broadcast_raffle_action(&msg.conv_id, wire).await?;
         Ok(updated_json)
     }
 

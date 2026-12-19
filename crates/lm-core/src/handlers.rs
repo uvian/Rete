@@ -17,11 +17,11 @@ use lm_net::{
     PairingFuture, PairingHandler, PeerCertIdentity,
 };
 use lm_proto::{
-    CAP_COLLAB_CARDS, CAP_REACTIONS, CardAction, ChatMessage, ControlFrame, DeliveryAck, DeviceId,
-    EphemeralFrame, FileOffer, FileRejectReason, HandshakeRejectReason, MessageKind,
-    MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus, PairingClientHello, PairingRequest,
-    PairingResponse, PairingServerHello, PresenceStatus, SyncBatch, SyncScope, UserId,
-    has_capability,
+    CAP_COLLAB_CARDS, CAP_INTERACTIVE_RAFFLE, CAP_REACTIONS, CardAction, ChatMessage, ControlFrame,
+    DeliveryAck, DeviceId, EphemeralFrame, FileOffer, FileRejectReason, HandshakeRejectReason,
+    MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus, PairingClientHello,
+    PairingRequest, PairingResponse, PairingServerHello, PresenceStatus, RaffleAction,
+    RaffleActionKind, SyncBatch, SyncScope, UserId, has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeviceRecord, FileTransferRecord, GroupMemberRecord,
@@ -32,7 +32,11 @@ use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
 use crate::events::CoreEvent;
-use crate::identity::{dm_conv_id, group_conv_id, id_to_hex, now_unix_ms};
+use crate::identity::{dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms};
+use crate::raffle::{
+    BlindBoxRevealMode, RaffleCardExtra, RaffleCardMode, compute_blind_box_deck,
+    extract_raffle_actions_since, merge_raffle_action_into_extra, next_unclaimed_blind_box_slot,
+};
 use crate::state::{
     PendingTransferEntry, SharedCoreState, detect_avatar_mime, device_type_to_kind,
     extract_card_actions_since, merge_card_action_into_extra,
@@ -153,6 +157,9 @@ async fn handle_control_frame(
         ControlFrame::CardAction(action) => {
             handle_incoming_card_action(state, peer, action).await;
             None
+        }
+        ControlFrame::RaffleAction(action) => {
+            handle_incoming_raffle_action(state, peer, action).await
         }
         ControlFrame::Hello(_)
         | ControlFrame::HelloAck(_)
@@ -788,6 +795,20 @@ async fn handle_incoming_sync_request(
                 Vec::new()
             };
 
+            let raffle_actions = if has_capability(peer.capability_flags, CAP_INTERACTIVE_RAFFLE) {
+                let card_rows = state
+                    .storage
+                    .list_messages_with_extra_json(None, 200)
+                    .await
+                    .unwrap_or_default();
+                card_rows
+                    .iter()
+                    .flat_map(|m| extract_raffle_actions_since(m, since_ts))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
             Some(SyncBatch {
                 scope: req.scope,
                 messages,
@@ -797,6 +818,7 @@ async fn handle_incoming_sync_request(
                 next_since_ts_ms: next_since,
                 reactions,
                 card_actions,
+                raffle_actions,
             })
         }
         SyncScope::Group { group_id } => {
@@ -862,12 +884,26 @@ async fn handle_incoming_sync_request(
             let card_actions = if has_capability(peer.capability_flags, CAP_COLLAB_CARDS) {
                 let card_rows = state
                     .storage
-                    .list_messages_with_extra_json(Some(conv_id), 200)
+                    .list_messages_with_extra_json(Some(conv_id.clone()), 200)
                     .await
                     .unwrap_or_default();
                 card_rows
                     .iter()
                     .flat_map(|m| extract_card_actions_since(m, since_ts))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let raffle_actions = if has_capability(peer.capability_flags, CAP_INTERACTIVE_RAFFLE) {
+                let card_rows = state
+                    .storage
+                    .list_messages_with_extra_json(Some(conv_id), 200)
+                    .await
+                    .unwrap_or_default();
+                card_rows
+                    .iter()
+                    .flat_map(|m| extract_raffle_actions_since(m, since_ts))
                     .collect()
             } else {
                 Vec::new()
@@ -882,6 +918,7 @@ async fn handle_incoming_sync_request(
                 next_since_ts_ms: next_since,
                 reactions,
                 card_actions,
+                raffle_actions,
             })
         }
     }
@@ -998,6 +1035,297 @@ async fn handle_incoming_card_action(
             debug!(%err, msg_id = %msg.msg_id, "ignored non-applicable incoming CardAction");
         }
     }
+}
+
+async fn broadcast_raffle_frames_bg(
+    state: Arc<SharedCoreState>,
+    conv_id: String,
+    frames: Vec<RaffleAction>,
+) {
+    let local_uid = state.local_user_id();
+    let mut target_users = Vec::new();
+    if let Some(uid_hex) = conv_id.strip_prefix("dm:") {
+        if let Ok(uid) = hex_to_id(uid_hex)
+            && uid != local_uid
+        {
+            target_users.push(uid);
+        }
+    } else if let Some(gid) = conv_id.strip_prefix("grp:")
+        && let Ok(members) = state.storage.list_group_members(gid.to_string()).await
+    {
+        for m in members {
+            if let Ok(uid) = hex_to_id(&m.user_id)
+                && uid != local_uid
+            {
+                target_users.push(uid);
+            }
+        }
+    }
+
+    let Ok(net) = state.net() else {
+        return;
+    };
+    for frame in frames {
+        for uid in &target_users {
+            if state.is_user_blocked(uid) {
+                continue;
+            }
+            for did in state.online_devices_for_user(uid) {
+                let _ = net
+                    .send_control_frame_to_peer_if_capable(
+                        did,
+                        CAP_INTERACTIVE_RAFFLE,
+                        ControlFrame::RaffleAction(frame.clone()),
+                        false,
+                    )
+                    .await;
+            }
+        }
+        for own_did in state.own_other_online_devices() {
+            let _ = net
+                .send_control_frame_to_peer_if_capable(
+                    own_did,
+                    CAP_INTERACTIVE_RAFFLE,
+                    ControlFrame::RaffleAction(frame.clone()),
+                    false,
+                )
+                .await;
+        }
+    }
+}
+
+async fn handle_incoming_raffle_action(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    action: RaffleAction,
+) -> Option<ControlFrame> {
+    if action.validate().is_err() {
+        warn!("dropped invalid RaffleAction frame");
+        return None;
+    }
+    let local_uid = state.local_user_id();
+    if peer.peer_user_id != local_uid && action.user_id != peer.peer_user_id {
+        warn!("dropped RaffleAction with spoofed user_id");
+        return None;
+    }
+
+    let _guard = state.raffle_lock.lock().await;
+
+    let Ok(Some(msg)) = state.storage.get_message(action.msg_id.clone()).await else {
+        debug!(msg_id = %action.msg_id, "ignoring RaffleAction for unknown local message");
+        return None;
+    };
+    let Some(local_extra) = msg.extra_json.as_deref() else {
+        debug!(msg_id = %action.msg_id, "ignoring RaffleAction for non-card message");
+        return None;
+    };
+    let current_raffle = RaffleCardExtra::parse(local_extra)?;
+
+    let local_uid_hex = id_to_hex(&local_uid);
+    let actor_hex = id_to_hex(&action.user_id);
+
+    // Special Case: Blind Box draw request routed to the card host -> assign slot & reply in 1 RTT.
+    if let RaffleActionKind::BlindBoxDrawRequest { .. } = &action.action {
+        if current_raffle.mode != RaffleCardMode::BlindBox || msg.sender_uid != local_uid_hex {
+            return None;
+        }
+        // Verify group membership if this is a group conversation.
+        if let Some(gid) = msg.conv_id.strip_prefix("grp:")
+            && let Ok(members) = state.storage.list_group_members(gid.to_string()).await
+            && !members.iter().any(|m| m.user_id == actor_hex)
+        {
+            warn!(group_id = %gid, "rejected BlindBoxDrawRequest from non-member");
+            return None;
+        }
+
+        // Idempotent retry: if requester already owns a slot, re-send their assignment immediately.
+        if let Some(existing) = current_raffle.draws.get(&actor_hex) {
+            let reply = RaffleAction {
+                msg_id: msg.msg_id.clone(),
+                conv_id: msg.conv_id.clone(),
+                user_id: local_uid,
+                action: RaffleActionKind::BlindBoxDrawAssign {
+                    drawer_uid: action.user_id,
+                    slot_index: existing.slot_index,
+                    lot_text: existing.lot_text.clone(),
+                    drawn_at_ms: existing.drawn_at.max(0) as u64,
+                },
+                updated_at_ms: existing.drawn_at.max(0) as u64,
+            };
+            return Some(ControlFrame::RaffleAction(reply));
+        }
+
+        // If box is already revealed/finalized or empty, send reveal frame if available so peer converges.
+        if current_raffle.finalized || next_unclaimed_blind_box_slot(&current_raffle).is_none() {
+            if let Some(seed_hex) = current_raffle.revealed_seed.as_deref()
+                && let Ok(host_seed) = hex_to_id(seed_hex)
+            {
+                return Some(ControlFrame::RaffleAction(RaffleAction {
+                    msg_id: msg.msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    user_id: local_uid,
+                    action: RaffleActionKind::BlindBoxReveal { host_seed },
+                    updated_at_ms: current_raffle.finalized_at.max(0) as u64,
+                }));
+            }
+            return None;
+        }
+
+        let Some(seed_hex) = current_raffle.host_seed_local.as_deref() else {
+            warn!(msg_id = %msg.msg_id, "host missing host_seed_local for BlindBox draw");
+            return None;
+        };
+        let Ok(host_seed) = hex_to_id(seed_hex) else {
+            return None;
+        };
+        let slot_index = next_unclaimed_blind_box_slot(&current_raffle)?;
+
+        let deck = compute_blind_box_deck(&msg.msg_id, &host_seed, &current_raffle.pool);
+        let lot_text = if current_raffle.reveal_mode == Some(BlindBoxRevealMode::Immediate) {
+            deck.get(slot_index as usize).cloned()
+        } else {
+            None
+        };
+        let now_ms = now_unix_ms();
+
+        let assign_action = RaffleActionKind::BlindBoxDrawAssign {
+            drawer_uid: action.user_id,
+            slot_index,
+            lot_text,
+            drawn_at_ms: now_ms,
+        };
+        let Ok(Some(after_assign_json)) = merge_raffle_action_into_extra(
+            &msg.msg_id,
+            local_extra,
+            &msg.sender_uid,
+            &local_uid_hex,
+            &assign_action,
+            now_ms as i64,
+        ) else {
+            return None;
+        };
+
+        let assign_frame = RaffleAction {
+            msg_id: msg.msg_id.clone(),
+            conv_id: msg.conv_id.clone(),
+            user_id: local_uid,
+            action: assign_action,
+            updated_at_ms: now_ms,
+        };
+
+        let mut latest_json = after_assign_json;
+        let mut to_broadcast = vec![assign_frame.clone()];
+
+        // Auto-reveal `host_seed` as soon as every slot in the Blind Box has been drawn!
+        if let Some(parsed_after) = RaffleCardExtra::parse(&latest_json)
+            && parsed_after.draws.len() >= parsed_after.pool.len()
+            && parsed_after.revealed_seed.is_none()
+        {
+            let reveal_ms = now_unix_ms().max(now_ms + 1);
+            let reveal_kind = RaffleActionKind::BlindBoxReveal { host_seed };
+            if let Ok(Some(revealed_json)) = merge_raffle_action_into_extra(
+                &msg.msg_id,
+                &latest_json,
+                &msg.sender_uid,
+                &local_uid_hex,
+                &reveal_kind,
+                reveal_ms as i64,
+            ) {
+                latest_json = revealed_json;
+                to_broadcast.push(RaffleAction {
+                    msg_id: msg.msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    user_id: local_uid,
+                    action: reveal_kind,
+                    updated_at_ms: reveal_ms,
+                });
+            }
+        }
+
+        if let Ok(true) = state
+            .storage
+            .update_message_extra_json(msg.msg_id.clone(), Some(latest_json.clone()))
+            .await
+        {
+            state.emit(CoreEvent::CardUpdated {
+                msg_id: msg.msg_id.clone(),
+                conv_id: msg.conv_id.clone(),
+                extra_json: latest_json,
+            });
+        }
+
+        let st_bg = Arc::clone(state);
+        let conv_bg = msg.conv_id.clone();
+        tokio::spawn(async move {
+            broadcast_raffle_frames_bg(st_bg, conv_bg, to_broadcast).await;
+        });
+
+        return Some(ControlFrame::RaffleAction(assign_frame));
+    }
+
+    let was_finalized = current_raffle.finalized;
+    let updated_at = action.updated_at_ms as i64;
+    match merge_raffle_action_into_extra(
+        &msg.msg_id,
+        local_extra,
+        &msg.sender_uid,
+        &actor_hex,
+        &action.action,
+        updated_at,
+    ) {
+        Ok(Some(merged)) => {
+            if let Ok(true) = state
+                .storage
+                .update_message_extra_json(msg.msg_id.clone(), Some(merged.clone()))
+                .await
+            {
+                state.emit(CoreEvent::CardUpdated {
+                    msg_id: msg.msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    extra_json: merged.clone(),
+                });
+            }
+
+            // If we are the host of a Signup raffle and this join just filled `max_participants`,
+            // broadcast an authoritative `SignupFinalize` frame so all peers lock the exact same set.
+            if !was_finalized
+                && msg.sender_uid == local_uid_hex
+                && matches!(action.action, RaffleActionKind::SignupJoin { .. })
+                && let Some(updated_raffle) = RaffleCardExtra::parse(&merged)
+                && updated_raffle.finalized
+            {
+                let mut pairs = Vec::new();
+                for uid_hex in &updated_raffle.finalized_participants {
+                    if let Some(p) = updated_raffle.participants.get(uid_hex)
+                        && let (Ok(uid), Ok(nonce)) = (hex_to_id(uid_hex), hex_to_id(&p.nonce_hex))
+                    {
+                        pairs.push((uid, nonce));
+                    }
+                }
+                if !pairs.is_empty() {
+                    let finalize_frame = RaffleAction {
+                        msg_id: msg.msg_id.clone(),
+                        conv_id: msg.conv_id.clone(),
+                        user_id: local_uid,
+                        action: RaffleActionKind::SignupFinalize {
+                            participants: pairs,
+                        },
+                        updated_at_ms: now_unix_ms(),
+                    };
+                    let st_bg = Arc::clone(state);
+                    let conv_bg = msg.conv_id.clone();
+                    tokio::spawn(async move {
+                        broadcast_raffle_frames_bg(st_bg, conv_bg, vec![finalize_frame]).await;
+                    });
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            debug!(%err, msg_id = %msg.msg_id, "ignored non-applicable incoming RaffleAction");
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------

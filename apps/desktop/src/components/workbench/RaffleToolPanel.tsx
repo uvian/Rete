@@ -28,6 +28,10 @@ import type {
   GroupDto,
   PeerDto,
 } from "../../types/limes";
+import {
+  CreateRaffleModal,
+  type CreateRaffleSubmitPayload,
+} from "../CollabCards";
 import { copyTextSafely } from "./ClipboardHistoryPanel";
 
 interface RaffleToolPanelProps {
@@ -36,6 +40,7 @@ interface RaffleToolPanelProps {
   groups: GroupDto[];
   conversations: ConversationDto[];
   onSendResultToConversation: (convId: string, text: string) => Promise<void>;
+  onCreateGroupRaffle: (payload: CreateRaffleSubmitPayload) => Promise<void>;
   onNotify: (msg: string, tone?: "info" | "error") => void;
 }
 
@@ -45,6 +50,7 @@ export function RaffleToolPanel({
   groups,
   conversations,
   onSendResultToConversation,
+  onCreateGroupRaffle,
   onNotify,
 }: RaffleToolPanelProps) {
   const [rawText, setRawText] = useState("");
@@ -62,6 +68,7 @@ export function RaffleToolPanel({
   );
   const [sendingForward, setSendingForward] = useState(false);
   const [justRolled, setJustRolled] = useState(false);
+  const [groupRaffleModalOpen, setGroupRaffleModalOpen] = useState(false);
 
   useEffect(() => {
     if (
@@ -198,14 +205,30 @@ export function RaffleToolPanel({
 
   return (
     <div className="mx-auto flex max-w-5xl flex-col gap-4 pb-6">
-      {/* Title */}
-      <div>
-        <h2 className="text-base font-semibold text-[var(--lm-text-primary)]">
-          抓阄 / 随机抽签
-        </h2>
-        <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
-          用于值班排班、汇报顺序、随机分组与公平抽签，结果可一键转发到群聊公示
-        </p>
+      {/* Title & Group Live Raffle Entry */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="text-base font-semibold text-[var(--lm-text-primary)]">
+            抓阄 / 随机抽签
+          </h2>
+          <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+            支持本地快速抓阄（值班、排序、分组），也可在群聊中发起实时互动抽签与盲盒签筒
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            if (groups.length === 0) {
+              onNotify("暂无可用群聊，请先创建群聊后再发起群互动抓阄", "error");
+              return;
+            }
+            setGroupRaffleModalOpen(true);
+          }}
+          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--lm-brand)]/40 bg-[var(--lm-brand-soft)] px-3 text-xs font-medium text-[var(--lm-brand)] transition hover:bg-[var(--lm-brand)] hover:text-white"
+        >
+          <Users size={14} strokeWidth={1.75} />
+          发起群互动抓阄
+        </button>
       </div>
 
       {/* Main Two-Column Grid */}
@@ -590,6 +613,19 @@ export function RaffleToolPanel({
           </div>
         )}
       </div>
+
+      {groupRaffleModalOpen && groups.length > 0 ? (
+        <CreateRaffleModal
+          groups={groups}
+          initialConvId={
+            groups.find((g) => g.conv_id === forwardConvId)?.conv_id ??
+            groups[0].conv_id
+          }
+          initialPoolLines={candidates}
+          onClose={() => setGroupRaffleModalOpen(false)}
+          onSubmit={onCreateGroupRaffle}
+        />
+      ) : null}
     </div>
   );
 }

@@ -18,6 +18,7 @@
 | **Fix-3** | 自定义头像全链路、微信级一体化搜索与单会话文件墙 | `apps/desktop`、`lm-core`、`lm-storage` (查询) | 无 | ✅ 已完成 | `feat(desktop): enable custom avatar sync and unified wechat-style chat search & file wall` |
 | **Fix-4** | Schema v2 无损升级地基、离线表情生态与 Telegram 表情评论 | `lm-storage` (`0002`)、`lm-proto`、`lm-core`、`apps/desktop` | **v1 → v2（自动备份+增量无损）** | ✅ 已完成 | `feat(core,desktop): add lossless schema v2 migration, offline emoji/stickers, telegram reactions, and invisible/dnd presence polish` |
 | **Fix-5** | 重构「工作台」（剪贴板历史 / 常用短语 / 抓阄）与强回执/投票卡片 | `lm-storage`、`lm-proto`、`lm-core`、`apps/desktop` | 复用 v2 表与 `extra_json` | ✅ 已完成 | `feat(desktop,core): redesign workbench with clipboard history, quick phrases, and ack/poll cards` |
+| **Fix-5B** | 群聊实时互动抓阄 / 盲盒抽签卡片（可复验公平性 & 离线同步补偿） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 无（复用 v2 `messages.extra_json`） | ✅ 已完成 | `feat(desktop,core): add live interactive group raffle cards with verifiable fairness` |
 | **V1.1-A** | 局域网 P2P Ed25519 签名自动更新（最高优先级） | `lm-proto`、`lm-crypto`、`lm-net`、`lm-core`、`apps/desktop` | 无 | 🗓️ Backlog | - |
 | **V1.1-B** | 局域网“临时共享柜”（替代 Windows SMB 共享） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 按需增量 v3 | 🗓️ Backlog | - |
 | **V1.1-C** | 纯内网低延迟“看屏幕 + 画笔标注”（依赖 Session 7B 捕获底座） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 无 | 🗓️ Backlog | - |
@@ -181,6 +182,24 @@
   - `scripts/verify.ps1`、`pnpm typecheck && pnpm build` 全绿。
   - 工作台页面视觉平衡、无大片死白、核心工具立即可用；剪贴板历史支持中英文秒搜且后台内存增幅可忽略；群聊实测强回执卡片与接龙投票双向同步准确。
 - **建议 Commit**：`feat(desktop,core): redesign workbench with clipboard history, quick phrases, and ack/poll cards`
+
+---
+
+### Fix-5B：群聊实时互动抓阄 / 抽签卡片（可复验公平性 & 离线同步补偿）
+
+- **目标**：在保留工作台「本地快速抓阄」的前提下，新增面向群聊的实时多人互动抽签卡片，无需修改数据库 Schema 版本，全群确定性收敛且可复验公平性。
+- **具体任务**：
+  1. **协议与离线补偿（`lm-proto`、`lm-net`、`lm-core`）**：
+     - 复用 `messages.extra_json`（`kind: "raffle"`）承载抓阄卡片定义与状态，不改 SQLite Schema v2。
+     - 在 `ControlFrame` 末尾追加 `RaffleAction(RaffleAction)` 并新增能力位 `CAP_INTERACTIVE_RAFFLE`（`1 << 6`），在 `SyncBatch` 末尾追加 `#[serde(default)] pub raffle_actions: Vec<RaffleAction>` 补齐离线成员增量同步补偿，保持完全向后兼容。
+  2. **两种可复验群内实时互动模式**：
+     - **报名联合开奖**（支持抽取 N 人 / 随机排序 / 平均分组，可选人数上限自动开奖或发起人手动开奖）：群成员点击「参与抽签」并各自贡献 32 字节随机凭据（首次报名锁定防刷重抽），开奖后全群按 `BLAKE3(msg_id || sorted(user_id || nonce))` + 无偏 Fisher-Yates 确定性洗牌，算出完全一致且可核验的结果。
+     - **盲盒签筒**（即抽即看 / 抽完统一揭晓）：发起人设签池（2~64 签）并公布 `seed_commit = BLAKE3(host_seed)`（原始种子仅本地留存，绝不下发）；成员点击「抽一签」实时 1-RTT 无放回领取唯一签位，卡片实时显示已抽人员与剩余签数，抽完（或发起人提前揭晓）公布 `host_seed` 供全群校验承诺与签面一致性。
+  3. **桌面端入口与防回归（`apps/desktop`）**：
+     - 在群聊输入栏（与投票/确认通知并列）与工作台「抓阄抽签」均提供「发起群互动抓阄」入口；卡片视觉与 `CollabCards.tsx` 既有回执/投票卡片完全统一，提供展开式「核验凭证」抽屉，无技术/AI 术语，适配明暗主题与 `420px` 窄屏。
+- **验收标准**：
+  - `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1`、`pnpm typecheck && pnpm build`、`apps/desktop/src-tauri` `cargo clippy --all-targets -- -D warnings` 全绿，覆盖 `lm-proto` 编解码校验与 `lm-core` 端到端确定性、公平性及离线 `SyncBatch` 同步测试。
+- **完成 Commit**：`feat(desktop,core): add live interactive group raffle cards with verifiable fairness`
 
 ---
 

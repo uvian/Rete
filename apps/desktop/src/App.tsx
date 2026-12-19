@@ -3,6 +3,7 @@ import { AlertCircle, CheckCircle2, X } from "lucide-react";
 import { AppLockScreen } from "./components/AppLockScreen";
 import { AvatarCropModal } from "./components/AvatarCropModal";
 import { ChatPane } from "./components/ChatPane";
+import type { CreateRaffleSubmitPayload } from "./components/CollabCards";
 import { ContactDetailPane } from "./components/ContactDetailPane";
 import { ContactsSidebar } from "./components/ContactsSidebar";
 import { ConversationSidebar } from "./components/ConversationSidebar";
@@ -322,6 +323,7 @@ function buildBrowserPreviewData(): {
         sticker: null,
         ack_card: null,
         poll_card: null,
+        raffle_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "read",
@@ -342,6 +344,7 @@ function buildBrowserPreviewData(): {
         sticker: null,
         ack_card: null,
         poll_card: null,
+        raffle_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "read",
@@ -362,6 +365,7 @@ function buildBrowserPreviewData(): {
         sticker: null,
         ack_card: null,
         poll_card: null,
+        raffle_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "read",
@@ -382,6 +386,7 @@ function buildBrowserPreviewData(): {
         sticker: null,
         ack_card: null,
         poll_card: null,
+        raffle_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "delivered",
@@ -417,6 +422,7 @@ function buildBrowserPreviewData(): {
         sticker: null,
         ack_card: null,
         poll_card: null,
+        raffle_card: null,
         reply_to_id: "preview-m2",
         reply_preview: {
           msg_id: "preview-m2",
@@ -449,6 +455,7 @@ function buildBrowserPreviewData(): {
         sticker: null,
         ack_card: null,
         poll_card: null,
+        raffle_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "delivered",
@@ -469,6 +476,7 @@ function buildBrowserPreviewData(): {
         sticker: null,
         ack_card: null,
         poll_card: null,
+        raffle_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "delivered",
@@ -508,6 +516,7 @@ function buildBrowserPreviewData(): {
           ],
         },
         poll_card: null,
+        raffle_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "delivered",
@@ -561,11 +570,140 @@ function buildBrowserPreviewData(): {
           jielong_entries: [],
           my_jielong_text: "",
         },
+        raffle_card: null,
         reply_to_id: null,
         reply_preview: null,
         status: "delivered",
         created_at: now - 240_000,
         read_count: 1,
+        transfers: [],
+        reactions: [],
+      },
+      {
+        msg_id: "preview-g5-raffle-signup",
+        conv_id: "grp:preview-group-1",
+        sender_uid: selfUid,
+        sender_did: "dev-self",
+        sender_name: "林工",
+        msg_type: "text",
+        content: "本周值班人员报名抽签",
+        extra_json: null,
+        sticker: null,
+        ack_card: null,
+        poll_card: null,
+        raffle_card: {
+          mode: "signup",
+          title: "本周值班人员报名抽签",
+          description: "满 3 人自动开奖，或由发起人手动开奖",
+          finalized: false,
+          finalized_at: 0,
+          is_host: true,
+          can_finalize: true,
+          sub_mode: "draw",
+          draw_count: 1,
+          group_count: 0,
+          max_participants: 3,
+          joined_by_me: false,
+          participants: [
+            {
+              user_id: peer1Uid,
+              display_name: "张建国",
+              nonce_short: "a83c19f04b21",
+              joined_at: now - 120_000,
+              is_mine: false,
+            },
+            {
+              user_id: peer2Uid,
+              display_name: "陈思雨",
+              nonce_short: "7e520d913c8a",
+              joined_at: now - 90_000,
+              is_mine: false,
+            },
+          ],
+          winners: [],
+          ordered_names: [],
+          teams: [],
+          combined_seed_short: null,
+          signup_verified: false,
+          reveal_mode: null,
+          pool_total: 0,
+          remaining_count: 0,
+          drawn_by_me: false,
+          my_lot_text: null,
+          my_slot_index: null,
+          seed_commit_short: null,
+          revealed_seed_short: null,
+          blind_box_verified: false,
+          can_reveal_early: false,
+          draws: [],
+          unclaimed_lots: [],
+        },
+        reply_to_id: null,
+        reply_preview: null,
+        status: "delivered",
+        created_at: now - 150_000,
+        read_count: 2,
+        transfers: [],
+        reactions: [],
+      },
+      {
+        msg_id: "preview-g6-raffle-blindbox",
+        conv_id: "grp:preview-group-1",
+        sender_uid: peer1Uid,
+        sender_did: "dev-p1",
+        sender_name: "张建国",
+        msg_type: "text",
+        content: "项目巡检区域盲盒签筒",
+        extra_json: null,
+        sticker: null,
+        ack_card: null,
+        poll_card: null,
+        raffle_card: {
+          mode: "blind_box",
+          title: "项目巡检区域盲盒签筒",
+          description: "每人抽一签不放回，抽完自动公开核验凭证",
+          finalized: false,
+          finalized_at: 0,
+          is_host: false,
+          can_finalize: false,
+          sub_mode: null,
+          draw_count: 0,
+          group_count: 0,
+          max_participants: null,
+          joined_by_me: false,
+          participants: [],
+          winners: [],
+          ordered_names: [],
+          teams: [],
+          combined_seed_short: null,
+          signup_verified: false,
+          reveal_mode: "immediate",
+          pool_total: 3,
+          remaining_count: 2,
+          drawn_by_me: false,
+          my_lot_text: null,
+          my_slot_index: null,
+          seed_commit_short: "4b9f2c11d8a0",
+          revealed_seed_short: null,
+          blind_box_verified: false,
+          can_reveal_early: false,
+          draws: [
+            {
+              drawer_uid: peer2Uid,
+              display_name: "陈思雨",
+              slot_index: 0,
+              lot_text: "A 区地下室主楼",
+              drawn_at: now - 60_000,
+              is_mine: false,
+            },
+          ],
+          unclaimed_lots: [],
+        },
+        reply_to_id: null,
+        reply_preview: null,
+        status: "delivered",
+        created_at: now - 80_000,
+        read_count: 2,
         transfers: [],
         reactions: [],
       },
@@ -1545,6 +1683,7 @@ export function App() {
         sticker: null,
         ack_card: null,
         poll_card: null,
+        raffle_card: null,
         reply_to_id: replyToId,
         reply_preview: quotedTarget
           ? {
@@ -1864,6 +2003,7 @@ export function App() {
           unconfirmed_members: targets,
         },
         poll_card: null,
+        raffle_card: null,
         reply_to_id: replyToId,
         reply_preview: null,
         status: "delivered",
@@ -1926,6 +2066,7 @@ export function App() {
           jielong_entries: [],
           my_jielong_text: "",
         },
+        raffle_card: null,
         reply_to_id: payload.replyToId,
         reply_preview: null,
         status: "delivered",
@@ -2100,6 +2241,305 @@ export function App() {
       notify("已截止");
     } catch (err) {
       notify(`截止失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleSendRaffleCard = async (
+    payload: CreateRaffleSubmitPayload & { replyToId?: string | null },
+  ) => {
+    if (!isTauriRuntime() && snapshot) {
+      const now = Date.now();
+      const localMsg: MessageDto = {
+        msg_id: `preview-raffle-${now}`,
+        conv_id: payload.convId,
+        sender_uid: snapshot.self_profile.user_id,
+        sender_did: snapshot.self_profile.device_id,
+        sender_name: snapshot.self_profile.display_name,
+        msg_type: "text",
+        content: payload.title,
+        extra_json: null,
+        sticker: null,
+        ack_card: null,
+        poll_card: null,
+        raffle_card:
+          payload.kind === "signup"
+            ? {
+                mode: "signup",
+                title: payload.title,
+                description: payload.description,
+                finalized: false,
+                finalized_at: 0,
+                is_host: true,
+                can_finalize: false,
+                sub_mode: payload.subMode,
+                draw_count: payload.drawCount,
+                group_count: payload.groupCount,
+                max_participants: payload.maxParticipants,
+                joined_by_me: false,
+                participants: [],
+                winners: [],
+                ordered_names: [],
+                teams: [],
+                combined_seed_short: null,
+                signup_verified: false,
+                reveal_mode: null,
+                pool_total: 0,
+                remaining_count: 0,
+                drawn_by_me: false,
+                my_lot_text: null,
+                my_slot_index: null,
+                seed_commit_short: null,
+                revealed_seed_short: null,
+                blind_box_verified: false,
+                can_reveal_early: false,
+                draws: [],
+                unclaimed_lots: [],
+              }
+            : {
+                mode: "blind_box",
+                title: payload.title,
+                description: payload.description,
+                finalized: false,
+                finalized_at: 0,
+                is_host: true,
+                can_finalize: false,
+                sub_mode: null,
+                draw_count: 0,
+                group_count: 0,
+                max_participants: null,
+                joined_by_me: false,
+                participants: [],
+                winners: [],
+                ordered_names: [],
+                teams: [],
+                combined_seed_short: null,
+                signup_verified: false,
+                reveal_mode: payload.revealMode,
+                pool_total: payload.pool.length,
+                remaining_count: payload.pool.length,
+                drawn_by_me: false,
+                my_lot_text: null,
+                my_slot_index: null,
+                seed_commit_short: "9c4a12e8f031",
+                revealed_seed_short: null,
+                blind_box_verified: false,
+                can_reveal_early: true,
+                draws: [],
+                unclaimed_lots: [],
+              },
+        reply_to_id: payload.replyToId ?? null,
+        reply_preview: null,
+        status: "delivered",
+        created_at: now,
+        read_count: 0,
+        transfers: [],
+        reactions: [],
+      };
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [payload.convId]: [...(prev[payload.convId] ?? []), localMsg],
+      }));
+      return;
+    }
+    try {
+      if (payload.kind === "signup") {
+        await limesApi.sendSignupRaffleCard({
+          convId: payload.convId,
+          title: payload.title,
+          description: payload.description,
+          subMode: payload.subMode,
+          drawCount: payload.drawCount,
+          groupCount: payload.groupCount,
+          maxParticipants: payload.maxParticipants,
+          replyToId: payload.replyToId ?? null,
+        });
+      } else {
+        await limesApi.sendBlindBoxRaffleCard({
+          convId: payload.convId,
+          title: payload.title,
+          description: payload.description,
+          pool: payload.pool,
+          revealMode: payload.revealMode,
+          replyToId: payload.replyToId ?? null,
+        });
+      }
+      await refreshSnapshot();
+      await loadConversationMessages(payload.convId, false);
+    } catch (err) {
+      notify(`发布抓阄卡片失败：${String(err)}`, "error");
+      throw err;
+    }
+  };
+
+  const handleJoinSignupRaffle = async (msgId: string) => {
+    const cid = activeConvIdRef.current;
+    if (!isTauriRuntime() && cid && snapshot) {
+      const selfUid = snapshot.self_profile.user_id;
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [cid]: (prev[cid] ?? []).map((m) => {
+          if (m.msg_id !== msgId || !m.raffle_card || m.raffle_card.joined_by_me) {
+            return m;
+          }
+          const nextParticipants = [
+            ...m.raffle_card.participants,
+            {
+              user_id: selfUid,
+              display_name: "我",
+              nonce_short: "f2a418d9c03b",
+              joined_at: Date.now(),
+              is_mine: true,
+            },
+          ];
+          const reachedMax =
+            m.raffle_card.max_participants !== null &&
+            nextParticipants.length >= m.raffle_card.max_participants;
+          const names = nextParticipants.map((p) => p.display_name);
+          return {
+            ...m,
+            raffle_card: {
+              ...m.raffle_card,
+              joined_by_me: true,
+              participants: nextParticipants,
+              can_finalize: !reachedMax && m.raffle_card.is_host,
+              finalized: reachedMax,
+              finalized_at: reachedMax ? Date.now() : 0,
+              winners: reachedMax
+                ? names.slice(0, Math.max(1, m.raffle_card.draw_count))
+                : [],
+              ordered_names: reachedMax ? names : [],
+              combined_seed_short: reachedMax ? "e319c7b04a52" : null,
+              signup_verified: reachedMax,
+            },
+          };
+        }),
+      }));
+      return;
+    }
+    try {
+      await limesApi.joinSignupRaffle(msgId);
+      if (cid) await loadConversationMessages(cid, false);
+    } catch (err) {
+      notify(`参与抽签失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleFinalizeSignupRaffle = async (msgId: string) => {
+    const cid = activeConvIdRef.current;
+    if (!isTauriRuntime() && cid) {
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [cid]: (prev[cid] ?? []).map((m) => {
+          if (m.msg_id !== msgId || !m.raffle_card) return m;
+          const names = m.raffle_card.participants.map((p) => p.display_name);
+          return {
+            ...m,
+            raffle_card: {
+              ...m.raffle_card,
+              finalized: true,
+              finalized_at: Date.now(),
+              can_finalize: false,
+              winners: names.slice(0, Math.max(1, m.raffle_card.draw_count)),
+              ordered_names: names,
+              combined_seed_short: "e319c7b04a52",
+              signup_verified: true,
+            },
+          };
+        }),
+      }));
+      return;
+    }
+    try {
+      await limesApi.finalizeSignupRaffle(msgId);
+      if (cid) await loadConversationMessages(cid, false);
+    } catch (err) {
+      notify(`开奖失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleDrawBlindBoxLot = async (msgId: string) => {
+    const cid = activeConvIdRef.current;
+    if (!isTauriRuntime() && cid && snapshot) {
+      const selfUid = snapshot.self_profile.user_id;
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [cid]: (prev[cid] ?? []).map((m) => {
+          if (m.msg_id !== msgId || !m.raffle_card || m.raffle_card.drawn_by_me) {
+            return m;
+          }
+          const slot = m.raffle_card.draws.length;
+          const lotText =
+            m.raffle_card.reveal_mode === "immediate"
+              ? `B 区地库巡检（示例签 #${slot + 1}）`
+              : null;
+          const nextDraws = [
+            ...m.raffle_card.draws,
+            {
+              drawer_uid: selfUid,
+              display_name: "我",
+              slot_index: slot,
+              lot_text: lotText,
+              drawn_at: Date.now(),
+              is_mine: true,
+            },
+          ];
+          const remaining = Math.max(0, m.raffle_card.pool_total - nextDraws.length);
+          const finished = remaining === 0;
+          return {
+            ...m,
+            raffle_card: {
+              ...m.raffle_card,
+              drawn_by_me: true,
+              my_slot_index: slot,
+              my_lot_text: lotText ?? (finished ? `签 #${slot + 1}` : null),
+              remaining_count: remaining,
+              draws: nextDraws,
+              finalized: finished,
+              revealed_seed_short: finished ? "61d9a2e4b70c" : null,
+              blind_box_verified: finished,
+              can_reveal_early: !finished && m.raffle_card.can_reveal_early,
+            },
+          };
+        }),
+      }));
+      return;
+    }
+    try {
+      await limesApi.drawBlindBoxLot(msgId);
+      if (cid) await loadConversationMessages(cid, false);
+    } catch (err) {
+      notify(`抽签失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleRevealBlindBoxRaffle = async (msgId: string) => {
+    const cid = activeConvIdRef.current;
+    if (!isTauriRuntime() && cid) {
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [cid]: (prev[cid] ?? []).map((m) =>
+          m.msg_id === msgId && m.raffle_card
+            ? {
+                ...m,
+                raffle_card: {
+                  ...m.raffle_card,
+                  finalized: true,
+                  finalized_at: Date.now(),
+                  can_reveal_early: false,
+                  revealed_seed_short: "61d9a2e4b70c",
+                  blind_box_verified: true,
+                },
+              }
+            : m,
+        ),
+      }));
+      return;
+    }
+    try {
+      await limesApi.revealBlindBoxRaffle(msgId);
+      if (cid) await loadConversationMessages(cid, false);
+    } catch (err) {
+      notify(`揭晓失败：${String(err)}`, "error");
     }
   };
 
@@ -2443,6 +2883,11 @@ export function App() {
               onVotePoll={handleVotePoll}
               onSubmitJielong={handleSubmitJielong}
               onClosePoll={handleClosePoll}
+              onSendRaffleCard={handleSendRaffleCard}
+              onJoinSignupRaffle={handleJoinSignupRaffle}
+              onFinalizeSignupRaffle={handleFinalizeSignupRaffle}
+              onDrawBlindBoxLot={handleDrawBlindBoxLot}
+              onRevealBlindBoxRaffle={handleRevealBlindBoxRaffle}
               quickPhrases={quickPhrases}
               onUseQuickPhrase={(phraseId) => {
                 if (!isTauriRuntime()) {
@@ -2991,6 +3436,12 @@ export function App() {
           }}
           onSendRaffleResult={async (convId, text) => {
             await handleSendText(convId, text, null);
+          }}
+          onCreateGroupRaffle={async (payload) => {
+            await handleSendRaffleCard(payload);
+            setActiveTab("messages");
+            setActiveConvId(payload.convId);
+            if (isCompact) setCompactView("detail");
           }}
           onOpenBroadcast={() => setBroadcastOpen(true)}
           onOpenManualIp={() => {

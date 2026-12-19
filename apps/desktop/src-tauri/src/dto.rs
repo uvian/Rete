@@ -455,6 +455,75 @@ pub struct PollCardDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaffleParticipantDto {
+    pub user_id: String,
+    pub display_name: String,
+    pub nonce_short: String,
+    pub joined_at: i64,
+    pub is_mine: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaffleGroupTeamDto {
+    pub index: usize,
+    pub members: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaffleBlindBoxDrawDto {
+    pub drawer_uid: String,
+    pub display_name: String,
+    pub slot_index: u16,
+    pub lot_text: Option<String>,
+    pub drawn_at: i64,
+    pub is_mine: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaffleUnclaimedLotDto {
+    pub slot_index: u16,
+    pub lot_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaffleCardDto {
+    pub mode: lm_core::RaffleCardMode,
+    pub title: String,
+    pub description: String,
+    pub finalized: bool,
+    pub finalized_at: i64,
+    pub is_host: bool,
+    pub can_finalize: bool,
+
+    // Mode 1: Signup Joint Draw
+    pub sub_mode: Option<lm_core::RaffleSubMode>,
+    pub draw_count: u16,
+    pub group_count: u16,
+    pub max_participants: Option<u16>,
+    pub joined_by_me: bool,
+    pub participants: Vec<RaffleParticipantDto>,
+    pub winners: Vec<String>,
+    pub ordered_names: Vec<String>,
+    pub teams: Vec<RaffleGroupTeamDto>,
+    pub combined_seed_short: Option<String>,
+    pub signup_verified: bool,
+
+    // Mode 2: Blind Box
+    pub reveal_mode: Option<lm_core::BlindBoxRevealMode>,
+    pub pool_total: usize,
+    pub remaining_count: usize,
+    pub drawn_by_me: bool,
+    pub my_lot_text: Option<String>,
+    pub my_slot_index: Option<u16>,
+    pub seed_commit_short: Option<String>,
+    pub revealed_seed_short: Option<String>,
+    pub blind_box_verified: bool,
+    pub can_reveal_early: bool,
+    pub draws: Vec<RaffleBlindBoxDrawDto>,
+    pub unclaimed_lots: Vec<RaffleUnclaimedLotDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipboardEntryDto {
     pub entry_id: String,
     pub content_kind: String,
@@ -498,6 +567,7 @@ pub struct MessageDto {
     pub sticker: Option<StickerMetaDto>,
     pub ack_card: Option<AckNoticeCardDto>,
     pub poll_card: Option<PollCardDto>,
+    pub raffle_card: Option<RaffleCardDto>,
     pub reply_to_id: Option<String>,
     pub reply_preview: Option<ReplyPreviewDto>,
     pub status: MessageStatus,
@@ -518,6 +588,7 @@ impl MessageDto {
         reactions: Vec<MessageReactionDto>,
         ack_card: Option<AckNoticeCardDto>,
         poll_card: Option<PollCardDto>,
+        raffle_card: Option<RaffleCardDto>,
     ) -> Self {
         let sticker = rec
             .extra_json
@@ -542,6 +613,7 @@ impl MessageDto {
             sticker,
             ack_card,
             poll_card,
+            raffle_card,
             reply_to_id: rec.reply_to_id,
             reply_preview,
             status: rec.status,

@@ -2,16 +2,17 @@
 
 use lm_proto::{
     BridgeGossip, CAP_ALLOW_RELAY, CAP_CLIPBOARD, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID,
-    CAP_DEFAULT_DESKTOP, CAP_FOLDER_STREAM, CAP_NUDGE, CAP_REACTIONS, CardAction, CardActionKind,
-    ChatMessage, ClipboardPayload, ClipboardSync, ControlFrame, ControlHello, ControlHelloAck,
-    DEFAULT_CHUNK_SIZE, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT, DeliveryAck, DeviceCert,
-    DeviceRevocation, DeviceType, DiscoveryBeacon, E2eeHello, E2eeHelloAck, EphemeralFrame,
-    FileAccept, FileChunk, FileComplete, FileOffer, FileReject, FileRejectReason,
-    FileTransferFrame, GOSSIP_TTL, GroupAnnouncement, GroupMetaSync, HandshakeRejectReason,
-    MAX_CONTROL_FRAME_BYTES, MAX_UDP_DATAGRAM_BYTES, MessageKind, MessageReaction, MessageRecall,
-    NudgeAck, NudgeAckStatus, NudgeFrame, PROTO_VERSION, PairingClientHello, PairingFrame,
-    PairingQrPayload, PairingReject, PairingRequest, PairingResponse, PairingServerHello,
-    PresenceStatus, ProfileRequest, ProfileSync, ProtoError, ReadReceipt, RelayAck, RelayHeader,
+    CAP_DEFAULT_DESKTOP, CAP_FOLDER_STREAM, CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_REACTIONS,
+    CardAction, CardActionKind, ChatMessage, ClipboardPayload, ClipboardSync, ControlFrame,
+    ControlHello, ControlHelloAck, DEFAULT_CHUNK_SIZE, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT,
+    DeliveryAck, DeviceCert, DeviceRevocation, DeviceType, DiscoveryBeacon, E2eeHello,
+    E2eeHelloAck, EphemeralFrame, FileAccept, FileChunk, FileComplete, FileOffer, FileReject,
+    FileRejectReason, FileTransferFrame, GOSSIP_TTL, GroupAnnouncement, GroupMetaSync,
+    HandshakeRejectReason, MAX_CONTROL_FRAME_BYTES, MAX_RAFFLE_ITEM_CHARS, MAX_RAFFLE_POOL_ITEMS,
+    MAX_UDP_DATAGRAM_BYTES, MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus,
+    NudgeFrame, PROTO_VERSION, PairingClientHello, PairingFrame, PairingQrPayload, PairingReject,
+    PairingRequest, PairingResponse, PairingServerHello, PresenceStatus, ProfileRequest,
+    ProfileSync, ProtoError, RaffleAction, RaffleActionKind, ReadReceipt, RelayAck, RelayHeader,
     RelayRejectReason, RemotePeerSummary, StreamTag, SyncBatch, SyncRequest, SyncScope,
     TypingIndicator, UDP_MAGIC, UdpDatagram, UdpPacketType, bitmap_all_received, bitmap_byte_len,
     bitmap_has_chunk, bitmap_set_chunk, chunk_count, decode_length_prefixed, decode_postcard,
@@ -104,10 +105,12 @@ fn protocol_constants_and_tags_match_frozen_spec() {
     assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_NUDGE));
     assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_REACTIONS));
     assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_COLLAB_CARDS));
+    assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_INTERACTIVE_RAFFLE));
     assert!(!has_capability(CAP_DEFAULT_ANDROID, CAP_ALLOW_RELAY));
     assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_NUDGE));
     assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_REACTIONS));
     assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_COLLAB_CARDS));
+    assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_INTERACTIVE_RAFFLE));
 
     for (byte, tag) in [
         (0x01, StreamTag::ControlChat),
@@ -353,6 +356,13 @@ fn control_frames_length_prefixed_roundtrip() {
                 action: CardActionKind::AckConfirm,
                 updated_at_ms: 1_765_002_033_000,
             }],
+            raffle_actions: vec![RaffleAction {
+                msg_id: "01JFRAFFLE0001".to_string(),
+                conv_id: "grp:01JFGROUP".to_string(),
+                user_id: [0x03; 32],
+                action: RaffleActionKind::SignupJoin { nonce: [0x77; 32] },
+                updated_at_ms: 1_765_002_034_000,
+            }],
         }),
         ControlFrame::DeviceRevocation(DeviceRevocation {
             user_pk: [0x11; 32],
@@ -376,6 +386,36 @@ fn control_frames_length_prefixed_roundtrip() {
                 option_ids: vec!["opt_1".to_string(), "opt_2".to_string()],
             },
             updated_at_ms: 1_765_003_002_000,
+        }),
+        ControlFrame::RaffleAction(RaffleAction {
+            msg_id: "01JFRAFFLE0001".to_string(),
+            conv_id: "grp:01JFGROUP".to_string(),
+            user_id: [0x01; 32],
+            action: RaffleActionKind::SignupFinalize {
+                participants: vec![([0x01; 32], [0xAA; 32]), ([0x02; 32], [0xBB; 32])],
+            },
+            updated_at_ms: 1_765_003_003_000,
+        }),
+        ControlFrame::RaffleAction(RaffleAction {
+            msg_id: "01JFRAFFLE0002".to_string(),
+            conv_id: "grp:01JFGROUP".to_string(),
+            user_id: [0x01; 32],
+            action: RaffleActionKind::BlindBoxDrawAssign {
+                drawer_uid: [0x02; 32],
+                slot_index: 1,
+                lot_text: Some("一等奖".to_string()),
+                drawn_at_ms: 1_765_003_004_000,
+            },
+            updated_at_ms: 1_765_003_004_000,
+        }),
+        ControlFrame::RaffleAction(RaffleAction {
+            msg_id: "01JFRAFFLE0002".to_string(),
+            conv_id: "grp:01JFGROUP".to_string(),
+            user_id: [0x01; 32],
+            action: RaffleActionKind::BlindBoxReveal {
+                host_seed: [0x5A; 32],
+            },
+            updated_at_ms: 1_765_003_005_000,
         }),
     ];
 
@@ -408,6 +448,64 @@ fn control_frames_length_prefixed_roundtrip() {
             field: "message",
             actual: 201,
             max: 200
+        })
+    ));
+
+    // RaffleAction validation bounds (duplicate participants, out-of-range slot, oversized lot_text).
+    let dup_finalize = RaffleAction {
+        msg_id: "r1".to_string(),
+        conv_id: "grp:1".to_string(),
+        user_id: [0x01; 32],
+        action: RaffleActionKind::SignupFinalize {
+            participants: vec![([0x02; 32], [0xAA; 32]), ([0x02; 32], [0xBB; 32])],
+        },
+        updated_at_ms: 100,
+    };
+    assert!(matches!(
+        dup_finalize.validate(),
+        Err(ProtoError::InvalidField {
+            field: "participants",
+            ..
+        })
+    ));
+
+    let bad_slot = RaffleAction {
+        msg_id: "r2".to_string(),
+        conv_id: "grp:1".to_string(),
+        user_id: [0x01; 32],
+        action: RaffleActionKind::BlindBoxDrawAssign {
+            drawer_uid: [0x02; 32],
+            slot_index: MAX_RAFFLE_POOL_ITEMS as u16,
+            lot_text: None,
+            drawn_at_ms: 100,
+        },
+        updated_at_ms: 100,
+    };
+    assert!(matches!(
+        bad_slot.validate(),
+        Err(ProtoError::InvalidField {
+            field: "slot_index",
+            ..
+        })
+    ));
+
+    let bad_lot_text = RaffleAction {
+        msg_id: "r2".to_string(),
+        conv_id: "grp:1".to_string(),
+        user_id: [0x01; 32],
+        action: RaffleActionKind::BlindBoxDrawAssign {
+            drawer_uid: [0x02; 32],
+            slot_index: 0,
+            lot_text: Some("签".repeat(MAX_RAFFLE_ITEM_CHARS + 1)),
+            drawn_at_ms: 100,
+        },
+        updated_at_ms: 100,
+    };
+    assert!(matches!(
+        bad_lot_text.validate(),
+        Err(ProtoError::FieldTooLong {
+            field: "lot_text",
+            ..
         })
     ));
 }

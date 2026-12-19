@@ -350,5 +350,6 @@ fn frame_variant_name(frame: &ControlFrame) -> &'static str {
         ControlFrame::DeviceRevocation(_) => "DeviceRevocation",
         ControlFrame::MessageReaction(_) => "MessageReaction",
         ControlFrame::CardAction(_) => "CardAction",
+        ControlFrame::RaffleAction(_) => "RaffleAction",
     }
 }

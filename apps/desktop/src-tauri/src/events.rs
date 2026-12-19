@@ -800,6 +800,18 @@ fn format_notification_message_preview(msg: &MessageRecord) -> String {
         };
         return format!("{prefix} {}", truncate_single_line(&poll.title, 36));
     }
+    if let Some(raffle) = msg
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::RaffleCardExtra::parse)
+    {
+        let prefix = if raffle.mode == lm_core::RaffleCardMode::BlindBox {
+            "[盲盒抽签]"
+        } else {
+            "[互动抓阄]"
+        };
+        return format!("{prefix} {}", truncate_single_line(&raffle.title, 36));
+    }
     match msg.msg_type {
         MessageType::Text | MessageType::System => truncate_single_line(&msg.content, 44),
         MessageType::Image => "[图片]".to_string(),

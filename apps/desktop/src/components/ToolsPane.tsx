@@ -25,6 +25,7 @@ import type {
   QuickPhraseDto,
 } from "../types/limes";
 import { NetworkCapsule } from "./NetworkCapsule";
+import type { CreateRaffleSubmitPayload } from "./CollabCards";
 import { ClipboardHistoryPanel } from "./workbench/ClipboardHistoryPanel";
 import { QuickPhrasesPanel } from "./workbench/QuickPhrasesPanel";
 import { RaffleToolPanel } from "./workbench/RaffleToolPanel";
@@ -70,6 +71,7 @@ interface ToolsPaneProps {
   onSeedDefaultPhrases: () => Promise<void>;
   onUseQuickPhrase: (phrase: QuickPhraseDto) => void;
   onSendRaffleResult: (convId: string, text: string) => Promise<void>;
+  onCreateGroupRaffle: (payload: CreateRaffleSubmitPayload) => Promise<void>;
   onOpenBroadcast: () => void;
   onOpenManualIp: () => void;
   onOpenNetworkDiagnostic: () => void;
@@ -128,6 +130,7 @@ export function ToolsPane({
   onSeedDefaultPhrases,
   onUseQuickPhrase,
   onSendRaffleResult,
+  onCreateGroupRaffle,
   onOpenBroadcast,
   onOpenManualIp,
   onOpenNetworkDiagnostic,
@@ -191,8 +194,8 @@ export function ToolsPane({
         <ToolCard
           icon={Dices}
           title="抓阄抽签"
-          desc="支持随机抽人、排顺序与平均分组，结果可一键转发到群聊公示。"
-          meta="3 种办公模式"
+          desc="本地快速抽人、排顺序、平均分组，或发起群聊实时报名抽签与盲盒签筒。"
+          meta="本地工具 + 群聊互动"
           onClick={() => onChangeSection("raffle")}
         />
         <ToolCard
@@ -325,6 +328,7 @@ export function ToolsPane({
         groups={groups}
         conversations={conversations}
         onSendResultToConversation={onSendRaffleResult}
+        onCreateGroupRaffle={onCreateGroupRaffle}
         onNotify={onNotify}
       />
     );

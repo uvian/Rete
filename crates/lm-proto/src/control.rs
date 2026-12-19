@@ -6,6 +6,7 @@ use crate::{
     DOMAIN_GROUP_MEMBERS_V1, DeviceCert, DeviceId, DeviceRevocation, HashBytes,
     MAX_ANNOUNCEMENT_BYTES, MAX_APP_VERSION_BYTES, MAX_CARD_TEXT_CHARS, MAX_DEPARTMENT_BYTES,
     MAX_DISPLAY_NAME_BYTES, MAX_NUDGE_MESSAGE_CHARS, MAX_OFFLINE_NOTICE_BYTES, MAX_POLL_OPTIONS,
+    MAX_RAFFLE_ITEM_CHARS, MAX_RAFFLE_PARTICIPANTS, MAX_RAFFLE_POOL_ITEMS,
     MAX_REACTION_EMOJI_BYTES, MAX_STATUS_TEXT_BYTES, PresenceStatus, ProtoError, SignatureBytes,
     UserId,
 };
@@ -32,6 +33,8 @@ pub enum ControlFrame {
     MessageReaction(MessageReaction),
     /// Appended at end for backward compatibility (gated by `CAP_COLLAB_CARDS`).
     CardAction(CardAction),
+    /// Appended at end for backward compatibility (gated by `CAP_INTERACTIVE_RAFFLE`).
+    RaffleAction(RaffleAction),
 }
 
 /// Initial control handshake carrying `network_hash` isolation and `DeviceCert`.
@@ -439,7 +442,104 @@ impl CardAction {
     }
 }
 
-/// Batch of messages, read receipts, recalls, reactions, and card actions returned for `SyncRequest`.
+/// Interactive action applied to a live group raffle / draw card (Fix-5B).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RaffleActionKind {
+    /// Mode 1 (Signup Joint Draw): Member joins and contributes a 32-byte random nonce.
+    SignupJoin { nonce: HashBytes },
+    /// Mode 1 (Signup Joint Draw): Host freezes the participating `(user_id, nonce)` set and triggers draw.
+    SignupFinalize {
+        participants: Vec<(UserId, HashBytes)>,
+    },
+    /// Mode 2 (Blind Box): Member requests an unclaimed lot slot from the host.
+    BlindBoxDrawRequest { draw_nonce: HashBytes },
+    /// Mode 2 (Blind Box): Host assigns an unclaimed slot index to `drawer_uid` (without replacement).
+    /// `lot_text` is `Some(...)` for Immediate reveal mode, or `None` for AfterAllDrawn until reveal.
+    BlindBoxDrawAssign {
+        drawer_uid: UserId,
+        slot_index: u16,
+        lot_text: Option<String>,
+        drawn_at_ms: u64,
+    },
+    /// Mode 2 (Blind Box): Host publishes `host_seed` so every member can verify `BLAKE3(host_seed) == seed_commit`.
+    BlindBoxReveal { host_seed: HashBytes },
+}
+
+/// Wire frame synchronizing an interactive group raffle action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaffleAction {
+    pub msg_id: String,
+    pub conv_id: String,
+    pub user_id: UserId,
+    pub action: RaffleActionKind,
+    pub updated_at_ms: u64,
+}
+
+impl RaffleAction {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.msg_id.is_empty() {
+            return Err(ProtoError::InvalidField {
+                field: "msg_id",
+                reason: "must not be empty",
+            });
+        }
+        match &self.action {
+            RaffleActionKind::SignupJoin { .. }
+            | RaffleActionKind::BlindBoxDrawRequest { .. }
+            | RaffleActionKind::BlindBoxReveal { .. } => Ok(()),
+            RaffleActionKind::SignupFinalize { participants } => {
+                if participants.is_empty() {
+                    return Err(ProtoError::InvalidField {
+                        field: "participants",
+                        reason: "must include at least 1 participant",
+                    });
+                }
+                if participants.len() > MAX_RAFFLE_PARTICIPANTS {
+                    return Err(ProtoError::FieldTooLong {
+                        field: "participants",
+                        actual: participants.len(),
+                        max: MAX_RAFFLE_PARTICIPANTS,
+                    });
+                }
+                let mut seen = std::collections::HashSet::with_capacity(participants.len());
+                for (uid, _) in participants {
+                    if !seen.insert(*uid) {
+                        return Err(ProtoError::InvalidField {
+                            field: "participants",
+                            reason: "duplicate participant user_id",
+                        });
+                    }
+                }
+                Ok(())
+            }
+            RaffleActionKind::BlindBoxDrawAssign {
+                slot_index,
+                lot_text,
+                ..
+            } => {
+                if (*slot_index as usize) >= MAX_RAFFLE_POOL_ITEMS {
+                    return Err(ProtoError::InvalidField {
+                        field: "slot_index",
+                        reason: "exceeds MAX_RAFFLE_POOL_ITEMS",
+                    });
+                }
+                if let Some(text) = lot_text {
+                    let count = text.chars().count();
+                    if count > MAX_RAFFLE_ITEM_CHARS {
+                        return Err(ProtoError::FieldTooLong {
+                            field: "lot_text",
+                            actual: count,
+                            max: MAX_RAFFLE_ITEM_CHARS,
+                        });
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Batch of messages, read receipts, recalls, reactions, card actions, and raffle actions returned for `SyncRequest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncBatch {
     pub scope: SyncScope,
@@ -452,4 +552,6 @@ pub struct SyncBatch {
     pub reactions: Vec<MessageReaction>,
     #[serde(default)]
     pub card_actions: Vec<CardAction>,
+    #[serde(default)]
+    pub raffle_actions: Vec<RaffleAction>,
 }

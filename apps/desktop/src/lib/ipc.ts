@@ -8,6 +8,7 @@ import type {
   AppSettingsDto,
   BackupExportDto,
   BackupMergeDto,
+  BlindBoxRevealMode,
   BroadcastResultDto,
   CleanupResultDto,
   ClipboardEntryDto,
@@ -31,6 +32,7 @@ import type {
   PairingQrDto,
   PollMode,
   QuickPhraseDto,
+  RaffleSubMode,
   RecvDirMigrationDto,
   SendMessageReport,
   ShortcutStatusDto,
@@ -523,6 +525,64 @@ export const limesApi = {
 
   closePollCard(msgId: string): Promise<string> {
     return invoke<string>("close_poll_card", { msgId });
+  },
+
+  // --- Fix-5B: Live Interactive Group Raffle Cards ---
+
+  sendSignupRaffleCard(payload: {
+    convId: string;
+    title: string;
+    description: string;
+    subMode: RaffleSubMode;
+    drawCount: number;
+    groupCount: number;
+    maxParticipants?: number | null;
+    replyToId?: string | null;
+  }): Promise<SendMessageReport> {
+    return invoke<SendMessageReport>("send_signup_raffle_card", {
+      convId: payload.convId,
+      title: payload.title,
+      description: payload.description,
+      subMode: payload.subMode,
+      drawCount: payload.drawCount,
+      groupCount: payload.groupCount,
+      maxParticipants: payload.maxParticipants ?? null,
+      replyToId: payload.replyToId ?? null,
+    });
+  },
+
+  sendBlindBoxRaffleCard(payload: {
+    convId: string;
+    title: string;
+    description: string;
+    pool: string[];
+    revealMode: BlindBoxRevealMode;
+    replyToId?: string | null;
+  }): Promise<SendMessageReport> {
+    return invoke<SendMessageReport>("send_blind_box_raffle_card", {
+      convId: payload.convId,
+      title: payload.title,
+      description: payload.description,
+      pool: payload.pool,
+      revealMode: payload.revealMode,
+      replyToId: payload.replyToId ?? null,
+    });
+  },
+
+  joinSignupRaffle(msgId: string): Promise<string> {
+    return invoke<string>("join_signup_raffle", { msgId });
+  },
+
+  finalizeSignupRaffle(msgId: string): Promise<string> {
+    return invoke<string>("finalize_signup_raffle", { msgId });
+  },
+
+  drawBlindBoxLot(msgId: string): Promise<string> {
+    return invoke<string>("draw_blind_box_lot", { msgId });
+  },
+
+  revealBlindBoxRaffle(msgId: string): Promise<string> {
+    return invoke<string>("reveal_blind_box_raffle", { msgId });
   },
 
   // --- Session 6B: Global Search, Media & Calendar Jump ---

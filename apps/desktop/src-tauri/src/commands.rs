@@ -21,8 +21,9 @@ use crate::dto::{
     AckMemberDto, AckNoticeCardDto, AppLockStatusDto, BroadcastOutcomeDto, BroadcastResultDto,
     ConversationDto, CustomStickerDto, DraftDto, DroppedItemInfoDto, GroupDto, GroupReadStatusDto,
     MessageDto, MessageReactionDto, NetworkStatusDto, PeerDto, PollCardDto, PollJielongEntryDto,
-    PollOptionDto, ReplyPreviewDto, SelfProfileDto, TransferDto, UiConnectionKind, UiPresence,
-    WorkbenchSnapshotDto, is_image_file_name, mime_for_image_name,
+    PollOptionDto, RaffleBlindBoxDrawDto, RaffleCardDto, RaffleGroupTeamDto, RaffleParticipantDto,
+    RaffleUnclaimedLotDto, ReplyPreviewDto, SelfProfileDto, TransferDto, UiConnectionKind,
+    UiPresence, WorkbenchSnapshotDto, is_image_file_name, mime_for_image_name,
 };
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::state::DesktopAppState;
@@ -152,6 +153,18 @@ fn message_preview_text(msg: &MessageRecord) -> String {
             "[投票]"
         };
         return format!("{tag} {}", poll.title.trim());
+    }
+    if let Some(raffle) = msg
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::RaffleCardExtra::parse)
+    {
+        let tag = if raffle.mode == lm_core::RaffleCardMode::BlindBox {
+            "[盲盒抽签]"
+        } else {
+            "[互动抓阄]"
+        };
+        return format!("{tag} {}", raffle.title.trim());
     }
     match msg.msg_type {
         MessageType::Text | MessageType::System => msg.content.clone(),
@@ -441,6 +454,18 @@ pub(crate) fn format_reply_summary(msg: &MessageRecord) -> (String, Option<Strin
             "[投票]"
         };
         return (format!("{tag} {}", poll.title.trim()), None);
+    }
+    if let Some(raffle) = msg
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::RaffleCardExtra::parse)
+    {
+        let tag = if raffle.mode == lm_core::RaffleCardMode::BlindBox {
+            "[盲盒抽签]"
+        } else {
+            "[互动抓阄]"
+        };
+        return (format!("{tag} {}", raffle.title.trim()), None);
     }
     match msg.msg_type {
         MessageType::Text | MessageType::System => {
@@ -855,6 +880,190 @@ pub(crate) async fn hydrate_messages(
             None
         };
 
+        let raffle_card = if rec.status != MessageStatus::Recalled {
+            rec.extra_json
+                .as_deref()
+                .and_then(lm_core::RaffleCardExtra::parse)
+                .map(|raffle| {
+                    let is_host = rec.sender_uid == self_uid_hex;
+                    let short_hex = |s: &str| -> String { s.chars().take(12).collect() };
+
+                    match raffle.mode {
+                        lm_core::RaffleCardMode::Signup => {
+                            let joined_by_me = raffle.participants.contains_key(&self_uid_hex);
+                            let mut participants: Vec<RaffleParticipantDto> = raffle
+                                .participants
+                                .iter()
+                                .map(|(uid, p)| RaffleParticipantDto {
+                                    user_id: uid.clone(),
+                                    display_name: resolve_user_name(uid),
+                                    nonce_short: short_hex(&p.nonce_hex),
+                                    joined_at: p.joined_at,
+                                    is_mine: uid == &self_uid_hex,
+                                })
+                                .collect();
+                            participants.sort_by(|a, b| {
+                                a.joined_at
+                                    .cmp(&b.joined_at)
+                                    .then_with(|| a.user_id.cmp(&b.user_id))
+                            });
+
+                            let outcome = lm_core::compute_signup_outcome(&rec.msg_id, &raffle);
+                            let (
+                                winners,
+                                ordered_names,
+                                teams,
+                                combined_seed_short,
+                                signup_verified,
+                            ) = match outcome {
+                                Some(o) => {
+                                    let w =
+                                        o.winners.iter().map(|u| resolve_user_name(u)).collect();
+                                    let ord = o
+                                        .shuffled_uids
+                                        .iter()
+                                        .map(|u| resolve_user_name(u))
+                                        .collect();
+                                    let t = o
+                                        .groups
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, g)| RaffleGroupTeamDto {
+                                            index: i + 1,
+                                            members: g
+                                                .iter()
+                                                .map(|u| resolve_user_name(u))
+                                                .collect(),
+                                        })
+                                        .collect();
+                                    (w, ord, t, Some(short_hex(&o.combined_seed_hex)), o.verified)
+                                }
+                                None => (Vec::new(), Vec::new(), Vec::new(), None, false),
+                            };
+
+                            let min_needed =
+                                if raffle.sub_mode == Some(lm_core::RaffleSubMode::Group) {
+                                    2
+                                } else {
+                                    1
+                                };
+                            let can_finalize =
+                                is_host && !raffle.finalized && participants.len() >= min_needed;
+
+                            RaffleCardDto {
+                                mode: raffle.mode,
+                                title: raffle.title,
+                                description: raffle.description,
+                                finalized: raffle.finalized,
+                                finalized_at: raffle.finalized_at,
+                                is_host,
+                                can_finalize,
+                                sub_mode: raffle.sub_mode,
+                                draw_count: raffle.draw_count,
+                                group_count: raffle.group_count,
+                                max_participants: raffle.max_participants,
+                                joined_by_me,
+                                participants,
+                                winners,
+                                ordered_names,
+                                teams,
+                                combined_seed_short,
+                                signup_verified,
+                                reveal_mode: None,
+                                pool_total: 0,
+                                remaining_count: 0,
+                                drawn_by_me: false,
+                                my_lot_text: None,
+                                my_slot_index: None,
+                                seed_commit_short: None,
+                                revealed_seed_short: None,
+                                blind_box_verified: false,
+                                can_reveal_early: false,
+                                draws: Vec::new(),
+                                unclaimed_lots: Vec::new(),
+                            }
+                        }
+                        lm_core::RaffleCardMode::BlindBox => {
+                            let pool_total = raffle.pool.len();
+                            let remaining_count = pool_total.saturating_sub(raffle.draws.len());
+                            let my_draw = raffle.draws.get(&self_uid_hex);
+                            let drawn_by_me = my_draw.is_some();
+                            let my_lot_text = my_draw.and_then(|d| d.lot_text.clone());
+                            let my_slot_index = my_draw.map(|d| d.slot_index);
+
+                            let mut draws: Vec<RaffleBlindBoxDrawDto> = raffle
+                                .draws
+                                .values()
+                                .map(|d| RaffleBlindBoxDrawDto {
+                                    drawer_uid: d.drawer_uid.clone(),
+                                    display_name: resolve_user_name(&d.drawer_uid),
+                                    slot_index: d.slot_index,
+                                    lot_text: d.lot_text.clone(),
+                                    drawn_at: d.drawn_at,
+                                    is_mine: d.drawer_uid == self_uid_hex,
+                                })
+                                .collect();
+                            draws.sort_by(|a, b| {
+                                a.drawn_at
+                                    .cmp(&b.drawn_at)
+                                    .then_with(|| a.slot_index.cmp(&b.slot_index))
+                            });
+
+                            let verification = lm_core::verify_blind_box(&rec.msg_id, &raffle);
+                            let unclaimed_lots = verification
+                                .unclaimed_lots
+                                .into_iter()
+                                .map(|(slot_index, lot_text)| RaffleUnclaimedLotDto {
+                                    slot_index,
+                                    lot_text,
+                                })
+                                .collect();
+                            let can_reveal_early =
+                                is_host && !raffle.finalized && raffle.host_seed_local.is_some();
+
+                            RaffleCardDto {
+                                mode: raffle.mode,
+                                title: raffle.title,
+                                description: raffle.description,
+                                finalized: raffle.finalized,
+                                finalized_at: raffle.finalized_at,
+                                is_host,
+                                can_finalize: false,
+                                sub_mode: None,
+                                draw_count: 0,
+                                group_count: 0,
+                                max_participants: None,
+                                joined_by_me: false,
+                                participants: Vec::new(),
+                                winners: Vec::new(),
+                                ordered_names: Vec::new(),
+                                teams: Vec::new(),
+                                combined_seed_short: None,
+                                signup_verified: false,
+                                reveal_mode: raffle.reveal_mode,
+                                pool_total,
+                                remaining_count,
+                                drawn_by_me,
+                                my_lot_text,
+                                my_slot_index,
+                                seed_commit_short: if raffle.seed_commit.is_empty() {
+                                    None
+                                } else {
+                                    Some(short_hex(&raffle.seed_commit))
+                                },
+                                revealed_seed_short: raffle.revealed_seed.as_deref().map(short_hex),
+                                blind_box_verified: verification.verified,
+                                can_reveal_early,
+                                draws,
+                                unclaimed_lots,
+                            }
+                        }
+                    }
+                })
+        } else {
+            None
+        };
+
         out.push(MessageDto::from_record(
             rec,
             sender_name,
@@ -864,6 +1073,7 @@ pub(crate) async fn hydrate_messages(
             reactions,
             ack_card,
             poll_card,
+            raffle_card,
         ));
     }
 

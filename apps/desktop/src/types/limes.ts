@@ -228,6 +228,72 @@ export interface PollCardDto {
   my_jielong_text: string;
 }
 
+export type RaffleCardMode = "signup" | "blind_box";
+export type RaffleSubMode = "draw" | "order" | "group";
+export type BlindBoxRevealMode = "immediate" | "after_all_drawn";
+
+export interface RaffleParticipantDto {
+  user_id: string;
+  display_name: string;
+  nonce_short: string;
+  joined_at: number;
+  is_mine: boolean;
+}
+
+export interface RaffleGroupTeamDto {
+  index: number;
+  members: string[];
+}
+
+export interface RaffleBlindBoxDrawDto {
+  drawer_uid: string;
+  display_name: string;
+  slot_index: number;
+  lot_text: string | null;
+  drawn_at: number;
+  is_mine: boolean;
+}
+
+export interface RaffleUnclaimedLotDto {
+  slot_index: number;
+  lot_text: string;
+}
+
+export interface RaffleCardDto {
+  mode: RaffleCardMode;
+  title: string;
+  description: string;
+  finalized: boolean;
+  finalized_at: number;
+  is_host: boolean;
+  can_finalize: boolean;
+
+  sub_mode: RaffleSubMode | null;
+  draw_count: number;
+  group_count: number;
+  max_participants: number | null;
+  joined_by_me: boolean;
+  participants: RaffleParticipantDto[];
+  winners: string[];
+  ordered_names: string[];
+  teams: RaffleGroupTeamDto[];
+  combined_seed_short: string | null;
+  signup_verified: boolean;
+
+  reveal_mode: BlindBoxRevealMode | null;
+  pool_total: number;
+  remaining_count: number;
+  drawn_by_me: boolean;
+  my_lot_text: string | null;
+  my_slot_index: number | null;
+  seed_commit_short: string | null;
+  revealed_seed_short: string | null;
+  blind_box_verified: boolean;
+  can_reveal_early: boolean;
+  draws: RaffleBlindBoxDrawDto[];
+  unclaimed_lots: RaffleUnclaimedLotDto[];
+}
+
 export interface ClipboardEntryDto {
   entry_id: string;
   content_kind: "text" | "image";
@@ -268,6 +334,7 @@ export interface MessageDto {
   sticker: StickerMetaDto | null;
   ack_card: AckNoticeCardDto | null;
   poll_card: PollCardDto | null;
+  raffle_card: RaffleCardDto | null;
   reply_to_id: string | null;
   reply_preview: ReplyPreviewDto | null;
   status: MessageStatus;

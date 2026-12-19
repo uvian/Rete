@@ -8,6 +8,7 @@ pub mod error;
 pub mod events;
 pub mod handlers;
 pub mod identity;
+pub mod raffle;
 pub mod state;
 
 pub use config::{AutoReplyConfig, CoreConfig, FileTransferPolicyConfig};
@@ -19,6 +20,13 @@ pub use events::{
 };
 pub use identity::{
     CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, short_id_hex,
+};
+pub use raffle::{
+    BlindBoxDrawEntry, BlindBoxRevealMode, BlindBoxVerification, RaffleCardExtra, RaffleCardMode,
+    RaffleSignupParticipant, RaffleSubMode, SignupRaffleOutcome, compute_blind_box_commit,
+    compute_blind_box_deck, compute_signup_outcome, compute_signup_seed,
+    deterministic_shuffle_indices, next_unclaimed_blind_box_slot, sanitize_blind_box_pool,
+    verify_blind_box,
 };
 pub use state::{
     AckEntry, AckNoticeExtra, JielongEntry, MAX_STICKER_BYTES, PollCardExtra, PollMode,
