@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use lm_net::{
     DEFAULT_BEACON_INTERVAL, DEFAULT_BURST_DELAYS, DEFAULT_GOSSIP_INTERVAL,
-    DEFAULT_GOSSIP_PEER_TIMEOUT, DEFAULT_PEER_OFFLINE_TIMEOUT, NicFilterConfig, RelayConfig,
-    SimulatedSubnet,
+    DEFAULT_GOSSIP_PEER_TIMEOUT, DEFAULT_PEER_OFFLINE_TIMEOUT, NicFilterConfig, RawIpv4Interface,
+    RelayConfig, SimulatedSubnet,
 };
 use lm_proto::{
     AUTO_REPLY_COOLDOWN_SECS, DEFAULT_CHUNK_SIZE, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT,
@@ -101,6 +101,8 @@ pub struct CoreConfig {
     pub quic_auto_increment: bool,
     pub discovery_port: u16,
     pub nic_filter: NicFilterConfig,
+    /// Optional fallback interfaces injected by Android when `getifaddrs()` returns empty/fails.
+    pub fallback_nics: Vec<RawIpv4Interface>,
     pub simulated_subnets: Vec<SimulatedSubnet>,
     pub simulated_bind_ip: Option<Ipv4Addr>,
     pub extra_beacon_targets: Vec<SocketAddr>,
@@ -153,6 +155,7 @@ impl CoreConfig {
             quic_auto_increment: true,
             discovery_port: DEFAULT_DISCOVERY_PORT,
             nic_filter: NicFilterConfig::default(),
+            fallback_nics: Vec::new(),
             simulated_subnets: Vec::new(),
             simulated_bind_ip: None,
             extra_beacon_targets: Vec::new(),

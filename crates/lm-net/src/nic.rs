@@ -44,10 +44,19 @@ const DEFAULT_VIRTUAL_SUBSTRINGS: &[&str] = &[
     "flannel",
     "kube",
     "metatunnel",
+    // Android cellular, tunnel, loopback dummy, Wi-Fi Direct, and hotspot interfaces
+    "rmnet",
+    "ccmni",
+    "pdp",
+    "seth_lte",
+    "dummy",
+    "p2p",
+    "swlan",
+    "ap0",
 ];
 
-/// Virtual interface prefixes that should match at interface-name start (e.g. `br-1234`, `cni0`).
-const DEFAULT_VIRTUAL_PREFIXES: &[&str] = &["br-", "cni"];
+/// Virtual interface prefixes that should match at interface-name start (e.g. `br-1234`, `cni0`, `tun0`).
+const DEFAULT_VIRTUAL_PREFIXES: &[&str] = &["br-", "cni", "tun"];
 
 /// Raw IPv4 interface description extracted from the OS or constructed in unit tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,6 +285,44 @@ pub fn enumerate_physical_nics(cfg: &NicFilterConfig) -> Result<NicSnapshot, Net
     Ok(filter_interfaces(&raw_v4, cfg))
 }
 
+/// Applies externally injected fallback interfaces (e.g., from Android `ConnectivityManager`) ONLY
+/// when `system_snap` yielded zero active physical NICs.
+pub fn resolve_nic_snapshot_with_fallback(
+    system_snap: NicSnapshot,
+    fallback_raw: &[RawIpv4Interface],
+    cfg: &NicFilterConfig,
+) -> NicSnapshot {
+    if !system_snap.nics.is_empty() || fallback_raw.is_empty() {
+        return system_snap;
+    }
+    let fallback_snap = filter_interfaces(fallback_raw, cfg);
+    if fallback_snap.nics.is_empty() {
+        system_snap
+    } else {
+        fallback_snap
+    }
+}
+
+/// Enumerates active physical IPv4 interfaces from the OS and falls back to `fallback_raw` when
+/// the OS returns an empty list (or restricts `getifaddrs()`, as on some Android 11+ OEM ROMs).
+pub fn enumerate_physical_nics_with_fallback(
+    cfg: &NicFilterConfig,
+    fallback_raw: &[RawIpv4Interface],
+) -> Result<NicSnapshot, NetError> {
+    match enumerate_physical_nics(cfg) {
+        Ok(snap) => Ok(resolve_nic_snapshot_with_fallback(snap, fallback_raw, cfg)),
+        Err(err) => {
+            if !fallback_raw.is_empty() {
+                let fallback_snap = filter_interfaces(fallback_raw, cfg);
+                if !fallback_snap.nics.is_empty() {
+                    return Ok(fallback_snap);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +426,70 @@ mod tests {
         let names: Vec<&str> = snap.nics.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, vec!["Tailscale", "Intel Wi-Fi"]);
         assert!(snap.is_bridge);
+    }
+
+    #[test]
+    fn filters_android_cellular_tunnel_hotspot_and_preserves_wlan() {
+        let interfaces = vec![
+            raw("rmnet_data0", [10, 88, 12, 34], [255, 255, 255, 0]),
+            raw("ccmni1", [10, 89, 1, 2], [255, 255, 255, 0]),
+            raw("pdp0", [10, 90, 1, 2], [255, 255, 255, 0]),
+            raw("seth_lte0", [10, 91, 1, 2], [255, 255, 255, 0]),
+            raw("dummy0", [10, 92, 1, 2], [255, 255, 255, 0]),
+            raw("p2p-wlan0-0", [192, 168, 49, 1], [255, 255, 255, 0]),
+            raw("swlan0", [192, 168, 43, 1], [255, 255, 255, 0]),
+            raw("ap0", [192, 168, 44, 1], [255, 255, 255, 0]),
+            raw("tun0", [10, 200, 0, 2], [255, 255, 255, 0]),
+            raw("tunl0", [10, 201, 0, 2], [255, 255, 255, 0]),
+            raw("tun_custom", [10, 202, 0, 2], [255, 255, 255, 0]),
+            // Must NOT falsely match `tun` inside an unrelated interface name.
+            raw("eth_fortune0", [192, 168, 10, 5], [255, 255, 255, 0]),
+            raw("wlan0", [192, 168, 1, 88], [255, 255, 255, 0]),
+        ];
+
+        let snap = filter_interfaces(&interfaces, &NicFilterConfig::default());
+        let names: Vec<&str> = snap.nics.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["eth_fortune0", "wlan0"]);
+        assert!(snap.is_bridge);
+    }
+
+    #[test]
+    fn fallback_nic_injection_used_only_when_system_list_is_empty() {
+        let cfg = NicFilterConfig::default();
+        let fallback = vec![raw("wlan0", [192, 168, 1, 66], [255, 255, 255, 0])];
+
+        // Empty system snapshot -> uses injected Wi-Fi hint.
+        let empty = NicSnapshot {
+            nics: Vec::new(),
+            is_bridge: false,
+        };
+        let resolved = resolve_nic_snapshot_with_fallback(empty, &fallback, &cfg);
+        assert_eq!(resolved.nics.len(), 1);
+        assert_eq!(resolved.nics[0].name, "wlan0");
+        assert_eq!(resolved.nics[0].ip, Ipv4Addr::new(192, 168, 1, 66));
+
+        // Non-empty system snapshot -> keeps OS result and ignores fallback.
+        let system = filter_interfaces(&[raw("wlan1", [10, 10, 0, 20], [255, 255, 255, 0])], &cfg);
+        let kept = resolve_nic_snapshot_with_fallback(system, &fallback, &cfg);
+        assert_eq!(kept.nics.len(), 1);
+        assert_eq!(kept.nics[0].name, "wlan1");
+        assert_eq!(kept.nics[0].ip, Ipv4Addr::new(10, 10, 0, 20));
+    }
+
+    #[test]
+    fn fallback_nic_injection_still_filters_virtual_and_invalid_entries() {
+        let cfg = NicFilterConfig::default();
+        let empty = NicSnapshot {
+            nics: Vec::new(),
+            is_bridge: false,
+        };
+        let bad_fallback = vec![
+            raw("rmnet_data0", [10, 88, 1, 2], [255, 255, 255, 0]),
+            raw("tun0", [10, 200, 0, 2], [255, 255, 255, 0]),
+            raw("wlan0", [169, 254, 1, 2], [255, 255, 0, 0]),
+        ];
+        let resolved = resolve_nic_snapshot_with_fallback(empty, &bad_fallback, &cfg);
+        assert!(resolved.nics.is_empty());
+        assert!(!resolved.is_bridge);
     }
 }

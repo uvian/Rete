@@ -34,7 +34,10 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::NetError;
-use crate::nic::{NicFilterConfig, NicSnapshot, PhysicalNic, enumerate_physical_nics};
+use crate::nic::{
+    NicFilterConfig, NicSnapshot, PhysicalNic, RawIpv4Interface, enumerate_physical_nics,
+    enumerate_physical_nics_with_fallback,
+};
 use crate::routing::{PeerRoute, Route, RouteEvent, RouteTable};
 
 /// Default steady-state discovery beacon broadcast period (5 seconds).
@@ -259,6 +262,9 @@ pub struct DiscoveryConfig {
     pub static_peers: Vec<SocketAddr>,
     /// Optional pre-populated NIC snapshot override (useful in unit tests).
     pub override_nic_snapshot: Option<NicSnapshot>,
+    /// Optional fallback interfaces injected by platforms where `getifaddrs()` may return empty
+    /// or fail (e.g., Android 11+ OEM ROMs via `ConnectivityManager`).
+    pub fallback_nics: Vec<RawIpv4Interface>,
     /// Optional simulated L2 subnets for single-host multi-subnet & 3-node (A-B-C) relay testing.
     pub simulated_subnets: Vec<SimulatedSubnet>,
     /// Bind IP used for simulated-subnet sender sockets (defaults to real physical IP or `127.0.0.1`).
@@ -320,6 +326,7 @@ impl DiscoveryConfig {
             extra_beacon_targets: Vec::new(),
             static_peers: Vec::new(),
             override_nic_snapshot: None,
+            fallback_nics: Vec::new(),
             simulated_subnets: Vec::new(),
             simulated_bind_ip: None,
             bridge_load_provider: None,
@@ -512,6 +519,15 @@ impl DiscoveryState {
 
     pub fn all_routes(&self) -> Vec<PeerRoute> {
         self.route_table.all_routes()
+    }
+
+    /// Directly registers or refreshes a verified peer (e.g., from manual IP:port addition).
+    pub fn upsert_manual_peer(&mut self, peer: DiscoveredPeer) -> DiscoveryEvent {
+        let _ = self.route_table.upsert_direct(peer.clone());
+        match self.peers.insert(peer.device_id, peer.clone()) {
+            None => DiscoveryEvent::PeerDiscovered(peer),
+            Some(_) => DiscoveryEvent::PeerUpdated(peer),
+        }
     }
 
     /// Decodes, verifies, anti-replay checks, and records a raw UDP discovery/gossip datagram.
@@ -1003,6 +1019,7 @@ struct InboundDatagram {
 pub struct DiscoveryService {
     state: Arc<RwLock<DiscoveryState>>,
     profile: Arc<RwLock<DynamicBeaconProfile>>,
+    fallback_nics: Arc<RwLock<Vec<RawIpv4Interface>>>,
     local_addr: SocketAddr,
     simulated_addrs: Vec<(String, (Ipv4Addr, Ipv4Addr), SocketAddr)>,
     events_tx: broadcast::Sender<DiscoveryEvent>,
@@ -1020,6 +1037,7 @@ impl DiscoveryService {
         config: DiscoveryConfig,
     ) -> Result<Self, NetError> {
         let is_simulated = !config.simulated_subnets.is_empty();
+        let fallback_nics = Arc::new(RwLock::new(config.fallback_nics.clone()));
         let nic_snapshot = if is_simulated {
             let bind_ip = config.simulated_bind_ip.unwrap_or_else(default_sim_bind_ip);
             let nics: Vec<PhysicalNic> = config
@@ -1036,7 +1054,10 @@ impl DiscoveryService {
         } else {
             match &config.override_nic_snapshot {
                 Some(snap) => snap.clone(),
-                None => enumerate_physical_nics(&config.nic_filter)?,
+                None => enumerate_physical_nics_with_fallback(
+                    &config.nic_filter,
+                    &config.fallback_nics,
+                )?,
             }
         };
 
@@ -1133,6 +1154,7 @@ impl DiscoveryService {
 
         let state_bg = Arc::clone(&state);
         let profile_bg = Arc::clone(&profile);
+        let fallback_bg = Arc::clone(&fallback_nics);
         let events_bg = events_tx.clone();
         let kp_bg = Arc::clone(&device_keypair);
         let gossip_tx_bg = gossip_tx.clone();
@@ -1220,7 +1242,8 @@ impl DiscoveryService {
                         let (new_snap, reason, rebind_sockets) = match heal_cmd {
                             HealCommand::Refresh(reason) => {
                                 let snap = if auto_poll_nics {
-                                    enumerate_physical_nics(&config.nic_filter)
+                                    let fb = read_fallback_nics(&fallback_bg);
+                                    enumerate_physical_nics_with_fallback(&config.nic_filter, &fb)
                                         .unwrap_or_else(|_| current_snapshot.clone())
                                 } else {
                                     current_snapshot.clone()
@@ -1335,6 +1358,7 @@ impl DiscoveryService {
 
                         if sleep_detected {
                             info!(?mono_elapsed, ?wall_jump, "detected system sleep/wake jump; self-healing discovery");
+                            let fb = read_fallback_nics(&fallback_bg);
                             let _ = heal_tx_try_rebind(
                                 &mut recv_handles,
                                 &mut senders,
@@ -1343,6 +1367,7 @@ impl DiscoveryService {
                                 &state_bg,
                                 &events_bg,
                                 &config,
+                                &fb,
                                 effective_port,
                                 auto_poll_nics,
                                 is_simulated,
@@ -1353,7 +1378,10 @@ impl DiscoveryService {
                             send_now = true;
                             let _ = gossip_tx_bg.try_send(());
                         } else if auto_poll_nics
-                            && let Ok(fresh_snap) = enumerate_physical_nics(&config.nic_filter)
+                            && let Ok(fresh_snap) = enumerate_physical_nics_with_fallback(
+                                &config.nic_filter,
+                                &read_fallback_nics(&fallback_bg),
+                            )
                             && nic_topology_changed(&current_snapshot, &fresh_snap)
                         {
                             info!(
@@ -1434,6 +1462,7 @@ impl DiscoveryService {
         Ok(Self {
             state,
             profile,
+            fallback_nics,
             local_addr,
             simulated_addrs,
             events_tx,
@@ -1488,6 +1517,26 @@ impl DiscoveryService {
     /// Triggers an immediate TTL=1 `BridgeGossip` round (no-op if not a bridge).
     pub fn trigger_gossip(&self) {
         let _ = self.gossip_tx.try_send(());
+    }
+
+    /// Replaces externally injected fallback interfaces (e.g., Android `ConnectivityManager`
+    /// Wi-Fi IPv4 hints) and triggers a network heal to rebind sockets & burst beacons if needed.
+    pub fn set_fallback_nics(&self, nics: Vec<RawIpv4Interface>) {
+        if let Ok(mut guard) = self.fallback_nics.write() {
+            *guard = nics;
+        }
+        self.trigger_network_heal(NetworkHealReason::InterfacesChanged);
+    }
+
+    /// Directly registers a verified peer (e.g., after manual IP:port QUIC mTLS handshake).
+    pub fn register_manual_peer(&self, peer: DiscoveredPeer) {
+        let ev = match self.state.write() {
+            Ok(mut guard) => Some(guard.upsert_manual_peer(peer)),
+            Err(_) => None,
+        };
+        if let Some(event) = ev {
+            let _ = self.events_tx.send(event);
+        }
     }
 
     /// Notifies the discovery engine of a network interface change or system wake event so it
@@ -1703,6 +1752,13 @@ pub fn nic_topology_changed(old: &NicSnapshot, new: &NicSnapshot) -> bool {
     a != b
 }
 
+fn read_fallback_nics(fallback_nics: &Arc<RwLock<Vec<RawIpv4Interface>>>) -> Vec<RawIpv4Interface> {
+    fallback_nics
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn heal_tx_try_rebind(
     recv_handles: &mut Vec<tokio::task::JoinHandle<()>>,
@@ -1712,6 +1768,7 @@ fn heal_tx_try_rebind(
     state_bg: &Arc<RwLock<DiscoveryState>>,
     events_bg: &broadcast::Sender<DiscoveryEvent>,
     config: &DiscoveryConfig,
+    fallback_nics: &[RawIpv4Interface],
     effective_port: u16,
     auto_poll_nics: bool,
     is_simulated: bool,
@@ -1719,7 +1776,8 @@ fn heal_tx_try_rebind(
     reason: NetworkHealReason,
 ) -> Result<(), NetError> {
     let fresh_snap = if auto_poll_nics {
-        enumerate_physical_nics(&config.nic_filter).unwrap_or_else(|_| current_snapshot.clone())
+        enumerate_physical_nics_with_fallback(&config.nic_filter, fallback_nics)
+            .unwrap_or_else(|_| current_snapshot.clone())
     } else {
         current_snapshot.clone()
     };

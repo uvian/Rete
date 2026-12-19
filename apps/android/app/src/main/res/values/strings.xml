@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Rete</string>
+    <string name="channel_service_name">后台在线服务</string>
+    <string name="channel_service_desc">保持局域网设备发现与后台文件传输稳定运行（低打扰）</string>
+    <string name="channel_messages_name">普通消息</string>
+    <string name="channel_messages_desc">单聊、群聊与文件到达提醒</string>
+    <string name="channel_nudge_name">震动呼唤</string>
+    <string name="channel_nudge_desc">高优先级即时震动提醒与自定义呼唤</string>
+    <string name="service_notification_title">Rete 局域网协作</string>
+    <string name="service_notification_starting">正在启动核心引擎…</string>
+</resources>

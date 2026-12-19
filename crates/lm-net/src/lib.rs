@@ -37,7 +37,8 @@ pub use error::NetError;
 pub use framing::{read_frame, read_stream_tag, write_frame, write_stream_tag};
 pub use nic::{
     NicFilterConfig, NicSnapshot, PhysicalNic, RawIpv4Interface, enumerate_physical_nics,
-    filter_interfaces, is_virtual_nic_name,
+    enumerate_physical_nics_with_fallback, filter_interfaces, is_virtual_nic_name,
+    resolve_nic_snapshot_with_fallback,
 };
 pub use node::{DirectNetNode, NetEvent, NetNode, NetNodeConfig};
 pub use quic::{

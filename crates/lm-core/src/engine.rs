@@ -13,7 +13,7 @@ use lm_crypto::{
 use lm_net::{
     DirectNetNode, DiscoveryConfig, DiscoveryEvent, FileOfferDecision, FileReceiveConfig,
     FileSendResult, LocalControlProfile, NetError, NetEvent, NetNodeConfig, NicSnapshot, PeerRoute,
-    RelayStats, Route, RouteEvent, SendFileRequest,
+    RawIpv4Interface, RelayStats, Route, RouteEvent, SendFileRequest,
 };
 use lm_proto::{
     CAP_ALLOW_RELAY, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP,
@@ -333,6 +333,7 @@ impl LimesCore {
         discovery_cfg.discovery_port = config.discovery_port;
         discovery_cfg.capability_flags = capability_flags;
         discovery_cfg.nic_filter = config.nic_filter.clone();
+        discovery_cfg.fallback_nics = config.fallback_nics.clone();
         discovery_cfg.simulated_subnets = config.simulated_subnets.clone();
         discovery_cfg.simulated_bind_ip = config.simulated_bind_ip;
         discovery_cfg.extra_beacon_targets = config.extra_beacon_targets.clone();
@@ -568,6 +569,40 @@ impl LimesCore {
         if let Ok(net) = self.state.net() {
             net.notify_network_change();
         }
+    }
+
+    /// Injects fallback active LAN IPv4 interfaces (e.g., from Android `ConnectivityManager`)
+    /// used only when OS `getifaddrs()` returns empty or is blocked, then triggers network heal.
+    pub fn set_fallback_nics(&self, nics: Vec<RawIpv4Interface>) {
+        if let Ok(net) = self.state.net() {
+            net.set_fallback_nics(nics);
+        }
+    }
+
+    /// Connects to a colleague directly by `ip:port` over QUIC mTLS + Stream `0x01`, verifies their
+    /// `DeviceCert`, registers a `Direct(addr)` route, persists peer/device records, and pulls profile.
+    pub async fn add_manual_peer(&self, addr: SocketAddr) -> Result<PeerRoute, CoreError> {
+        let net = self.state.net()?;
+        let info = net.probe_and_register_peer(addr).await?;
+        let now_ms = now_unix_ms() as i64;
+        self.state
+            .record_verified_peer_cert(&info.peer_cert, None, now_ms)
+            .await?;
+        let _ = pull_peer_profile_inner(&self.state, info.peer_device_id, true).await;
+        if let Some(route) = net.resolve_route(&info.peer_device_id) {
+            return Ok(route);
+        }
+        Ok(PeerRoute {
+            user_id: info.peer_user_id,
+            device_id: info.peer_device_id,
+            dev_pk: info.peer_cert.dev_pk,
+            display_name: info.peer_cert.device_name.clone(),
+            device_name: info.peer_cert.device_name,
+            device_type: info.peer_cert.device_type,
+            presence: info.presence,
+            route: Route::Direct(addr),
+            backup_bridges: Vec::new(),
+        })
     }
 
     pub fn notify_system_wake(&self) {

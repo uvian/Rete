@@ -1,16 +1,1506 @@
-//! Limes UniFFI bindings layer for native Android Kotlin integration (implemented in Session 8).
+//! Limes UniFFI bindings layer exposing `lm-core` to native Android Kotlin (`com.limes.android`).
+//!
+//! Architecture rule (`AGENTS.md`):
+//! Kotlin UI contains zero sockets, crypto, or direct SQLite access; every operation crosses
+//! [`ReteMobileEngine`] with strongly typed UniFFI records and [`CoreEventListener`] callbacks.
 
-/// Returns the protocol version exposed across the FFI boundary.
+pub mod error;
+pub mod types;
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use lm_core::{
+    CoreConfig, CoreEvent, LimesCore, SELF_CONV_ID, hex_to_id, humanize_share_error, id_to_hex,
+};
+use lm_net::RawIpv4Interface;
+use lm_proto::{ClipboardPayload, NudgeAckStatus, PROTO_VERSION, PairingQrPayload};
+use lm_storage::{MessageStatus, TransferState, sanitize_sender_name};
+use serde::Deserialize;
+use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+
+pub use error::FfiError;
+pub use types::*;
+
+uniffi::setup_scaffolding!();
+
+/// Compact JSON format produced by Desktop `create_pairing_qr` (`PairingQrCompactPayload`).
+#[derive(Debug, Deserialize)]
+struct PairingQrCompactPayload {
+    v: u16,
+    u: String,
+    d: String,
+    pk: String,
+    s: String,
+    exp: u64,
+    #[serde(default)]
+    dir: Vec<String>,
+    #[serde(default)]
+    br: Vec<String>,
+}
+
+/// Returns the wire protocol version exposed across the FFI boundary.
+#[uniffi::export]
 pub fn ffi_protocol_version() -> u16 {
     lm_core::protocol_version()
+}
+
+/// Starts a fresh [`ReteMobileEngine`] backed by a dedicated multi-threaded Tokio runtime and
+/// Android-safe defaults (`relay_enabled = false`, `android_auto_accept_max_mb = 20`).
+#[uniffi::export]
+pub fn start_engine(
+    data_dir: String,
+    device_name: String,
+) -> Result<Arc<ReteMobileEngine>, FfiError> {
+    let trimmed_dir = data_dir.trim();
+    if trimmed_dir.is_empty() {
+        return Err(FfiError::InvalidArgument {
+            msg: "data_dir must not be empty".to_string(),
+        });
+    }
+    let clean_name = if device_name.trim().is_empty() {
+        "Android".to_string()
+    } else {
+        device_name.trim().to_string()
+    };
+
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("rete-core")
+        .enable_all()
+        .build()
+        .map_err(|e| FfiError::Internal {
+            msg: format!("failed to build tokio runtime: {e}"),
+        })?;
+
+    let cfg = CoreConfig::android(PathBuf::from(trimmed_dir), clean_name.clone(), clean_name);
+    let auto_accept_mb = cfg.file_policy.android_auto_accept_max_mb;
+    let core = Arc::new(runtime.block_on(LimesCore::start(cfg))?);
+
+    let listener: Arc<RwLock<Option<Arc<dyn CoreEventListener>>>> = Arc::new(RwLock::new(None));
+    let event_task = spawn_event_bridge(&runtime, Arc::clone(&core), Arc::clone(&listener));
+
+    Ok(Arc::new(ReteMobileEngine {
+        runtime: Mutex::new(Some(runtime)),
+        core: RwLock::new(Some(core)),
+        listener,
+        event_task: Mutex::new(Some(event_task)),
+        android_auto_accept_max_mb: auto_accept_mb,
+    }))
+}
+
+/// Cross-thread-safe mobile engine facade hosting an isolated Tokio runtime and `Arc<LimesCore>`.
+#[derive(uniffi::Object)]
+pub struct ReteMobileEngine {
+    runtime: Mutex<Option<Runtime>>,
+    core: RwLock<Option<Arc<LimesCore>>>,
+    listener: Arc<RwLock<Option<Arc<dyn CoreEventListener>>>>,
+    event_task: Mutex<Option<JoinHandle<()>>>,
+    android_auto_accept_max_mb: u64,
+}
+
+impl ReteMobileEngine {
+    fn core_handle(&self) -> Result<Arc<LimesCore>, FfiError> {
+        self.core
+            .read()
+            .map_err(|_| FfiError::Internal {
+                msg: "engine state lock poisoned".to_string(),
+            })?
+            .clone()
+            .ok_or(FfiError::NotRunning)
+    }
+
+    fn block_on<F, T>(&self, fut: F) -> Result<T, FfiError>
+    where
+        F: std::future::Future<Output = Result<T, FfiError>>,
+    {
+        let rt_guard = self.runtime.lock().map_err(|_| FfiError::Internal {
+            msg: "runtime lock poisoned".to_string(),
+        })?;
+        let rt = rt_guard.as_ref().ok_or(FfiError::NotRunning)?;
+        rt.block_on(fut)
+    }
+}
+
+#[uniffi::export]
+impl ReteMobileEngine {
+    // -----------------------------------------------------------------------
+    // Event Subscription & Lifecycle
+    // -----------------------------------------------------------------------
+
+    /// Registers or replaces the real-time event listener pushed from `lm-core`.
+    pub fn set_event_listener(&self, listener: Box<dyn CoreEventListener>) {
+        if let Ok(mut guard) = self.listener.write() {
+            *guard = Some(Arc::from(listener));
+        }
+    }
+
+    /// Clears the registered event listener (e.g., when tearing down callbacks).
+    pub fn clear_event_listener(&self) {
+        if let Ok(mut guard) = self.listener.write() {
+            *guard = None;
+        }
+    }
+
+    /// Returns whether the core engine is currently running.
+    pub fn is_running(&self) -> bool {
+        self.core.read().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    /// Gracefully stops the event bridge, flushes SQLite WAL, shuts down QUIC/UDP, and drops the runtime.
+    pub fn shutdown(&self) {
+        if let Ok(mut l) = self.listener.write() {
+            *l = None;
+        }
+        if let Ok(mut task_guard) = self.event_task.lock()
+            && let Some(handle) = task_guard.take()
+        {
+            handle.abort();
+        }
+        let core_opt = self.core.write().ok().and_then(|mut g| g.take());
+        let rt_opt = self.runtime.lock().ok().and_then(|mut g| g.take());
+
+        match (core_opt, rt_opt) {
+            (Some(core_arc), Some(rt)) => {
+                match Arc::try_unwrap(core_arc) {
+                    Ok(core) => {
+                        rt.block_on(core.shutdown());
+                    }
+                    Err(shared) => {
+                        let _ = rt.block_on(shared.prepare_for_exit());
+                        drop(shared);
+                    }
+                }
+                rt.shutdown_timeout(std::time::Duration::from_secs(2));
+            }
+            (None, Some(rt)) => {
+                rt.shutdown_timeout(std::time::Duration::from_secs(1));
+            }
+            (Some(core_arc), None) => drop(core_arc),
+            (None, None) => {}
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Network & Android Wi-Fi Fallback
+    // -----------------------------------------------------------------------
+
+    /// Injects an active Android Wi-Fi IPv4 interface hint used only when OS `getifaddrs()`
+    /// returns empty or is blocked by OEM SELinux rules. Passing empty `ip` clears the hint.
+    pub fn update_android_wifi_hint(
+        &self,
+        name: String,
+        ip: String,
+        netmask: String,
+    ) -> Result<(), FfiError> {
+        let core = self.core_handle()?;
+        let trimmed_ip = ip.trim();
+        if trimmed_ip.is_empty() {
+            core.set_fallback_nics(Vec::new());
+            return Ok(());
+        }
+        let parsed_ip: Ipv4Addr = trimmed_ip.parse().map_err(|_| FfiError::InvalidArgument {
+            msg: format!("invalid IPv4 address: {trimmed_ip}"),
+        })?;
+        let parsed_mask: Ipv4Addr = if netmask.trim().is_empty() {
+            Ipv4Addr::new(255, 255, 255, 0)
+        } else {
+            netmask
+                .trim()
+                .parse()
+                .map_err(|_| FfiError::InvalidArgument {
+                    msg: format!("invalid IPv4 netmask: {netmask}"),
+                })?
+        };
+        let iface_name = if name.trim().is_empty() {
+            "wlan0".to_string()
+        } else {
+            name.trim().to_string()
+        };
+        core.set_fallback_nics(vec![RawIpv4Interface {
+            name: iface_name,
+            ip: parsed_ip,
+            netmask: parsed_mask,
+            broadcast: None,
+        }]);
+        Ok(())
+    }
+
+    /// Triggers immediate discovery rebind, beacon burst (`0s, 1s, 3s`), and route refresh.
+    pub fn notify_network_changed(&self) {
+        if let Ok(core) = self.core_handle() {
+            core.notify_network_change();
+        }
+    }
+
+    /// Returns a snapshot of bound ports, physical/injected NICs, relay state, and online counts.
+    pub fn get_network_status(&self) -> Result<FfiNetworkStatus, FfiError> {
+        let core = self.core_handle()?;
+        let nic_snap = core.nic_snapshot();
+        let routes = core.routes();
+        let self_uid = core.user_id();
+        let mut online_users = HashSet::new();
+        for r in &routes {
+            if r.user_id != self_uid {
+                online_users.insert(r.user_id);
+            }
+        }
+        let nics = nic_snap
+            .nics
+            .into_iter()
+            .map(|n| FfiNicInfo {
+                name: n.name,
+                ip: n.ip.to_string(),
+                netmask: n.netmask.to_string(),
+                prefix_len: n.prefix_len,
+            })
+            .collect();
+
+        Ok(FfiNetworkStatus {
+            quic_port: core.quic_addr().port(),
+            discovery_port: core.discovery_addr().port(),
+            is_bridge: nic_snap.is_bridge,
+            relay_enabled: core.is_relay_enabled(),
+            relay_bytes_per_sec: core.relay_bytes_per_sec(),
+            network_id: core.network_id(),
+            nics,
+            online_peer_count: online_users.len() as u32,
+            online_device_count: routes.len() as u32,
+            android_auto_accept_max_mb: self.android_auto_accept_max_mb,
+        })
+    }
+
+    /// Directly connects to a peer by IP + QUIC port (L3 VLAN / disabled-broadcast fallback).
+    pub fn add_manual_peer(&self, ip: String, port: u16) -> Result<FfiPeerRoute, FfiError> {
+        let parsed_ip: IpAddr = ip.trim().parse().map_err(|_| FfiError::InvalidArgument {
+            msg: format!("invalid IP address: {ip}"),
+        })?;
+        if port == 0 {
+            return Err(FfiError::InvalidArgument {
+                msg: "port must be in 1..=65535".to_string(),
+            });
+        }
+        let addr = SocketAddr::new(parsed_ip, port);
+        let core = self.core_handle()?;
+        let route = self.block_on(async move { Ok(core.add_manual_peer(addr).await?) })?;
+        let (route_kind, route_label) = classify_route(&route.route);
+        Ok(FfiPeerRoute {
+            user_id: id_to_hex(&route.user_id),
+            device_id: id_to_hex(&route.device_id),
+            display_name: route.display_name,
+            device_name: route.device_name,
+            device_type: route.device_type.into(),
+            presence: route.presence.into(),
+            route_kind,
+            route_label,
+        })
+    }
+
+    /// Sets the team isolation passphrase (`""` = zero-config open LAN).
+    pub fn set_network_id(&self, network_id: String) -> Result<(), FfiError> {
+        let core = self.core_handle()?;
+        core.set_network_id(network_id);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Identity, Presence & Contacts
+    // -----------------------------------------------------------------------
+
+    pub fn get_self_profile(&self) -> Result<FfiSelfProfile, FfiError> {
+        let core = self.core_handle()?;
+        let (display_name, department, status_text, offline_notice, presence) =
+            core.local_profile();
+        Ok(FfiSelfProfile {
+            user_id: id_to_hex(&core.user_id()),
+            device_id: id_to_hex(&core.device_id()),
+            user_pk_hex: id_to_hex(&core.user_pk()),
+            display_name,
+            department,
+            device_name: core.device_name(),
+            device_type: FfiDeviceType::Android,
+            presence: presence.into(),
+            status_text,
+            offline_notice,
+            avatar_hash: core.local_avatar_hash(),
+            has_master_user_key: core.has_master_user_key(),
+            network_id: core.network_id(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            relay_enabled: core.is_relay_enabled(),
+            android_auto_accept_max_mb: self.android_auto_accept_max_mb,
+        })
+    }
+
+    pub fn update_profile(
+        &self,
+        display_name: Option<String>,
+        department: Option<String>,
+        status_text: Option<String>,
+        offline_notice: Option<String>,
+        avatar_bytes: Option<Vec<u8>>,
+    ) -> Result<(), FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            core.update_profile(
+                display_name,
+                department,
+                status_text,
+                offline_notice,
+                avatar_bytes,
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    pub fn set_presence(&self, presence: FfiPresenceStatus) -> Result<(), FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            core.set_presence(presence.into()).await?;
+            Ok(())
+        })
+    }
+
+    pub fn list_peers(&self, include_blocked: bool) -> Result<Vec<FfiPeerInfo>, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let records = core.storage().list_peers(include_blocked).await?;
+            let routes = core.routes();
+            let mut routes_by_uid: HashMap<String, Vec<&lm_net::PeerRoute>> = HashMap::new();
+            for r in &routes {
+                routes_by_uid
+                    .entry(id_to_hex(&r.user_id))
+                    .or_default()
+                    .push(r);
+            }
+
+            let out = records
+                .into_iter()
+                .map(|p| {
+                    let user_routes = routes_by_uid.get(&p.user_id);
+                    let device_count = user_routes.map(|v| v.len()).unwrap_or(0) as u32;
+                    let best = user_routes.and_then(|v| {
+                        v.iter()
+                            .find(|r| matches!(r.route, lm_net::Route::Direct(_)))
+                            .or_else(|| v.first())
+                            .copied()
+                    });
+                    let (is_online, presence, route_kind, route_label) = match best {
+                        Some(r) => {
+                            let (kind, label) = classify_route(&r.route);
+                            (true, r.presence.into(), kind, label)
+                        }
+                        None => (
+                            false,
+                            FfiPresenceStatus::Away,
+                            FfiRouteKind::Offline,
+                            "离线".to_string(),
+                        ),
+                    };
+                    FfiPeerInfo {
+                        user_id: p.user_id,
+                        display_name: p.display_name,
+                        department: p.department,
+                        remark: p.remark,
+                        status_text: p.status_text,
+                        offline_notice: p.offline_notice,
+                        avatar_hash: p.avatar_hash,
+                        is_blocked: p.is_blocked,
+                        is_self: p.is_self,
+                        is_online,
+                        presence,
+                        route_kind,
+                        route_label,
+                        online_device_count: device_count,
+                        updated_at_ms: p.updated_at,
+                    }
+                })
+                .collect();
+            Ok(out)
+        })
+    }
+
+    pub fn set_peer_remark(&self, user_id: String, remark: String) -> Result<bool, FfiError> {
+        let core = self.core_handle()?;
+        let now_ms = now_unix_ms() as i64;
+        self.block_on(async move {
+            Ok(core
+                .storage()
+                .set_peer_remark(user_id, remark, now_ms)
+                .await?)
+        })
+    }
+
+    pub fn set_peer_blocked(&self, user_id: String, blocked: bool) -> Result<(), FfiError> {
+        let uid = parse_hex_id(&user_id, "user_id")?;
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            core.set_peer_blocked(uid, blocked).await?;
+            Ok(())
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Conversations, Messages, Read Receipts, Reactions & Search
+    // -----------------------------------------------------------------------
+
+    pub fn list_conversations(&self) -> Result<Vec<FfiConversation>, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let list = core.storage().list_conversations().await?;
+            Ok(list.into_iter().map(Into::into).collect())
+        })
+    }
+
+    /// Lists messages in `conv_id` ordered oldest-to-newest. `before_seq` maps to the
+    /// millisecond timestamp cursor (`created_at_ms`) for pagination.
+    pub fn get_messages(
+        &self,
+        conv_id: String,
+        limit: u32,
+        before_seq: Option<i64>,
+    ) -> Result<Vec<FfiMessage>, FfiError> {
+        let core = self.core_handle()?;
+        let capped = (limit as usize).clamp(1, 500);
+        self.block_on(async move {
+            let list = core
+                .storage()
+                .list_messages(conv_id, before_seq, capped)
+                .await?;
+            Ok(list.into_iter().map(Into::into).collect())
+        })
+    }
+
+    /// Sends a text message to `self`, `dm:<user_id_hex>`, or `grp:<group_id>`.
+    pub fn send_text(
+        &self,
+        conv_id: String,
+        text: String,
+        reply_to_id: Option<String>,
+    ) -> Result<FfiSendResult, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let report = if conv_id == SELF_CONV_ID {
+                core.send_self_note(text, reply_to_id).await?
+            } else if let Some(uid_hex) = conv_id.strip_prefix("dm:") {
+                let uid = parse_hex_id(uid_hex, "dm peer user_id")?;
+                core.send_direct_message(uid, text, reply_to_id).await?
+            } else if let Some(gid) = conv_id.strip_prefix("grp:") {
+                core.send_group_message(gid.to_string(), text, reply_to_id, Vec::new(), false)
+                    .await?
+            } else {
+                return Err(FfiError::InvalidArgument {
+                    msg: format!("unsupported conversation id: {conv_id}"),
+                });
+            };
+            Ok(FfiSendResult {
+                msg_id: report.msg_id,
+                conv_id: report.conv_id,
+                delivered_devices: report.delivered_devices as u32,
+                queued_offline: report.queued_offline,
+                offline_notice: report.offline_notice,
+            })
+        })
+    }
+
+    pub fn send_nudge(
+        &self,
+        target_user_id: String,
+        conv_id: Option<String>,
+        message: String,
+    ) -> Result<FfiNudgeAck, FfiError> {
+        let uid = parse_hex_id(&target_user_id, "target_user_id")?;
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let ack = core.send_nudge(uid, conv_id, message).await?;
+            let status = match ack.status {
+                NudgeAckStatus::Delivered => "delivered",
+                NudgeAckStatus::SilencedByPresence => "silenced_by_presence",
+                NudgeAckStatus::RateLimited => "rate_limited",
+                NudgeAckStatus::Disabled => "disabled",
+                NudgeAckStatus::Blocked => "blocked",
+            }
+            .to_string();
+            Ok(FfiNudgeAck {
+                nudge_id: ack.nudge_id,
+                status,
+                retry_after_secs: ack.retry_after_secs,
+                acked_at_ms: ack.acked_at_ms,
+            })
+        })
+    }
+
+    /// Clears conversation unread count and sends read receipts for recent peer messages.
+    pub fn mark_conversation_read(&self, conv_id: String) -> Result<u32, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let self_uid_hex = id_to_hex(&core.user_id());
+            let msgs = core
+                .storage()
+                .list_messages(conv_id.clone(), None, 100)
+                .await?;
+            let unread_msg_ids: Vec<String> = msgs
+                .into_iter()
+                .filter(|m| m.sender_uid != self_uid_hex && m.status != MessageStatus::Read)
+                .map(|m| m.msg_id)
+                .collect();
+            let count = core.mark_messages_read(conv_id, unread_msg_ids).await?;
+            Ok(count as u32)
+        })
+    }
+
+    pub fn get_message_read_receipts(
+        &self,
+        msg_id: String,
+    ) -> Result<Vec<FfiReadReceipt>, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let rows = core.get_message_read_receipts(msg_id).await?;
+            Ok(rows.into_iter().map(Into::into).collect())
+        })
+    }
+
+    pub fn recall_message(&self, msg_id: String) -> Result<bool, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.recall_message(msg_id).await?) })
+    }
+
+    pub fn delete_message(&self, msg_id: String) -> Result<bool, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.storage().delete_message(msg_id).await?) })
+    }
+
+    pub fn toggle_reaction(
+        &self,
+        msg_id: String,
+        emoji: String,
+    ) -> Result<FfiMessageReaction, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let rec = core.toggle_message_reaction(msg_id, emoji).await?;
+            Ok(rec.into())
+        })
+    }
+
+    pub fn search_messages(
+        &self,
+        query: String,
+        conv_id: Option<String>,
+        limit: u32,
+    ) -> Result<Vec<FfiMessage>, FfiError> {
+        let core = self.core_handle()?;
+        let capped = (limit as usize).clamp(1, 200);
+        self.block_on(async move {
+            let hits = core
+                .storage()
+                .search_messages(query, conv_id, capped, 0)
+                .await?;
+            Ok(hits.into_iter().map(|h| h.message.into()).collect())
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // File Transfers & On-Demand Pull (>20MB protection)
+    // -----------------------------------------------------------------------
+
+    /// Enqueues a file located at a real filesystem path (copied from Android `ContentResolver`
+    /// into app cache dir by Kotlin) to `self` or `dm:<user_id_hex>`.
+    pub fn send_file(
+        &self,
+        conv_id: String,
+        file_path: String,
+    ) -> Result<FfiQueuedTransfer, FfiError> {
+        let core = self.core_handle()?;
+        let target_uid = if conv_id == SELF_CONV_ID {
+            core.user_id()
+        } else if let Some(uid_hex) = conv_id.strip_prefix("dm:") {
+            parse_hex_id(uid_hex, "dm peer user_id")?
+        } else {
+            return Err(FfiError::InvalidArgument {
+                msg: format!("unsupported file target conversation: {conv_id}"),
+            });
+        };
+        let path = PathBuf::from(file_path.trim());
+        self.block_on(async move {
+            let q = core.enqueue_file_send(target_uid, path).await?;
+            Ok(FfiQueuedTransfer {
+                transfer_id: q.transfer_id,
+                msg_id: q.msg_id,
+                file_name: q.file_name,
+                rel_path: q.rel_path,
+                total_size: q.total_size,
+            })
+        })
+    }
+
+    pub fn list_transfers(&self) -> Result<Vec<FfiTransfer>, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let rows = core.storage().list_all_file_transfers_with_conv().await?;
+            Ok(rows
+                .into_iter()
+                .map(|(rec, conv_id)| FfiTransfer::from_record(rec, conv_id))
+                .collect())
+        })
+    }
+
+    /// Approves an incoming file transfer (`pending_manual`, e.g., >20MB card). If `save_dir` is
+    /// provided, saves to `<save_dir>/<sanitized_file_name>`.
+    pub fn accept_incoming_file(
+        &self,
+        transfer_id: String,
+        save_dir: Option<String>,
+    ) -> Result<(), FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let rec_opt = core
+                .storage()
+                .get_file_transfer(transfer_id.clone())
+                .await?;
+            let custom_path = match (save_dir, rec_opt.as_ref()) {
+                (Some(dir), Some(rec)) if !dir.trim().is_empty() => {
+                    let safe_name = sanitize_sender_name(&rec.file_name);
+                    Some(PathBuf::from(dir.trim()).join(safe_name))
+                }
+                _ => None,
+            };
+            match core
+                .accept_pending_transfer(transfer_id.clone(), custom_path)
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(lm_core::CoreError::TransferNotFound(_)) => {
+                    if let Some(rec) = rec_opt
+                        && rec.state == TransferState::PendingManual
+                    {
+                        return Err(FfiError::Transfer {
+                            msg: "initial offer stream already closed (>20MB deferred card); ask sender to resend or pull from Shared Cabinet".to_string(),
+                        });
+                    }
+                    Err(FfiError::Transfer {
+                        msg: format!("pending transfer not found: {transfer_id}"),
+                    })
+                }
+                Err(err) => Err(err.into()),
+            }
+        })
+    }
+
+    pub fn reject_incoming_file(&self, transfer_id: String) -> Result<(), FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            match core.reject_pending_transfer(transfer_id.clone()).await {
+                Ok(()) => Ok(()),
+                Err(lm_core::CoreError::TransferNotFound(_)) => {
+                    let _ = core
+                        .storage()
+                        .update_transfer_state(
+                            transfer_id,
+                            TransferState::Canceled,
+                            None,
+                            now_unix_ms() as i64,
+                        )
+                        .await?;
+                    Ok(())
+                }
+                Err(err) => Err(err.into()),
+            }
+        })
+    }
+
+    /// Marks an active/queued transfer record as `Paused` (live mid-stream signal wiring follows in Session 8B).
+    pub fn pause_transfer(&self, transfer_id: String) -> Result<bool, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let Some(rec) = core
+                .storage()
+                .get_file_transfer(transfer_id.clone())
+                .await?
+            else {
+                return Ok(false);
+            };
+            if rec.state.is_ended() {
+                return Ok(false);
+            }
+            Ok(core
+                .storage()
+                .update_transfer_state(
+                    transfer_id,
+                    TransferState::Paused,
+                    None,
+                    now_unix_ms() as i64,
+                )
+                .await?)
+        })
+    }
+
+    /// Transitions a `Paused` transfer record back to `Queued` (live mid-stream signal wiring follows in Session 8B).
+    pub fn resume_transfer(&self, transfer_id: String) -> Result<bool, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let Some(rec) = core
+                .storage()
+                .get_file_transfer(transfer_id.clone())
+                .await?
+            else {
+                return Ok(false);
+            };
+            if rec.state != TransferState::Paused {
+                return Ok(false);
+            }
+            Ok(core
+                .storage()
+                .update_transfer_state(
+                    transfer_id,
+                    TransferState::Queued,
+                    None,
+                    now_unix_ms() as i64,
+                )
+                .await?)
+        })
+    }
+
+    pub fn cancel_transfer(&self, transfer_id: String) -> Result<bool, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.cancel_transfer(transfer_id).await?) })
+    }
+
+    // -----------------------------------------------------------------------
+    // Same-Account QR Pairing, Own Devices & Clipboard
+    // -----------------------------------------------------------------------
+
+    pub fn parse_pairing_qr(&self, payload: String) -> Result<FfiPairingQrInfo, FfiError> {
+        let qr = decode_pairing_qr(&payload)?;
+        let now_ms = now_unix_ms();
+        Ok(FfiPairingQrInfo {
+            proto_version: qr.proto_version,
+            user_id: id_to_hex(&qr.user_id),
+            device_id: id_to_hex(&qr.device_id),
+            direct_addrs: qr.direct_addrs,
+            bridge_addrs: qr.bridge_addrs,
+            expires_at_ms: qr.expires_at_ms,
+            is_expired: now_ms > qr.expires_at_ms,
+        })
+    }
+
+    pub fn confirm_pairing(&self, payload: String) -> Result<FfiPairingResult, FfiError> {
+        let qr = decode_pairing_qr(&payload)?;
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let resp = core.pair_with_qr(&qr).await?;
+            Ok(FfiPairingResult {
+                user_id: id_to_hex(&qr.user_id),
+                display_name: resp.display_name,
+                department: resp.department,
+                device_name: resp.device_cert.device_name,
+            })
+        })
+    }
+
+    pub fn list_own_devices(&self) -> Result<Vec<FfiOwnDevice>, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let uid_hex = id_to_hex(&core.user_id());
+            let self_did_hex = id_to_hex(&core.device_id());
+            let records = core.storage().list_devices_for_user(uid_hex).await?;
+            let route_by_did: HashMap<String, String> = core
+                .routes()
+                .into_iter()
+                .map(|r| (id_to_hex(&r.device_id), classify_route(&r.route).1))
+                .collect();
+
+            Ok(records
+                .into_iter()
+                .map(|d| {
+                    let is_current = d.device_id == self_did_hex;
+                    let route_label = if is_current {
+                        "本机".to_string()
+                    } else {
+                        route_by_did
+                            .get(&d.device_id)
+                            .cloned()
+                            .unwrap_or_else(|| "离线".to_string())
+                    };
+                    let is_online = is_current || route_by_did.contains_key(&d.device_id);
+                    FfiOwnDevice::from_record(d, is_current, is_online, route_label)
+                })
+                .collect())
+        })
+    }
+
+    pub fn revoke_device(&self, device_id: String) -> Result<bool, FfiError> {
+        let did = parse_hex_id(&device_id, "device_id")?;
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            core.revoke_device(did).await?;
+            Ok(true)
+        })
+    }
+
+    pub fn push_clipboard_text(&self, text: String) -> Result<u32, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let sent = core.sync_clipboard(ClipboardPayload::Text(text)).await?;
+            Ok(sent as u32)
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // App Lock (Offline Argon2id PIN + 24-Char Recovery Code)
+    // -----------------------------------------------------------------------
+
+    pub fn get_app_lock_status(&self) -> Result<FfiAppLockStatus, FfiError> {
+        let core = self.core_handle()?;
+        let st = core.app_lock_status();
+        Ok(FfiAppLockStatus {
+            enabled: st.enabled,
+            locked: st.locked,
+        })
+    }
+
+    pub fn set_app_lock_pin(&self, pin: String) -> Result<String, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let recovery = core.setup_app_lock(pin).await?;
+            Ok(recovery.to_string())
+        })
+    }
+
+    pub fn verify_app_lock_pin(&self, pin: String) -> Result<bool, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.unlock_app(pin).await?) })
+    }
+
+    pub fn lock_app(&self) -> Result<(), FfiError> {
+        let core = self.core_handle()?;
+        core.lock_app()?;
+        Ok(())
+    }
+
+    pub fn disable_app_lock_pin(&self, pin: String) -> Result<bool, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.disable_app_lock(pin).await?) })
+    }
+
+    pub fn reset_app_lock_with_recovery(
+        &self,
+        recovery_code: String,
+        new_pin: Option<String>,
+    ) -> Result<FfiAppLockResetResult, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let res = core
+                .reset_app_lock_with_recovery_code(recovery_code, new_pin)
+                .await?;
+            Ok(FfiAppLockResetResult {
+                valid: res.valid,
+                new_recovery_code: res.new_recovery_code.map(|c| c.to_string()),
+            })
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Read-Only Shared Cabinets (Remote Browse & Pull)
+    // -----------------------------------------------------------------------
+
+    pub fn list_remote_share_cabinets(&self) -> Result<Vec<FfiRemoteShareCabinet>, FfiError> {
+        let core = self.core_handle()?;
+        Ok(core
+            .list_remote_share_cabinets()
+            .into_iter()
+            .map(map_remote_cabinet)
+            .collect())
+    }
+
+    pub fn discover_remote_share_cabinets(&self) -> Result<Vec<FfiRemoteShareCabinet>, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let list = core.discover_remote_share_cabinets().await?;
+            Ok(list.into_iter().map(map_remote_cabinet).collect())
+        })
+    }
+
+    pub fn browse_remote_share(
+        &self,
+        peer_device_id: String,
+        share_id: String,
+        rel_path: String,
+        passcode: Option<String>,
+    ) -> Result<FfiShareListResponse, FfiError> {
+        let did = parse_hex_id(&peer_device_id, "peer_device_id")?;
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let resp = core
+                .browse_remote_share_dir(did, share_id, rel_path, passcode)
+                .await?;
+            Ok(FfiShareListResponse {
+                share_id: resp.share_id,
+                rel_path: resp.rel_path,
+                entries: resp
+                    .entries
+                    .into_iter()
+                    .map(|e| FfiShareEntry {
+                        name: e.name,
+                        rel_path: e.rel_path,
+                        is_dir: e.is_dir,
+                        size: e.size,
+                        modified_at_ms: e.modified_at_ms,
+                    })
+                    .collect(),
+                truncated: resp.truncated,
+                error: resp
+                    .error
+                    .map(|code| humanize_share_error(code).to_string()),
+            })
+        })
+    }
+
+    pub fn pull_from_remote_share(
+        &self,
+        peer_device_id: String,
+        share_id: String,
+        rel_path: String,
+        passcode: Option<String>,
+    ) -> Result<FfiSharePullStart, FfiError> {
+        let did = parse_hex_id(&peer_device_id, "peer_device_id")?;
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let res = core
+                .pull_remote_share_file(did, share_id, rel_path, passcode)
+                .await?;
+            Ok(FfiSharePullStart {
+                transfer_id: res.transfer_id,
+                file_name: res.file_name,
+                file_size: res.file_size,
+            })
+        })
+    }
+}
+
+impl Drop for ReteMobileEngine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn spawn_event_bridge(
+    runtime: &Runtime,
+    core: Arc<LimesCore>,
+    listener: Arc<RwLock<Option<Arc<dyn CoreEventListener>>>>,
+) -> JoinHandle<()> {
+    let mut rx = core.subscribe();
+    runtime.spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let Some(ffi_ev) = map_core_event(ev) else {
+                        continue;
+                    };
+                    let cb = listener.read().ok().and_then(|g| g.clone());
+                    if let Some(target) = cb {
+                        target.on_event(ffi_ev);
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    debug!(skipped, "lm-ffi CoreEvent listener lagged");
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
+    match ev {
+        CoreEvent::PeerDiscovered {
+            user_id,
+            device_id,
+            display_name,
+            presence,
+            route,
+            ..
+        }
+        | CoreEvent::PeerUpdated {
+            user_id,
+            device_id,
+            display_name,
+            presence,
+            route,
+            ..
+        } => {
+            let (route_kind, route_label) = classify_route(&route);
+            Some(FfiCoreEvent::PeerChanged {
+                user_id: id_to_hex(&user_id),
+                device_id: id_to_hex(&device_id),
+                display_name,
+                presence: presence.into(),
+                is_online: true,
+                route_kind,
+                route_label,
+            })
+        }
+        CoreEvent::PeerOffline {
+            user_id,
+            device_id,
+            display_name,
+        } => Some(FfiCoreEvent::PeerChanged {
+            user_id: id_to_hex(&user_id),
+            device_id: id_to_hex(&device_id),
+            display_name,
+            presence: FfiPresenceStatus::Away,
+            is_online: false,
+            route_kind: FfiRouteKind::Offline,
+            route_label: "离线".to_string(),
+        }),
+        CoreEvent::PeerProfileUpdated {
+            user_id,
+            display_name,
+            department,
+            status_text,
+            offline_notice,
+            ..
+        } => Some(FfiCoreEvent::PeerProfileUpdated {
+            user_id: id_to_hex(&user_id),
+            display_name,
+            department,
+            status_text,
+            offline_notice,
+        }),
+        CoreEvent::SelfProfileUpdated {
+            display_name,
+            department,
+            avatar_hash,
+            status_text,
+            offline_notice,
+            ..
+        } => Some(FfiCoreEvent::SelfProfileUpdated {
+            display_name,
+            department,
+            status_text,
+            offline_notice,
+            avatar_hash,
+        }),
+        CoreEvent::PresenceChanged { presence } => Some(FfiCoreEvent::PresenceChanged {
+            presence: presence.into(),
+        }),
+        CoreEvent::MessageReceived {
+            message,
+            is_auto_reply,
+        } => Some(FfiCoreEvent::MessageReceived {
+            message: message.into(),
+            is_auto_reply,
+        }),
+        CoreEvent::MessageStatusUpdated {
+            msg_id,
+            conv_id,
+            status,
+        } => Some(FfiCoreEvent::MessageStatusUpdated {
+            msg_id,
+            conv_id,
+            status: status.into(),
+        }),
+        CoreEvent::MessageRecalled {
+            msg_id,
+            conv_id,
+            sender_uid,
+        } => Some(FfiCoreEvent::MessageRecalled {
+            msg_id,
+            conv_id,
+            sender_uid: id_to_hex(&sender_uid),
+        }),
+        CoreEvent::MessageReactionUpdated {
+            msg_id,
+            conv_id,
+            user_id,
+            emoji,
+            removed,
+            updated_at_ms,
+        } => Some(FfiCoreEvent::MessageReactionUpdated {
+            msg_id,
+            conv_id,
+            user_id: id_to_hex(&user_id),
+            emoji,
+            removed,
+            updated_at_ms,
+        }),
+        CoreEvent::ReadReceiptReceived {
+            conv_id,
+            msg_ids,
+            reader_uid,
+            read_at_ms,
+        } => Some(FfiCoreEvent::ReadReceiptReceived {
+            conv_id,
+            msg_ids,
+            reader_uid: id_to_hex(&reader_uid),
+            read_at_ms,
+        }),
+        CoreEvent::NudgeReceived {
+            nudge_id,
+            conv_id,
+            sender_uid,
+            sender_did,
+            message,
+            silenced,
+            sent_at_ms,
+        } => Some(FfiCoreEvent::NudgeReceived {
+            nudge_id,
+            conv_id,
+            sender_uid: id_to_hex(&sender_uid),
+            sender_did: id_to_hex(&sender_did),
+            message,
+            silenced,
+            sent_at_ms,
+        }),
+        CoreEvent::FileOfferPending {
+            transfer_id,
+            msg_id,
+            peer_user_id,
+            peer_device_id,
+            file_name,
+            rel_path,
+            total_size,
+            blake3_hash,
+        } => Some(FfiCoreEvent::FileOfferPending {
+            transfer_id,
+            msg_id,
+            peer_user_id: peer_user_id.map(|u| id_to_hex(&u)),
+            peer_device_id: id_to_hex(&peer_device_id),
+            file_name,
+            rel_path,
+            total_size,
+            blake3_hash,
+        }),
+        CoreEvent::FileTransferProgress(prog) => Some(FfiCoreEvent::FileTransferProgress {
+            transfer_id: prog.transfer_id,
+            file_name: prog.file_name,
+            transferred_bytes: prog.transferred_bytes,
+            total_bytes: prog.total_bytes,
+            resumed_bytes: prog.resumed_bytes,
+        }),
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            direction,
+            file_name,
+            total_size,
+            local_path,
+            instant_matched,
+            ..
+        } => Some(FfiCoreEvent::FileTransferCompleted {
+            transfer_id,
+            direction: direction.into(),
+            file_name,
+            total_size,
+            local_path: local_path.to_string_lossy().into_owned(),
+            instant_matched,
+        }),
+        CoreEvent::FileTransferFailed {
+            transfer_id,
+            peer_device_id,
+            reason,
+        } => Some(FfiCoreEvent::FileTransferFailed {
+            transfer_id,
+            peer_device_id: id_to_hex(&peer_device_id),
+            reason,
+        }),
+        CoreEvent::FileTransferRejected {
+            transfer_id,
+            peer_device_id,
+            file_name,
+            reason,
+            detail,
+        } => Some(FfiCoreEvent::FileTransferRejected {
+            transfer_id,
+            peer_device_id: id_to_hex(&peer_device_id),
+            file_name,
+            reason: format!("{reason:?}"),
+            detail,
+        }),
+        CoreEvent::DevicePaired {
+            user_id,
+            device_id,
+            device_name,
+            device_type,
+        } => Some(FfiCoreEvent::DevicePaired {
+            user_id: id_to_hex(&user_id),
+            device_id: id_to_hex(&device_id),
+            device_name,
+            device_type: device_type.into(),
+        }),
+        CoreEvent::DeviceRevoked { user_id, device_id } => Some(FfiCoreEvent::DeviceRevoked {
+            user_id: id_to_hex(&user_id),
+            device_id: id_to_hex(&device_id),
+        }),
+        CoreEvent::SyncCompleted {
+            peer_device_id,
+            messages_inserted,
+            receipts_recorded,
+            recalls_applied,
+            ..
+        } => Some(FfiCoreEvent::SyncCompleted {
+            peer_device_id: id_to_hex(&peer_device_id),
+            messages_inserted: messages_inserted as u32,
+            receipts_recorded: receipts_recorded as u32,
+            recalls_applied: recalls_applied as u32,
+        }),
+        CoreEvent::ClipboardReceived {
+            sender_uid,
+            sender_did,
+            payload: ClipboardPayload::Text(text),
+            sent_at_ms,
+        } => Some(FfiCoreEvent::ClipboardTextReceived {
+            sender_uid: id_to_hex(&sender_uid),
+            sender_did: id_to_hex(&sender_did),
+            text,
+            sent_at_ms,
+        }),
+        CoreEvent::AppLockChanged { enabled, locked } => {
+            Some(FfiCoreEvent::AppLockChanged { enabled, locked })
+        }
+        CoreEvent::NetworkHealed {
+            is_bridge,
+            nic_count,
+        } => Some(FfiCoreEvent::NetworkHealed {
+            is_bridge,
+            nic_count: nic_count as u32,
+        }),
+        CoreEvent::ShareCabinetsChanged | CoreEvent::RemoteShareCabinetsUpdated => {
+            Some(FfiCoreEvent::ShareCabinetsUpdated)
+        }
+        _ => None,
+    }
+}
+
+fn map_remote_cabinet(info: lm_core::RemoteShareCabinetInfo) -> FfiRemoteShareCabinet {
+    let (route_kind, route_label) = classify_route(&info.route);
+    FfiRemoteShareCabinet {
+        peer_user_id: id_to_hex(&info.peer_user_id),
+        peer_device_id: id_to_hex(&info.peer_device_id),
+        peer_display_name: info.peer_display_name,
+        peer_device_name: info.peer_device_name,
+        route_kind,
+        route_label,
+        share_id: info.summary.share_id,
+        name: info.summary.name,
+        requires_passcode: info.summary.requires_passcode,
+        file_count: info.summary.file_count,
+        total_bytes: info.summary.total_bytes,
+        updated_at_ms: info.summary.updated_at_ms,
+    }
+}
+
+fn decode_pairing_qr(raw: &str) -> Result<PairingQrPayload, FfiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(FfiError::Pairing {
+            msg: "pairing QR payload is empty".to_string(),
+        });
+    }
+    let compact: PairingQrCompactPayload = serde_json::from_str(trimmed).map_err(|e| {
+        warn!(%e, "failed to parse pairing QR JSON");
+        FfiError::Pairing {
+            msg: format!("invalid pairing QR format: {e}"),
+        }
+    })?;
+    if compact.v != PROTO_VERSION {
+        return Err(FfiError::Pairing {
+            msg: format!(
+                "incompatible pairing protocol version: got {}, expected {}",
+                compact.v, PROTO_VERSION
+            ),
+        });
+    }
+    Ok(PairingQrPayload {
+        proto_version: compact.v,
+        user_id: parse_hex_id(&compact.u, "qr.u")?,
+        device_id: parse_hex_id(&compact.d, "qr.d")?,
+        dev_pk: parse_hex_id(&compact.pk, "qr.pk")?,
+        pairing_secret: parse_hex_id(&compact.s, "qr.s")?,
+        expires_at_ms: compact.exp,
+        direct_addrs: compact.dir,
+        bridge_addrs: compact.br,
+    })
+}
+
+fn parse_hex_id(hex: &str, field: &str) -> Result<[u8; 32], FfiError> {
+    hex_to_id(hex.trim()).map_err(|_| FfiError::InvalidArgument {
+        msg: format!("invalid 32-byte hex string for {field}"),
+    })
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingListener(Arc<AtomicUsize>);
+
+    impl CoreEventListener for CountingListener {
+        fn on_event(&self, _event: FfiCoreEvent) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn temp_data_dir(prefix: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}_{}_{}_{}",
+            std::process::id(),
+            now_unix_ms(),
+            n
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
 
     #[test]
-    fn smoke() {
+    fn smoke_protocol_version() {
         assert_eq!(ffi_protocol_version(), 1);
+    }
+
+    #[test]
+    fn engine_starts_with_mobile_defaults_and_shuts_down_cleanly() {
+        let dir = temp_data_dir("rete_ffi_defaults");
+        let engine = start_engine(dir.to_string_lossy().into_owned(), "Pixel-Test".into())
+            .expect("engine should start");
+
+        assert!(engine.is_running());
+
+        let count = Arc::new(AtomicUsize::new(0));
+        engine.set_event_listener(Box::new(CountingListener(Arc::clone(&count))));
+
+        let profile = engine.get_self_profile().expect("profile");
+        assert_eq!(profile.device_name, "Pixel-Test");
+        assert_eq!(profile.device_type, FfiDeviceType::Android);
+        assert!(!profile.relay_enabled, "mobile relay must default to false");
+        assert_eq!(
+            profile.android_auto_accept_max_mb, 20,
+            "mobile auto-accept threshold must default to 20MB"
+        );
+        assert_eq!(profile.user_id.len(), 64);
+        assert_eq!(profile.device_id.len(), 64);
+
+        let net = engine.get_network_status().expect("network status");
+        assert!(net.quic_port > 0);
+        assert!(!net.relay_enabled);
+        assert_eq!(net.android_auto_accept_max_mb, 20);
+
+        engine
+            .update_android_wifi_hint(
+                "wlan0".into(),
+                "192.168.10.22".into(),
+                "255.255.255.0".into(),
+            )
+            .expect("wifi hint");
+        engine.notify_network_changed();
+
+        let lock = engine.get_app_lock_status().expect("app lock status");
+        assert!(!lock.enabled);
+        assert!(!lock.locked);
+
+        let convs = engine.list_conversations().expect("conversations");
+        assert!(convs.is_empty());
+
+        let msg = engine
+            .send_text(SELF_CONV_ID.to_string(), "hello mobile".into(), None)
+            .expect("self note");
+        assert!(!msg.msg_id.is_empty());
+
+        let history = engine
+            .get_messages(SELF_CONV_ID.to_string(), 20, None)
+            .expect("messages");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, "hello mobile");
+
+        // Graceful shutdown makes subsequent calls return NotRunning.
+        engine.shutdown();
+        assert!(!engine.is_running());
+        assert!(matches!(
+            engine.get_network_status(),
+            Err(FfiError::NotRunning)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_pairing_qr_validates_compact_payload() {
+        let dir = temp_data_dir("rete_ffi_qr");
+        let engine = start_engine(dir.to_string_lossy().into_owned(), "QR-Test".into())
+            .expect("engine should start");
+
+        let uid = id_to_hex(&[1u8; 32]);
+        let did = id_to_hex(&[2u8; 32]);
+        let pk = id_to_hex(&[3u8; 32]);
+        let sec = id_to_hex(&[4u8; 32]);
+        let future_exp = now_unix_ms() + 120_000;
+        let payload = serde_json::json!({
+            "v": PROTO_VERSION,
+            "u": uid,
+            "d": did,
+            "pk": pk,
+            "s": sec,
+            "exp": future_exp,
+            "dir": ["192.168.1.50:47682"],
+            "br": ["10.10.0.10:47682"]
+        })
+        .to_string();
+
+        let info = engine.parse_pairing_qr(payload).expect("valid qr");
+        assert_eq!(info.proto_version, PROTO_VERSION);
+        assert_eq!(info.user_id, uid);
+        assert_eq!(info.device_id, did);
+        assert_eq!(info.direct_addrs, vec!["192.168.1.50:47682"]);
+        assert_eq!(info.bridge_addrs, vec!["10.10.0.10:47682"]);
+        assert!(!info.is_expired);
+
+        assert!(engine.parse_pairing_qr("{bad".into()).is_err());
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_app_lock_pin_and_recovery_roundtrip() {
+        let dir = temp_data_dir("rete_ffi_lock");
+        let engine = start_engine(dir.to_string_lossy().into_owned(), "Lock-Test".into())
+            .expect("engine should start");
+
+        let recovery = engine.set_app_lock_pin("123456".into()).expect("set pin");
+        assert!(recovery.len() >= 24);
+
+        engine.lock_app().expect("lock");
+        assert!(engine.get_app_lock_status().expect("status").locked);
+        assert!(!engine.verify_app_lock_pin("000000".into()).expect("wrong"));
+        assert!(engine.verify_app_lock_pin("123456".into()).expect("right"));
+        assert!(!engine.get_app_lock_status().expect("status").locked);
+
+        engine.lock_app().expect("lock again");
+        let reset = engine
+            .reset_app_lock_with_recovery(recovery, Some("654321".into()))
+            .expect("reset");
+        assert!(reset.valid);
+        assert!(reset.new_recovery_code.is_some());
+        assert!(
+            engine
+                .verify_app_lock_pin("654321".into())
+                .expect("new pin")
+        );
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

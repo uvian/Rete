@@ -25,7 +25,7 @@ use crate::discovery::{
     NetworkHealReason, now_unix_ms,
 };
 use crate::framing::{read_frame, read_stream_tag, write_frame, write_stream_tag};
-use crate::nic::NicSnapshot;
+use crate::nic::{NicSnapshot, RawIpv4Interface};
 use crate::quic::QuicTransport;
 use crate::relay::{
     MAX_RELAY_HANDSHAKE_FRAME_BYTES, QuicBiStream, RelayConfig, RelayRuntime, RelayStats,
@@ -33,8 +33,8 @@ use crate::relay::{
 };
 use crate::routing::{PeerRoute, Route};
 use crate::stream_control::{
-    AllowAllPolicy, ControlStreamHandler, HandshakePolicy, LocalControlProfile,
-    accept_control_stream, open_control_stream, open_control_stream_on,
+    AllowAllPolicy, ControlHandshakeInfo, ControlStreamHandler, HandshakePolicy,
+    LocalControlProfile, accept_control_stream, open_control_stream, open_control_stream_on,
 };
 use crate::stream_ephemeral::{EphemeralStreamHandler, accept_ephemeral_stream, send_ephemeral_on};
 use crate::stream_file::{
@@ -467,6 +467,52 @@ impl DirectNetNode {
 
     pub fn trigger_gossip(&self) {
         self.discovery.trigger_gossip();
+    }
+
+    /// Replaces externally injected fallback interfaces (used on Android when `getifaddrs()` is
+    /// restricted or empty) and triggers a network heal refresh.
+    pub fn set_fallback_nics(&self, nics: Vec<RawIpv4Interface>) {
+        self.discovery.set_fallback_nics(nics);
+    }
+
+    /// Probes `addr` over QUIC mTLS + Stream `0x01` ControlHello handshake and registers the
+    /// verified peer as a `Direct(addr)` route so subsequent chats/files work without broadcast.
+    pub async fn probe_and_register_peer(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<ControlHandshakeInfo, NetError> {
+        let (conn, peer_mtls) = self.connect_peer(addr, None).await?;
+        let profile = self.local_profile();
+        let mut ctrl = open_control_stream(&conn, peer_mtls, &profile).await?;
+        let peer_info = ctrl.peer().clone();
+        let _ = ctrl.finish();
+
+        {
+            let mut pool = self.conn_pool.lock().await;
+            pool.conns.insert(peer_info.peer_device_id, conn);
+        }
+        let discovered = DiscoveredPeer {
+            user_id: peer_info.peer_user_id,
+            device_id: peer_info.peer_device_id,
+            dev_pk: peer_info.peer_cert.dev_pk,
+            display_name: peer_info.peer_cert.device_name.clone(),
+            department: String::new(),
+            device_name: peer_info.peer_cert.device_name.clone(),
+            device_type: peer_info.peer_cert.device_type,
+            presence: peer_info.presence,
+            status_text: String::new(),
+            profile_version: peer_info.profile_version,
+            app_version: peer_info.app_version.clone(),
+            quic_addr: addr,
+            nic_name: None,
+            subnet: None,
+            is_bridge: false,
+            bridge_load: 0,
+            capability_flags: peer_info.capability_flags,
+            last_seen: std::time::Instant::now(),
+        };
+        self.discovery.register_manual_peer(discovered);
+        Ok(peer_info)
     }
 
     /// Triggers immediate network-interface self-healing (rebind sockets + burst beacons + prune pool).
