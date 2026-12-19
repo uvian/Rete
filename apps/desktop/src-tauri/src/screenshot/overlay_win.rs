@@ -20,8 +20,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE,
+    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -1884,6 +1884,90 @@ impl OverlayState {
         );
     }
 
+    fn handle_left_button_up(&mut self, vx: i32, vy: i32) {
+        self.cursor_x = vx;
+        self.cursor_y = vy;
+        match self.mode {
+            InteractionMode::DraggingSelection { start_x, start_y } => {
+                let dragged = ScreenRect::from_points(start_x, start_y, vx, vy)
+                    .clamp_to(self.capture.virtual_bounds);
+                // Small click (< 6px drag) locks the smart-snapped window rect!
+                let final_sel = if dragged.width() < 6 && dragged.height() < 6 {
+                    self.hover_snap_rect
+                } else {
+                    dragged
+                };
+                if final_sel.width() >= 4 && final_sel.height() >= 4 {
+                    self.selection = Some(final_sel);
+                    self.mode = InteractionMode::Ready;
+                    self.recompute_bars();
+                } else {
+                    self.selection = None;
+                    self.mode = InteractionMode::Hover;
+                }
+                self.request_redraw();
+            }
+            InteractionMode::MovingSelection { .. }
+            | InteractionMode::ResizingSelection { .. }
+            | InteractionMode::DraggingBadge { .. } => {
+                self.mode = InteractionMode::Ready;
+                self.recompute_bars();
+                self.request_redraw();
+            }
+            InteractionMode::DrawingAnnotation => {
+                if let Some(draft) = self.active_draft.take() {
+                    let valid = match &draft {
+                        Annotation::Rect { rect, .. } => rect.width() >= 4 && rect.height() >= 4,
+                        Annotation::Arrow { start, end, .. } => {
+                            let dx = end.0 - start.0;
+                            let dy = end.1 - start.1;
+                            dx * dx + dy * dy >= 36.0
+                        }
+                        Annotation::Mosaic { points, .. } => !points.is_empty(),
+                        _ => true,
+                    };
+                    if valid {
+                        self.history.push(draft);
+                    }
+                }
+                self.mode = InteractionMode::Ready;
+                self.request_redraw();
+            }
+            InteractionMode::Hover | InteractionMode::Ready => {}
+        }
+    }
+
+    fn handle_capture_lost(&mut self) {
+        match self.mode {
+            InteractionMode::DraggingSelection { .. } => {
+                if self
+                    .selection
+                    .is_some_and(|sel| sel.width() >= 4 && sel.height() >= 4)
+                {
+                    self.mode = InteractionMode::Ready;
+                    self.recompute_bars();
+                } else {
+                    self.selection = None;
+                    self.mode = InteractionMode::Hover;
+                }
+                self.request_redraw();
+            }
+            InteractionMode::DrawingAnnotation => {
+                self.active_draft = None;
+                self.mode = InteractionMode::Ready;
+                self.request_redraw();
+            }
+            InteractionMode::MovingSelection { .. }
+            | InteractionMode::ResizingSelection { .. }
+            | InteractionMode::DraggingBadge { .. } => {
+                self.mode = InteractionMode::Ready;
+                self.recompute_bars();
+                self.request_redraw();
+            }
+            InteractionMode::Hover | InteractionMode::Ready => {}
+        }
+    }
+
     fn update_cursor_shape(&self) {
         let cur_id = if let Some(tb) = &self.toolbar_layout
             && tb.hit_test(self.cursor_x, self.cursor_y).is_some()
@@ -2382,59 +2466,14 @@ unsafe extern "system" fn overlay_wnd_proc(
             0
         }
         WM_LBUTTONUP => {
+            let (vx, vy) = client_to_virtual(state, lparam);
+            // Commit interaction state BEFORE calling ReleaseCapture(), because Win32
+            // synchronously dispatches WM_CAPTURECHANGED during ReleaseCapture().
+            state.handle_left_button_up(vx, vy);
             unsafe {
-                ReleaseCapture();
-            }
-            match state.mode {
-                InteractionMode::DraggingSelection { start_x, start_y } => {
-                    let (vx, vy) = client_to_virtual(state, lparam);
-                    let dragged = ScreenRect::from_points(start_x, start_y, vx, vy)
-                        .clamp_to(state.capture.virtual_bounds);
-                    // Small click (< 6px drag) locks the smart-snapped window rect!
-                    let final_sel = if dragged.width() < 6 && dragged.height() < 6 {
-                        state.hover_snap_rect
-                    } else {
-                        dragged
-                    };
-                    if final_sel.width() >= 4 && final_sel.height() >= 4 {
-                        state.selection = Some(final_sel);
-                        state.mode = InteractionMode::Ready;
-                        state.recompute_bars();
-                    } else {
-                        state.selection = None;
-                        state.mode = InteractionMode::Hover;
-                    }
-                    state.request_redraw();
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
                 }
-                InteractionMode::MovingSelection { .. }
-                | InteractionMode::ResizingSelection { .. }
-                | InteractionMode::DraggingBadge { .. } => {
-                    state.mode = InteractionMode::Ready;
-                    state.recompute_bars();
-                    state.request_redraw();
-                }
-                InteractionMode::DrawingAnnotation => {
-                    if let Some(draft) = state.active_draft.take() {
-                        let valid = match &draft {
-                            Annotation::Rect { rect, .. } => {
-                                rect.width() >= 4 && rect.height() >= 4
-                            }
-                            Annotation::Arrow { start, end, .. } => {
-                                let dx = end.0 - start.0;
-                                let dy = end.1 - start.1;
-                                dx * dx + dy * dy >= 36.0
-                            }
-                            Annotation::Mosaic { points, .. } => !points.is_empty(),
-                            _ => true,
-                        };
-                        if valid {
-                            state.history.push(draft);
-                        }
-                    }
-                    state.mode = InteractionMode::Ready;
-                    state.request_redraw();
-                }
-                _ => {}
             }
             0
         }
@@ -2613,34 +2652,7 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_CAPTURECHANGED_MSG => {
             if (lparam as HWND) != hwnd {
-                match state.mode {
-                    InteractionMode::DraggingSelection { .. } => {
-                        if state
-                            .selection
-                            .is_some_and(|sel| sel.width() >= 4 && sel.height() >= 4)
-                        {
-                            state.mode = InteractionMode::Ready;
-                            state.recompute_bars();
-                        } else {
-                            state.selection = None;
-                            state.mode = InteractionMode::Hover;
-                        }
-                        state.request_redraw();
-                    }
-                    InteractionMode::DrawingAnnotation => {
-                        state.active_draft = None;
-                        state.mode = InteractionMode::Ready;
-                        state.request_redraw();
-                    }
-                    InteractionMode::MovingSelection { .. }
-                    | InteractionMode::ResizingSelection { .. }
-                    | InteractionMode::DraggingBadge { .. } => {
-                        state.mode = InteractionMode::Ready;
-                        state.recompute_bars();
-                        state.request_redraw();
-                    }
-                    InteractionMode::Hover | InteractionMode::Ready => {}
-                }
+                state.handle_capture_lost();
             }
             0
         }
@@ -2649,7 +2661,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             state.hwnd = std::ptr::null_mut();
             unsafe {
                 KillTimer(hwnd, TIMER_TOAST_CLEAR);
-                if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd {
+                if GetCapture() == hwnd {
                     ReleaseCapture();
                 }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -3003,5 +3015,142 @@ mod tests {
             .expect("export full stitched");
         assert_eq!((ew, eh), (img_w, img_h));
         assert_eq!(exported.len(), (img_w as usize) * (img_h as usize) * 4);
+    }
+
+    fn make_synthetic_overlay(window_rects: Vec<ScreenRect>) -> OverlayState {
+        let w = 800u32;
+        let h = 600u32;
+        let vbounds = ScreenRect::new(0, 0, w as i32, h as i32);
+        let mon = MonitorInfo {
+            bounds: vbounds,
+            work_area: vbounds,
+            dpi: 96,
+        };
+        let capture = DesktopCapture {
+            virtual_bounds: vbounds,
+            base_pixmap: Pixmap::new(w, h).expect("base pixmap"),
+            dimmed_pixmap: Pixmap::new(w, h).expect("dimmed pixmap"),
+            monitors: vec![mon],
+            window_rects,
+        };
+        OverlayState::new(capture).expect("synthetic overlay state")
+    }
+
+    #[test]
+    fn hover_click_locks_snap_rect_even_with_sync_capture_changed() {
+        let snap_win = ScreenRect::new(100, 80, 520, 380);
+        let mut state = make_synthetic_overlay(vec![snap_win]);
+        state.hover_snap_rect = snap_win;
+
+        // Simulate WM_LBUTTONDOWN in Hover mode (initial 0x0 selection).
+        state.mode = InteractionMode::DraggingSelection {
+            start_x: 220,
+            start_y: 160,
+        };
+        state.selection = Some(ScreenRect::new(220, 160, 220, 160));
+
+        // Simulate fixed WM_LBUTTONUP order: commit first, then synchronous ReleaseCapture -> WM_CAPTURECHANGED.
+        state.handle_left_button_up(223, 162); // < 6px drag -> click-to-snap
+        assert_eq!(state.mode, InteractionMode::Ready);
+        assert_eq!(state.selection, Some(snap_win));
+        assert!(state.toolbar_layout.is_some());
+
+        state.handle_capture_lost();
+        assert_eq!(state.mode, InteractionMode::Ready);
+        assert_eq!(state.selection, Some(snap_win));
+        assert!(state.toolbar_layout.is_some());
+    }
+
+    #[test]
+    fn drag_selection_and_annotations_commit_before_release_capture() {
+        let mut state = make_synthetic_overlay(vec![ScreenRect::new(10, 10, 200, 200)]);
+        // Drag >= 6px selects dragged rect instead of hover_snap_rect.
+        state.mode = InteractionMode::DraggingSelection {
+            start_x: 50,
+            start_y: 60,
+        };
+        state.selection = Some(ScreenRect::new(50, 60, 300, 260));
+        state.handle_left_button_up(300, 260);
+        state.handle_capture_lost();
+        assert_eq!(state.mode, InteractionMode::Ready);
+        assert_eq!(state.selection, Some(ScreenRect::new(50, 60, 300, 260)));
+        assert!(state.toolbar_layout.is_some());
+
+        // Drawing Rect commits cleanly before ReleaseCapture -> WM_CAPTURECHANGED.
+        state.mode = InteractionMode::DrawingAnnotation;
+        state.active_draft = Some(Annotation::Rect {
+            rect: ScreenRect::new(80, 90, 180, 160),
+            color: ANNOTATION_PALETTE[0],
+            stroke_width: 3.0,
+        });
+        state.handle_left_button_up(180, 160);
+        state.handle_capture_lost();
+        assert_eq!(state.mode, InteractionMode::Ready);
+        assert!(state.active_draft.is_none());
+        assert_eq!(state.history.items().len(), 1);
+
+        // Drawing Arrow commits cleanly.
+        state.mode = InteractionMode::DrawingAnnotation;
+        state.active_draft = Some(Annotation::Arrow {
+            start: (100.0, 100.0),
+            end: (160.0, 140.0),
+            color: ANNOTATION_PALETTE[1],
+            stroke_width: 3.0,
+        });
+        state.handle_left_button_up(160, 140);
+        state.handle_capture_lost();
+        assert_eq!(state.mode, InteractionMode::Ready);
+        assert_eq!(state.history.items().len(), 2);
+
+        // Drawing Mosaic commits cleanly.
+        state.mode = InteractionMode::DrawingAnnotation;
+        state.active_draft = Some(Annotation::Mosaic {
+            mode: MosaicMode::Pixelate,
+            brush_radius: 16.0,
+            block_size: 10,
+            points: vec![(120.0, 120.0), (140.0, 125.0)],
+        });
+        state.handle_left_button_up(140, 125);
+        state.handle_capture_lost();
+        assert_eq!(state.mode, InteractionMode::Ready);
+        assert_eq!(state.history.items().len(), 3);
+    }
+
+    #[test]
+    fn external_capture_loss_safely_rolls_back_in_progress_interactions() {
+        let mut state = make_synthetic_overlay(vec![]);
+
+        // External focus loss during 0x0 click-drag reverts cleanly to Hover.
+        state.mode = InteractionMode::DraggingSelection {
+            start_x: 100,
+            start_y: 100,
+        };
+        state.selection = Some(ScreenRect::new(100, 100, 100, 100));
+        state.handle_capture_lost();
+        assert_eq!(state.mode, InteractionMode::Hover);
+        assert!(state.selection.is_none());
+
+        // External focus loss during valid drag (>= 4x4) preserves the selection in Ready mode.
+        state.mode = InteractionMode::DraggingSelection {
+            start_x: 100,
+            start_y: 100,
+        };
+        state.selection = Some(ScreenRect::new(100, 100, 240, 220));
+        state.handle_capture_lost();
+        assert_eq!(state.mode, InteractionMode::Ready);
+        assert_eq!(state.selection, Some(ScreenRect::new(100, 100, 240, 220)));
+        assert!(state.toolbar_layout.is_some());
+
+        // External focus loss while drawing discards unfinished draft without polluting history.
+        state.mode = InteractionMode::DrawingAnnotation;
+        state.active_draft = Some(Annotation::Rect {
+            rect: ScreenRect::new(120, 120, 200, 190),
+            color: ANNOTATION_PALETTE[0],
+            stroke_width: 3.0,
+        });
+        state.handle_capture_lost();
+        assert_eq!(state.mode, InteractionMode::Ready);
+        assert!(state.active_draft.is_none());
+        assert!(state.history.items().is_empty());
     }
 }

@@ -13,6 +13,20 @@ use crate::state::DesktopAppState;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const TRAY_ID: &str = "limes-tray";
+const TRAY_ICON_PNG_BYTES: &[u8] = include_bytes!("../icons/tray.png");
+
+/// Loads the high-contrast transparent-background ribbon "R" icon optimized for small
+/// system tray rendering on both light and dark taskbars, falling back to the window icon.
+fn load_tray_icon(app: &AppHandle) -> Option<tauri::image::Image<'static>> {
+    match tauri::image::Image::from_bytes(TRAY_ICON_PNG_BYTES) {
+        Ok(img) => Some(img.to_owned()),
+        Err(err) => {
+            warn!(%err, "failed decoding embedded tray.png; falling back to default window icon");
+            app.default_window_icon()
+                .map(|i| tauri::image::Image::new_owned(i.rgba().to_vec(), i.width(), i.height()))
+        }
+    }
+}
 
 /// Builds a subtle blinking variant of the default tray icon (dimmed base + crisp unread dot
 /// in the upper-right corner) purely in memory with zero external asset files.
@@ -89,9 +103,9 @@ pub fn start_tray_blink(app: &AppHandle) {
     let running = std::sync::Arc::clone(&state.tray_blink_running);
 
     tauri::async_runtime::spawn(async move {
-        let normal_icon = app_handle.default_window_icon().map(|i| i.to_owned());
+        let normal_icon = load_tray_icon(&app_handle);
         let Some(normal_icon) = normal_icon else {
-            warn!("default window icon unavailable; skipping tray blink animation");
+            warn!("tray icon unavailable; skipping tray blink animation");
             running.store(false, Ordering::Release);
             return;
         };
@@ -146,7 +160,7 @@ pub fn stop_tray_blink(app: &AppHandle) {
     state.tray_blinking.store(false, Ordering::Release);
 
     if let Some(tray) = app.tray_by_id(TRAY_ID)
-        && let Some(icon) = app.default_window_icon().cloned()
+        && let Some(icon) = load_tray_icon(app)
         && let Err(err) = tray.set_icon(Some(icon))
     {
         warn!(%err, "failed restoring tray icon on stop_tray_blink");
@@ -213,7 +227,10 @@ pub fn attach_close_to_tray_handler(window: &WebviewWindow) {
         WindowEvent::Destroyed => {
             let app = win_clone.app_handle();
             if app.get_webview_window(MAIN_WINDOW_LABEL).is_none() {
-                app.state::<DesktopAppState>().set_active_conv_id(None);
+                let state = app.state::<DesktopAppState>();
+                state.set_active_conv_id(None);
+                // Safety net: ensure hotkeys never stay suspended if main window closes mid-recording.
+                state.set_hotkeys_suspended(false);
             }
         }
         WindowEvent::Focused(true) => {
@@ -432,7 +449,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
+    if let Some(icon) = load_tray_icon(app) {
         tray_builder = tray_builder.icon(icon);
     }
 

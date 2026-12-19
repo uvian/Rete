@@ -268,6 +268,7 @@ pub fn run() {
             commands_6b::import_chat_wallpaper,
             commands_6b::read_chat_wallpaper,
             commands_6b::get_shortcut_status,
+            commands_6b::set_hotkeys_suspended,
             commands_6b::get_storage_stats,
             commands_6b::cleanup_storage,
             commands_6b::change_recv_dir,

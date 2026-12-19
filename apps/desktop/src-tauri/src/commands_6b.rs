@@ -1420,6 +1420,11 @@ pub fn get_shortcut_status(state: State<'_, DesktopAppState>) -> Vec<ShortcutSta
         .unwrap_or_default()
 }
 
+#[tauri::command]
+pub fn set_hotkeys_suspended(state: State<'_, DesktopAppState>, suspended: bool) {
+    state.set_hotkeys_suspended(suspended);
+}
+
 // ---------------------------------------------------------------------------
 // 6. Storage Stats, Cleanup, Migration, Backup/Restore & Readable Export
 // ---------------------------------------------------------------------------

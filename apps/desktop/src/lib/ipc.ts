@@ -920,6 +920,10 @@ export const limesApi = {
     return invoke<ShortcutStatusDto[]>("get_shortcut_status");
   },
 
+  setHotkeysSuspended(suspended: boolean): Promise<void> {
+    return invoke<void>("set_hotkeys_suspended", { suspended });
+  },
+
   getStorageStats(): Promise<StorageStatsDto> {
     return invoke<StorageStatsDto>("get_storage_stats");
   },

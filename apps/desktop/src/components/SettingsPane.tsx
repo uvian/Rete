@@ -28,6 +28,7 @@ import {
   Trash2,
   Upload,
   User,
+  X,
 } from "lucide-react";
 import {
   ACCENT_PRESETS,
@@ -160,6 +161,255 @@ function Switch({
   );
 }
 
+type ShortcutFieldId =
+  | "quick_lock"
+  | "show_main"
+  | "screenshot"
+  | "hide_screenshot";
+
+function mapCodeToShortcutKey(code: string): string | null {
+  if (/^Key[A-Z]$/.test(code)) {
+    return code.slice(3);
+  }
+  if (/^Digit[0-9]$/.test(code)) {
+    return code.slice(5);
+  }
+  if (/^F([1-9]|1[0-2])$/.test(code)) {
+    return code;
+  }
+  if (code === "Space") return "Space";
+  if (code === "Enter" || code === "NumpadEnter") return "Enter";
+  if (code === "Tab") return "Tab";
+  return null;
+}
+
+function isPureModifierCode(code: string): boolean {
+  return (
+    code === "ControlLeft" ||
+    code === "ControlRight" ||
+    code === "AltLeft" ||
+    code === "AltRight" ||
+    code === "ShiftLeft" ||
+    code === "ShiftRight" ||
+    code === "MetaLeft" ||
+    code === "MetaRight"
+  );
+}
+
+function collectModifierLabels(e: {
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  metaKey: boolean;
+}): string[] {
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push("Ctrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (e.metaKey) mods.push("Win");
+  return mods;
+}
+
+function renderShortcutStatusBadge(status?: ShortcutStatusDto) {
+  if (!status) return null;
+  if (status.registered) {
+    return (
+      <span className="rounded bg-[#E8F8E7] px-1.5 py-0.5 text-[10px] font-medium text-[#1D7F14] dark:bg-[#1D3521] dark:text-[#6CD368]">
+        已注册生效
+      </span>
+    );
+  }
+  if (!status.shortcut.trim() || status.conflict_reason === "未启用") {
+    return (
+      <span className="rounded bg-[var(--lm-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-text-muted)]">
+        未启用
+      </span>
+    );
+  }
+  return (
+    <span className="min-w-0 rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] [overflow-wrap:anywhere] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+      冲突：{status.conflict_reason}
+    </span>
+  );
+}
+
+interface ShortcutRecorderInputProps {
+  id: ShortcutFieldId;
+  value: string;
+  placeholder: string;
+  ariaLabel: string;
+  recording: boolean;
+  onStartRecording: (id: ShortcutFieldId) => void;
+  onStopRecording: (id: ShortcutFieldId) => void;
+  onChange: (next: string) => void;
+}
+
+function ShortcutRecorderInput({
+  id,
+  value,
+  placeholder,
+  ariaLabel,
+  recording,
+  onStartRecording,
+  onStopRecording,
+  onChange,
+}: ShortcutRecorderInputProps) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const snapshotValueRef = useRef<string>(value);
+  const [liveMods, setLiveMods] = useState<string[]>([]);
+  const [hint, setHint] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!recording) {
+      setLiveMods([]);
+      setHint(null);
+      return;
+    }
+    const handleWindowBlur = () => {
+      onChange(snapshotValueRef.current);
+      setLiveMods([]);
+      setHint(null);
+      onStopRecording(id);
+      inputRef.current?.blur();
+    };
+    window.addEventListener("blur", handleWindowBlur);
+    return () => window.removeEventListener("blur", handleWindowBlur);
+  }, [id, onChange, onStopRecording, recording]);
+
+  const handleFocus = () => {
+    snapshotValueRef.current = value;
+    setLiveMods([]);
+    setHint(null);
+    onStartRecording(id);
+  };
+
+  const handleBlur = () => {
+    setLiveMods([]);
+    setHint(null);
+    onStopRecording(id);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!recording) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.nativeEvent.stopPropagation();
+
+    if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+      onChange(snapshotValueRef.current);
+      setLiveMods([]);
+      setHint(null);
+      onStopRecording(id);
+      inputRef.current?.blur();
+      return;
+    }
+
+    if (
+      (e.code === "Backspace" || e.code === "Delete") &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      !e.metaKey
+    ) {
+      snapshotValueRef.current = "";
+      onChange("");
+      setLiveMods([]);
+      setHint(null);
+      onStopRecording(id);
+      inputRef.current?.blur();
+      return;
+    }
+
+    const mods = collectModifierLabels(e);
+    if (isPureModifierCode(e.code)) {
+      setLiveMods(mods);
+      setHint(null);
+      return;
+    }
+
+    const mainKey = mapCodeToShortcutKey(e.code);
+    if (!mainKey) {
+      setHint("暂不支持该按键，请使用 A-Z、0-9 或 F1-F12");
+      return;
+    }
+    if (mods.length === 0) {
+      setLiveMods([]);
+      setHint("需配合 Ctrl / Alt / Shift 组合键");
+      return;
+    }
+
+    const combo = [...mods, mainKey].join("+");
+    snapshotValueRef.current = combo;
+    onChange(combo);
+    setLiveMods([]);
+    setHint(null);
+    onStopRecording(id);
+    inputRef.current?.blur();
+  };
+
+  const handleKeyUp = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!recording) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setLiveMods(collectModifierLabels(e));
+  };
+
+  const displayValue = recording
+    ? liveMods.length > 0
+      ? `${liveMods.join("+")}+…`
+      : ""
+    : value;
+  const displayPlaceholder = recording ? "请按下组合键…" : value ? placeholder : "未启用（点击录制）";
+
+  return (
+    <div className="flex shrink-0 flex-col items-end gap-1">
+      <div className="relative flex items-center" data-shortcut-recorder="true">
+        <input
+          ref={inputRef}
+          type="text"
+          readOnly
+          data-shortcut-recorder="true"
+          aria-label={ariaLabel}
+          value={displayValue}
+          placeholder={displayPlaceholder}
+          onFocus={handleFocus}
+          onBlur={handleBlur}
+          onKeyDown={handleKeyDown}
+          onKeyUp={handleKeyUp}
+          className={`h-8 w-48 cursor-pointer rounded-md border bg-[var(--lm-canvas-bg)] pr-7 pl-2.5 text-center font-mono text-xs transition select-none focus:outline-none ${
+            recording
+              ? "border-[var(--lm-brand)] text-[var(--lm-brand-text)] ring-2 ring-[var(--lm-brand)]/20 placeholder:font-sans placeholder:text-[var(--lm-brand-text)]"
+              : value
+                ? "border-[var(--lm-border)] text-[var(--lm-text-primary)] hover:border-[var(--lm-brand)]/60"
+                : "border-[var(--lm-border)] text-[var(--lm-text-muted)] placeholder:font-sans hover:border-[var(--lm-brand)]/60"
+          }`}
+        />
+        {!recording && value ? (
+          <button
+            type="button"
+            title="清空快捷键（停用）"
+            aria-label={`清空${ariaLabel}`}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              snapshotValueRef.current = "";
+              onChange("");
+              setHint(null);
+            }}
+            className="absolute right-1.5 inline-flex h-5 w-5 items-center justify-center rounded text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+          >
+            <X size={12} strokeWidth={1.75} />
+          </button>
+        ) : null}
+      </div>
+      {hint ? (
+        <span className="text-[10.5px] text-[#C86600] dark:text-[#FFB156]">
+          {hint}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 export function SettingsPane({
   isCompact,
   isDark,
@@ -245,6 +495,8 @@ export function SettingsPane({
   );
   const [hideScreenshotShortcutDraft, setHideScreenshotShortcutDraft] =
     useState(appSettings.shortcut_hide_screenshot);
+  const [recordingShortcutId, setRecordingShortcutId] =
+    useState<ShortcutFieldId | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
 
   // LAN signed auto-update UI state
@@ -369,6 +621,8 @@ export function SettingsPane({
   useEffect(() => {
     if (category === "shortcuts") {
       void refreshShortcutStatus();
+    } else {
+      setRecordingShortcutId(null);
     }
   }, [
     category,
@@ -377,6 +631,24 @@ export function SettingsPane({
     appSettings.shortcut_screenshot,
     appSettings.shortcut_hide_screenshot,
   ]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const suspended = recordingShortcutId !== null;
+    void limesApi.setHotkeysSuspended(suspended).catch(() => {
+      // Ignore transient IPC errors
+    });
+  }, [recordingShortcutId]);
+
+  useEffect(() => {
+    return () => {
+      if (isTauriRuntime()) {
+        void limesApi.setHotkeysSuspended(false).catch(() => {
+          // Ignore on teardown
+        });
+      }
+    };
+  }, []);
 
   const handleSaveProfile = async () => {
     const trimmedName = displayName.trim();
@@ -489,8 +761,8 @@ export function SettingsPane({
     const seen = new Map<string, string>();
     for (const item of entries) {
       if (!item.raw) {
-        onNotify(`「${item.label}」快捷键不能为空`, "error");
-        return;
+        // Empty shortcut disables this global hotkey (supported by backend).
+        continue;
       }
       const parts = item.raw
         .split("+")
@@ -2135,24 +2407,20 @@ export function SettingsPane({
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
                       <span>一键安全锁屏</span>
-                      {lockStatus ? (
-                        lockStatus.registered ? (
-                          <span className="rounded bg-[#E8F8E7] px-1.5 py-0.5 text-[10px] font-medium text-[#1D7F14] dark:bg-[#1D3521] dark:text-[#6CD368]">
-                            已注册生效
-                          </span>
-                        ) : (
-                          <span className="min-w-0 rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] [overflow-wrap:anywhere] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
-                            冲突：{lockStatus.conflict_reason}
-                          </span>
-                        )
-                      ) : null}
+                      {renderShortcutStatusBadge(lockStatus)}
                     </div>
                   </div>
-                  <input
+                  <ShortcutRecorderInput
+                    id="quick_lock"
                     value={lockShortcutDraft}
-                    onChange={(e) => setLockShortcutDraft(e.target.value)}
                     placeholder="Ctrl+Alt+Shift+L"
-                    className="h-8 w-44 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 font-mono text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                    ariaLabel="一键安全锁屏快捷键"
+                    recording={recordingShortcutId === "quick_lock"}
+                    onStartRecording={(id) => setRecordingShortcutId(id)}
+                    onStopRecording={(id) =>
+                      setRecordingShortcutId((prev) => (prev === id ? null : prev))
+                    }
+                    onChange={setLockShortcutDraft}
                   />
                 </div>
 
@@ -2160,24 +2428,20 @@ export function SettingsPane({
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
                       <span>唤起 / 显示主窗口</span>
-                      {showStatus ? (
-                        showStatus.registered ? (
-                          <span className="rounded bg-[#E8F8E7] px-1.5 py-0.5 text-[10px] font-medium text-[#1D7F14] dark:bg-[#1D3521] dark:text-[#6CD368]">
-                            已注册生效
-                          </span>
-                        ) : (
-                          <span className="min-w-0 rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] [overflow-wrap:anywhere] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
-                            冲突：{showStatus.conflict_reason}
-                          </span>
-                        )
-                      ) : null}
+                      {renderShortcutStatusBadge(showStatus)}
                     </div>
                   </div>
-                  <input
+                  <ShortcutRecorderInput
+                    id="show_main"
                     value={showMainShortcutDraft}
-                    onChange={(e) => setShowMainShortcutDraft(e.target.value)}
                     placeholder="Ctrl+Alt+W"
-                    className="h-8 w-44 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 font-mono text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                    ariaLabel="唤起主窗口快捷键"
+                    recording={recordingShortcutId === "show_main"}
+                    onStartRecording={(id) => setRecordingShortcutId(id)}
+                    onStopRecording={(id) =>
+                      setRecordingShortcutId((prev) => (prev === id ? null : prev))
+                    }
+                    onChange={setShowMainShortcutDraft}
                   />
                 </div>
 
@@ -2185,24 +2449,20 @@ export function SettingsPane({
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
                       <span>屏幕截图</span>
-                      {screenshotStatus ? (
-                        screenshotStatus.registered ? (
-                          <span className="rounded bg-[#E8F8E7] px-1.5 py-0.5 text-[10px] font-medium text-[#1D7F14] dark:bg-[#1D3521] dark:text-[#6CD368]">
-                            已注册生效
-                          </span>
-                        ) : (
-                          <span className="min-w-0 rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] [overflow-wrap:anywhere] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
-                            冲突：{screenshotStatus.conflict_reason}
-                          </span>
-                        )
-                      ) : null}
+                      {renderShortcutStatusBadge(screenshotStatus)}
                     </div>
                   </div>
-                  <input
+                  <ShortcutRecorderInput
+                    id="screenshot"
                     value={screenshotShortcutDraft}
-                    onChange={(e) => setScreenshotShortcutDraft(e.target.value)}
                     placeholder="Ctrl+Alt+A"
-                    className="h-8 w-44 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 font-mono text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                    ariaLabel="屏幕截图快捷键"
+                    recording={recordingShortcutId === "screenshot"}
+                    onStartRecording={(id) => setRecordingShortcutId(id)}
+                    onStopRecording={(id) =>
+                      setRecordingShortcutId((prev) => (prev === id ? null : prev))
+                    }
+                    onChange={setScreenshotShortcutDraft}
                   />
                 </div>
 
@@ -2210,32 +2470,26 @@ export function SettingsPane({
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
                       <span>隐藏主窗截图</span>
-                      {hideScreenshotStatus ? (
-                        hideScreenshotStatus.registered ? (
-                          <span className="rounded bg-[#E8F8E7] px-1.5 py-0.5 text-[10px] font-medium text-[#1D7F14] dark:bg-[#1D3521] dark:text-[#6CD368]">
-                            已注册生效
-                          </span>
-                        ) : (
-                          <span className="min-w-0 rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] [overflow-wrap:anywhere] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
-                            冲突：{hideScreenshotStatus.conflict_reason}
-                          </span>
-                        )
-                      ) : null}
+                      {renderShortcutStatusBadge(hideScreenshotStatus)}
                     </div>
                   </div>
-                  <input
+                  <ShortcutRecorderInput
+                    id="hide_screenshot"
                     value={hideScreenshotShortcutDraft}
-                    onChange={(e) =>
-                      setHideScreenshotShortcutDraft(e.target.value)
-                    }
                     placeholder="Ctrl+Alt+Shift+A"
-                    className="h-8 w-44 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 font-mono text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                    ariaLabel="隐藏主窗截图快捷键"
+                    recording={recordingShortcutId === "hide_screenshot"}
+                    onStartRecording={(id) => setRecordingShortcutId(id)}
+                    onStopRecording={(id) =>
+                      setRecordingShortcutId((prev) => (prev === id ? null : prev))
+                    }
+                    onChange={setHideScreenshotShortcutDraft}
                   />
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--lm-border-subtle)] pt-3">
                   <span className="text-[11px] text-[var(--lm-text-muted)]">
-                    格式示例：Ctrl+Alt+A、Ctrl+Alt+Shift+A（需包含组合键）
+                    点击录制框按下组合键 · Esc 取消 · Backspace 清空停用
                   </span>
                   <button
                     type="button"

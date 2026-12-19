@@ -210,6 +210,14 @@ impl DesktopAppState {
         }
     }
 
+    pub fn set_hotkeys_suspended(&self, suspended: bool) {
+        if let Ok(guard) = self.hotkeys.lock()
+            && let Some(mgr) = guard.as_ref()
+        {
+            mgr.set_suspended(suspended);
+        }
+    }
+
     pub fn set_active_nudge(&self, nudge: Option<ActiveNudgeDto>) {
         if let Ok(mut guard) = self.active_nudge.lock() {
             *guard = nudge;

@@ -1,5 +1,5 @@
 import { Fragment, memo, useMemo } from "react";
-import { BUNDLED_EMOJI_REGEX, getEmojiSvgSrc } from "../../lib/twemojiAssets";
+import { BUNDLED_EMOJI_REGEX, getEmojiSvgSrc } from "../../lib/notoEmojiAssets";
 
 interface EmojiGlyphProps {
   emoji: string;
@@ -10,7 +10,7 @@ interface EmojiGlyphProps {
 }
 
 /**
- * Renders a single emoji using our 100% offline bundled Twemoji SVG (borderless, crisp at any DPI),
+ * Renders a single emoji using our 100% offline bundled Google Noto Color Emoji SVG (borderless, crisp at any DPI),
  * keeping standard Unicode text in `alt` for accessibility & clipboard copy and falling back cleanly
  * for any uncommon Unicode emoji outside the bundled set.
  */

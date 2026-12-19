@@ -460,6 +460,7 @@ struct HotkeyShared {
     statuses: Vec<ShortcutStatusDto>,
     generation: u64,
     applied_generation: u64,
+    suspended: bool,
 }
 
 pub struct GlobalHotkeyManager {
@@ -476,6 +477,7 @@ impl GlobalHotkeyManager {
                 statuses: Vec::new(),
                 generation: 1,
                 applied_generation: 0,
+                suspended: false,
             }),
             Condvar::new(),
         ));
@@ -547,10 +549,35 @@ impl GlobalHotkeyManager {
                 return Vec::new();
             };
             guard.desired = cfg;
+            guard.suspended = false;
             guard.generation = guard.generation.saturating_add(1);
             guard.generation
         };
 
+        self.notify_and_wait(target_gen);
+        self.statuses()
+    }
+
+    /// Temporarily suspends (unregisters) or resumes global hotkeys so shortcut recorder inputs
+    /// can capture currently bound combinations (e.g. `Ctrl+Alt+A`) without triggering actions.
+    /// Last known registration statuses remain cached while suspended to avoid badge flicker.
+    pub fn set_suspended(&self, suspended: bool) {
+        let target_gen = {
+            let Ok(mut guard) = self.shared.0.lock() else {
+                return;
+            };
+            if guard.suspended == suspended {
+                return;
+            }
+            guard.suspended = suspended;
+            guard.generation = guard.generation.saturating_add(1);
+            guard.generation
+        };
+
+        self.notify_and_wait(target_gen);
+    }
+
+    fn notify_and_wait(&self, target_gen: u64) {
         #[cfg(target_os = "windows")]
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_USER};
@@ -565,24 +592,20 @@ impl GlobalHotkeyManager {
             }
             let (lock, cvar) = &*self.shared;
             if let Ok(guard) = lock.lock() {
-                let res = cvar.wait_timeout_while(guard, Duration::from_millis(500), |s| {
+                let _ = cvar.wait_timeout_while(guard, Duration::from_millis(500), |s| {
                     s.applied_generation < target_gen
                 });
-                if let Ok((g, _)) = res {
-                    return g.statuses.clone();
-                }
             }
-            self.statuses()
         }
 
         #[cfg(not(target_os = "windows"))]
         {
             if let Ok(mut guard) = self.shared.0.lock() {
-                guard.statuses = build_non_win_statuses(&guard.desired);
+                if !guard.suspended {
+                    guard.statuses = build_non_win_statuses(&guard.desired);
+                }
                 guard.applied_generation = target_gen;
-                return guard.statuses.clone();
             }
-            Vec::new()
         }
     }
 
@@ -657,8 +680,7 @@ fn run_win32_hotkey_loop(
         *slot = Some(tid);
     }
 
-    let register_all = |cfg: &ShortcutsConfig| -> Vec<ShortcutStatusDto> {
-        // Clear any previously registered hotkeys on this thread.
+    let unregister_all = || {
         for id in [
             HOTKEY_ID_QUICK_LOCK,
             HOTKEY_ID_SHOW_MAIN,
@@ -670,6 +692,11 @@ fn run_win32_hotkey_loop(
                 UnregisterHotKey(std::ptr::null_mut(), id);
             }
         }
+    };
+
+    let register_all = |cfg: &ShortcutsConfig| -> Vec<ShortcutStatusDto> {
+        // Clear any previously registered hotkeys on this thread.
+        unregister_all();
 
         let specs = [
             (
@@ -785,14 +812,21 @@ fn run_win32_hotkey_loop(
     };
 
     let apply_latest = || {
-        let (cfg, generation) = match shared.0.lock() {
-            Ok(g) => (g.desired.clone(), g.generation),
+        let (cfg, generation, suspended) = match shared.0.lock() {
+            Ok(g) => (g.desired.clone(), g.generation, g.suspended),
             Err(_) => return,
         };
-        let statuses = register_all(&cfg);
-        if let Ok(mut g) = shared.0.lock() {
-            g.statuses = statuses;
-            g.applied_generation = generation;
+        if suspended {
+            unregister_all();
+            if let Ok(mut g) = shared.0.lock() {
+                g.applied_generation = generation;
+            }
+        } else {
+            let statuses = register_all(&cfg);
+            if let Ok(mut g) = shared.0.lock() {
+                g.statuses = statuses;
+                g.applied_generation = generation;
+            }
         }
         shared.1.notify_all();
     };
@@ -810,6 +844,9 @@ fn run_win32_hotkey_loop(
                 apply_latest();
             }
             WM_HOTKEY => {
+                if shared.0.lock().map(|g| g.suspended).unwrap_or(false) {
+                    continue;
+                }
                 let hk_id = msg.wParam as i32;
                 let state = app.state::<DesktopAppState>();
                 match hk_id {
