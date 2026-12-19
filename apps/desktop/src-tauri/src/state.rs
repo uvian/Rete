@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 
 use lm_core::LimesCore;
+use lm_core::web_share::WebShareManager;
+use lm_ocr::{OcrConfig, OcrEngine, resolve_model_dir};
 use lm_storage::LimesConfig;
 use tauri::Wry;
 use tauri::menu::MenuItem;
@@ -36,6 +38,8 @@ pub struct DesktopAppState {
     pub clipboard_paused: Arc<AtomicBool>,
     pub clipboard_ignore_sensitive: Arc<AtomicBool>,
     pub clipboard_self_seq: Arc<AtomicU32>,
+    pub ocr_engine: Arc<OcrEngine>,
+    pub web_share: Arc<WebShareManager>,
 }
 
 const MAX_MEMORY_THUMB_ENTRIES: usize = 256;
@@ -68,6 +72,24 @@ impl BoundedThumbCache {
 
 impl DesktopAppState {
     pub fn new(core: Arc<LimesCore>, data_dir: PathBuf, config: LimesConfig) -> Self {
+        let resolved_model_dir = resolve_model_dir(
+            std::path::Path::new(&config.ocr.model_dir),
+            std::slice::from_ref(&data_dir),
+        );
+        let ocr_cfg = OcrConfig {
+            enabled: config.ocr.enabled,
+            model_dir: resolved_model_dir,
+            det_model: config.ocr.det_model.clone(),
+            cls_model: config.ocr.cls_model.clone(),
+            rec_model: config.ocr.rec_model.clone(),
+            dict_file: config.ocr.dict_file.clone(),
+            max_threads: config.ocr.max_threads,
+            idle_unload_secs: config.ocr.idle_unload_secs,
+            ..OcrConfig::default()
+        };
+        let ocr_engine = Arc::new(OcrEngine::new(ocr_cfg));
+        let web_share = Arc::new(WebShareManager::new());
+
         Self {
             core,
             data_dir,
@@ -87,6 +109,8 @@ impl DesktopAppState {
             clipboard_paused: Arc::new(AtomicBool::new(false)),
             clipboard_ignore_sensitive: Arc::new(AtomicBool::new(true)),
             clipboard_self_seq: Arc::new(AtomicU32::new(0)),
+            ocr_engine,
+            web_share,
         }
     }
 

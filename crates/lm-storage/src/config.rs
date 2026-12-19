@@ -343,6 +343,35 @@ impl Default for AppearanceConfig {
     }
 }
 
+/// `[ocr]` section persisted in `<DataDir>/limes.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrSettingsConfig {
+    pub enabled: bool,
+    pub model_dir: String,
+    pub det_model: String,
+    pub cls_model: String,
+    pub rec_model: String,
+    pub dict_file: String,
+    pub max_threads: usize,
+    pub idle_unload_secs: u64,
+}
+
+impl Default for OcrSettingsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model_dir: "assets/models/ocr".to_string(),
+            det_model: "ch_PP-OCRv4_det_infer.onnx".to_string(),
+            cls_model: "ch_ppocr_mobile_v2.0_cls_infer.onnx".to_string(),
+            rec_model: "ch_PP-OCRv4_rec_infer.onnx".to_string(),
+            dict_file: "ppocr_keys_v1.txt".to_string(),
+            max_threads: 0,
+            idle_unload_secs: 600,
+        }
+    }
+}
+
 /// Root configuration stored in `<DataDir>/limes.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -355,6 +384,7 @@ pub struct LimesConfig {
     pub privacy: PrivacyConfig,
     pub network: NetworkSettingsConfig,
     pub shortcuts: ShortcutsConfig,
+    pub ocr: OcrSettingsConfig,
 }
 
 impl LimesConfig {
@@ -488,6 +518,7 @@ relay_enabled = false
         assert!(!parsed.network.relay_enabled);
         assert_eq!(parsed.appearance, AppearanceConfig::default());
         assert_eq!(parsed.notifications.notify_style, "popup");
+        assert_eq!(parsed.ocr, OcrSettingsConfig::default());
     }
 
     #[test]

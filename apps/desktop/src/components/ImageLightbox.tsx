@@ -13,6 +13,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { isTauriRuntime, limesApi } from "../lib/ipc";
+import { OcrResultModal, type OcrTargetRequest } from "./OcrResultModal";
 import { Tooltip } from "./ui/Tooltip";
 
 export interface LightboxImageItem {
@@ -26,6 +27,7 @@ interface ImageLightboxProps {
   items: LightboxImageItem[];
   initialIndex: number;
   onClose: () => void;
+  onRequestOcr?: (target: OcrTargetRequest) => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
 }
 
@@ -33,6 +35,7 @@ export function ImageLightbox({
   items,
   initialIndex,
   onClose,
+  onRequestOcr,
   onNotify,
 }: ImageLightboxProps) {
   const [index, setIndex] = useState(
@@ -41,6 +44,9 @@ export function ImageLightbox({
   const [scale, setScale] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [fullSrcMap, setFullSrcMap] = useState<Record<string, string>>({});
+  const [localOcrTarget, setLocalOcrTarget] = useState<OcrTargetRequest | null>(
+    null,
+  );
 
   const current = items[index];
   const currentPath = current?.localPath ?? "";
@@ -71,6 +77,7 @@ export function ImageLightbox({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (localOcrTarget) return;
       if (e.key === "Escape") onClose();
       if (e.key === "ArrowLeft" && index > 0) setIndex((i) => i - 1);
       if (e.key === "ArrowRight" && index < items.length - 1)
@@ -82,7 +89,7 @@ export function ImageLightbox({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [index, items.length, onClose]);
+  }, [index, items.length, localOcrTarget, onClose]);
 
   if (!current) return null;
 
@@ -232,14 +239,25 @@ export function ImageLightbox({
               贴图
             </button>
           </Tooltip>
-          <Tooltip label="提取图片文字 (OCR)" side="bottom">
+          <Tooltip label="识别图片中的文字" side="bottom">
             <button
               type="button"
-              onClick={() => onNotify("离线文字识别功能即将开放")}
-              className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+              onClick={() => {
+                const req: OcrTargetRequest = {
+                  fileName: current.fileName,
+                  localPath: current.localPath,
+                  previewSrc: activeSrc || null,
+                };
+                if (onRequestOcr) {
+                  onRequestOcr(req);
+                } else {
+                  setLocalOcrTarget(req);
+                }
+              }}
+              className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-white"
             >
               <ScanText size={14} strokeWidth={1.75} />
-              OCR
+              识别文字
             </button>
           </Tooltip>
 
@@ -308,6 +326,12 @@ export function ImageLightbox({
           </button>
         ) : null}
       </div>
+
+      <OcrResultModal
+        target={localOcrTarget}
+        onClose={() => setLocalOcrTarget(null)}
+        onNotify={onNotify}
+      />
     </div>
   );
 }

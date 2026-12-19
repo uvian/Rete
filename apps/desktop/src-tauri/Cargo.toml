@@ -20,6 +20,7 @@ tauri-plugin-single-instance = "2"
 
 lm-core = { path = "../../../crates/lm-core" }
 lm-net = { path = "../../../crates/lm-net" }
+lm-ocr = { path = "../../../crates/lm-ocr" }
 lm-proto = { path = "../../../crates/lm-proto" }
 lm-storage = { path = "../../../crates/lm-storage" }
 

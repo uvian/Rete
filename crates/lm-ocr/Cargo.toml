@@ -7,3 +7,11 @@ authors.workspace = true
 description = "Limes offline PP-OCRv4 ONNX Runtime engine (desktop optional)"
 
 [dependencies]
+ort.workspace = true
+ndarray.workspace = true
+image.workspace = true
+imageproc.workspace = true
+num_cpus.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

@@ -29,6 +29,8 @@ import type {
   MyDeviceDto,
   NetworkDiagnosticReportDto,
   NetworkStatusDto,
+  OcrRecognizeResponseDto,
+  OcrStatusDto,
   PairingQrDto,
   PollMode,
   QuickPhraseDto,
@@ -41,6 +43,7 @@ import type {
   UiCoreEvent,
   UiPresence,
   UpdateAppSettingsPatch,
+  WebShareStatusDto,
   WorkbenchSnapshotDto,
 } from "../types/limes";
 
@@ -583,6 +586,62 @@ export const limesApi = {
 
   revealBlindBoxRaffle(msgId: string): Promise<string> {
     return invoke<string>("reveal_blind_box_raffle", { msgId });
+  },
+
+  // --- Session 7A: Offline PP-OCRv4 & On-Demand LAN Web Share ---
+
+  getOcrStatus(): Promise<OcrStatusDto> {
+    return invoke<OcrStatusDto>("get_ocr_status");
+  },
+
+  recognizeImageOcr(payload: {
+    path?: string | null;
+    casHash?: string | null;
+  }): Promise<OcrRecognizeResponseDto> {
+    return invoke<OcrRecognizeResponseDto>("recognize_image_ocr", {
+      path: payload.path ?? null,
+      casHash: payload.casHash ?? null,
+    });
+  },
+
+  unloadOcrNow(): Promise<boolean> {
+    return invoke<boolean>("unload_ocr_now");
+  },
+
+  openOcrModelDir(): Promise<string> {
+    return invoke<string>("open_ocr_model_dir");
+  },
+
+  getWebShareStatus(): Promise<WebShareStatusDto> {
+    return invoke<WebShareStatusDto>("get_web_share_status");
+  },
+
+  startWebShare(params?: {
+    ttlMinutes?: number | null;
+    maxUploadMb?: number | null;
+    preferredIp?: string | null;
+  }): Promise<WebShareStatusDto> {
+    return invoke<WebShareStatusDto>("start_web_share", {
+      ttlMinutes: params?.ttlMinutes ?? null,
+      maxUploadMb: params?.maxUploadMb ?? null,
+      preferredIp: params?.preferredIp ?? null,
+    });
+  },
+
+  stopWebShare(): Promise<WebShareStatusDto> {
+    return invoke<WebShareStatusDto>("stop_web_share");
+  },
+
+  webShareSelectIp(ip: string): Promise<WebShareStatusDto> {
+    return invoke<WebShareStatusDto>("web_share_select_ip", { ip });
+  },
+
+  webShareAddFiles(paths: string[]): Promise<WebShareStatusDto> {
+    return invoke<WebShareStatusDto>("web_share_add_files", { paths });
+  },
+
+  webShareRemoveFile(fileId: string): Promise<WebShareStatusDto> {
+    return invoke<WebShareStatusDto>("web_share_remove_file", { fileId });
   },
 
   // --- Session 6B: Global Search, Media & Calendar Jump ---

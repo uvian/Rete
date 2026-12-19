@@ -29,8 +29,14 @@ import type { CreateRaffleSubmitPayload } from "./CollabCards";
 import { ClipboardHistoryPanel } from "./workbench/ClipboardHistoryPanel";
 import { QuickPhrasesPanel } from "./workbench/QuickPhrasesPanel";
 import { RaffleToolPanel } from "./workbench/RaffleToolPanel";
+import { WebSharePanel } from "./workbench/WebSharePanel";
 
-export type WorkbenchSection = "overview" | "clipboard" | "phrases" | "raffle";
+export type WorkbenchSection =
+  | "overview"
+  | "clipboard"
+  | "phrases"
+  | "raffle"
+  | "webshare";
 
 interface ToolsPaneProps {
   isCompact: boolean;
@@ -75,6 +81,7 @@ interface ToolsPaneProps {
   onOpenBroadcast: () => void;
   onOpenManualIp: () => void;
   onOpenNetworkDiagnostic: () => void;
+  onOpenImageOcr: () => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
 }
 
@@ -89,16 +96,6 @@ const UPCOMING_TOOLS = [
     icon: Pin,
     title: "桌面贴图",
     desc: "参考信息置顶悬浮于桌面，支持滚轮缩放与透明度",
-  },
-  {
-    icon: ScanText,
-    title: "文字识别",
-    desc: "本地提取图片与截图中的中英文及表格内容",
-  },
-  {
-    icon: QrCode,
-    title: "扫码临时互传",
-    desc: "手机扫码打开局域网临时网页快速收发文件",
   },
 ];
 
@@ -134,6 +131,7 @@ export function ToolsPane({
   onOpenBroadcast,
   onOpenManualIp,
   onOpenNetworkDiagnostic,
+  onOpenImageOcr,
   onNotify,
 }: ToolsPaneProps) {
   const [upcomingOpen, setUpcomingOpen] = useState(false);
@@ -158,6 +156,7 @@ export function ToolsPane({
       badge: quickPhrases.length,
     },
     { id: "raffle", label: "抓阄抽签", icon: Dices },
+    { id: "webshare", label: "扫码传文件", icon: QrCode },
   ];
 
   const overviewContent = (
@@ -197,6 +196,20 @@ export function ToolsPane({
           desc="本地快速抽人、排顺序、平均分组，或发起群聊实时报名抽签与盲盒签筒。"
           meta="本地工具 + 群聊互动"
           onClick={() => onChangeSection("raffle")}
+        />
+        <ToolCard
+          icon={QrCode}
+          title="扫码传文件"
+          desc="开启临时局域网网页，手机扫码免装应用即可与电脑双向传文件。"
+          meta="按需启停 · 自动过期"
+          onClick={() => onChangeSection("webshare")}
+        />
+        <ToolCard
+          icon={ScanText}
+          title="图片文字识别"
+          desc="离线提取本地图片中的中英文内容，支持选区复制与一键复制全部。"
+          meta="支持聊天图片右键识别"
+          onClick={onOpenImageOcr}
         />
         <ToolCard
           icon={Megaphone}
@@ -321,7 +334,7 @@ export function ToolsPane({
         onUsePhrase={onUseQuickPhrase}
         onNotify={onNotify}
       />
-    ) : (
+    ) : activeSection === "raffle" ? (
       <RaffleToolPanel
         selfName={selfName}
         peers={peers}
@@ -331,6 +344,8 @@ export function ToolsPane({
         onCreateGroupRaffle={onCreateGroupRaffle}
         onNotify={onNotify}
       />
+    ) : (
+      <WebSharePanel networkStatus={networkStatus} onNotify={onNotify} />
     );
 
   if (isCompact) {
@@ -347,6 +362,8 @@ export function ToolsPane({
                   type="button"
                   onClick={() => onChangeSection(item.id)}
                   className={`inline-flex h-8 min-w-0 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium transition ${
+                    item.id === "overview" ? "col-span-2" : ""
+                  } ${
                     active
                       ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand)]"
                       : "bg-[var(--lm-surface)]/70 text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"

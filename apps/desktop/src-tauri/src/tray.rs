@@ -294,6 +294,8 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
                 }
                 MENU_QUIT => {
                     info!("Tray quit requested: shutting down Limes cleanly");
+                    let _ = state.web_share.stop();
+                    let _ = state.ocr_engine.unload_now();
                     state.allow_exit.store(true, Ordering::Release);
                     app.exit(0);
                 }

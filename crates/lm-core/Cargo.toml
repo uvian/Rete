@@ -12,7 +12,10 @@ lm-crypto.workspace = true
 lm-storage.workspace = true
 lm-net.workspace = true
 
+axum.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 blake3.workspace = true

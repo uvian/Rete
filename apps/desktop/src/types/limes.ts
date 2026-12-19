@@ -950,3 +950,74 @@ export interface DiagnosticExportDto {
   files_included: number;
   total_bytes: number;
 }
+
+// ---------------------------------------------------------------------------
+// Session 7A DTOs: Offline OCR & On-Demand LAN Web Share
+// ---------------------------------------------------------------------------
+
+export interface OcrStatusDto {
+  enabled: boolean;
+  available: boolean;
+  loaded: boolean;
+  model_dir: string;
+  missing_files: string[];
+  has_cls_model: boolean;
+  intra_threads: number;
+  idle_unload_secs: number;
+}
+
+export interface OcrTextLineDto {
+  text: string;
+  confidence: number;
+  box_points: [[number, number], [number, number], [number, number], [number, number]];
+}
+
+export interface OcrRecognizeResponseDto {
+  status: "ok" | "missing_models" | "disabled" | "error";
+  full_text: string;
+  lines: OcrTextLineDto[];
+  elapsed_ms: number;
+  image_width: number;
+  image_height: number;
+  model_dir: string;
+  missing_files: string[];
+  message: string | null;
+}
+
+export interface WebShareLanIpDto {
+  nic_name: string;
+  ip: string;
+  subnet: string;
+}
+
+export interface SharedDownloadFileDto {
+  file_id: string;
+  file_name: string;
+  size_bytes: number;
+  added_at_ms: number;
+}
+
+export interface ReceivedWebFileDto {
+  file_id: string;
+  file_name: string;
+  size_bytes: number;
+  blake3_hex: string;
+  saved_path: string;
+  received_at_ms: number;
+}
+
+export interface WebShareStatusDto {
+  active: boolean;
+  url: string | null;
+  qr_svg: string | null;
+  selected_ip: string | null;
+  available_ips: WebShareLanIpDto[];
+  port: number | null;
+  expires_at_ms: number | null;
+  remaining_secs: number;
+  ttl_secs: number;
+  max_upload_bytes: number;
+  recv_dir: string;
+  shared_files: SharedDownloadFileDto[];
+  received_files: ReceivedWebFileDto[];
+}

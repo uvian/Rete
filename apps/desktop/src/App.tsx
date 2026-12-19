@@ -16,6 +16,10 @@ import {
 } from "./components/Modals";
 import { NavRail } from "./components/NavRail";
 import {
+  OcrResultModal,
+  type OcrTargetRequest,
+} from "./components/OcrResultModal";
+import {
   SettingsPane,
   type SettingsCategory,
 } from "./components/SettingsPane";
@@ -833,6 +837,8 @@ export function App() {
   const [uploadingSticker, setUploadingSticker] = useState(false);
   const [workbenchSection, setWorkbenchSection] =
     useState<WorkbenchSection>("overview");
+  const [workbenchOcrTarget, setWorkbenchOcrTarget] =
+    useState<OcrTargetRequest | null>(null);
   const [initialSettingsCategory, setInitialSettingsCategory] =
     useState<SettingsCategory | null>(null);
   const [clipboardEntries, setClipboardEntries] = useState<ClipboardEntryDto[]>(
@@ -3453,6 +3459,29 @@ export function App() {
             setInitialSettingsCategory("network");
             setActiveTab("settings");
           }}
+          onOpenImageOcr={() => {
+            if (!isTauriRuntime()) {
+              setWorkbenchOcrTarget({
+                fileName: "示例文档截图.png",
+                localPath: null,
+              });
+              return;
+            }
+            void limesApi
+              .pickImageFile("选择需要识别文字的图片")
+              .then((picked) => {
+                if (!picked) return;
+                const fileName =
+                  picked.split(/[\\/]/).pop() || "本地图片";
+                setWorkbenchOcrTarget({
+                  fileName,
+                  localPath: picked,
+                });
+              })
+              .catch((err) => {
+                notify(`选择图片失败：${String(err)}`, "error");
+              });
+          }}
           onNotify={notify}
         />
       ) : (
@@ -3587,6 +3616,13 @@ export function App() {
           onNotify={notify}
         />
       ) : null}
+
+      <OcrResultModal
+        target={workbenchOcrTarget}
+        onClose={() => setWorkbenchOcrTarget(null)}
+        onInsertToChat={handleInsertTextToActiveChat}
+        onNotify={notify}
+      />
 
       {snapshot.app_lock.enabled && snapshot.app_lock.locked ? (
         <AppLockScreen

@@ -40,6 +40,7 @@ import {
   Pin,
   RotateCcw,
   RotateCw,
+  ScanText,
   Scissors,
   Search,
   Send,
@@ -98,6 +99,7 @@ import {
 import { EmojiStickerPicker } from "./EmojiStickerPicker";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox";
 import { DropConfirmModal, PasteImageModal } from "./Modals";
+import { OcrResultModal, type OcrTargetRequest } from "./OcrResultModal";
 import { QuickPhrasePopover } from "./QuickPhrasePopover";
 import {
   FloatingReactionPopover,
@@ -470,6 +472,7 @@ export function ChatPane({
   const [pendingPaste, setPendingPaste] = useState<PendingPasteImage | null>(
     null,
   );
+  const [ocrTarget, setOcrTarget] = useState<OcrTargetRequest | null>(null);
 
   const requestedWallpapersRef = useRef<Set<string>>(new Set());
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
@@ -1348,24 +1351,46 @@ export function ChatPane({
       msg.status !== "recalled" &&
       (msg.sticker || doneImageTransfer)
     ) {
-      primaryItems.push({
-        id: "save-to-stickers",
-        label: "保存到表情库",
-        icon: BookmarkPlus,
-        onSelect: () => {
-          if (msg.sticker) {
-            void onSaveMessageAsSticker({
-              casHash: msg.sticker.cas_hash,
-              name: msg.sticker.name || null,
-            });
-          } else if (doneImageTransfer) {
-            void onSaveMessageAsSticker({
-              localPath: doneImageTransfer.local_path,
-              name: doneImageTransfer.file_name.replace(/\.[^.]+$/, ""),
-            });
-          }
+      primaryItems.push(
+        {
+          id: "ocr-image",
+          label: "识别文字",
+          icon: ScanText,
+          onSelect: () => {
+            if (msg.sticker) {
+              setOcrTarget({
+                fileName: msg.sticker.name || "图片表情",
+                casHash: msg.sticker.cas_hash,
+              });
+            } else if (doneImageTransfer) {
+              setOcrTarget({
+                fileName: doneImageTransfer.file_name,
+                localPath: doneImageTransfer.local_path,
+                previewSrc:
+                  getCachedThumbnail(doneImageTransfer.local_path, 480) ?? null,
+              });
+            }
+          },
         },
-      });
+        {
+          id: "save-to-stickers",
+          label: "保存到表情库",
+          icon: BookmarkPlus,
+          onSelect: () => {
+            if (msg.sticker) {
+              void onSaveMessageAsSticker({
+                casHash: msg.sticker.cas_hash,
+                name: msg.sticker.name || null,
+              });
+            } else if (doneImageTransfer) {
+              void onSaveMessageAsSticker({
+                localPath: doneImageTransfer.local_path,
+                name: doneImageTransfer.file_name.replace(/\.[^.]+$/, ""),
+              });
+            }
+          },
+        },
+      );
     }
 
     if (doneLocalTransfer) {
@@ -3064,9 +3089,17 @@ export function ChatPane({
             items={conversationImages}
             initialIndex={lightboxIndex}
             onClose={() => setLightboxIndex(null)}
+            onRequestOcr={(req) => setOcrTarget(req)}
             onNotify={onNotify}
           />
         ) : null}
+
+        <OcrResultModal
+          target={ocrTarget}
+          onClose={() => setOcrTarget(null)}
+          onInsertToChat={handleInsertEmojiAtCursor}
+          onNotify={onNotify}
+        />
       </main>
 
       <EmojiStickerPicker

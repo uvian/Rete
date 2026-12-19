@@ -1,6 +1,7 @@
 mod clipboard;
 mod commands;
 mod commands_6b;
+mod commands_7a;
 mod commands_fix5;
 mod diag_zip;
 mod dto;
@@ -288,6 +289,17 @@ pub fn run() {
             commands_fix5::finalize_signup_raffle,
             commands_fix5::draw_blind_box_lot,
             commands_fix5::reveal_blind_box_raffle,
+            // Session 7A commands (Offline PP-OCRv4 & On-Demand LAN Web Share)
+            commands_7a::get_ocr_status,
+            commands_7a::recognize_image_ocr,
+            commands_7a::unload_ocr_now,
+            commands_7a::open_ocr_model_dir,
+            commands_7a::get_web_share_status,
+            commands_7a::start_web_share,
+            commands_7a::stop_web_share,
+            commands_7a::web_share_select_ip,
+            commands_7a::web_share_add_files,
+            commands_7a::web_share_remove_file,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -306,6 +318,11 @@ pub fn run() {
 
             // Start lightweight native local clipboard history watcher (O(1) sequence polling).
             clipboard::spawn_clipboard_monitor(app_handle.clone());
+
+            // Start periodic idle reaper for lazy-loaded PP-OCRv4 ONNX sessions (10 min default).
+            commands_7a::spawn_ocr_idle_reaper(Arc::clone(
+                &app.state::<DesktopAppState>().ocr_engine,
+            ));
 
             // Set up persistent system tray menu & click-to-rebuild behavior.
             setup_tray(&app_handle)?;

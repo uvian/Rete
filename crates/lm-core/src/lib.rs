@@ -10,6 +10,7 @@ pub mod handlers;
 pub mod identity;
 pub mod raffle;
 pub mod state;
+pub mod web_share;
 
 pub use config::{AutoReplyConfig, CoreConfig, FileTransferPolicyConfig};
 pub use engine::LimesCore;
