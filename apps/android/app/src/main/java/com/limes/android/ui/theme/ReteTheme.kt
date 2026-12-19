@@ -69,6 +69,9 @@ data class ReteExtendedColors(
     val bannerBg: Color,
     val bannerFg: Color,
     val subtleDivider: Color,
+    val statusOnlineText: Color,
+    val statusAwayText: Color,
+    val statusBusyText: Color,
 )
 
 private val LightExtendedColors = ReteExtendedColors(
@@ -84,6 +87,9 @@ private val LightExtendedColors = ReteExtendedColors(
     bannerBg = Color(0xFFFFF4EE),
     bannerFg = Color(0xFF9A3412),
     subtleDivider = WarmBorderSubtle,
+    statusOnlineText = Color(0xFF15803D),
+    statusAwayText = Color(0xFFB45309),
+    statusBusyText = Color(0xFFB91C1C),
 )
 
 private val DarkExtendedColors = ReteExtendedColors(
@@ -99,6 +105,9 @@ private val DarkExtendedColors = ReteExtendedColors(
     bannerBg = Color(0xFF332018),
     bannerFg = Color(0xFFFDBA9C),
     subtleDivider = DarkBorderSubtle,
+    statusOnlineText = Color(0xFF4ADE80),
+    statusAwayText = Color(0xFFFBBF24),
+    statusBusyText = Color(0xFFF87171),
 )
 
 val LocalReteColors = staticCompositionLocalOf { LightExtendedColors }

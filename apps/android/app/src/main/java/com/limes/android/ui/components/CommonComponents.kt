@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -33,6 +34,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -47,9 +49,10 @@ import com.limes.android.ui.theme.StatusDnd
 import com.limes.android.ui.theme.StatusMuted
 import com.limes.android.ui.theme.StatusOnline
 import com.limes.android.ui.theme.reteColors
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
 
@@ -97,47 +100,46 @@ fun formatBytes(bytes: Long): String {
     return String.format(Locale.US, "%.2f GB", gb)
 }
 
+private val CLOCK_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val MONTH_DAY_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("MM/dd")
+private val FULL_DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy/MM/dd")
+private val DIVIDER_SAME_YEAR_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("M月d日")
+private val DIVIDER_FULL_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy年M月d日")
+
 fun formatShortTime(timestampMs: Long): String {
     if (timestampMs <= 0L) return ""
-    val now = Calendar.getInstance()
-    val cal = Calendar.getInstance().apply { timeInMillis = timestampMs }
-    val sameDay = now.get(Calendar.YEAR) == cal.get(Calendar.YEAR) &&
-        now.get(Calendar.DAY_OF_YEAR) == cal.get(Calendar.DAY_OF_YEAR)
-    val pattern = when {
-        sameDay -> "HH:mm"
-        now.get(Calendar.YEAR) == cal.get(Calendar.YEAR) -> "MM/dd"
-        else -> "yyyy/MM/dd"
+    val zone = ZoneId.systemDefault()
+    val today = LocalDate.now(zone)
+    val dt = Instant.ofEpochMilli(timestampMs).atZone(zone)
+    val date = dt.toLocalDate()
+    val formatter = when {
+        date == today -> CLOCK_FORMATTER
+        date.year == today.year -> MONTH_DAY_FORMATTER
+        else -> FULL_DATE_FORMATTER
     }
-    return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(timestampMs))
+    return dt.format(formatter)
 }
 
 fun formatClockTime(timestampMs: Long): String {
     if (timestampMs <= 0L) return ""
-    return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampMs))
+    return Instant.ofEpochMilli(timestampMs).atZone(ZoneId.systemDefault()).format(CLOCK_FORMATTER)
 }
 
 fun formatDateDivider(timestampMs: Long): String {
-    val now = Calendar.getInstance()
-    val cal = Calendar.getInstance().apply { timeInMillis = timestampMs }
-    val sameYear = now.get(Calendar.YEAR) == cal.get(Calendar.YEAR)
-    val diffDays = if (sameYear) {
-        now.get(Calendar.DAY_OF_YEAR) - cal.get(Calendar.DAY_OF_YEAR)
-    } else {
-        -1
-    }
-    return when (diffDays) {
-        0 -> "今天"
-        1 -> "昨天"
-        else -> SimpleDateFormat(if (sameYear) "M月d日" else "yyyy年M月d日", Locale.getDefault())
-            .format(Date(timestampMs))
+    val zone = ZoneId.systemDefault()
+    val today = LocalDate.now(zone)
+    val date = Instant.ofEpochMilli(timestampMs).atZone(zone).toLocalDate()
+    return when (date) {
+        today -> "今天"
+        today.minusDays(1) -> "昨天"
+        else -> date.format(if (date.year == today.year) DIVIDER_SAME_YEAR_FORMATTER else DIVIDER_FULL_FORMATTER)
     }
 }
 
 fun isSameCalendarDay(aMs: Long, bMs: Long): Boolean {
-    val a = Calendar.getInstance().apply { timeInMillis = aMs }
-    val b = Calendar.getInstance().apply { timeInMillis = bMs }
-    return a.get(Calendar.YEAR) == b.get(Calendar.YEAR) &&
-        a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR)
+    val zone = ZoneId.systemDefault()
+    return Instant.ofEpochMilli(aMs).atZone(zone).toLocalDate() ==
+        Instant.ofEpochMilli(bMs).atZone(zone).toLocalDate()
 }
 
 @Composable
@@ -266,6 +268,7 @@ fun DeviceTypeBadge(deviceType: FfiDeviceType, modifier: Modifier = Modifier) {
             text = text,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
         )
     }
 }
@@ -319,12 +322,14 @@ fun EmptyStateView(
             text = title,
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.Center,
         )
         Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = subtitle,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
         )
         if (action != null) {
             Spacer(modifier = Modifier.height(16.dp))
@@ -343,7 +348,9 @@ fun UnreadBadge(count: Long, modifier: Modifier = Modifier) {
         color = MaterialTheme.colorScheme.primary,
     ) {
         Box(
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            modifier = Modifier
+                .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
+                .padding(horizontal = 5.dp, vertical = 1.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -351,6 +358,7 @@ fun UnreadBadge(count: Long, modifier: Modifier = Modifier) {
                 color = MaterialTheme.colorScheme.onPrimary,
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
             )
         }
     }

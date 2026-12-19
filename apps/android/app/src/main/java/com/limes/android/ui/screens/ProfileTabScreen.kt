@@ -7,9 +7,11 @@ import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -19,12 +21,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentPasteGo
@@ -58,20 +66,25 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.limes.android.BuildConfig
 import com.limes.android.core.AppLockPrefs
@@ -83,11 +96,12 @@ import com.limes.android.ffi.FfiPairingQrInfo
 import com.limes.android.ffi.FfiPresenceStatus
 import com.limes.android.ui.components.AvatarBadge
 import com.limes.android.ui.components.DeviceTypeBadge
+import com.limes.android.ui.components.ErrorHumanizer
 import com.limes.android.ui.components.RecoveryCodeSavedCard
 import com.limes.android.ui.components.SectionCard
+import com.limes.android.ui.components.presenceColor
 import com.limes.android.ui.components.presenceLabel
 import com.limes.android.ui.components.shortHexId
-import com.limes.android.ui.theme.StatusBusy
 import com.limes.android.ui.theme.reteColors
 import kotlinx.coroutines.launch
 
@@ -110,7 +124,12 @@ fun ProfileTabScreen(
     var showClipboardSheet by remember { mutableStateOf(false) }
     var showAppLockSheet by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
+
+    var updatingPresence by remember { mutableStateOf(false) }
     var ownDevices by remember { mutableStateOf<List<FfiOwnDevice>>(emptyList()) }
+    var loadingDevices by remember { mutableStateOf(false) }
+    var revokeConfirmDevice by remember { mutableStateOf<FfiOwnDevice?>(null) }
+    var revokingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -123,6 +142,22 @@ fun ProfileTabScreen(
         }
     }
 
+    fun reloadOwnDevices() {
+        loadingDevices = true
+        scope.launch {
+            ReteEngineHolder.listOwnDevices()
+                .onSuccess { ownDevices = it }
+                .onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        ErrorHumanizer.humanize(err, "读取设备列表失败"),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            loadingDevices = false
+        }
+    }
+
     LaunchedEffect(openPastePairingSignal) {
         if (openPastePairingSignal > 0) {
             showPairingSheet = true
@@ -131,8 +166,8 @@ fun ProfileTabScreen(
 
     LaunchedEffect(refreshDevicesSignal) {
         if (refreshDevicesSignal > 0) {
-            ReteEngineHolder.listOwnDevices().onSuccess { ownDevices = it }
             showDevicesSheet = true
+            reloadOwnDevices()
         }
     }
 
@@ -153,7 +188,7 @@ fun ProfileTabScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Profile Card + 4-state presence selector
+        // Profile Card + crisp 4-state presence segmented selector
         item {
             SectionCard {
                 Column(
@@ -228,29 +263,63 @@ fun ProfileTabScreen(
                             FfiPresenceStatus.DO_NOT_DISTURB,
                         ).forEach { st ->
                             val selected = profile?.presence == st
-                            FilterChip(
-                                selected = selected,
-                                onClick = {
-                                    scope.launch {
-                                        ReteEngineHolder.setPresence(st)
-                                            .onFailure { err ->
-                                                Toast.makeText(context, err.message ?: "切换失败", Toast.LENGTH_SHORT).show()
-                                            }
-                                    }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
                                 },
-                                label = {
+                                border = if (selected) {
+                                    BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                                } else {
+                                    null
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                                    .clickable(enabled = !updatingPresence && !selected) {
+                                        updatingPresence = true
+                                        scope.launch {
+                                            ReteEngineHolder.setPresence(st)
+                                                .onFailure { err ->
+                                                    Toast.makeText(
+                                                        context,
+                                                        ErrorHumanizer.humanize(err, "状态切换失败，请重试"),
+                                                        Toast.LENGTH_SHORT,
+                                                    ).show()
+                                                }
+                                            updatingPresence = false
+                                        }
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 4.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(presenceColor(true, st)),
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
                                     Text(
                                         text = presenceLabel(true, st),
                                         style = MaterialTheme.typography.labelMedium,
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        },
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                         maxLines = 1,
                                     )
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    selectedLabelColor = MaterialTheme.colorScheme.primary,
-                                ),
-                                modifier = Modifier.weight(1f),
-                            )
+                                }
+                            }
                         }
                     }
                 }
@@ -328,13 +397,7 @@ fun ProfileTabScreen(
                         subtitle = "查看同账号已绑定设备并管理吊销",
                         onClick = {
                             showDevicesSheet = true
-                            scope.launch {
-                                ReteEngineHolder.listOwnDevices()
-                                    .onSuccess { ownDevices = it }
-                                    .onFailure { err ->
-                                        Toast.makeText(context, err.message ?: "读取失败", Toast.LENGTH_SHORT).show()
-                                    }
-                            }
+                            reloadOwnDevices()
                         },
                     )
                     HorizontalDivider(
@@ -385,20 +448,9 @@ fun ProfileTabScreen(
             initialStatus = profile?.statusText.orEmpty(),
             initialOfflineNotice = profile?.offlineNotice.orEmpty(),
             onDismiss = { showEditProfile = false },
-            onSave = { name, dept, status, offline ->
-                scope.launch {
-                    ReteEngineHolder.updateProfile(
-                        displayName = name,
-                        department = dept,
-                        statusText = status,
-                        offlineNotice = offline,
-                    ).onSuccess {
-                        showEditProfile = false
-                        Toast.makeText(context, "资料已保存", Toast.LENGTH_SHORT).show()
-                    }.onFailure { err ->
-                        Toast.makeText(context, err.message ?: "保存失败", Toast.LENGTH_SHORT).show()
-                    }
-                }
+            onSaved = {
+                showEditProfile = false
+                Toast.makeText(context, "资料已保存", Toast.LENGTH_SHORT).show()
             },
         )
     }
@@ -406,10 +458,12 @@ fun ProfileTabScreen(
     if (showPairingSheet) {
         var rawPayload by remember { mutableStateOf("") }
         var previewInfo by remember { mutableStateOf<FfiPairingQrInfo?>(null) }
+        var isParsing by remember { mutableStateOf(false) }
         var isConfirming by remember { mutableStateOf(false) }
+        var pairingError by remember { mutableStateOf<String?>(null) }
 
         ModalBottomSheet(
-            onDismissRequest = { if (!isConfirming) showPairingSheet = false },
+            onDismissRequest = { if (!isConfirming && !isParsing) showPairingSheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
@@ -429,12 +483,16 @@ fun ProfileTabScreen(
                                     isConfirming = false
                                     showPairingSheet = false
                                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                    ReteEngineHolder.listOwnDevices().onSuccess { ownDevices = it }
                                     showDevicesSheet = true
+                                    reloadOwnDevices()
                                 }
                                 .onFailure { err ->
                                     isConfirming = false
-                                    Toast.makeText(context, err.message ?: "绑定失败", Toast.LENGTH_LONG).show()
+                                    Toast.makeText(
+                                        context,
+                                        ErrorHumanizer.humanize(err, "绑定失败，请确认两台设备在同一局域网"),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
                                 }
                         }
                     },
@@ -443,8 +501,11 @@ fun ProfileTabScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .imePadding()
+                        .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp)
-                        .padding(bottom = 28.dp),
+                        .padding(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text("绑定我的电脑", style = MaterialTheme.typography.titleLarge)
@@ -455,35 +516,64 @@ fun ProfileTabScreen(
                     )
                     OutlinedTextField(
                         value = rawPayload,
-                        onValueChange = { rawPayload = it },
+                        onValueChange = {
+                            rawPayload = it
+                            pairingError = null
+                        },
+                        enabled = !isParsing,
                         label = { Text("配对码内容") },
+                        isError = pairingError != null,
+                        supportingText = pairingError?.let { msg -> { Text(msg) } },
                         maxLines = 5,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        TextButton(onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                            if (clip.isNotBlank()) rawPayload = clip
-                        }) {
+                        TextButton(
+                            enabled = !isParsing,
+                            onClick = {
+                                val clip = readClipboardText(context)
+                                if (clip.isNotBlank()) {
+                                    rawPayload = clip
+                                    pairingError = null
+                                } else {
+                                    Toast.makeText(context, "剪贴板为空", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        ) {
                             Text("从剪贴板粘贴")
                         }
                         Spacer(modifier = Modifier.weight(1f))
                         Button(
-                            enabled = rawPayload.isNotBlank(),
+                            enabled = !isParsing && rawPayload.isNotBlank(),
                             onClick = {
+                                isParsing = true
+                                pairingError = null
                                 scope.launch {
                                     ReteEngineHolder.parsePairingQr(rawPayload.trim())
                                         .onSuccess { parsed -> previewInfo = parsed }
                                         .onFailure { err ->
-                                            Toast.makeText(context, err.message ?: "配对码格式无效", Toast.LENGTH_LONG).show()
+                                            pairingError = ErrorHumanizer.humanize(err, "配对码格式无效，请在电脑端重新生成")
                                         }
+                                    isParsing = false
                                 }
                             },
-                        ) { Text("解析并核对") }
+                        ) {
+                            if (isParsing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(15.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("解析中…")
+                            } else {
+                                Text("解析并核对")
+                            }
+                        }
                     }
                 }
             }
@@ -491,6 +581,7 @@ fun ProfileTabScreen(
     }
 
     if (showDevicesSheet) {
+        val busyTextColor = MaterialTheme.reteColors.statusBusyText
         ModalBottomSheet(
             onDismissRequest = { showDevicesSheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -499,60 +590,79 @@ fun ProfileTabScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
+                    .padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text("我的设备", style = MaterialTheme.typography.titleLarge)
-                if (ownDevices.isEmpty()) {
-                    Text(
-                        text = "暂无其他已绑定设备。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
-                    ownDevices.forEach { dev ->
-                        SectionCard {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                when {
+                    loadingDevices && ownDevices.isEmpty() -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 28.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                        }
+                    }
+                    ownDevices.isEmpty() -> {
+                        Text(
+                            text = "暂无其他已绑定设备。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    else -> {
+                        ownDevices.forEach { dev ->
+                            val revoking = dev.deviceId in revokingIds
+                            SectionCard {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp),
                                     ) {
-                                        DeviceTypeBadge(dev.deviceType)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            DeviceTypeBadge(dev.deviceType)
+                                            Text(
+                                                text = dev.deviceName + if (dev.isCurrent) "（本机）" else "",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                        }
                                         Text(
-                                            text = dev.deviceName + if (dev.isCurrent) "（本机）" else "",
-                                            style = MaterialTheme.typography.titleSmall,
+                                            text = when {
+                                                dev.isRevoked -> "已吊销"
+                                                else -> "${dev.routeLabel} · ${shortHexId(dev.deviceId)}"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (dev.isRevoked) busyTextColor else MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    Text(
-                                        text = when {
-                                            dev.isRevoked -> "已吊销"
-                                            else -> dev.routeLabel
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (dev.isRevoked) StatusBusy else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                if (!dev.isCurrent && !dev.isRevoked) {
-                                    IconButton(onClick = {
-                                        scope.launch {
-                                            ReteEngineHolder.revokeDevice(dev.deviceId)
-                                                .onSuccess {
-                                                    Toast.makeText(context, "已吊销该设备", Toast.LENGTH_SHORT).show()
-                                                    ReteEngineHolder.listOwnDevices().onSuccess { ownDevices = it }
-                                                }
-                                                .onFailure { err ->
-                                                    Toast.makeText(context, err.message ?: "吊销失败", Toast.LENGTH_SHORT).show()
-                                                }
+                                    if (!dev.isCurrent && !dev.isRevoked) {
+                                        IconButton(
+                                            enabled = !revoking,
+                                            onClick = { revokeConfirmDevice = dev },
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DeleteOutline,
+                                                contentDescription = "吊销设备",
+                                                tint = busyTextColor,
+                                            )
                                         }
-                                    }) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "吊销设备", tint = StatusBusy)
                                     }
                                 }
                             }
@@ -563,21 +673,60 @@ fun ProfileTabScreen(
         }
     }
 
+    revokeConfirmDevice?.let { dev ->
+        val busyTextColor = MaterialTheme.reteColors.statusBusyText
+        AlertDialog(
+            onDismissRequest = { revokeConfirmDevice = null },
+            title = { Text("确认吊销设备") },
+            text = {
+                Text("吊销「${dev.deviceName}」后，该设备将无法继续同步消息或接收剪贴板，如需恢复需重新扫码绑定。")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    revokeConfirmDevice = null
+                    revokingIds = revokingIds + dev.deviceId
+                    scope.launch {
+                        ReteEngineHolder.revokeDevice(dev.deviceId)
+                            .onSuccess {
+                                Toast.makeText(context, "已吊销该设备", Toast.LENGTH_SHORT).show()
+                                reloadOwnDevices()
+                            }
+                            .onFailure { err ->
+                                Toast.makeText(
+                                    context,
+                                    ErrorHumanizer.humanize(err, "吊销失败，请重试"),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        revokingIds = revokingIds - dev.deviceId
+                    }
+                }) {
+                    Text("确认吊销", color = busyTextColor)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { revokeConfirmDevice = null }) { Text("取消") }
+            },
+        )
+    }
+
     if (showClipboardSheet) {
-        var clipText by remember {
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            mutableStateOf(cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty())
-        }
+        var clipText by remember { mutableStateOf(readClipboardText(context)) }
+        var isPushing by remember { mutableStateOf(false) }
+
         ModalBottomSheet(
-            onDismissRequest = { showClipboardSheet = false },
+            onDismissRequest = { if (!isPushing) showClipboardSheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
+                    .padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text("推送剪贴板至电脑", style = MaterialTheme.typography.titleLarge)
@@ -589,13 +738,15 @@ fun ProfileTabScreen(
                 OutlinedTextField(
                     value = clipText,
                     onValueChange = { clipText = it },
+                    enabled = !isPushing,
                     label = { Text("要推送的文字") },
                     maxLines = 5,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Button(
-                    enabled = clipText.isNotBlank(),
+                    enabled = !isPushing && clipText.isNotBlank(),
                     onClick = {
+                        isPushing = true
                         scope.launch {
                             ReteEngineHolder.pushClipboardText(clipText)
                                 .onSuccess { count ->
@@ -604,12 +755,29 @@ fun ProfileTabScreen(
                                     Toast.makeText(context, tip, Toast.LENGTH_SHORT).show()
                                 }
                                 .onFailure { err ->
-                                    Toast.makeText(context, err.message ?: "推送失败", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(
+                                        context,
+                                        ErrorHumanizer.humanize(err, "推送失败，请重试"),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
                                 }
+                            isPushing = false
                         }
                     },
                     modifier = Modifier.align(Alignment.End),
-                ) { Text("立即推送") }
+                ) {
+                    if (isPushing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(15.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("推送中…")
+                    } else {
+                        Text("立即推送")
+                    }
+                }
             }
         }
     }
@@ -622,26 +790,65 @@ fun ProfileTabScreen(
     }
 
     if (showAboutDialog) {
+        var versionTapCount by remember { mutableIntStateOf(0) }
+        val showLoEasterEgg = versionTapCount >= 5
         AlertDialog(
             onDismissRequest = { showAboutDialog = false },
             title = { Text("关于 Rete") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
                         text = "Rete v${BuildConfig.VERSION_NAME}",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "致敬 1969 年 10 月 29 日 ARPANET 第一条跨机消息（LO）——在没有公网与云端的办公室里，依然可靠地直连彼此。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.clickable { versionTapCount++ },
                     )
                     Text(
                         text = "纯离线局域网通信 · 端到端加密 · 零落盘中继",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
+                    HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "“1969 年，加州大学洛杉矶分校与斯坦福研究院通过电话专线实现了第一次计算机通讯。这是现代互联网的开端。”",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Serif,
+                                fontStyle = FontStyle.Italic,
+                                lineHeight = 20.sp,
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = "Rete · by Z",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Serif,
+                                fontStyle = FontStyle.Italic,
+                                letterSpacing = 0.5.sp,
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.End,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (showLoEasterEgg) {
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "1969.10.29 · “LO” — 致敬每一次纯粹的连接",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = FontFamily.Serif,
+                                    fontStyle = FontStyle.Italic,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -650,6 +857,13 @@ fun ProfileTabScreen(
         )
     }
 }
+
+private fun readClipboardText(context: Context): String = runCatching {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+    val clip = cm?.primaryClip ?: return@runCatching ""
+    if (clip.itemCount <= 0) return@runCatching ""
+    clip.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+}.getOrDefault("")
 
 private enum class AppLockSheetMode {
     SetupNew,
@@ -666,6 +880,7 @@ private fun AppLockSettingsSheet(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val busyTextColor = MaterialTheme.reteColors.statusBusyText
     val biometricAvailability = remember(context) {
         AppLockPrefs.checkBiometricAvailability(context)
     }
@@ -701,8 +916,11 @@ private fun AppLockSettingsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
+                .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             val recovery = generatedRecoveryCode
@@ -729,6 +947,7 @@ private fun AppLockSettingsSheet(
                     OutlinedTextField(
                         value = newPin,
                         onValueChange = { newPin = it; errorMsg = null },
+                        enabled = !busy,
                         label = { Text("设置 PIN 或密码（至少 4 位）") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
@@ -738,6 +957,7 @@ private fun AppLockSettingsSheet(
                     OutlinedTextField(
                         value = confirmPin,
                         onValueChange = { confirmPin = it; errorMsg = null },
+                        enabled = !busy,
                         label = { Text("再次确认 PIN 或密码") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
@@ -745,7 +965,7 @@ private fun AppLockSettingsSheet(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     if (errorMsg != null) {
-                        Text(errorMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = StatusBusy)
+                        Text(errorMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = busyTextColor)
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -777,7 +997,7 @@ private fun AppLockSettingsSheet(
                                         }
                                         .onFailure { err ->
                                             busy = false
-                                            errorMsg = err.message ?: "启用失败"
+                                            errorMsg = ErrorHumanizer.humanize(err, "启用失败，请重试")
                                         }
                                 }
                             },
@@ -812,18 +1032,22 @@ private fun AppLockSettingsSheet(
                                     ReteEngineHolder.lockApp()
                                         .onSuccess { onDismiss() }
                                         .onFailure { err ->
-                                            Toast.makeText(context, err.message ?: "锁屏失败", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(
+                                                context,
+                                                ErrorHumanizer.humanize(err, "锁屏失败，请重试"),
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
                                         }
                                 }
                             },
                         ) {
                             Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("立即锁屏")
+                            Text("立即锁屏", maxLines = 1)
                         }
                     }
 
-                    // Biometric quick unlock switch (local preference, backed by lm-core PIN lock)
+                    // Biometric quick unlock switch (local preference, backed by PIN lock)
                     SectionCard {
                         Row(
                             modifier = Modifier
@@ -838,7 +1062,7 @@ private fun AppLockSettingsSheet(
                                 Text("指纹 / 人脸快捷解锁", style = MaterialTheme.typography.titleSmall)
                                 Text(
                                     text = when (biometricAvailability) {
-                                        BiometricAvailability.Available -> "仅本机偏好，底层仍由 PIN 锁保护"
+                                        BiometricAvailability.Available -> "快捷解锁仅对本机生效，仍受 PIN 密码保护"
                                         BiometricAvailability.NoneEnrolled -> "设备未录入指纹或人脸，当前仅支持 PIN"
                                         BiometricAvailability.Unavailable -> "此设备暂不支持生物识别，自动使用 PIN"
                                     },
@@ -869,6 +1093,7 @@ private fun AppLockSettingsSheet(
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         AppLockPrefs.TIMEOUT_OPTIONS.forEach { (secs, label) ->
                             FilterChip(
@@ -892,11 +1117,11 @@ private fun AppLockSettingsSheet(
                         OutlinedButton(
                             onClick = { resetFields(); mode = AppLockSheetMode.ChangePin },
                             modifier = Modifier.weight(1f),
-                        ) { Text("修改 PIN 密码") }
+                        ) { Text("修改 PIN 密码", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                         TextButton(
                             onClick = { resetFields(); mode = AppLockSheetMode.DisablePin },
                             modifier = Modifier.weight(1f),
-                        ) { Text("关闭应用锁", color = StatusBusy) }
+                        ) { Text("关闭应用锁", color = busyTextColor, maxLines = 1) }
                     }
                 }
 
@@ -910,6 +1135,7 @@ private fun AppLockSettingsSheet(
                     OutlinedTextField(
                         value = currentPin,
                         onValueChange = { currentPin = it; errorMsg = null },
+                        enabled = !busy,
                         label = { Text("当前 PIN 或密码") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
@@ -919,6 +1145,7 @@ private fun AppLockSettingsSheet(
                     OutlinedTextField(
                         value = newPin,
                         onValueChange = { newPin = it; errorMsg = null },
+                        enabled = !busy,
                         label = { Text("新 PIN 或密码（至少 4 位）") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
@@ -928,6 +1155,7 @@ private fun AppLockSettingsSheet(
                     OutlinedTextField(
                         value = confirmPin,
                         onValueChange = { confirmPin = it; errorMsg = null },
+                        enabled = !busy,
                         label = { Text("确认新 PIN 或密码") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
@@ -935,7 +1163,7 @@ private fun AppLockSettingsSheet(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     if (errorMsg != null) {
-                        Text(errorMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = StatusBusy)
+                        Text(errorMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = busyTextColor)
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -967,7 +1195,9 @@ private fun AppLockSettingsSheet(
                                     val validOld = verify.getOrNull()
                                     if (validOld != true) {
                                         busy = false
-                                        errorMsg = verify.exceptionOrNull()?.message ?: "当前密码不正确"
+                                        errorMsg = verify.exceptionOrNull()?.let {
+                                            ErrorHumanizer.humanize(it, "当前密码不正确")
+                                        } ?: "当前密码不正确"
                                         return@launch
                                     }
                                     ReteEngineHolder.setAppLockPin(newPin)
@@ -978,7 +1208,7 @@ private fun AppLockSettingsSheet(
                                         }
                                         .onFailure { err ->
                                             busy = false
-                                            errorMsg = err.message ?: "修改失败"
+                                            errorMsg = ErrorHumanizer.humanize(err, "修改失败，请重试")
                                         }
                                 }
                             },
@@ -997,6 +1227,7 @@ private fun AppLockSettingsSheet(
                     OutlinedTextField(
                         value = currentPin,
                         onValueChange = { currentPin = it; errorMsg = null },
+                        enabled = !busy,
                         label = { Text("当前 PIN 或密码") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
@@ -1004,7 +1235,7 @@ private fun AppLockSettingsSheet(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     if (errorMsg != null) {
-                        Text(errorMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = StatusBusy)
+                        Text(errorMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = busyTextColor)
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1032,7 +1263,7 @@ private fun AppLockSettingsSheet(
                                         }
                                         .onFailure { err ->
                                             busy = false
-                                            errorMsg = err.message ?: "关闭失败"
+                                            errorMsg = ErrorHumanizer.humanize(err, "关闭失败，请重试")
                                         }
                                 }
                             },
@@ -1069,6 +1300,8 @@ private fun StatusKeyValueRow(
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f, fill = false),
         )
     }
 }
@@ -1126,60 +1359,102 @@ private fun EditProfileDialog(
     initialStatus: String,
     initialOfflineNotice: String,
     onDismiss: () -> Unit,
-    onSave: (name: String?, dept: String?, status: String?, offline: String?) -> Unit,
+    onSaved: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf(initialName) }
     var dept by remember { mutableStateOf(initialDepartment) }
     var status by remember { mutableStateOf(initialStatus) }
     var offline by remember { mutableStateOf(initialOfflineNotice) }
+    var saving by remember { mutableStateOf(false) }
+    var nameError by remember { mutableStateOf<String?>(null) }
+    var saveError by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!saving) onDismiss() },
         title = { Text("编辑个人资料") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it.take(32) },
+                    onValueChange = {
+                        name = it.take(32)
+                        nameError = null
+                        saveError = null
+                    },
+                    enabled = !saving,
                     label = { Text("昵称 / 姓名") },
+                    isError = nameError != null,
+                    supportingText = nameError?.let { msg -> { Text(msg) } },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = dept,
-                    onValueChange = { dept = it.take(32) },
+                    onValueChange = { dept = it.take(32); saveError = null },
+                    enabled = !saving,
                     label = { Text("部门") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = status,
-                    onValueChange = { status = it.take(64) },
+                    onValueChange = { status = it.take(64); saveError = null },
+                    enabled = !saving,
                     label = { Text("个性签名") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = offline,
-                    onValueChange = { offline = it.take(120) },
+                    onValueChange = { offline = it.take(120); saveError = null },
+                    enabled = !saving,
                     label = { Text("离线留言（同事离线发消息时展示）") },
                     maxLines = 2,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (saveError != null) {
+                    Text(
+                        text = saveError.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.reteColors.statusBusyText,
+                    )
+                }
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                onSave(
-                    name.trim().ifBlank { null },
-                    dept.trim(),
-                    status.trim(),
-                    offline.trim(),
-                )
-            }) { Text("保存") }
+            Button(
+                enabled = !saving,
+                onClick = {
+                    val trimmedName = name.trim()
+                    if (trimmedName.isEmpty()) {
+                        nameError = "昵称不能为空"
+                        return@Button
+                    }
+                    saving = true
+                    saveError = null
+                    scope.launch {
+                        ReteEngineHolder.updateProfile(
+                            displayName = trimmedName,
+                            department = dept.trim(),
+                            statusText = status.trim(),
+                            offlineNotice = offline.trim(),
+                        ).onSuccess {
+                            saving = false
+                            onSaved()
+                        }.onFailure { err ->
+                            saving = false
+                            saveError = ErrorHumanizer.humanize(err, "保存失败，请重试")
+                        }
+                    }
+                },
+            ) { Text(if (saving) "保存中…" else "保存") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(enabled = !saving, onClick = onDismiss) { Text("取消") }
         },
     )
 }

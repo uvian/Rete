@@ -61,7 +61,7 @@ object CardParser {
                         }
                     }
                     CollabCard.AckNotice(
-                        title = obj.optString("title", "确认通知"),
+                        title = obj.optCleanString("title").ifBlank { "确认通知" },
                         requireAck = obj.optBoolean("require_ack", true),
                         ackedUserIds = acks,
                     )
@@ -73,8 +73,8 @@ object CardParser {
                         if (optsArr != null) {
                             for (i in 0 until optsArr.length()) {
                                 val o = optsArr.optJSONObject(i) ?: continue
-                                val id = o.optString("id")
-                                val label = o.optString("label")
+                                val id = o.optCleanString("id")
+                                val label = o.optCleanString("label")
                                 if (id.isNotBlank() && label.isNotBlank()) {
                                     add(CollabCard.PollOption(id = id, label = label))
                                 }
@@ -106,15 +106,15 @@ object CardParser {
                             while (keys.hasNext()) {
                                 val uid = keys.next()
                                 val eObj = entriesObj.optJSONObject(uid) ?: continue
-                                val text = eObj.optString("text")
+                                val text = eObj.optCleanString("text")
                                 if (text.isNotBlank()) put(uid, text)
                             }
                         }
                     }
                     CollabCard.Poll(
-                        mode = obj.optString("mode", "single"),
-                        title = obj.optString("title", "投票接龙"),
-                        description = obj.optString("description", ""),
+                        mode = obj.optCleanString("mode").ifBlank { "single" },
+                        title = obj.optCleanString("title").ifBlank { "投票接龙" },
+                        description = obj.optCleanString("description"),
                         options = options,
                         closed = obj.optBoolean("closed", false),
                         votesByUser = votes,
@@ -123,7 +123,7 @@ object CardParser {
                 }
 
                 "raffle" -> {
-                    val mode = obj.optString("mode", "signup")
+                    val mode = obj.optCleanString("mode").ifBlank { "signup" }
                     val partsObj = obj.optJSONObject("participants")
                     val joined = buildSet<String> {
                         if (partsObj != null) {
@@ -146,8 +146,8 @@ object CardParser {
                         .takeIf { it.isNotBlank() && it != "null" }
                     CollabCard.Raffle(
                         mode = mode,
-                        title = obj.optString("title", "抽签"),
-                        description = obj.optString("description", ""),
+                        title = obj.optCleanString("title").ifBlank { "抽签" },
+                        description = obj.optCleanString("description"),
                         participantCount = if (mode == "blind_box") drawn.size else joined.size,
                         joinedUserIds = joined,
                         drawnUserIds = drawn,
@@ -158,15 +158,21 @@ object CardParser {
                 }
 
                 "sticker" -> {
-                    val hash = obj.optString("hash").takeIf { it.isNotBlank() } ?: return null
+                    val hash = obj.optCleanString("hash").takeIf { it.isNotBlank() } ?: return null
                     CollabCard.Sticker(
                         hash = hash,
-                        mime = obj.optString("mime", "image/png"),
+                        mime = obj.optCleanString("mime").ifBlank { "image/png" },
                     )
                 }
 
                 else -> null
             }
         }.getOrNull()
+    }
+
+    private fun JSONObject.optCleanString(key: String): String {
+        if (!has(key) || isNull(key)) return ""
+        val value = optString(key, "")
+        return if (value == "null") "" else value.trim()
     }
 }

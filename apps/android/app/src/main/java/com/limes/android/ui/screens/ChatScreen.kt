@@ -3,11 +3,16 @@ package com.limes.android.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -16,27 +21,34 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
@@ -44,6 +56,7 @@ import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -51,13 +64,18 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -77,7 +95,9 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -85,13 +105,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.limes.android.core.CardParser
 import com.limes.android.core.CollabCard
@@ -105,23 +126,23 @@ import com.limes.android.ffi.FfiMessage
 import com.limes.android.ffi.FfiMessageReaction
 import com.limes.android.ffi.FfiMessageStatus
 import com.limes.android.ffi.FfiMessageType
-import com.limes.android.ffi.FfiPeerInfo
 import com.limes.android.ffi.FfiRouteKind
 import com.limes.android.ffi.FfiTransfer
 import com.limes.android.ffi.FfiTransferState
 import com.limes.android.ui.components.AvatarBadge
+import com.limes.android.ui.components.ErrorHumanizer
 import com.limes.android.ui.components.ImageViewerDialog
 import com.limes.android.ui.components.RouteChip
+import com.limes.android.ui.components.SafeBitmapLoader
 import com.limes.android.ui.components.formatBytes
 import com.limes.android.ui.components.formatClockTime
 import com.limes.android.ui.components.formatDateDivider
 import com.limes.android.ui.components.isSameCalendarDay
 import com.limes.android.ui.components.presenceLabel
-import com.limes.android.ui.theme.StatusAway
-import com.limes.android.ui.theme.StatusBusy
-import com.limes.android.ui.theme.StatusOnline
 import com.limes.android.ui.theme.reteColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -138,6 +159,7 @@ fun ChatScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val density = LocalDensity.current
 
     val isSelfChat = convId == SELF_CONV_ID
     val isGroup = convId.startsWith("grp:")
@@ -155,18 +177,49 @@ fun ChatScreen(
     var reactionsByMsgId by remember(convId) { mutableStateOf<Map<String, List<FfiMessageReaction>>>(emptyMap()) }
     var groupReadCountByMsgId by remember(convId) { mutableStateOf<Map<String, Int>>(emptyMap()) }
     var groupDetail by remember(convId) { mutableStateOf<FfiGroupDetail?>(null) }
-    var inputText by remember { mutableStateOf("") }
-    var replyTarget by remember { mutableStateOf<FfiMessage?>(null) }
-    var actionTarget by remember { mutableStateOf<FfiMessage?>(null) }
-    var showAttachmentSheet by remember { mutableStateOf(false) }
-    var showNudgeDialog by remember { mutableStateOf(false) }
-    var viewerImage by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var groupReadSheet by remember { mutableStateOf<FfiGroupReadStatus?>(null) }
-    var announcementExpanded by remember { mutableStateOf(false) }
+
+    var inputText by remember(convId) { mutableStateOf("") }
+    var sendingText by remember(convId) { mutableStateOf(false) }
+    var replyTarget by remember(convId) { mutableStateOf<FfiMessage?>(null) }
+    var actionTarget by remember(convId) { mutableStateOf<FfiMessage?>(null) }
+    var deleteConfirmTarget by remember(convId) { mutableStateOf<FfiMessage?>(null) }
+    var showAttachmentSheet by remember(convId) { mutableStateOf(false) }
+    var showNudgeDialog by remember(convId) { mutableStateOf(false) }
+    var viewerImage by remember(convId) { mutableStateOf<Pair<String, String>?>(null) }
+    var groupReadSheet by remember(convId) { mutableStateOf<FfiGroupReadStatus?>(null) }
+    var announcementExpanded by remember(convId) { mutableStateOf(false) }
+
+    var initialScrollDone by remember(convId) { mutableStateOf(false) }
+    var lastObservedMsgId by remember(convId) { mutableStateOf<String?>(null) }
+    var unreadWhileScrolledUp by remember(convId) { mutableIntStateOf(0) }
+    var highlightedMsgId by remember(convId) { mutableStateOf<String?>(null) }
+    var pendingCardMsgIds by remember(convId) { mutableStateOf<Set<String>>(emptySet()) }
+    var busyTransferIds by remember(convId) { mutableStateOf<Set<String>>(emptySet()) }
+    var pickingFile by remember(convId) { mutableStateOf(false) }
 
     val messagesById = remember(messages) { messages.associateBy { it.msgId } }
+    val messageIndexById = remember(messages) {
+        messages.withIndex().associate { (i, m) -> m.msgId to i }
+    }
 
-    suspend fun reloadMessages() {
+    val isNearBottom by remember {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val total = layout.totalItemsCount
+            if (total == 0) return@derivedStateOf true
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: return@derivedStateOf true
+            lastVisible >= total - 2
+        }
+    }
+
+    // Coalesced reload channel so rapid event bursts serialize cleanly without stale overwrites.
+    val reloadSignal = remember(convId) { Channel<Boolean>(Channel.CONFLATED) }
+
+    fun requestReload(markRead: Boolean = false) {
+        reloadSignal.trySend(markRead)
+    }
+
+    suspend fun performReload(markRead: Boolean) {
         val loaded = ReteEngineHolder.loadMessages(convId, 200u)
         messages = loaded
         val ids = loaded.map { it.msgId }
@@ -175,7 +228,11 @@ fun ChatScreen(
         if (groupId != null) {
             groupDetail = ReteEngineHolder.loadGroupDetail(groupId)
             val myGroupMsgIds = loaded
-                .filter { it.senderUid == selfUid && it.msgType != FfiMessageType.SYSTEM && it.status != FfiMessageStatus.RECALLED }
+                .filter {
+                    it.senderUid == selfUid &&
+                        it.msgType != FfiMessageType.SYSTEM &&
+                        it.status != FfiMessageStatus.RECALLED
+                }
                 .takeLast(30)
                 .map { it.msgId }
             val counts = buildMap {
@@ -187,25 +244,30 @@ fun ChatScreen(
             }
             groupReadCountByMsgId = counts
         }
-        ReteEngineHolder.markConversationRead(convId)
+        if (markRead) {
+            ReteEngineHolder.markConversationRead(convId)
+        }
     }
 
     LaunchedEffect(convId) {
-        reloadMessages()
+        requestReload(markRead = true)
+        for (shouldMarkRead in reloadSignal) {
+            performReload(markRead = shouldMarkRead)
+        }
     }
 
     // Live updates from core event stream
     LaunchedEffect(convId) {
         ReteEngineHolder.events.collect { ev ->
             when (ev) {
-                is FfiCoreEvent.MessageReceived -> if (ev.message.convId == convId) reloadMessages()
-                is FfiCoreEvent.MessageStatusUpdated -> if (ev.convId == convId) reloadMessages()
-                is FfiCoreEvent.MessageRecalled -> if (ev.convId == convId) reloadMessages()
-                is FfiCoreEvent.MessageReactionUpdated -> if (ev.convId == convId) reloadMessages()
-                is FfiCoreEvent.ReadReceiptReceived -> if (ev.convId == convId) reloadMessages()
-                is FfiCoreEvent.CardUpdated -> if (ev.convId == convId) reloadMessages()
-                is FfiCoreEvent.GroupUpdated -> if (ev.groupId == groupId) reloadMessages()
-                is FfiCoreEvent.GroupAnnouncementUpdated -> if (ev.groupId == groupId) reloadMessages()
+                is FfiCoreEvent.MessageReceived -> if (ev.message.convId == convId) requestReload(markRead = true)
+                is FfiCoreEvent.MessageStatusUpdated -> if (ev.convId == convId) requestReload(markRead = false)
+                is FfiCoreEvent.MessageRecalled -> if (ev.convId == convId) requestReload(markRead = false)
+                is FfiCoreEvent.MessageReactionUpdated -> if (ev.convId == convId) requestReload(markRead = false)
+                is FfiCoreEvent.ReadReceiptReceived -> if (ev.convId == convId) requestReload(markRead = false)
+                is FfiCoreEvent.CardUpdated -> if (ev.convId == convId) requestReload(markRead = false)
+                is FfiCoreEvent.GroupUpdated -> if (ev.groupId == groupId) requestReload(markRead = false)
+                is FfiCoreEvent.GroupAnnouncementUpdated -> if (ev.groupId == groupId) requestReload(markRead = false)
                 is FfiCoreEvent.FileOfferPending,
                 is FfiCoreEvent.FileTransferCompleted,
                 is FfiCoreEvent.FileTransferFailed,
@@ -215,28 +277,120 @@ fun ChatScreen(
         }
     }
 
-    // Smooth auto-scroll on new messages
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
+    // Smart auto-scroll: snap on initial load, smooth scroll on own send or when already near bottom,
+    // and never yank users reading history!
+    LaunchedEffect(messages.lastOrNull()?.msgId, messages.size) {
+        if (messages.isEmpty()) return@LaunchedEffect
+        val lastMsg = messages.last()
+        val prevId = lastObservedMsgId
+        if (!initialScrollDone) {
+            listState.scrollToItem(messages.lastIndex)
+            initialScrollDone = true
+            lastObservedMsgId = lastMsg.msgId
+            unreadWhileScrolledUp = 0
+            return@LaunchedEffect
+        }
+        if (lastMsg.msgId == prevId) return@LaunchedEffect
+        lastObservedMsgId = lastMsg.msgId
+        if (lastMsg.senderUid == selfUid || isNearBottom) {
             listState.animateScrollToItem(messages.lastIndex)
+            unreadWhileScrolledUp = 0
+        } else {
+            unreadWhileScrolledUp += 1
+        }
+    }
+
+    LaunchedEffect(isNearBottom) {
+        if (isNearBottom) {
+            unreadWhileScrolledUp = 0
+        }
+    }
+
+    // Keep latest message visible when the soft keyboard expands while user is at the bottom.
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    var prevImeBottomPx by remember { mutableIntStateOf(0) }
+    LaunchedEffect(imeBottomPx) {
+        if (imeBottomPx > prevImeBottomPx && isNearBottom && messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+        prevImeBottomPx = imeBottomPx
+    }
+
+    // Clear temporary highlight after jumping to a quoted message.
+    LaunchedEffect(highlightedMsgId) {
+        if (highlightedMsgId != null) {
+            delay(1_600L)
+            highlightedMsgId = null
+        }
+    }
+
+    fun jumpToMessage(msgId: String) {
+        val targetIndex = messageIndexById[msgId]
+        if (targetIndex == null) {
+            Toast.makeText(context, "原消息已删除或不在当前记录中", Toast.LENGTH_SHORT).show()
+            return
+        }
+        scope.launch {
+            listState.animateScrollToItem(targetIndex)
+            highlightedMsgId = msgId
+        }
+    }
+
+    fun runCardAction(msgId: String, action: suspend () -> Result<*>, failFallback: String) {
+        if (msgId in pendingCardMsgIds) return
+        pendingCardMsgIds = pendingCardMsgIds + msgId
+        scope.launch {
+            action()
+                .onSuccess { requestReload(markRead = false) }
+                .onFailure { err ->
+                    Toast.makeText(context, ErrorHumanizer.humanize(err, failFallback), Toast.LENGTH_SHORT).show()
+                }
+            pendingCardMsgIds = pendingCardMsgIds - msgId
+        }
+    }
+
+    fun runTransferAction(transferId: String, action: suspend () -> Unit) {
+        if (transferId in busyTransferIds) return
+        busyTransferIds = busyTransferIds + transferId
+        scope.launch {
+            try {
+                action()
+            } finally {
+                busyTransferIds = busyTransferIds - transferId
+            }
         }
     }
 
     // Android Photo Picker & SAF document picker -> safe copy to cache -> sendFile
     fun handlePickedUri(uri: android.net.Uri) {
+        if (pickingFile) return
+        pickingFile = true
         scope.launch {
-            val copyRes = withContext(Dispatchers.IO) { FileUriHelper.copyUriToCache(context, uri) }
-            copyRes.onSuccess { cachedFile ->
-                ReteEngineHolder.sendFile(convId, cachedFile.absolutePath)
-                    .onSuccess {
-                        reloadMessages()
-                        Toast.makeText(context, "已加入发送队列：${cachedFile.name}", Toast.LENGTH_SHORT).show()
-                    }
-                    .onFailure { err ->
-                        Toast.makeText(context, err.message ?: "发送文件失败", Toast.LENGTH_LONG).show()
-                    }
-            }.onFailure { err ->
-                Toast.makeText(context, err.message ?: "读取文件失败", Toast.LENGTH_SHORT).show()
+            try {
+                val copyRes = withContext(Dispatchers.IO) { FileUriHelper.copyUriToCache(context, uri) }
+                copyRes.onSuccess { cachedFile ->
+                    ReteEngineHolder.sendFile(convId, cachedFile.absolutePath)
+                        .onSuccess {
+                            requestReload(markRead = false)
+                            Toast.makeText(context, "已加入发送队列：${cachedFile.name}", Toast.LENGTH_SHORT).show()
+                        }
+                        .onFailure { err ->
+                            withContext(Dispatchers.IO) { runCatching { cachedFile.delete() } }
+                            Toast.makeText(
+                                context,
+                                ErrorHumanizer.humanize(err, "发送文件失败，请重试"),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        ErrorHumanizer.humanize(err, "读取所选文件失败"),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            } finally {
+                pickingFile = false
             }
         }
     }
@@ -251,12 +405,13 @@ fun ChatScreen(
 
     val headerTitle = when {
         isSelfChat -> "我的设备（文件传输助手）"
-        isGroup -> groupDetail?.title ?: initialTitle
+        isGroup -> groupDetail?.title?.ifBlank { initialTitle } ?: initialTitle
         activePeer != null -> activePeer.remark.ifBlank { activePeer.displayName }
         else -> initialTitle
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             Column(modifier = Modifier.background(MaterialTheme.colorScheme.surface)) {
                 TopAppBar(
@@ -284,7 +439,7 @@ fun ChatScreen(
                             }
                             val subtitle = when {
                                 isSelfChat -> "同账号设备间离线直传"
-                                isGroup -> "${groupDetail?.memberUserIds?.size ?: 0} 位成员"
+                                isGroup -> groupDetail?.let { "${it.memberUserIds.size} 位成员" } ?: "群聊"
                                 activePeer != null -> {
                                     val st = presenceLabel(activePeer.isOnline, activePeer.presence)
                                     val sig = activePeer.statusText.takeIf { it.isNotBlank() }
@@ -366,198 +521,339 @@ fun ChatScreen(
                     }
                     HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
                 }
+
+                if (pickingFile) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    )
+                }
             }
         },
         bottomBar = {
             ChatComposerBar(
                 text = inputText,
+                sending = sendingText,
                 onTextChange = { inputText = it },
                 replyTarget = replyTarget,
                 replySenderName = replyTarget?.let { r ->
                     if (r.senderUid == selfUid) "我" else peersById[r.senderUid]?.let { it.remark.ifBlank { it.displayName } } ?: "同事"
                 },
                 onClearReply = { replyTarget = null },
-                onOpenAttachments = { showAttachmentSheet = true },
+                onOpenAttachments = { if (!pickingFile) showAttachmentSheet = true },
                 onSend = {
                     val trimmed = inputText.trim()
-                    if (trimmed.isEmpty()) return@ChatComposerBar
-                    val replyId = replyTarget?.msgId
+                    if (trimmed.isEmpty() || sendingText) return@ChatComposerBar
+                    val draftBackup = inputText
+                    val replyBackup = replyTarget
+                    val replyId = replyBackup?.msgId
                     inputText = ""
                     replyTarget = null
+                    sendingText = true
                     scope.launch {
                         ReteEngineHolder.sendText(convId, trimmed, replyId)
                             .onSuccess { res ->
-                                reloadMessages()
+                                requestReload(markRead = false)
                                 if (res.queuedOffline) {
                                     Toast.makeText(context, "对方离线，消息已暂存待送达", Toast.LENGTH_SHORT).show()
                                 }
                             }
                             .onFailure { err ->
-                                Toast.makeText(context, err.message ?: "发送失败", Toast.LENGTH_SHORT).show()
+                                // Restore draft on failure so user never loses typed text.
+                                if (inputText.isEmpty()) inputText = draftBackup
+                                if (replyTarget == null) replyTarget = replyBackup
+                                Toast.makeText(
+                                    context,
+                                    ErrorHumanizer.humanize(err, "发送失败，内容已保留在输入框"),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
                             }
+                        sendingText = false
                     }
                 },
             )
         },
     ) { innerPadding ->
-        LazyColumn(
-            state = listState,
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
                 .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            itemsIndexed(messages, key = { _, m -> m.msgId }) { index, msg ->
-                val showDateDivider = index == 0 ||
-                    !isSameCalendarDay(messages[index - 1].createdAtMs, msg.createdAtMs)
-                if (showDateDivider) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant,
+            val maxBubbleWidth = (maxWidth * 0.78f).coerceIn(220.dp, 320.dp)
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                itemsIndexed(
+                    items = messages,
+                    key = { _, m -> m.msgId },
+                    contentType = { _, m -> messageContentType(m) },
+                ) { index, msg ->
+                    val showDateDivider = index == 0 ||
+                        !isSameCalendarDay(messages[index - 1].createdAtMs, msg.createdAtMs)
+                    if (showDateDivider) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = formatDateDivider(msg.createdAtMs),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                            ) {
+                                Text(
+                                    text = formatDateDivider(msg.createdAtMs),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
                         }
                     }
-                }
 
-                if (msg.msgType == FfiMessageType.SYSTEM) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = msg.content,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    if (msg.msgType == FfiMessageType.SYSTEM) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = msg.content,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else {
+                        val isMine = msg.senderUid == selfUid
+                        val senderName = if (isMine) "我" else peersById[msg.senderUid]?.let {
+                            it.remark.ifBlank { it.displayName }
+                        } ?: "同事"
+                        val transfer = transfersByMsgId[msg.msgId]
+                        val quoted = msg.replyToId?.let { messagesById[it] }
+                        val quotedSenderName = quoted?.let { q ->
+                            if (q.senderUid == selfUid) "我" else peersById[q.senderUid]?.let {
+                                it.remark.ifBlank { it.displayName }
+                            } ?: "同事"
+                        }
+                        val msgReactions = reactionsByMsgId[msg.msgId].orEmpty()
+                        val groupTotal = groupDetail?.memberUserIds?.size?.minus(1)?.coerceAtLeast(0) ?: 0
+                        val isTransferBusy = transfer != null && transfer.transferId in busyTransferIds
+
+                        ChatMessageRow(
+                            msg = msg,
+                            isMine = isMine,
+                            isSelfChat = isSelfChat,
+                            isHighlighted = highlightedMsgId == msg.msgId,
+                            maxBubbleWidth = maxBubbleWidth,
+                            showSenderName = isGroup && !isMine,
+                            senderName = senderName,
+                            selfUid = selfUid,
+                            isGroup = isGroup,
+                            groupReadCount = groupReadCountByMsgId[msg.msgId] ?: 0,
+                            groupTargetCount = groupTotal,
+                            transfer = transfer,
+                            isTransferBusy = isTransferBusy,
+                            isCardBusy = msg.msgId in pendingCardMsgIds,
+                            quotedMessage = quoted,
+                            quotedSenderName = quotedSenderName,
+                            reactions = msgReactions,
+                            onTapQuote = { msg.replyToId?.let(::jumpToMessage) },
+                            onTapFailedRetry = {
+                                if (msg.msgType == FfiMessageType.TEXT && msg.content.isNotBlank()) {
+                                    inputText = msg.content
+                                    Toast.makeText(context, "已填入输入框，可重新发送", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onLongPress = { actionTarget = msg },
+                            onOpenImage = { path, title -> viewerImage = path to title },
+                            onOpenFile = { path ->
+                                FileUriHelper.openFileWithSystemApp(context, path)
+                                    .onFailure { err ->
+                                        Toast.makeText(
+                                            context,
+                                            ErrorHumanizer.humanize(err, "无法打开文件"),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                            },
+                            onPullTransfer = { tid ->
+                                runTransferAction(tid) {
+                                    ReteEngineHolder.acceptIncomingFile(tid)
+                                        .onSuccess {
+                                            Toast.makeText(context, "已开始下载", Toast.LENGTH_SHORT).show()
+                                        }
+                                        .onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                ErrorHumanizer.humanize(err, "下载失败，请重试"),
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                        }
+                                }
+                            },
+                            onPauseTransfer = { tid ->
+                                runTransferAction(tid) {
+                                    ReteEngineHolder.pauseTransfer(tid)
+                                        .onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                ErrorHumanizer.humanize(err, "暂停失败，请重试"),
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                }
+                            },
+                            onResumeTransfer = { tid ->
+                                runTransferAction(tid) {
+                                    ReteEngineHolder.resumeTransfer(tid)
+                                        .onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                ErrorHumanizer.humanize(err, "恢复失败，请重试"),
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                }
+                            },
+                            onCancelTransfer = { tid ->
+                                runTransferAction(tid) {
+                                    ReteEngineHolder.cancelTransfer(tid)
+                                        .onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                ErrorHumanizer.humanize(err, "取消失败，请重试"),
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                }
+                            },
+                            onTapReaction = { emoji ->
+                                scope.launch {
+                                    ReteEngineHolder.toggleReaction(msg.msgId, emoji)
+                                        .onSuccess { requestReload(markRead = false) }
+                                        .onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                ErrorHumanizer.humanize(err, "操作失败"),
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                }
+                            },
+                            onTapGroupRead = {
+                                val gid = groupId ?: return@ChatMessageRow
+                                scope.launch {
+                                    ReteEngineHolder.loadGroupReadStatus(gid, msg.msgId)
+                                        .onSuccess { groupReadSheet = it }
+                                        .onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                ErrorHumanizer.humanize(err, "读取已读列表失败"),
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                }
+                            },
+                            onCardAck = {
+                                runCardAction(
+                                    msgId = msg.msgId,
+                                    action = { ReteEngineHolder.submitCardAck(msg.msgId) },
+                                    failFallback = "确认失败，请重试",
+                                )
+                            },
+                            onCardVote = { optIds ->
+                                runCardAction(
+                                    msgId = msg.msgId,
+                                    action = { ReteEngineHolder.submitCardVote(msg.msgId, optIds) },
+                                    failFallback = "投票失败，请重试",
+                                )
+                            },
+                            onCardJielong = { entryText ->
+                                runCardAction(
+                                    msgId = msg.msgId,
+                                    action = { ReteEngineHolder.submitCardJielong(msg.msgId, entryText) },
+                                    failFallback = "接龙失败，请重试",
+                                )
+                            },
+                            onRaffleAction = { mode ->
+                                runCardAction(
+                                    msgId = msg.msgId,
+                                    action = {
+                                        if (mode == "blind_box") {
+                                            ReteEngineHolder.drawBlindBoxLot(msg.msgId)
+                                        } else {
+                                            ReteEngineHolder.joinSignupRaffle(msg.msgId)
+                                        }
+                                    },
+                                    failFallback = "参与失败，请重试",
+                                )
+                            },
                         )
                     }
-                } else {
-                    val isMine = msg.senderUid == selfUid
-                    val senderName = if (isMine) "我" else peersById[msg.senderUid]?.let {
-                        it.remark.ifBlank { it.displayName }
-                    } ?: "同事"
-                    val transfer = transfersByMsgId[msg.msgId]
-                    val quoted = msg.replyToId?.let { messagesById[it] }
-                    val msgReactions = reactionsByMsgId[msg.msgId].orEmpty()
-                    val groupTotal = groupDetail?.memberUserIds?.size?.minus(1)?.coerceAtLeast(0) ?: 0
+                }
+            }
 
-                    ChatMessageRow(
-                        msg = msg,
-                        isMine = isMine,
-                        showSenderName = isGroup && !isMine,
-                        senderName = senderName,
-                        selfUid = selfUid,
-                        isGroup = isGroup,
-                        groupReadCount = groupReadCountByMsgId[msg.msgId] ?: 0,
-                        groupTargetCount = groupTotal,
-                        transfer = transfer,
-                        quotedMessage = quoted,
-                        reactions = msgReactions,
-                        onLongPress = { actionTarget = msg },
-                        onOpenImage = { path, title -> viewerImage = path to title },
-                        onOpenFile = { path ->
-                            FileUriHelper.openFileWithSystemApp(context, path)
-                                .onFailure { err ->
-                                    Toast.makeText(context, err.message ?: "无法打开文件", Toast.LENGTH_SHORT).show()
-                                }
-                        },
-                        onPullTransfer = { tid ->
-                            scope.launch {
-                                ReteEngineHolder.acceptIncomingFile(tid)
-                                    .onSuccess {
-                                        Toast.makeText(context, "已发起按需下载", Toast.LENGTH_SHORT).show()
-                                    }
-                                    .onFailure { err ->
-                                        Toast.makeText(context, err.message ?: "下载失败", Toast.LENGTH_LONG).show()
-                                    }
-                            }
-                        },
-                        onPauseTransfer = { tid ->
-                            scope.launch { ReteEngineHolder.pauseTransfer(tid) }
-                        },
-                        onResumeTransfer = { tid ->
-                            scope.launch {
-                                ReteEngineHolder.resumeTransfer(tid)
-                                    .onFailure { err ->
-                                        Toast.makeText(context, err.message ?: "恢复失败", Toast.LENGTH_SHORT).show()
-                                    }
-                            }
-                        },
-                        onCancelTransfer = { tid ->
-                            scope.launch { ReteEngineHolder.cancelTransfer(tid) }
-                        },
-                        onTapReaction = { emoji ->
-                            scope.launch {
-                                ReteEngineHolder.toggleReaction(msg.msgId, emoji)
-                                reloadMessages()
-                            }
-                        },
-                        onTapGroupRead = {
-                            val gid = groupId ?: return@ChatMessageRow
-                            scope.launch {
-                                ReteEngineHolder.loadGroupReadStatus(gid, msg.msgId)
-                                    .onSuccess { groupReadSheet = it }
-                                    .onFailure { err ->
-                                        Toast.makeText(context, err.message ?: "读取已读列表失败", Toast.LENGTH_SHORT).show()
-                                    }
-                            }
-                        },
-                        onCardAck = {
-                            scope.launch {
-                                ReteEngineHolder.submitCardAck(msg.msgId)
-                                    .onSuccess { reloadMessages() }
-                                    .onFailure { err ->
-                                        Toast.makeText(context, err.message ?: "操作失败", Toast.LENGTH_SHORT).show()
-                                    }
-                            }
-                        },
-                        onCardVote = { optIds ->
-                            scope.launch {
-                                ReteEngineHolder.submitCardVote(msg.msgId, optIds)
-                                    .onSuccess { reloadMessages() }
-                                    .onFailure { err ->
-                                        Toast.makeText(context, err.message ?: "投票失败", Toast.LENGTH_SHORT).show()
-                                    }
-                            }
-                        },
-                        onCardJielong = { entryText ->
-                            scope.launch {
-                                ReteEngineHolder.submitCardJielong(msg.msgId, entryText)
-                                    .onSuccess { reloadMessages() }
-                                    .onFailure { err ->
-                                        Toast.makeText(context, err.message ?: "接龙失败", Toast.LENGTH_SHORT).show()
-                                    }
-                            }
-                        },
-                        onRaffleAction = { mode ->
-                            scope.launch {
-                                val res = if (mode == "blind_box") {
-                                    ReteEngineHolder.drawBlindBoxLot(msg.msgId)
-                                } else {
-                                    ReteEngineHolder.joinSignupRaffle(msg.msgId)
-                                }
-                                res.onSuccess { reloadMessages() }
-                                    .onFailure { err ->
-                                        Toast.makeText(context, err.message ?: "参与失败", Toast.LENGTH_SHORT).show()
-                                    }
-                            }
-                        },
-                    )
+            // Floating pill to return to bottom (and show new message count when scrolled up)
+            AnimatedVisibility(
+                visible = !isNearBottom && messages.isNotEmpty(),
+                enter = fadeIn() + slideInVertically { it / 2 },
+                exit = fadeOut() + slideOutVertically { it / 2 },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 14.dp, bottom = 14.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (unreadWhileScrolledUp > 0) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.surface
+                    },
+                    shadowElevation = 3.dp,
+                    border = if (unreadWhileScrolledUp > 0) null else BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.clickable {
+                        scope.launch {
+                            listState.animateScrollToItem(messages.lastIndex)
+                            unreadWhileScrolledUp = 0
+                        }
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        val fg = if (unreadWhileScrolledUp > 0) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "回到底部",
+                            tint = fg,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = if (unreadWhileScrolledUp > 0) {
+                                "$unreadWhileScrolledUp 条新消息"
+                            } else {
+                                "回到底部"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = fg,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -567,6 +863,7 @@ fun ChatScreen(
     actionTarget?.let { target ->
         val isMine = target.senderUid == selfUid
         val isRecalled = target.status == FfiMessageStatus.RECALLED
+        val isFailed = target.status == FfiMessageStatus.FAILED
         ModalBottomSheet(
             onDismissRequest = { actionTarget = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -575,8 +872,9 @@ fun ChatScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
+                    .padding(bottom = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (!isRecalled) {
@@ -597,7 +895,14 @@ fun ChatScreen(
                                         actionTarget = null
                                         scope.launch {
                                             ReteEngineHolder.toggleReaction(target.msgId, emoji)
-                                            reloadMessages()
+                                                .onSuccess { requestReload(markRead = false) }
+                                                .onFailure { err ->
+                                                    Toast.makeText(
+                                                        context,
+                                                        ErrorHumanizer.humanize(err, "操作失败"),
+                                                        Toast.LENGTH_SHORT,
+                                                    ).show()
+                                                }
                                         }
                                     },
                             ) {
@@ -609,6 +914,12 @@ fun ChatScreen(
                     }
                     HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
 
+                    if (isMine && isFailed && target.msgType == FfiMessageType.TEXT && target.content.isNotBlank()) {
+                        SheetActionRow(Icons.Rounded.Edit, "重新编辑并发送") {
+                            inputText = target.content
+                            actionTarget = null
+                        }
+                    }
                     SheetActionRow(Icons.AutoMirrored.Rounded.Reply, "引用回复") {
                         replyTarget = target
                         actionTarget = null
@@ -621,14 +932,18 @@ fun ChatScreen(
                             actionTarget = null
                         }
                     }
-                    if (isMine) {
+                    if (isMine && !isFailed) {
                         SheetActionRow(Icons.AutoMirrored.Rounded.Undo, "撤回消息") {
                             actionTarget = null
                             scope.launch {
                                 ReteEngineHolder.recallMessage(target.msgId)
-                                    .onSuccess { reloadMessages() }
+                                    .onSuccess { requestReload(markRead = false) }
                                     .onFailure { err ->
-                                        Toast.makeText(context, err.message ?: "撤回失败", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(
+                                            context,
+                                            ErrorHumanizer.humanize(err, "撤回失败，请重试"),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
                                     }
                             }
                         }
@@ -636,16 +951,40 @@ fun ChatScreen(
                 }
                 SheetActionRow(Icons.Rounded.DeleteOutline, "删除", isDestructive = true) {
                     actionTarget = null
-                    scope.launch {
-                        ReteEngineHolder.deleteMessage(target.msgId)
-                            .onSuccess { reloadMessages() }
-                            .onFailure { err ->
-                                Toast.makeText(context, err.message ?: "删除失败", Toast.LENGTH_SHORT).show()
-                            }
-                    }
+                    deleteConfirmTarget = target
                 }
             }
         }
+    }
+
+    // Confirm local deletion to prevent accidental taps
+    deleteConfirmTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmTarget = null },
+            title = { Text("删除消息") },
+            text = { Text("仅在本机删除此条消息记录，不会影响对方设备。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteConfirmTarget = null
+                    scope.launch {
+                        ReteEngineHolder.deleteMessage(target.msgId)
+                            .onSuccess { requestReload(markRead = false) }
+                            .onFailure { err ->
+                                Toast.makeText(
+                                    context,
+                                    ErrorHumanizer.humanize(err, "删除失败，请重试"),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                    }
+                }) {
+                    Text("确认删除", color = MaterialTheme.reteColors.statusBusyText)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmTarget = null }) { Text("取消") }
+            },
+        )
     }
 
     // Attachment picker sheet
@@ -657,8 +996,8 @@ fun ChatScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 20.dp)
-                    .navigationBarsPadding(),
+                    .navigationBarsPadding()
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
                 AttachmentOption(Icons.Rounded.Image, "相册选图") {
@@ -675,8 +1014,9 @@ fun ChatScreen(
         }
     }
 
-    // Group read/unread members sheet
+    // Group read/unread members sheet (scrollable for large groups)
     groupReadSheet?.let { status ->
+        val onlineTextColor = MaterialTheme.reteColors.statusOnlineText
         ModalBottomSheet(
             onDismissRequest = { groupReadSheet = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -685,8 +1025,11 @@ fun ChatScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
+                    .padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
@@ -696,7 +1039,7 @@ fun ChatScreen(
                 Text(
                     text = "已读 · ${status.readMembers.size}",
                     style = MaterialTheme.typography.labelMedium,
-                    color = StatusOnline,
+                    color = onlineTextColor,
                 )
                 if (status.readMembers.isEmpty()) {
                     Text(
@@ -707,12 +1050,20 @@ fun ChatScreen(
                 } else {
                     status.readMembers.forEach { rm ->
                         val p = peersById[rm.userId]
-                        val label = p?.let { it.remark.ifBlank { it.displayName } } ?: rm.userId.take(8)
+                        val label = p?.let { it.remark.ifBlank { it.displayName } } ?: "成员 (${rm.userId.take(6)})"
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(label, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = formatClockTime(rm.readAtMs),
                                 style = MaterialTheme.typography.labelSmall,
@@ -731,12 +1082,12 @@ fun ChatScreen(
                     Text(
                         text = "全部成员已读",
                         style = MaterialTheme.typography.bodySmall,
-                        color = StatusOnline,
+                        color = onlineTextColor,
                     )
                 } else {
                     status.unreadUserIds.forEach { uid ->
                         val p = peersById[uid]
-                        val label = p?.let { it.remark.ifBlank { it.displayName } } ?: uid.take(8)
+                        val label = p?.let { it.remark.ifBlank { it.displayName } } ?: "成员 (${uid.take(6)})"
                         Text(label, style = MaterialTheme.typography.bodyMedium)
                     }
                 }
@@ -763,7 +1114,11 @@ fun ChatScreen(
                             Toast.makeText(context, tip, Toast.LENGTH_SHORT).show()
                         }
                         .onFailure { err ->
-                            Toast.makeText(context, err.message ?: "发送失败", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                ErrorHumanizer.humanize(err, "发送失败，请重试"),
+                                Toast.LENGTH_SHORT,
+                            ).show()
                         }
                 }
             },
@@ -779,11 +1134,23 @@ fun ChatScreen(
     }
 }
 
+private fun messageContentType(msg: FfiMessage): String = when {
+    msg.status == FfiMessageStatus.RECALLED -> "recalled"
+    msg.msgType == FfiMessageType.SYSTEM -> "system"
+    msg.msgType == FfiMessageType.IMAGE -> "image"
+    msg.msgType == FfiMessageType.FILE || msg.msgType == FfiMessageType.FOLDER -> "file"
+    !msg.extraJson.isNullOrBlank() -> "card"
+    else -> "text"
+}
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun ChatMessageRow(
     msg: FfiMessage,
     isMine: Boolean,
+    isSelfChat: Boolean,
+    isHighlighted: Boolean,
+    maxBubbleWidth: Dp,
     showSenderName: Boolean,
     senderName: String,
     selfUid: String,
@@ -791,8 +1158,13 @@ private fun ChatMessageRow(
     groupReadCount: Int,
     groupTargetCount: Int,
     transfer: FfiTransfer?,
+    isTransferBusy: Boolean,
+    isCardBusy: Boolean,
     quotedMessage: FfiMessage?,
+    quotedSenderName: String?,
     reactions: List<FfiMessageReaction>,
+    onTapQuote: () -> Unit,
+    onTapFailedRetry: () -> Unit,
     onLongPress: () -> Unit,
     onOpenImage: (path: String, title: String) -> Unit,
     onOpenFile: (path: String) -> Unit,
@@ -852,7 +1224,11 @@ private fun ChatMessageRow(
             // Bubble content
             val bubbleBg = if (isMine) colors.bubbleOutgoing else colors.bubbleIncoming
             val bubbleFg = if (isMine) colors.bubbleOutgoingText else colors.bubbleIncomingText
-            val border = if (isMine) null else BorderStroke(0.5.dp, colors.bubbleIncomingBorder)
+            val border = when {
+                isHighlighted -> BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                isMine -> null
+                else -> BorderStroke(0.5.dp, colors.bubbleIncomingBorder)
+            }
 
             Surface(
                 shape = RoundedCornerShape(
@@ -864,7 +1240,7 @@ private fun ChatMessageRow(
                 color = bubbleBg,
                 border = border,
                 modifier = Modifier
-                    .widthIn(max = 280.dp)
+                    .widthIn(max = maxBubbleWidth)
                     .combinedClickable(
                         onClick = {},
                         onLongClick = onLongPress,
@@ -874,16 +1250,28 @@ private fun ChatMessageRow(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (quotedMessage != null) {
+                    if (msg.replyToId != null) {
                         Surface(
                             shape = RoundedCornerShape(6.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                            modifier = Modifier.clickable(onClick = onTapQuote),
                         ) {
+                            val quoteText = if (quotedMessage != null) {
+                                val preview = when {
+                                    quotedMessage.status == FfiMessageStatus.RECALLED -> "消息已撤回"
+                                    quotedMessage.msgType == FfiMessageType.IMAGE -> "[图片]"
+                                    quotedMessage.msgType == FfiMessageType.FILE -> "[文件] ${quotedMessage.content}"
+                                    else -> quotedMessage.content
+                                }
+                                "${quotedSenderName.orEmpty()}：$preview"
+                            } else {
+                                "原消息已删除或不在当前记录中"
+                            }
                             Text(
-                                text = quotedMessage.content.take(60),
+                                text = quoteText,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                             )
@@ -904,14 +1292,17 @@ private fun ChatMessageRow(
                                 card = parsedCard,
                                 body = msg.content,
                                 selfUid = selfUid,
+                                busy = isCardBusy,
                                 onAck = onCardAck,
                             )
                         }
 
                         parsedCard is CollabCard.Poll -> {
                             PollOrJielongCardContent(
+                                msgId = msg.msgId,
                                 card = parsedCard,
                                 selfUid = selfUid,
+                                busy = isCardBusy,
                                 onVote = onCardVote,
                                 onJielong = onCardJielong,
                             )
@@ -921,6 +1312,7 @@ private fun ChatMessageRow(
                             RaffleCardContent(
                                 card = parsedCard,
                                 selfUid = selfUid,
+                                busy = isCardBusy,
                                 onAction = { onRaffleAction(parsedCard.mode) },
                             )
                         }
@@ -937,7 +1329,22 @@ private fun ChatMessageRow(
                                     onOpen = onOpenImage,
                                 )
                             } else {
-                                Text(text = "[图片] ${msg.content}", style = MaterialTheme.typography.bodyMedium, color = bubbleFg)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Image,
+                                        contentDescription = null,
+                                        tint = bubbleFg.copy(alpha = 0.72f),
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = msg.content.ifBlank { "图片" },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = bubbleFg,
+                                    )
+                                }
                             }
                         }
 
@@ -945,6 +1352,7 @@ private fun ChatMessageRow(
                             FileBubbleCard(
                                 fallbackName = msg.content,
                                 transfer = transfer,
+                                busy = isTransferBusy,
                                 onOpen = onOpenFile,
                                 onPull = onPullTransfer,
                                 onPause = onPauseTransfer,
@@ -958,6 +1366,7 @@ private fun ChatMessageRow(
                                 text = msg.content,
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = bubbleFg,
+                                softWrap = true,
                             )
                         }
                     }
@@ -1009,22 +1418,43 @@ private fun ChatMessageRow(
                 } else if (isMine) {
                     val statusLabel = when (msg.status) {
                         FfiMessageStatus.SENDING -> "发送中"
-                        FfiMessageStatus.SENT -> "未读"
-                        FfiMessageStatus.DELIVERED -> "未读"
+                        FfiMessageStatus.SENT,
+                        FfiMessageStatus.DELIVERED,
+                        -> if (isSelfChat) "已发送" else "未读"
                         FfiMessageStatus.READ -> "已读"
-                        FfiMessageStatus.FAILED -> "发送失败"
+                        FfiMessageStatus.FAILED -> "发送失败 · 点此重编"
                         FfiMessageStatus.RECALLED -> ""
                     }
                     if (statusLabel.isNotEmpty()) {
-                        Text(
-                            text = statusLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = when (msg.status) {
-                                FfiMessageStatus.READ -> StatusOnline
-                                FfiMessageStatus.FAILED -> StatusBusy
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
+                        if (msg.status == FfiMessageStatus.FAILED) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.clickable(onClick = onTapFailedRetry),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = "发送失败",
+                                    tint = colors.statusBusyText,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = statusLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.statusBusyText,
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = statusLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (msg.status == FfiMessageStatus.READ) {
+                                    colors.statusOnlineText
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
                     }
                 }
                 Text(
@@ -1041,12 +1471,14 @@ private fun ChatMessageRow(
 private fun FileBubbleCard(
     fallbackName: String,
     transfer: FfiTransfer?,
+    busy: Boolean,
     onOpen: (String) -> Unit,
     onPull: (String) -> Unit,
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
     onCancel: (String) -> Unit,
 ) {
+    val colors = MaterialTheme.reteColors
     val fileName = transfer?.fileName ?: fallbackName
     val total = transfer?.totalSize?.toLong() ?: 0L
     val transferred = transfer?.transferred?.toLong() ?: 0L
@@ -1054,7 +1486,7 @@ private fun FileBubbleCard(
 
     Column(
         modifier = Modifier
-            .widthIn(min = 210.dp, max = 256.dp)
+            .widthIn(min = 210.dp, max = 260.dp)
             .clickable(enabled = transfer?.state == FfiTransferState.DONE && !transfer.localPath.isBlank()) {
                 transfer?.localPath?.let(onOpen)
             },
@@ -1092,11 +1524,12 @@ private fun FileBubbleCard(
         when (transfer?.state) {
             FfiTransferState.PENDING_MANUAL -> {
                 Text(
-                    text = "大文件超过自动下载阈值，点击按需拉取",
+                    text = "文件较大，点击即可下载",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Button(
+                    enabled = !busy,
                     onClick = { onPull(transfer.transferId) },
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     modifier = Modifier.height(34.dp),
@@ -1121,27 +1554,40 @@ private fun FileBubbleCard(
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = if (total > 0L) "${formatBytes(transferred)} / ${formatBytes(total)}" else "等待传输…",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
-                    Row {
-                        IconButton(
-                            onClick = { onPause(transfer.transferId) },
-                            modifier = Modifier.size(28.dp),
-                        ) {
-                            Icon(Icons.Rounded.Pause, contentDescription = "暂停", modifier = Modifier.size(16.dp))
-                        }
-                        IconButton(
-                            onClick = { onCancel(transfer.transferId) },
-                            modifier = Modifier.size(28.dp),
-                        ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "取消", modifier = Modifier.size(16.dp))
-                        }
+                    IconButton(
+                        enabled = !busy,
+                        onClick = { onPause(transfer.transferId) },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Pause,
+                            contentDescription = "暂停",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(
+                        enabled = !busy,
+                        onClick = { onCancel(transfer.transferId) },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "取消",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
             }
@@ -1151,15 +1597,19 @@ private fun FileBubbleCard(
             -> {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = if (transfer.state == FfiTransferState.PAUSED) "已暂停，可断点续传" else "传输中断",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (transfer.state == FfiTransferState.PAUSED) StatusAway else StatusBusy,
+                        color = if (transfer.state == FfiTransferState.PAUSED) colors.statusAwayText else colors.statusBusyText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
                     TextButton(
+                        enabled = !busy,
                         onClick = { onResume(transfer.transferId) },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     ) {
@@ -1169,7 +1619,11 @@ private fun FileBubbleCard(
                             modifier = Modifier.size(15.dp),
                         )
                         Spacer(modifier = Modifier.width(3.dp))
-                        Text(if (transfer.state == FfiTransferState.PAUSED) "继续" else "重试", style = MaterialTheme.typography.labelSmall)
+                        Text(
+                            text = if (transfer.state == FfiTransferState.PAUSED) "继续" else "重试",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                        )
                     }
                 }
             }
@@ -1179,11 +1633,16 @@ private fun FileBubbleCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = StatusOnline, modifier = Modifier.size(14.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        tint = colors.statusOnlineText,
+                        modifier = Modifier.size(14.dp),
+                    )
                     Text(
                         text = "已完成 · 点击打开",
                         style = MaterialTheme.typography.labelSmall,
-                        color = StatusOnline,
+                        color = colors.statusOnlineText,
                     )
                 }
             }
@@ -1197,30 +1656,80 @@ private fun FileBubbleCard(
     }
 }
 
+private sealed interface ThumbState {
+    data object Loading : ThumbState
+    data class Loaded(val bitmap: Bitmap) : ThumbState
+    data object Failed : ThumbState
+}
+
 @Composable
 private fun FileImageThumbnail(
     filePath: String,
     title: String,
     onOpen: (path: String, title: String) -> Unit,
 ) {
-    var thumb by remember(filePath) { mutableStateOf<ImageBitmap?>(null) }
+    var state by remember(filePath) { mutableStateOf<ThumbState>(ThumbState.Loading) }
     LaunchedEffect(filePath) {
-        thumb = withContext(Dispatchers.IO) { decodeSampledBitmap(filePath, 600) }
+        state = ThumbState.Loading
+        val bmp = withContext(Dispatchers.IO) {
+            SafeBitmapLoader.loadThumbnail(filePath, SafeBitmapLoader.THUMBNAIL_MAX_DIM_PX)
+        }
+        state = if (bmp != null) ThumbState.Loaded(bmp) else ThumbState.Failed
     }
-    val img = thumb
-    if (img != null) {
-        Image(
-            bitmap = img,
-            contentDescription = title,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .widthIn(min = 120.dp, max = 220.dp)
-                .heightIn(min = 90.dp, max = 240.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .clickable { onOpen(filePath, title) },
-        )
-    } else {
-        Text(text = "[图片] $title", style = MaterialTheme.typography.bodySmall)
+
+    when (val current = state) {
+        ThumbState.Loading -> {
+            Box(
+                modifier = Modifier
+                    .size(width = 160.dp, height = 120.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                )
+            }
+        }
+
+        is ThumbState.Loaded -> {
+            val imgBitmap = remember(current.bitmap) { current.bitmap.asImageBitmap() }
+            Image(
+                bitmap = imgBitmap,
+                contentDescription = title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .widthIn(min = 120.dp, max = 220.dp)
+                    .heightIn(min = 90.dp, max = 240.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onOpen(filePath, title) },
+            )
+        }
+
+        ThumbState.Failed -> {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.BrokenImage,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "图片不可用",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
@@ -1230,15 +1739,52 @@ private fun CasImageThumbnail(
     title: String,
     onOpen: (path: String, title: String) -> Unit,
 ) {
-    var path by remember(hashHex) { mutableStateOf<String?>(null) }
+    var resolvedPath by remember(hashHex) { mutableStateOf<String?>(null) }
+    var lookupDone by remember(hashHex) { mutableStateOf(false) }
+
     LaunchedEffect(hashHex) {
-        path = ReteEngineHolder.resolveCasFilePath(hashHex)
+        lookupDone = false
+        resolvedPath = ReteEngineHolder.resolveCasFilePath(hashHex)
+        lookupDone = true
     }
-    val resolved = path
-    if (resolved != null) {
-        FileImageThumbnail(filePath = resolved, title = title, onOpen = onOpen)
-    } else {
-        Text(text = "[表情]", style = MaterialTheme.typography.bodySmall)
+
+    val path = resolvedPath
+    when {
+        path != null -> FileImageThumbnail(filePath = path, title = title, onOpen = onOpen)
+        !lookupDone -> {
+            Box(
+                modifier = Modifier
+                    .size(width = 120.dp, height = 96.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                )
+            }
+        }
+        else -> {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(vertical = 4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.BrokenImage,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "表情已失效",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
@@ -1247,36 +1793,44 @@ private fun AckNoticeCardContent(
     card: CollabCard.AckNotice,
     body: String,
     selfUid: String,
+    busy: Boolean,
     onAck: () -> Unit,
 ) {
     val alreadyAcked = card.ackedUserIds.containsKey(selfUid)
+    val onlineTextColor = MaterialTheme.reteColors.statusOnlineText
     Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.widthIn(min = 200.dp)) {
-        Text(text = card.title.ifBlank { "确认通知" }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        Text(
+            text = card.title.ifBlank { "确认通知" },
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+        )
         if (body.isNotBlank()) {
             Text(text = body, style = MaterialTheme.typography.bodySmall)
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = "已确认 ${card.ackedUserIds.size} 人",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
             )
             if (alreadyAcked) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = StatusOnline, modifier = Modifier.size(15.dp))
-                    Text("已收到", style = MaterialTheme.typography.labelSmall, color = StatusOnline)
+                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = onlineTextColor, modifier = Modifier.size(15.dp))
+                    Text("已收到", style = MaterialTheme.typography.labelSmall, color = onlineTextColor)
                 }
             } else {
                 Button(
+                    enabled = !busy,
                     onClick = onAck,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                     modifier = Modifier.height(32.dp),
                 ) {
-                    Text("我已收到", style = MaterialTheme.typography.labelSmall)
+                    Text(if (busy) "提交中…" else "我已收到", style = MaterialTheme.typography.labelSmall, maxLines = 1)
                 }
             }
         }
@@ -1285,12 +1839,15 @@ private fun AckNoticeCardContent(
 
 @Composable
 private fun PollOrJielongCardContent(
+    msgId: String,
     card: CollabCard.Poll,
     selfUid: String,
+    busy: Boolean,
     onVote: (List<String>) -> Unit,
     onJielong: (String) -> Unit,
 ) {
-    var jielongInput by remember { mutableStateOf(card.entriesByUser[selfUid].orEmpty()) }
+    var jielongInput by remember(msgId) { mutableStateOf(card.entriesByUser[selfUid].orEmpty()) }
+    var showAllEntries by remember(msgId) { mutableStateOf(false) }
     val myVotes = card.votesByUser[selfUid].orEmpty().toSet()
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.widthIn(min = 210.dp)) {
@@ -1303,25 +1860,40 @@ private fun PollOrJielongCardContent(
             Text(card.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (card.mode == "jielong") {
-            card.entriesByUser.values.take(6).forEachIndexed { i, entry ->
+            val allEntries = card.entriesByUser.values.toList()
+            val visibleEntries = if (showAllEntries) allEntries else allEntries.take(6)
+            visibleEntries.forEachIndexed { i, entry ->
                 Text(
                     text = "${i + 1}. $entry",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
+            if (allEntries.size > 6) {
+                Text(
+                    text = if (showAllEntries) "收起" else "展开其余 ${allEntries.size - 6} 条",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.clickable { showAllEntries = !showAllEntries },
+                )
+            }
             if (!card.closed) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     OutlinedTextField(
                         value = jielongInput,
                         onValueChange = { jielongInput = it.take(80) },
+                        enabled = !busy,
                         placeholder = { Text("输入接龙内容", style = MaterialTheme.typography.bodySmall) },
+                        textStyle = MaterialTheme.typography.bodySmall,
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(
-                        enabled = jielongInput.isNotBlank(),
+                        enabled = !busy && jielongInput.isNotBlank(),
                         onClick = { onJielong(jielongInput.trim()) },
-                    ) { Text("提交") }
+                    ) { Text(if (busy) "提交中" else "提交", maxLines = 1) }
                 }
             }
         } else {
@@ -1330,6 +1902,7 @@ private fun PollOrJielongCardContent(
                 val count = card.votesByUser.values.count { opt.id in it }
                 val selected = opt.id in myVotes
                 OutlinedButton(
+                    enabled = !busy && !card.closed,
                     onClick = {
                         if (card.closed) return@OutlinedButton
                         val next = if (isMulti) {
@@ -1348,13 +1921,29 @@ private fun PollOrJielongCardContent(
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(opt.label, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("$count 票", style = MaterialTheme.typography.labelSmall)
+                        Text(
+                            text = opt.label,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "$count 票",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                        )
                     }
                 }
             }
+            Text(
+                text = "共 ${card.votesByUser.size} 人参与" + if (isMulti) " · 多选" else " · 单选",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         if (card.closed) {
             Text("已截止", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1366,6 +1955,7 @@ private fun PollOrJielongCardContent(
 private fun RaffleCardContent(
     card: CollabCard.Raffle,
     selfUid: String,
+    busy: Boolean,
     onAction: () -> Unit,
 ) {
     val alreadyActed = if (card.mode == "blind_box") {
@@ -1397,13 +1987,49 @@ private fun RaffleCardContent(
                 )
             }
         }
-        if (!alreadyActed && !card.finalized) {
-            Button(
-                onClick = onAction,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                modifier = Modifier.height(32.dp),
-            ) {
-                Text(if (card.mode == "blind_box") "抽取一签" else "参与抽签", style = MaterialTheme.typography.labelSmall)
+        when {
+            !alreadyActed && !card.finalized -> {
+                Button(
+                    enabled = !busy,
+                    onClick = onAction,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.height(32.dp),
+                ) {
+                    Text(
+                        text = when {
+                            busy -> "提交中…"
+                            card.mode == "blind_box" -> "抽取一签"
+                            else -> "参与抽签"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                    )
+                }
+            }
+            alreadyActed && !card.finalized && card.mode == "signup" -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.reteColors.statusOnlineText,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "已报名，等待开奖",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.reteColors.statusOnlineText,
+                    )
+                }
+            }
+            card.finalized && card.myLotText == null -> {
+                Text(
+                    text = "已开奖",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }
@@ -1412,6 +2038,7 @@ private fun RaffleCardContent(
 @Composable
 private fun ChatComposerBar(
     text: String,
+    sending: Boolean,
     onTextChange: (String) -> Unit,
     replyTarget: FfiMessage?,
     replySenderName: String?,
@@ -1424,8 +2051,7 @@ private fun ChatComposerBar(
         tonalElevation = 1.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
-            .imePadding(),
+            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
     ) {
         Column {
             HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
@@ -1445,7 +2071,7 @@ private fun ChatComposerBar(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    IconButton(onClick = onClearReply, modifier = Modifier.size(24.dp)) {
+                    IconButton(onClick = onClearReply, modifier = Modifier.size(28.dp)) {
                         Icon(Icons.Rounded.Close, contentDescription = "取消引用", modifier = Modifier.size(16.dp))
                     }
                 }
@@ -1484,24 +2110,33 @@ private fun ChatComposerBar(
                     ),
                     modifier = Modifier.weight(1f),
                 )
+                val canSend = text.isNotBlank() && !sending
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = if (text.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                    color = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier
                         .size(44.dp)
-                        .clickable(enabled = text.isNotBlank(), onClick = onSend),
+                        .clickable(enabled = canSend, onClick = onSend),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Send,
-                            contentDescription = "发送",
-                            tint = if (text.isNotBlank()) {
-                                MaterialTheme.colorScheme.onPrimary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(20.dp),
-                        )
+                        if (sending) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Send,
+                                contentDescription = "发送",
+                                tint = if (canSend) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -1516,7 +2151,7 @@ private fun SheetActionRow(
     isDestructive: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val tint = if (isDestructive) StatusBusy else MaterialTheme.colorScheme.onSurface
+    val tint = if (isDestructive) MaterialTheme.reteColors.statusBusyText else MaterialTheme.colorScheme.onSurface
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1556,14 +2191,3 @@ private fun AttachmentOption(
         Text(text = label, style = MaterialTheme.typography.labelLarge)
     }
 }
-
-private fun decodeSampledBitmap(path: String, maxDimPx: Int): ImageBitmap? = runCatching {
-    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(path, opts)
-    var sample = 1
-    while (opts.outWidth / sample > maxDimPx || opts.outHeight / sample > maxDimPx) {
-        sample *= 2
-    }
-    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-    BitmapFactory.decodeFile(path, decodeOpts)?.asImageBitmap()
-}.getOrNull()

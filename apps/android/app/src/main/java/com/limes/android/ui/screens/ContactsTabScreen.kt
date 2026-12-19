@@ -10,13 +10,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.Block
@@ -28,6 +31,7 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PeopleOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -60,12 +64,68 @@ import com.limes.android.ffi.FfiPeerRoute
 import com.limes.android.ui.components.AvatarBadge
 import com.limes.android.ui.components.DeviceTypeBadge
 import com.limes.android.ui.components.EmptyStateView
+import com.limes.android.ui.components.ErrorHumanizer
 import com.limes.android.ui.components.RouteChip
 import com.limes.android.ui.components.SectionCard
 import com.limes.android.ui.components.presenceLabel
-import com.limes.android.ui.theme.StatusBusy
 import com.limes.android.ui.theme.reteColors
 import kotlinx.coroutines.launch
+
+const val DEFAULT_PEER_PORT = 47682
+
+/**
+ * Validates user-entered peer endpoint (`IPv4`, `IPv4:port`, or `[IPv6]:port`).
+ * Pure JVM helper for unit testing.
+ */
+internal fun parseManualPeerEndpoint(raw: String, defaultPort: Int = DEFAULT_PEER_PORT): Result<Pair<String, UShort>> {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) {
+        return Result.failure(IllegalArgumentException("请输入对方设备的 IP 地址"))
+    }
+    val ip: String
+    val portStr: String
+    if (trimmed.startsWith('[')) {
+        val closeIdx = trimmed.indexOf(']')
+        if (closeIdx <= 1) {
+            return Result.failure(IllegalArgumentException("IPv6 地址格式不正确，示例：[fe80::1]:47682"))
+        }
+        ip = trimmed.substring(1, closeIdx).trim()
+        val tail = trimmed.substring(closeIdx + 1).trim()
+        portStr = when {
+            tail.isEmpty() -> defaultPort.toString()
+            tail.startsWith(':') -> tail.substring(1).trim()
+            else -> return Result.failure(IllegalArgumentException("IPv6 端口格式不正确，示例：[fe80::1]:47682"))
+        }
+        if (!ip.contains(':') || ip.any { !(it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.') }) {
+            return Result.failure(IllegalArgumentException("IPv6 地址格式不正确"))
+        }
+    } else {
+        val colonCount = trimmed.count { it == ':' }
+        if (colonCount > 1) {
+            return Result.failure(IllegalArgumentException("请输入有效的 IPv4 地址和端口（如 192.168.1.50:47682）"))
+        }
+        ip = trimmed.substringBefore(':').trim()
+        portStr = if (colonCount == 1) trimmed.substringAfter(':').trim() else defaultPort.toString()
+        if (!isValidIpv4(ip)) {
+            return Result.failure(IllegalArgumentException("IPv4 地址格式不正确（如 192.168.1.50）"))
+        }
+    }
+    val port = portStr.toIntOrNull()
+    if (port == null || port !in 1..65535) {
+        return Result.failure(IllegalArgumentException("端口号需在 1–65535 之间"))
+    }
+    return Result.success(ip to port.toUShort())
+}
+
+private fun isValidIpv4(ip: String): Boolean {
+    val parts = ip.split('.')
+    if (parts.size != 4) return false
+    return parts.all { seg ->
+        if (seg.isEmpty() || seg.length > 3 || !seg.all { it.isDigit() }) return false
+        val num = seg.toIntOrNull() ?: return false
+        num in 0..255 && !(seg.length > 1 && seg.startsWith('0'))
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,6 +142,7 @@ fun ContactsTabScreen(
     var showTeamPasscode by remember { mutableStateOf(false) }
     var showRemarkDialogFor by remember { mutableStateOf<FfiPeerInfo?>(null) }
     var showNudgeDialogFor by remember { mutableStateOf<FfiPeerInfo?>(null) }
+    var blockBusyUid by remember { mutableStateOf<String?>(null) }
 
     val colleagues = remember(uiState.peers) {
         uiState.peers
@@ -147,10 +208,10 @@ fun ContactsTabScreen(
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
                 if (onlinePeers.isNotEmpty()) {
-                    item(key = "hdr_online") {
+                    item(key = "hdr_online", contentType = "section_header") {
                         ContactSectionHeader("在线 · ${onlinePeers.size}")
                     }
-                    items(onlinePeers, key = { "on_${it.userId}" }) { peer ->
+                    items(onlinePeers, key = { "on_${it.userId}" }, contentType = { "contact_row" }) { peer ->
                         ContactRow(
                             peer = peer,
                             routes = routesByUid[peer.userId].orEmpty(),
@@ -164,10 +225,10 @@ fun ContactsTabScreen(
                     }
                 }
                 if (offlinePeers.isNotEmpty()) {
-                    item(key = "hdr_offline") {
+                    item(key = "hdr_offline", contentType = "section_header") {
                         ContactSectionHeader("离线 · ${offlinePeers.size}")
                     }
-                    items(offlinePeers, key = { "off_${it.userId}" }) { peer ->
+                    items(offlinePeers, key = { "off_${it.userId}" }, contentType = { "contact_row" }) { peer ->
                         ContactRow(
                             peer = peer,
                             routes = emptyList(),
@@ -181,10 +242,10 @@ fun ContactsTabScreen(
                     }
                 }
                 if (blockedPeers.isNotEmpty()) {
-                    item(key = "hdr_blocked") {
+                    item(key = "hdr_blocked", contentType = "section_header") {
                         ContactSectionHeader("已屏蔽 · ${blockedPeers.size}")
                     }
-                    items(blockedPeers, key = { "blk_${it.userId}" }) { peer ->
+                    items(blockedPeers, key = { "blk_${it.userId}" }, contentType = { "contact_row" }) { peer ->
                         ContactRow(
                             peer = peer,
                             routes = emptyList(),
@@ -202,22 +263,31 @@ fun ContactsTabScreen(
     }
 
     // Contact detail BottomSheet
-    selectedPeer?.let { peer ->
+    selectedPeer?.let { stalePeer ->
+        val peer = uiState.peers.firstOrNull { it.userId == stalePeer.userId } ?: stalePeer
         val peerRoutes = routesByUid[peer.userId].orEmpty()
         val displayName = peer.remark.ifBlank { peer.displayName }
+        val isBlockBusy = blockBusyUid == peer.userId
+        val busyTextColor = MaterialTheme.reteColors.statusBusyText
+
         ModalBottomSheet(
-            onDismissRequest = { selectedPeer = null },
+            onDismissRequest = { if (!isBlockBusy) selectedPeer = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
+                    .padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     AvatarBadge(
                         name = displayName,
                         seed = peer.userId,
@@ -227,8 +297,16 @@ fun ContactsTabScreen(
                         presence = peer.presence,
                     )
                     Spacer(modifier = Modifier.width(14.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(displayName, style = MaterialTheme.typography.titleLarge)
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = displayName,
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         Text(
                             text = listOfNotNull(
                                 presenceLabel(peer.isOnline, peer.presence),
@@ -236,12 +314,16 @@ fun ContactsTabScreen(
                             ).joinToString(" · "),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         if (peer.statusText.isNotBlank()) {
                             Text(
                                 text = peer.statusText,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -279,7 +361,7 @@ fun ContactsTabScreen(
                             peerRoutes.forEach { rt ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Row(
@@ -293,6 +375,7 @@ fun ContactsTabScreen(
                                             style = MaterialTheme.typography.bodySmall,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
                                         )
                                     }
                                     RouteChip(routeKind = rt.routeKind, label = rt.routeLabel)
@@ -311,11 +394,12 @@ fun ContactsTabScreen(
                             selectedPeer = null
                             onOpenChat("dm:${peer.userId}", displayName)
                         },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("发消息")
+                        Text("发消息", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = {
@@ -323,11 +407,12 @@ fun ContactsTabScreen(
                             showNudgeDialogFor = peer
                         },
                         enabled = peer.isOnline && !peer.isBlocked,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("震动呼唤")
+                        Text("震动呼唤", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
 
@@ -340,19 +425,22 @@ fun ContactsTabScreen(
                             selectedPeer = null
                             showRemarkDialogFor = peer
                         },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("修改备注")
+                        Text("修改备注", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
+                        enabled = !isBlockBusy,
                         onClick = {
                             val nextBlocked = !peer.isBlocked
-                            selectedPeer = null
+                            blockBusyUid = peer.userId
                             scope.launch {
                                 ReteEngineHolder.setPeerBlocked(peer.userId, nextBlocked)
                                     .onSuccess {
+                                        selectedPeer = null
                                         Toast.makeText(
                                             context,
                                             if (nextBlocked) "已屏蔽该同事" else "已解除屏蔽",
@@ -360,22 +448,30 @@ fun ContactsTabScreen(
                                         ).show()
                                     }
                                     .onFailure { err ->
-                                        Toast.makeText(context, err.message ?: "操作失败", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(
+                                            context,
+                                            ErrorHumanizer.humanize(err, "操作失败，请重试"),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
                                     }
+                                blockBusyUid = null
                             }
                         },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Block,
                             contentDescription = null,
-                            tint = if (peer.isBlocked) MaterialTheme.colorScheme.primary else StatusBusy,
+                            tint = if (peer.isBlocked) MaterialTheme.colorScheme.primary else busyTextColor,
                             modifier = Modifier.size(17.dp),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = if (peer.isBlocked) "解除屏蔽" else "屏蔽",
-                            color = if (peer.isBlocked) MaterialTheme.colorScheme.primary else StatusBusy,
+                            color = if (peer.isBlocked) MaterialTheme.colorScheme.primary else busyTextColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -386,17 +482,9 @@ fun ContactsTabScreen(
     if (showManualConnect) {
         ManualConnectDialog(
             onDismiss = { showManualConnect = false },
-            onConnect = { ip, port ->
-                scope.launch {
-                    ReteEngineHolder.addManualPeer(ip, port)
-                        .onSuccess { rt ->
-                            showManualConnect = false
-                            Toast.makeText(context, "已连接 ${rt.displayName}（${rt.routeLabel}）", Toast.LENGTH_SHORT).show()
-                        }
-                        .onFailure { err ->
-                            Toast.makeText(context, err.message ?: "连接失败", Toast.LENGTH_LONG).show()
-                        }
-                }
+            onConnectSuccess = { msg ->
+                showManualConnect = false
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             },
         )
     }
@@ -405,55 +493,24 @@ fun ContactsTabScreen(
         TeamPasscodeDialog(
             current = uiState.networkStatus?.networkId.orEmpty(),
             onDismiss = { showTeamPasscode = false },
-            onSave = { code ->
-                scope.launch {
-                    ReteEngineHolder.setNetworkId(code)
-                        .onSuccess {
-                            showTeamPasscode = false
-                            Toast.makeText(
-                                context,
-                                if (code.isBlank()) "已恢复默认局域网互通" else "已更新团队暗号",
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        }
-                        .onFailure { err ->
-                            Toast.makeText(context, err.message ?: "保存失败", Toast.LENGTH_SHORT).show()
-                        }
-                }
+            onSaved = { code ->
+                showTeamPasscode = false
+                Toast.makeText(
+                    context,
+                    if (code.isBlank()) "已恢复默认局域网互通" else "已更新团队暗号",
+                    Toast.LENGTH_SHORT,
+                ).show()
             },
         )
     }
 
     showRemarkDialogFor?.let { peer ->
-        var text by remember(peer) { mutableStateOf(peer.remark) }
-        AlertDialog(
-            onDismissRequest = { showRemarkDialogFor = null },
-            title = { Text("修改备注") },
-            text = {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it.take(32) },
-                    label = { Text("备注名（仅本地可见）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    scope.launch {
-                        ReteEngineHolder.setPeerRemark(peer.userId, text)
-                            .onSuccess {
-                                showRemarkDialogFor = null
-                                Toast.makeText(context, "备注已更新", Toast.LENGTH_SHORT).show()
-                            }
-                            .onFailure { err ->
-                                Toast.makeText(context, err.message ?: "更新失败", Toast.LENGTH_SHORT).show()
-                            }
-                    }
-                }) { Text("保存") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRemarkDialogFor = null }) { Text("取消") }
+        RemarkEditDialog(
+            peer = peer,
+            onDismiss = { showRemarkDialogFor = null },
+            onSaved = {
+                showRemarkDialogFor = null
+                Toast.makeText(context, "备注已更新", Toast.LENGTH_SHORT).show()
             },
         )
     }
@@ -477,7 +534,11 @@ fun ContactsTabScreen(
                             Toast.makeText(context, tip, Toast.LENGTH_SHORT).show()
                         }
                         .onFailure { err ->
-                            Toast.makeText(context, err.message ?: "发送失败", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                ErrorHumanizer.humanize(err, "呼唤发送失败，请重试"),
+                                Toast.LENGTH_SHORT,
+                            ).show()
                         }
                 }
             },
@@ -493,12 +554,14 @@ private fun QuickActionTile(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        modifier = modifier.clickable(onClick = onClick),
+        modifier = modifier
+            .heightIn(min = 40.dp)
+            .clickable(onClick = onClick),
         shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -506,12 +569,12 @@ private fun QuickActionTile(
                 imageVector = icon,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(16.dp),
             )
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(5.dp))
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -565,8 +628,9 @@ private fun ContactRow(
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
                         text = name,
@@ -574,27 +638,43 @@ private fun ContactRow(
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = Modifier.weight(1f),
                     )
-                    if (primaryDevice != null) {
-                        DeviceTypeBadge(primaryDevice)
-                    }
                     if (peer.isOnline) {
                         RouteChip(routeKind = peer.routeKind)
                     }
                 }
                 val subtitle = peer.statusText.ifBlank {
                     peer.department.ifBlank {
-                        if (peer.isOnline) peer.routeLabel else presenceLabel(false, peer.presence)
+                        if (peer.isOnline) {
+                            peer.routeLabel
+                        } else {
+                            presenceLabel(false, peer.presence)
+                        }
                     }
                 }
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (primaryDevice != null) {
+                        DeviceTypeBadge(primaryDevice)
+                        Text(
+                            text = "·",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
     }
@@ -603,18 +683,20 @@ private fun ContactRow(
 @Composable
 private fun ManualConnectDialog(
     onDismiss: () -> Unit,
-    onConnect: (ip: String, port: UShort) -> Unit,
+    onConnectSuccess: (String) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     var input by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    var connecting by remember { mutableStateOf(false) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!connecting) onDismiss() },
         title = { Text("手动连接同事") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "适用于跨网段或禁用广播的办公网络，输入对方 IP 与端口（默认 47682）。",
+                    text = "适用于跨网段或受限办公网络，输入对方 IP 与端口（默认 $DEFAULT_PEER_PORT）。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -624,7 +706,8 @@ private fun ManualConnectDialog(
                         input = it
                         error = null
                     },
-                    placeholder = { Text("例如 192.168.1.50:47682", fontFamily = FontFamily.Monospace) },
+                    enabled = !connecting,
+                    placeholder = { Text("例如 192.168.1.50:$DEFAULT_PEER_PORT", fontFamily = FontFamily.Monospace) },
                     isError = error != null,
                     supportingText = error?.let { msg -> { Text(msg) } },
                     singleLine = true,
@@ -633,20 +716,44 @@ private fun ManualConnectDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                val trimmed = input.trim()
-                val ip = trimmed.substringBefore(':').trim()
-                val portStr = if (':' in trimmed) trimmed.substringAfter(':').trim() else "47682"
-                val port = portStr.toIntOrNull()
-                if (ip.isBlank() || port == null || port !in 1..65535) {
-                    error = "请输入有效的 IPv4 地址和端口（1-65535）"
+            Button(
+                enabled = !connecting,
+                onClick = {
+                    val parsed = parseManualPeerEndpoint(input)
+                    parsed.onFailure { err ->
+                        error = err.message ?: "请输入有效的 IP 地址和端口"
+                    }.onSuccess { (ip, port) ->
+                        connecting = true
+                        error = null
+                        scope.launch {
+                            ReteEngineHolder.addManualPeer(ip, port)
+                                .onSuccess { rt ->
+                                    connecting = false
+                                    onConnectSuccess("已连接 ${rt.displayName}（${rt.routeLabel}）")
+                                }
+                                .onFailure { err ->
+                                    connecting = false
+                                    error = ErrorHumanizer.humanize(err, "连接失败，请确认对方设备在线")
+                                }
+                        }
+                    }
+                },
+            ) {
+                if (connecting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(15.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("连接中…")
                 } else {
-                    onConnect(ip, port.toUShort())
+                    Text("连接")
                 }
-            }) { Text("连接") }
+            }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(enabled = !connecting, onClick = onDismiss) { Text("取消") }
         },
     )
 }
@@ -655,11 +762,15 @@ private fun ManualConnectDialog(
 private fun TeamPasscodeDialog(
     current: String,
     onDismiss: () -> Unit,
-    onSave: (String) -> Unit,
+    onSaved: (String) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     var passcode by remember(current) { mutableStateOf(current) }
+    var saving by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!saving) onDismiss() },
         title = { Text("团队暗号") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -670,18 +781,97 @@ private fun TeamPasscodeDialog(
                 )
                 OutlinedTextField(
                     value = passcode,
-                    onValueChange = { passcode = it.take(64) },
+                    onValueChange = {
+                        passcode = it.take(64)
+                        errorMsg = null
+                    },
+                    enabled = !saving,
                     label = { Text("团队暗号（可留空）") },
+                    isError = errorMsg != null,
+                    supportingText = errorMsg?.let { msg -> { Text(msg) } },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(passcode.trim()) }) { Text("保存") }
+            Button(
+                enabled = !saving,
+                onClick = {
+                    val trimmed = passcode.trim()
+                    saving = true
+                    errorMsg = null
+                    scope.launch {
+                        ReteEngineHolder.setNetworkId(trimmed)
+                            .onSuccess {
+                                saving = false
+                                onSaved(trimmed)
+                            }
+                            .onFailure { err ->
+                                saving = false
+                                errorMsg = ErrorHumanizer.humanize(err, "保存失败，请重试")
+                            }
+                    }
+                },
+            ) { Text(if (saving) "保存中…" else "保存") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(enabled = !saving, onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+@Composable
+private fun RemarkEditDialog(
+    peer: FfiPeerInfo,
+    onDismiss: () -> Unit,
+    onSaved: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var text by remember(peer.userId) { mutableStateOf(peer.remark) }
+    var saving by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("修改备注") },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = {
+                    text = it.take(32)
+                    errorMsg = null
+                },
+                enabled = !saving,
+                label = { Text("备注名（仅本地可见）") },
+                isError = errorMsg != null,
+                supportingText = errorMsg?.let { msg -> { Text(msg) } },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            Button(
+                enabled = !saving,
+                onClick = {
+                    saving = true
+                    errorMsg = null
+                    scope.launch {
+                        ReteEngineHolder.setPeerRemark(peer.userId, text.trim())
+                            .onSuccess {
+                                saving = false
+                                onSaved()
+                            }
+                            .onFailure { err ->
+                                saving = false
+                                errorMsg = ErrorHumanizer.humanize(err, "更新备注失败，请重试")
+                            }
+                    }
+                },
+            ) { Text(if (saving) "保存中…" else "保存") }
+        },
+        dismissButton = {
+            TextButton(enabled = !saving, onClick = onDismiss) { Text("取消") }
         },
     )
 }
@@ -695,7 +885,7 @@ fun NudgeSendDialog(
     var message by remember { mutableStateOf("请看下消息，有急事找你。") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("震动呼唤 · $targetName") },
+        title = { Text("震动呼唤 · $targetName", maxLines = 1, overflow = TextOverflow.Ellipsis) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
@@ -706,14 +896,15 @@ fun NudgeSendDialog(
                 OutlinedTextField(
                     value = message,
                     onValueChange = { message = it.take(200) },
-                    label = { Text("呼唤内容（最多 200 字）") },
+                    label = { Text("呼唤内容") },
+                    supportingText = { Text("${message.length}/200") },
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSend(message.trim().ifBlank { "呼唤了你" }) }) {
+            Button(onClick = { onSend(message.trim().ifBlank { "呼唤了你" }) }) {
                 Text("发送呼唤")
             }
         },

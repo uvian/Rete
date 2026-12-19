@@ -22,6 +22,7 @@ import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -66,16 +67,24 @@ fun MessagesTabScreen(
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<FfiMessage>>(emptyList()) }
+    var isSearching by remember { mutableStateOf(false) }
+    var completedQuery by remember { mutableStateOf("") }
     val peersById = remember(uiState.peers) { uiState.peers.associateBy { it.userId } }
 
     LaunchedEffect(searchQuery) {
         val q = searchQuery.trim()
         if (q.isEmpty()) {
             searchResults = emptyList()
+            completedQuery = ""
+            isSearching = false
             return@LaunchedEffect
         }
+        isSearching = true
         delay(180)
-        searchResults = ReteEngineHolder.searchMessages(q)
+        val found = ReteEngineHolder.searchMessages(q)
+        searchResults = found
+        completedQuery = q
+        isSearching = false
     }
 
     val selfConv = remember(uiState.conversations) {
@@ -132,6 +141,8 @@ fun MessagesTabScreen(
                         text = "搜索同事或本地聊天记录",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 },
                 leadingIcon = {
@@ -167,8 +178,10 @@ fun MessagesTabScreen(
         HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
 
         if (searchQuery.isNotBlank()) {
+            val trimmed = searchQuery.trim()
             SearchResultsList(
-                query = searchQuery.trim(),
+                query = trimmed,
+                isSearching = isSearching || completedQuery != trimmed,
                 results = searchResults,
                 convTitleById = convTitleById,
                 onSelect = { msg ->
@@ -182,10 +195,11 @@ fun MessagesTabScreen(
                 contentPadding = PaddingValues(bottom = 16.dp),
             ) {
                 // Always pinned "My Devices (File Transfer Assistant)"
-                item(key = SELF_CONV_ID) {
+                item(key = SELF_CONV_ID, contentType = "conversation_row") {
                     ConversationRow(
                         title = "我的设备（文件传输助手）",
-                        preview = selfConv.lastMsgPreview ?: "在自己的电脑与手机间互传文字和文件",
+                        preview = selfConv.lastMsgPreview?.takeIf { it.isNotBlank() }
+                            ?: "在自己的电脑与手机间互传文字和文件",
                         timestampMs = selfConv.lastMsgAtMs,
                         unreadCount = selfConv.unreadCount,
                         seed = SELF_CONV_ID,
@@ -200,11 +214,15 @@ fun MessagesTabScreen(
                     HorizontalDivider(
                         color = MaterialTheme.reteColors.subtleDivider,
                         thickness = 0.5.dp,
-                        modifier = Modifier.padding(start = 72.dp),
+                        modifier = Modifier.padding(start = 74.dp),
                     )
                 }
 
-                items(otherConvs, key = { it.convId }) { conv ->
+                items(
+                    items = otherConvs,
+                    key = { it.convId },
+                    contentType = { "conversation_row" },
+                ) { conv ->
                     val peer = if (conv.convType == FfiConversationType.DM) {
                         val uid = conv.convId.removePrefix("dm:")
                         peersById[uid]
@@ -214,11 +232,12 @@ fun MessagesTabScreen(
                     val displayTitle = resolveConvTitle(conv, peersById)
                     ConversationRow(
                         title = displayTitle,
-                        preview = conv.lastMsgPreview ?: if (conv.convType == FfiConversationType.GROUP) {
-                            "点击进入群聊"
-                        } else {
-                            "点击发送消息"
-                        },
+                        preview = conv.lastMsgPreview?.takeIf { it.isNotBlank() }
+                            ?: if (conv.convType == FfiConversationType.GROUP) {
+                                "点击进入群聊"
+                            } else {
+                                "点击发送消息"
+                            },
                         timestampMs = conv.lastMsgAtMs,
                         unreadCount = conv.unreadCount,
                         seed = conv.convId,
@@ -233,12 +252,12 @@ fun MessagesTabScreen(
                     HorizontalDivider(
                         color = MaterialTheme.reteColors.subtleDivider,
                         thickness = 0.5.dp,
-                        modifier = Modifier.padding(start = 72.dp),
+                        modifier = Modifier.padding(start = 74.dp),
                     )
                 }
 
                 if (otherConvs.isEmpty()) {
-                    item(key = "empty_hint") {
+                    item(key = "empty_hint", contentType = "empty_state") {
                         EmptyStateView(
                             icon = Icons.Rounded.ChatBubbleOutline,
                             title = "暂无同事会话",
@@ -254,11 +273,37 @@ fun MessagesTabScreen(
 @Composable
 private fun SearchResultsList(
     query: String,
+    isSearching: Boolean,
     results: List<FfiMessage>,
     convTitleById: Map<String, String>,
     onSelect: (FfiMessage) -> Unit,
 ) {
-    if (results.isEmpty()) {
+    if (isSearching && results.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 48.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = "正在检索本地记录…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        return
+    }
+    if (!isSearching && results.isEmpty()) {
         EmptyStateView(
             icon = Icons.Rounded.Search,
             title = "未找到相关消息",
@@ -267,7 +312,7 @@ private fun SearchResultsList(
         return
     }
     LazyColumn(modifier = Modifier.fillMaxSize()) {
-        items(results, key = { it.msgId }) { msg ->
+        items(results, key = { it.msgId }, contentType = { "search_result" }) { msg ->
             val convTitle = convTitleById[msg.convId] ?: "会话"
             Surface(
                 color = MaterialTheme.colorScheme.surface,
@@ -362,32 +407,38 @@ private fun ConversationRow(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = if (unreadCount > 0L) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    if (isPinned && !isSelfDeviceChat) {
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Icon(
-                            imageVector = Icons.Rounded.PushPin,
-                            contentDescription = "已置顶",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(13.dp),
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = if (unreadCount > 0L) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
+                        if (isPinned && !isSelfDeviceChat) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.PushPin,
+                                contentDescription = "已置顶",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                        if (!isSelfDeviceChat && !isGroup && routeKind != FfiRouteKind.OFFLINE) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            RouteChip(routeKind = routeKind)
+                        }
                     }
-                    if (!isSelfDeviceChat && !isGroup && routeKind != FfiRouteKind.OFFLINE) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        RouteChip(routeKind = routeKind)
-                    }
-                    Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = formatShortTime(timestampMs),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
                     )
                 }
                 Row(
