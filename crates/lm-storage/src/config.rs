@@ -331,6 +331,7 @@ pub struct AppearanceConfig {
     pub wallpaper_opacity: u8,
     pub wallpaper_blur: u8,
     pub wallpaper_dark_dim: bool,
+    pub empty_state_quote: String,
 }
 
 impl Default for AppearanceConfig {
@@ -344,6 +345,7 @@ impl Default for AppearanceConfig {
             wallpaper_opacity: 40,
             wallpaper_blur: 0,
             wallpaper_dark_dim: true,
+            empty_state_quote: String::new(),
         }
     }
 }
@@ -619,6 +621,7 @@ hide_preview = true
         cfg.appearance.wallpaper_opacity = 55;
         cfg.appearance.wallpaper_blur = 6;
         cfg.appearance.wallpaper_dark_dim = false;
+        cfg.appearance.empty_state_quote = "Stay calm and keep building.".to_string();
 
         cfg.save_atomic(&layout.config_path()).expect("save config");
         let reloaded = LimesConfig::load_or_default(&layout.config_path()).expect("reload config");

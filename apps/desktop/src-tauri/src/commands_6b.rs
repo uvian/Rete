@@ -150,6 +150,7 @@ pub(crate) fn settings_dto_from_config(
         wallpaper_opacity: cfg.appearance.wallpaper_opacity,
         wallpaper_blur: cfg.appearance.wallpaper_blur,
         wallpaper_dark_dim: cfg.appearance.wallpaper_dark_dim,
+        empty_state_quote: cfg.appearance.empty_state_quote.clone(),
     }
 }
 
@@ -1016,6 +1017,7 @@ pub struct UpdateAppSettingsPatch {
     pub wallpaper_opacity: Option<u8>,
     pub wallpaper_blur: Option<u8>,
     pub wallpaper_dark_dim: Option<bool>,
+    pub empty_state_quote: Option<String>,
 }
 
 const MAX_WALLPAPER_BYTES: u64 = 20 * 1024 * 1024;
@@ -1261,6 +1263,10 @@ pub fn update_app_settings(
     }
     if let Some(dim) = patch.wallpaper_dark_dim {
         cfg.appearance.wallpaper_dark_dim = dim;
+    }
+    if let Some(quote) = patch.empty_state_quote {
+        let trimmed: String = quote.trim().chars().take(160).collect();
+        cfg.appearance.empty_state_quote = trimmed;
     }
 
     let prev_cfg = state.config_snapshot();

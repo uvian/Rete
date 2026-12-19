@@ -499,6 +499,7 @@ pub enum SubBarItem {
 pub struct SubBarLayout {
     pub bar_rect: ScreenRect,
     pub items: Vec<(SubBarItem, ScreenRect)>,
+    pub value_rect: ScreenRect,
     pub divider: Option<(i32, i32, i32)>,
 }
 
@@ -518,6 +519,7 @@ impl SubBarLayout {
         let pad_y = px(4.0);
         let item_h = px(28.0);
         let size_w = px(26.0);
+        let value_w = px(42.0);
         let mode_w = px(48.0);
         let color_w = px(24.0);
         let gap = px(4.0);
@@ -525,7 +527,7 @@ impl SubBarLayout {
         let div_w = px(1.0);
         let margin = px(6.0);
 
-        let mut total_w = pad_x * 2 + size_w * 3 + gap * 2;
+        let mut total_w = pad_x * 2 + size_w * 3 + gap * 2 + gap + value_w;
         if is_mosaic {
             total_w += grp_gap + div_w + grp_gap + mode_w * 2 + gap;
         } else if color_count > 0 {
@@ -577,6 +579,10 @@ impl SubBarLayout {
             cx += size_w;
         }
 
+        cx += gap;
+        let value_rect = ScreenRect::new(cx, top, cx + value_w, top + item_h);
+        cx += value_w;
+
         let mut divider = None;
         if is_mosaic {
             cx += grp_gap;
@@ -610,6 +616,7 @@ impl SubBarLayout {
         Self {
             bar_rect,
             items,
+            value_rect,
             divider,
         }
     }
@@ -788,12 +795,15 @@ mod tests {
                     }
                 }
 
-                // Sub-bar also clamps cleanly inside monitor bounds.
+                // Sub-bar also clamps cleanly inside monitor bounds, including its numeric readout pill.
                 let sub = SubBarLayout::compute(&layout, mon, false, 7);
                 assert!(sub.bar_rect.left >= mon.bounds.left);
                 assert!(sub.bar_rect.right <= mon.bounds.right);
                 assert!(sub.bar_rect.top >= mon.bounds.top);
                 assert!(sub.bar_rect.bottom <= mon.bounds.bottom);
+                assert!(sub.value_rect.left >= sub.bar_rect.left);
+                assert!(sub.value_rect.right <= sub.bar_rect.right);
+                assert!(sub.value_rect.width() > 0 && sub.value_rect.height() > 0);
             }
         }
     }

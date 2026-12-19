@@ -8,6 +8,7 @@ export interface AccentPreset {
 }
 
 export const DEFAULT_ACCENT_COLOR = "#d94826";
+export const DEFAULT_EMPTY_STATE_QUOTE = "It's been a long day, my friend.";
 
 export const ACCENT_PRESETS: AccentPreset[] = [
   { id: "rete-vermilion", label: "瑞特朱红", hex: "#d94826" },

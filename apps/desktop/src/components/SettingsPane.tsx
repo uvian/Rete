@@ -33,6 +33,7 @@ import {
 import {
   ACCENT_PRESETS,
   DEFAULT_ACCENT_COLOR,
+  DEFAULT_EMPTY_STATE_QUOTE,
   FONT_PRESETS,
   FONT_SIZE_OPTIONS,
   getWallpaperPresetStyle,
@@ -730,6 +731,9 @@ export function SettingsPane({
   const [wallpaperScopeConvId, setWallpaperScopeConvId] = useState<string>("__global__");
   const [wallpaperUploading, setWallpaperUploading] = useState(false);
   const [wallpaperPreviewUrl, setWallpaperPreviewUrl] = useState<string | null>(null);
+  const [emptyQuoteDraft, setEmptyQuoteDraft] = useState(
+    appSettings.empty_state_quote,
+  );
 
   useEffect(() => {
     setDisplayName(selfProfile.display_name);
@@ -746,6 +750,7 @@ export function SettingsPane({
     setScreenshotShortcutDraft(appSettings.shortcut_screenshot);
     setHideScreenshotShortcutDraft(appSettings.shortcut_hide_screenshot);
     setAccentHexDraft(appSettings.accent_color);
+    setEmptyQuoteDraft(appSettings.empty_state_quote);
     if (FONT_PRESETS.some((p) => p.id === appSettings.font_family)) {
       setCustomFontDraft("");
     } else {
@@ -1936,6 +1941,64 @@ export function SettingsPane({
                       })}
                     </div>
                   ) : null}
+                </div>
+
+                {/* Idle Canvas Minimalist Quote */}
+                <div className="space-y-2.5 py-4">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] text-[var(--lm-text-primary)]">
+                      空白页寄语
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--lm-text-muted)]">
+                      未选中会话且未设置图片壁纸时居中展示，留空使用默认文案
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={emptyQuoteDraft}
+                      onChange={(e) => setEmptyQuoteDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.currentTarget.blur();
+                          const trimmed = emptyQuoteDraft.trim();
+                          if (trimmed !== appSettings.empty_state_quote) {
+                            void onUpdateSettings({
+                              empty_state_quote: trimmed,
+                            });
+                          }
+                        }
+                      }}
+                      placeholder={DEFAULT_EMPTY_STATE_QUOTE}
+                      maxLength={160}
+                      className="h-8 min-w-[200px] flex-1 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={
+                        emptyQuoteDraft.trim() === appSettings.empty_state_quote
+                      }
+                      onClick={() => {
+                        const trimmed = emptyQuoteDraft.trim();
+                        void onUpdateSettings({ empty_state_quote: trimmed });
+                      }}
+                      className={actionButtonClass}
+                    >
+                      保存
+                    </button>
+                    {appSettings.empty_state_quote ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEmptyQuoteDraft("");
+                          void onUpdateSettings({ empty_state_quote: "" });
+                        }}
+                        className={actionButtonClass}
+                      >
+                        恢复默认
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               </div>
             </section>

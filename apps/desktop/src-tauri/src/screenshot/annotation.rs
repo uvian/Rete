@@ -28,6 +28,18 @@ pub enum MosaicMode {
     Blur,
 }
 
+pub const STROKE_WIDTH_MIN_DP: f32 = 1.0;
+pub const STROKE_WIDTH_MAX_DP: f32 = 20.0;
+pub const MOSAIC_RADIUS_MIN_DP: f32 = 6.0;
+pub const MOSAIC_RADIUS_MAX_DP: f32 = 80.0;
+pub const MOSAIC_BLOCK_MIN_DP: u32 = 4;
+pub const MOSAIC_BLOCK_MAX_DP: u32 = 44;
+pub const BADGE_RADIUS_MIN_DP: f32 = 8.0;
+pub const BADGE_RADIUS_MAX_DP: f32 = 36.0;
+pub const FONT_SIZE_MIN_DP: f32 = 12.0;
+pub const FONT_SIZE_MAX_DP: f32 = 72.0;
+pub const WHEEL_DELTA_STEP: i32 = 120;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizePreset {
     Small,
@@ -36,49 +48,293 @@ pub enum SizePreset {
 }
 
 impl SizePreset {
-    pub fn stroke_width(self, dpi_scale: f32) -> f32 {
-        let base = match self {
+    pub const fn stroke_width_dp(self) -> f32 {
+        match self {
             SizePreset::Small => 2.2,
             SizePreset::Medium => 3.6,
             SizePreset::Large => 5.6,
-        };
-        base * dpi_scale
+        }
     }
 
-    pub fn badge_radius(self, dpi_scale: f32) -> f32 {
-        let base = match self {
+    pub const fn badge_radius_dp(self) -> f32 {
+        match self {
             SizePreset::Small => 11.0,
             SizePreset::Medium => 14.0,
             SizePreset::Large => 18.0,
-        };
-        base * dpi_scale
+        }
     }
 
-    pub fn font_size(self, dpi_scale: f32) -> f32 {
-        let base = match self {
+    pub const fn font_size_dp(self) -> f32 {
+        match self {
             SizePreset::Small => 16.0,
             SizePreset::Medium => 22.0,
             SizePreset::Large => 32.0,
-        };
-        base * dpi_scale
+        }
     }
 
-    pub fn mosaic_brush_radius(self, dpi_scale: f32) -> f32 {
-        let base = match self {
+    pub const fn mosaic_brush_radius_dp(self) -> f32 {
+        match self {
             SizePreset::Small => 10.0,
             SizePreset::Medium => 18.0,
             SizePreset::Large => 28.0,
-        };
-        base * dpi_scale
+        }
+    }
+}
+
+fn round_tenth(v: f32) -> f32 {
+    (v * 10.0).round() / 10.0
+}
+
+fn format_dp_number(v: f32) -> String {
+    if (v - v.round()).abs() < 0.05 {
+        format!("{}", v.round() as i32)
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+/// Computes the proportional mosaic block / blur granularity in logical pixels (`4 ..= 44`)
+/// from a continuous mosaic brush radius (`6.0 ..= 80.0`).
+pub fn mosaic_block_size_dp_for_radius(radius_dp: f32) -> u32 {
+    let clamped = radius_dp.clamp(MOSAIC_RADIUS_MIN_DP, MOSAIC_RADIUS_MAX_DP);
+    let t = (clamped - MOSAIC_RADIUS_MIN_DP) / (MOSAIC_RADIUS_MAX_DP - MOSAIC_RADIUS_MIN_DP);
+    let mapped =
+        MOSAIC_BLOCK_MIN_DP as f32 + t * (MOSAIC_BLOCK_MAX_DP - MOSAIC_BLOCK_MIN_DP) as f32;
+    (mapped.round() as u32).clamp(MOSAIC_BLOCK_MIN_DP, MOSAIC_BLOCK_MAX_DP)
+}
+
+/// Continuous per-tool logical-pixel (`dp`) sizing state for Snipaste-style wheel adjustment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolSizeState {
+    pub stroke_width_dp: f32,
+    pub mosaic_brush_radius_dp: f32,
+    pub badge_radius_dp: f32,
+    pub font_size_dp: f32,
+}
+
+impl Default for ToolSizeState {
+    fn default() -> Self {
+        Self {
+            stroke_width_dp: SizePreset::Medium.stroke_width_dp(),
+            mosaic_brush_radius_dp: SizePreset::Medium.mosaic_brush_radius_dp(),
+            badge_radius_dp: SizePreset::Medium.badge_radius_dp(),
+            font_size_dp: SizePreset::Medium.font_size_dp(),
+        }
+    }
+}
+
+impl ToolSizeState {
+    pub fn stroke_width(&self, dpi_scale: f32) -> f32 {
+        self.stroke_width_dp * dpi_scale
     }
 
-    pub fn mosaic_block_size(self, dpi_scale: f32) -> u32 {
-        let base = match self {
-            SizePreset::Small => 8.0,
-            SizePreset::Medium => 12.0,
-            SizePreset::Large => 18.0,
+    pub fn mosaic_brush_radius(&self, dpi_scale: f32) -> f32 {
+        self.mosaic_brush_radius_dp * dpi_scale
+    }
+
+    pub fn mosaic_block_size_dp(&self) -> u32 {
+        mosaic_block_size_dp_for_radius(self.mosaic_brush_radius_dp)
+    }
+
+    pub fn mosaic_block_size(&self, dpi_scale: f32) -> u32 {
+        let max_px = (MOSAIC_BLOCK_MAX_DP as f32 * dpi_scale.max(1.0)).round();
+        ((self.mosaic_block_size_dp() as f32) * dpi_scale)
+            .round()
+            .clamp(4.0, max_px) as u32
+    }
+
+    pub fn badge_radius(&self, dpi_scale: f32) -> f32 {
+        self.badge_radius_dp * dpi_scale
+    }
+
+    pub fn font_size(&self, dpi_scale: f32) -> f32 {
+        self.font_size_dp * dpi_scale
+    }
+
+    /// Snaps the given tool's size to the recommended logical pixel value for `preset`.
+    pub fn apply_preset(&mut self, tool: AnnotationTool, preset: SizePreset) {
+        match tool {
+            AnnotationTool::Rect | AnnotationTool::Arrow => {
+                self.stroke_width_dp = preset.stroke_width_dp();
+            }
+            AnnotationTool::Mosaic => {
+                self.mosaic_brush_radius_dp = preset.mosaic_brush_radius_dp();
+            }
+            AnnotationTool::Number => {
+                self.badge_radius_dp = preset.badge_radius_dp();
+            }
+            AnnotationTool::Text => {
+                self.font_size_dp = preset.font_size_dp();
+            }
+        }
+    }
+
+    /// Returns the quick-preset (`S / M / L`) closest to the active tool's current continuous value,
+    /// ensuring one sub-bar dot is always highlighted cleanly without dead states.
+    pub fn nearest_preset(&self, tool: AnnotationTool) -> SizePreset {
+        let (val, s, m, l) = match tool {
+            AnnotationTool::Rect | AnnotationTool::Arrow => (
+                self.stroke_width_dp,
+                SizePreset::Small.stroke_width_dp(),
+                SizePreset::Medium.stroke_width_dp(),
+                SizePreset::Large.stroke_width_dp(),
+            ),
+            AnnotationTool::Mosaic => (
+                self.mosaic_brush_radius_dp,
+                SizePreset::Small.mosaic_brush_radius_dp(),
+                SizePreset::Medium.mosaic_brush_radius_dp(),
+                SizePreset::Large.mosaic_brush_radius_dp(),
+            ),
+            AnnotationTool::Number => (
+                self.badge_radius_dp,
+                SizePreset::Small.badge_radius_dp(),
+                SizePreset::Medium.badge_radius_dp(),
+                SizePreset::Large.badge_radius_dp(),
+            ),
+            AnnotationTool::Text => (
+                self.font_size_dp,
+                SizePreset::Small.font_size_dp(),
+                SizePreset::Medium.font_size_dp(),
+                SizePreset::Large.font_size_dp(),
+            ),
         };
-        (base * dpi_scale).round().clamp(4.0, 40.0) as u32
+        let ds = (val - s).abs();
+        let dm = (val - m).abs();
+        let dl = (val - l).abs();
+        if ds <= dm && ds <= dl {
+            SizePreset::Small
+        } else if dm <= dl {
+            SizePreset::Medium
+        } else {
+            SizePreset::Large
+        }
+    }
+
+    /// Smoothly steps the active tool's continuous size by `steps` wheel detents (positive = larger,
+    /// negative = smaller), clamping strictly inside each tool's ergonomic range.
+    /// Returns `true` if the stored size changed.
+    pub fn step_by(&mut self, tool: AnnotationTool, steps: i32) -> bool {
+        if steps == 0 {
+            return false;
+        }
+        match tool {
+            AnnotationTool::Rect | AnnotationTool::Arrow => {
+                let prev = self.stroke_width_dp;
+                let mut cur = prev;
+                let count = steps.unsigned_abs();
+                if steps > 0 {
+                    for _ in 0..count {
+                        let inc = if cur >= 8.0 { 1.0 } else { 0.5 };
+                        cur = round_tenth(
+                            (cur + inc).clamp(STROKE_WIDTH_MIN_DP, STROKE_WIDTH_MAX_DP),
+                        );
+                    }
+                } else {
+                    for _ in 0..count {
+                        let dec = if cur > 8.0 { 1.0 } else { 0.5 };
+                        cur = round_tenth(
+                            (cur - dec).clamp(STROKE_WIDTH_MIN_DP, STROKE_WIDTH_MAX_DP),
+                        );
+                    }
+                }
+                self.stroke_width_dp = cur;
+                (cur - prev).abs() > 1e-4
+            }
+            AnnotationTool::Mosaic => {
+                let prev = self.mosaic_brush_radius_dp;
+                let next = round_tenth(
+                    (prev + (steps as f32) * 3.0).clamp(MOSAIC_RADIUS_MIN_DP, MOSAIC_RADIUS_MAX_DP),
+                );
+                self.mosaic_brush_radius_dp = next;
+                (next - prev).abs() > 1e-4
+            }
+            AnnotationTool::Number => {
+                let prev = self.badge_radius_dp;
+                let next = round_tenth(
+                    (prev + (steps as f32) * 1.5).clamp(BADGE_RADIUS_MIN_DP, BADGE_RADIUS_MAX_DP),
+                );
+                self.badge_radius_dp = next;
+                (next - prev).abs() > 1e-4
+            }
+            AnnotationTool::Text => {
+                let prev = self.font_size_dp;
+                let next = round_tenth(
+                    (prev + (steps as f32) * 2.0).clamp(FONT_SIZE_MIN_DP, FONT_SIZE_MAX_DP),
+                );
+                self.font_size_dp = next;
+                (next - prev).abs() > 1e-4
+            }
+        }
+    }
+
+    /// Compact numeric badge label shown next to `S / M / L` dots in the style sub-bar.
+    pub fn compact_value_label(&self, tool: AnnotationTool) -> String {
+        match tool {
+            AnnotationTool::Rect | AnnotationTool::Arrow => {
+                format!("{}px", format_dp_number(self.stroke_width_dp))
+            }
+            AnnotationTool::Mosaic => {
+                format!("{}px", format_dp_number(self.mosaic_brush_radius_dp))
+            }
+            AnnotationTool::Number => {
+                format!("{}px", format_dp_number(self.badge_radius_dp))
+            }
+            AnnotationTool::Text => {
+                format!("{}px", format_dp_number(self.font_size_dp))
+            }
+        }
+    }
+
+    /// Floating HUD capsule text shown near the cursor while scrolling the wheel.
+    pub fn hud_label(&self, tool: AnnotationTool) -> String {
+        match tool {
+            AnnotationTool::Rect | AnnotationTool::Arrow => {
+                format!("线宽 {} px", format_dp_number(self.stroke_width_dp))
+            }
+            AnnotationTool::Mosaic => {
+                format!(
+                    "马赛克 {} px",
+                    format_dp_number(self.mosaic_brush_radius_dp)
+                )
+            }
+            AnnotationTool::Number => {
+                format!("序号 {} px", format_dp_number(self.badge_radius_dp))
+            }
+            AnnotationTool::Text => {
+                format!("字号 {} px", format_dp_number(self.font_size_dp))
+            }
+        }
+    }
+}
+
+/// Accumulates fractional Win32 `WM_MOUSEWHEEL` deltas from high-precision touchpads (`< 120`)
+/// while emitting immediate integer detents for standard mouse wheels (`±120`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WheelAccumulator {
+    remainder: i32,
+}
+
+impl WheelAccumulator {
+    pub const fn new() -> Self {
+        Self { remainder: 0 }
+    }
+
+    pub fn reset(&mut self) {
+        self.remainder = 0;
+    }
+
+    pub fn push_delta(&mut self, delta: i16) -> i32 {
+        if delta == 0 {
+            return 0;
+        }
+        let d = i32::from(delta);
+        if (self.remainder > 0 && d < 0) || (self.remainder < 0 && d > 0) {
+            self.remainder = 0;
+        }
+        self.remainder = self.remainder.saturating_add(d);
+        let steps = self.remainder / WHEEL_DELTA_STEP;
+        self.remainder %= WHEEL_DELTA_STEP;
+        steps
     }
 }
 
@@ -461,7 +717,7 @@ pub fn render_annotation(
             }
             let x = (origin.0 - origin_x as f32).round() as i32;
             let y = (origin.1 - origin_y as f32).round() as i32;
-            let fpx = font_size.round().clamp(12.0, 96.0) as i32;
+            let fpx = font_size.round().clamp(12.0, 288.0) as i32;
             let max_w = (clip_local.right - x - 4).max(60);
 
             // Subtle dark shadow behind very light text so white annotations stay legible.
@@ -614,7 +870,7 @@ fn apply_mosaic_stroke(
         }
         MosaicMode::Blur => {
             // Fast 2-pass separable box blur over the stroke ROI, masked smoothly to brush coverage.
-            let blur_r = (bs / 2).clamp(3, 14);
+            let blur_r = (bs / 2).clamp(3, 24);
             let pad_x0 = (x0 - blur_r).max(0);
             let pad_y0 = (y0 - blur_r).max(0);
             let pad_x1 = (x1 + blur_r).min(pw);
@@ -965,5 +1221,139 @@ mod tests {
             "expected red stroke pixel, got {:?}",
             &rgba[r_idx..r_idx + 4]
         );
+    }
+
+    #[test]
+    fn tool_size_state_continuous_steps_and_boundary_clamping() {
+        let mut sizes = ToolSizeState::default();
+        assert!((sizes.stroke_width_dp - 3.6).abs() < 1e-4);
+        assert!((sizes.mosaic_brush_radius_dp - 18.0).abs() < 1e-4);
+        assert!((sizes.badge_radius_dp - 14.0).abs() < 1e-4);
+        assert!((sizes.font_size_dp - 22.0).abs() < 1e-4);
+
+        // Rect / Arrow stroke: +0.5 below 8.0, +1.0 at/above 8.0, clamped to 1.0..=20.0.
+        sizes.stroke_width_dp = 7.0;
+        assert!(sizes.step_by(AnnotationTool::Rect, 1));
+        assert!((sizes.stroke_width_dp - 7.5).abs() < 1e-4);
+        assert!(sizes.step_by(AnnotationTool::Arrow, 1));
+        assert!((sizes.stroke_width_dp - 8.0).abs() < 1e-4);
+        assert!(sizes.step_by(AnnotationTool::Rect, 1));
+        assert!((sizes.stroke_width_dp - 9.0).abs() < 1e-4);
+        // Symmetric stepping back down across 8.0.
+        assert!(sizes.step_by(AnnotationTool::Rect, -1));
+        assert!((sizes.stroke_width_dp - 8.0).abs() < 1e-4);
+        assert!(sizes.step_by(AnnotationTool::Rect, -1));
+        assert!((sizes.stroke_width_dp - 7.5).abs() < 1e-4);
+
+        // Boundary clamps on all 4 tool dimensions.
+        sizes.step_by(AnnotationTool::Rect, 100);
+        assert!((sizes.stroke_width_dp - STROKE_WIDTH_MAX_DP).abs() < 1e-4);
+        assert!(!sizes.step_by(AnnotationTool::Rect, 1));
+        sizes.step_by(AnnotationTool::Rect, -100);
+        assert!((sizes.stroke_width_dp - STROKE_WIDTH_MIN_DP).abs() < 1e-4);
+        assert!(!sizes.step_by(AnnotationTool::Rect, -1));
+
+        sizes.step_by(AnnotationTool::Mosaic, 50);
+        assert!((sizes.mosaic_brush_radius_dp - MOSAIC_RADIUS_MAX_DP).abs() < 1e-4);
+        sizes.step_by(AnnotationTool::Mosaic, -50);
+        assert!((sizes.mosaic_brush_radius_dp - MOSAIC_RADIUS_MIN_DP).abs() < 1e-4);
+
+        sizes.step_by(AnnotationTool::Number, 50);
+        assert!((sizes.badge_radius_dp - BADGE_RADIUS_MAX_DP).abs() < 1e-4);
+        sizes.step_by(AnnotationTool::Number, -50);
+        assert!((sizes.badge_radius_dp - BADGE_RADIUS_MIN_DP).abs() < 1e-4);
+
+        sizes.step_by(AnnotationTool::Text, 50);
+        assert!((sizes.font_size_dp - FONT_SIZE_MAX_DP).abs() < 1e-4);
+        sizes.step_by(AnnotationTool::Text, -50);
+        assert!((sizes.font_size_dp - FONT_SIZE_MIN_DP).abs() < 1e-4);
+    }
+
+    #[test]
+    fn wheel_accumulator_handles_standard_detents_touchpad_fractions_and_reversals() {
+        let mut acc = WheelAccumulator::new();
+        // Standard mouse wheel ±120 emits immediately.
+        assert_eq!(acc.push_delta(120), 1);
+        assert_eq!(acc.push_delta(-120), -1);
+        assert_eq!(acc.push_delta(240), 2);
+        assert_eq!(acc.push_delta(0), 0);
+
+        // High-precision touchpad fractional deltas accumulate without jumping or stalling.
+        for _ in 0..5 {
+            assert_eq!(acc.push_delta(20), 0);
+        }
+        assert_eq!(acc.push_delta(20), 1);
+        assert_eq!(acc.push_delta(30), 0);
+        assert_eq!(acc.push_delta(100), 1); // 30 + 100 = 130 -> 1 step, remainder 10
+
+        // Reversing direction clears partial remainder so reversal feels instant.
+        assert_eq!(acc.push_delta(-120), -1);
+        acc.reset();
+        assert_eq!(acc.push_delta(-60), 0);
+        assert_eq!(acc.push_delta(-60), -1);
+    }
+
+    #[test]
+    fn preset_sync_and_mosaic_block_size_linkage() {
+        let mut sizes = ToolSizeState::default();
+        for tool in [
+            AnnotationTool::Rect,
+            AnnotationTool::Arrow,
+            AnnotationTool::Mosaic,
+            AnnotationTool::Number,
+            AnnotationTool::Text,
+        ] {
+            for preset in [SizePreset::Small, SizePreset::Medium, SizePreset::Large] {
+                sizes.apply_preset(tool, preset);
+                assert_eq!(sizes.nearest_preset(tool), preset);
+            }
+        }
+
+        // Intermediate continuous values always map cleanly to the nearest preset.
+        sizes.stroke_width_dp = 1.5;
+        assert_eq!(
+            sizes.nearest_preset(AnnotationTool::Rect),
+            SizePreset::Small
+        );
+        sizes.stroke_width_dp = 3.5;
+        assert_eq!(
+            sizes.nearest_preset(AnnotationTool::Rect),
+            SizePreset::Medium
+        );
+        sizes.stroke_width_dp = 12.0;
+        assert_eq!(
+            sizes.nearest_preset(AnnotationTool::Rect),
+            SizePreset::Large
+        );
+
+        // Mosaic block size scales monotonically across 4..=44 as radius varies across 6..=80.
+        let mut prev_block = 0u32;
+        for r in (6..=80).step_by(2) {
+            sizes.mosaic_brush_radius_dp = r as f32;
+            let block = sizes.mosaic_block_size_dp();
+            assert!((MOSAIC_BLOCK_MIN_DP..=MOSAIC_BLOCK_MAX_DP).contains(&block));
+            assert!(
+                block >= prev_block,
+                "mosaic block size should be monotonic: r={r}, prev={prev_block}, block={block}"
+            );
+            prev_block = block;
+        }
+        sizes.mosaic_brush_radius_dp = MOSAIC_RADIUS_MIN_DP;
+        assert_eq!(sizes.mosaic_block_size_dp(), MOSAIC_BLOCK_MIN_DP);
+        sizes.mosaic_brush_radius_dp = MOSAIC_RADIUS_MAX_DP;
+        assert_eq!(sizes.mosaic_block_size_dp(), MOSAIC_BLOCK_MAX_DP);
+
+        // Formatted labels stay clean and human-readable.
+        sizes.stroke_width_dp = 4.5;
+        assert_eq!(sizes.compact_value_label(AnnotationTool::Rect), "4.5px");
+        assert_eq!(sizes.hud_label(AnnotationTool::Rect), "线宽 4.5 px");
+        sizes.stroke_width_dp = 4.0;
+        assert_eq!(sizes.compact_value_label(AnnotationTool::Rect), "4px");
+        sizes.mosaic_brush_radius_dp = 27.0;
+        assert_eq!(sizes.hud_label(AnnotationTool::Mosaic), "马赛克 27 px");
+        sizes.font_size_dp = 28.0;
+        assert_eq!(sizes.hud_label(AnnotationTool::Text), "字号 28 px");
+        sizes.badge_radius_dp = 16.0;
+        assert_eq!(sizes.hud_label(AnnotationTool::Number), "序号 16 px");
     }
 }

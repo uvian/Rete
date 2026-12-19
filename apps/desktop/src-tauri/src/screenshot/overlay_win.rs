@@ -39,7 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::annotation::{
     ANNOTATION_PALETTE, Annotation, AnnotationHistory, AnnotationTool, MosaicMode, RgbaColor,
-    SizePreset, render_annotation, render_final_cropped_rgba,
+    SizePreset, ToolSizeState, WheelAccumulator, render_annotation, render_final_cropped_rgba,
 };
 use super::capture_win::{
     DesktopCapture, copy_pixmap_rgba_to_bgra, enable_per_monitor_v2_for_thread,
@@ -59,6 +59,8 @@ use super::text_gdi::{TextColor, draw_text_onto_pixmap, measure_text};
 
 const OVERLAY_CLASS_NAME: &str = "LimesNativeScreenshotOverlayV1";
 const TIMER_TOAST_CLEAR: usize = 101;
+const TIMER_SIZE_HUD_CLEAR: usize = 102;
+const SIZE_HUD_DURATION_MS: u64 = 900;
 const WM_COMMIT_INLINE_TEXT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 11;
 const WM_CANCEL_INLINE_TEXT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 12;
 const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
@@ -291,7 +293,8 @@ struct OverlayState {
     selection: Option<ScreenRect>,
     active_tool: Option<AnnotationTool>,
     color_idx: usize,
-    size_preset: SizePreset,
+    tool_sizes: ToolSizeState,
+    wheel_accum: WheelAccumulator,
     mosaic_mode: MosaicMode,
     history: AnnotationHistory,
     active_draft: Option<Annotation>,
@@ -301,6 +304,7 @@ struct OverlayState {
     subbar_layout: Option<SubBarLayout>,
     hovered_action: Option<ToolbarAction>,
     hovered_subbar: Option<SubBarItem>,
+    size_hud: Option<(String, Instant)>,
     toast_message: Option<(String, Instant)>,
     dirty: bool,
     outcome: Option<OverlayOutcome>,
@@ -317,6 +321,7 @@ impl Drop for OverlayState {
             // SAFETY: Clears dangling userdata pointer before destroying our owned overlay HWND.
             unsafe {
                 KillTimer(hwnd, TIMER_TOAST_CLEAR);
+                KillTimer(hwnd, TIMER_SIZE_HUD_CLEAR);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 DestroyWindow(hwnd);
             }
@@ -358,7 +363,8 @@ impl OverlayState {
             selection: None,
             active_tool: None,
             color_idx: 0,
-            size_preset: SizePreset::Medium,
+            tool_sizes: ToolSizeState::default(),
+            wheel_accum: WheelAccumulator::new(),
             mosaic_mode: MosaicMode::Pixelate,
             history: AnnotationHistory::new(),
             active_draft: None,
@@ -368,6 +374,7 @@ impl OverlayState {
             subbar_layout: None,
             hovered_action: None,
             hovered_subbar: None,
+            size_hud: None,
             toast_message: None,
             dirty: true,
             outcome: None,
@@ -473,7 +480,8 @@ impl OverlayState {
             selection: Some(viewport),
             active_tool: None,
             color_idx: 0,
-            size_preset: SizePreset::Medium,
+            tool_sizes: ToolSizeState::default(),
+            wheel_accum: WheelAccumulator::new(),
             mosaic_mode: MosaicMode::Pixelate,
             history: AnnotationHistory::new(),
             active_draft: None,
@@ -483,6 +491,7 @@ impl OverlayState {
             subbar_layout: None,
             hovered_action: None,
             hovered_subbar: None,
+            size_hud: None,
             toast_message: initial_toast.map(|m| (m, Instant::now() + Duration::from_millis(2600))),
             dirty: true,
             outcome: None,
@@ -577,6 +586,173 @@ impl OverlayState {
         self.request_redraw();
     }
 
+    fn show_size_hud(&mut self, label: String) {
+        self.size_hud = Some((
+            label,
+            Instant::now() + Duration::from_millis(SIZE_HUD_DURATION_MS),
+        ));
+        if !self.hwnd.is_null() {
+            // SAFETY: Resets or creates the lightweight HUD auto-dismiss timer on our overlay HWND.
+            unsafe {
+                SetTimer(
+                    self.hwnd,
+                    TIMER_SIZE_HUD_CLEAR,
+                    (SIZE_HUD_DURATION_MS + 20) as u32,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn clear_size_hud(&mut self) {
+        self.size_hud = None;
+        if !self.hwnd.is_null() {
+            // SAFETY: Cleanly destroys the HUD timer when no longer needed.
+            unsafe {
+                KillTimer(self.hwnd, TIMER_SIZE_HUD_CLEAR);
+            }
+        }
+    }
+
+    /// Rebuilds the active inline Win32 EDIT control's GDI `HFONT` / `HBRUSH` and box bounds live
+    /// when the user scrolls the wheel or switches size/color while typing.
+    fn sync_inline_text_style(&mut self) {
+        if self.inline_text.is_none() {
+            return;
+        }
+        let mon = self.active_monitor_for_selection();
+        let next_font_size = self.tool_sizes.font_size(mon.scale());
+        let next_ann_font_size = next_font_size * self.ann_scale_factor();
+        let next_color = self.current_color();
+        let vbounds_left = self.capture.virtual_bounds.left;
+        let vbounds_top = self.capture.virtual_bounds.top;
+        let selection = self.selection;
+
+        if let Some(ed) = &mut self.inline_text {
+            let font_changed = (ed.font_size - next_font_size).abs() > 0.05;
+            let prev_very_light = ed.color.is_very_light();
+            let color_changed = ed.color != next_color;
+            ed.font_size = next_font_size;
+            ed.ann_font_size = next_ann_font_size;
+            ed.color = next_color;
+
+            if !ed.hwnd.is_null() {
+                if font_changed {
+                    let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+                    // SAFETY: Creates replacement GDI HFONT, assigns it to our child EDIT, then deletes the previous handle.
+                    unsafe {
+                        let new_hfont = CreateFontW(
+                            -(next_font_size.round() as i32),
+                            0,
+                            0,
+                            0,
+                            400,
+                            0,
+                            0,
+                            0,
+                            1, // DEFAULT_CHARSET
+                            0,
+                            0,
+                            4, // ANTIALIASED_QUALITY
+                            0,
+                            face.as_ptr(),
+                        );
+                        if !new_hfont.is_null() {
+                            let old_hfont = ed.hfont;
+                            ed.hfont = new_hfont;
+                            SendMessageW(ed.hwnd, WM_SETFONT, new_hfont as WPARAM, 1);
+                            if !old_hfont.is_null() {
+                                DeleteObject(old_hfont as _);
+                            }
+                        }
+                    }
+                }
+
+                if color_changed && prev_very_light != next_color.is_very_light() {
+                    let bg_ref: COLORREF = if next_color.is_very_light() {
+                        0x0024_1B14
+                    } else {
+                        0x00FF_FFFF
+                    };
+                    // SAFETY: Replaces owned GDI background brush cleanly without leaking the previous handle.
+                    unsafe {
+                        let new_brush = CreateSolidBrush(bg_ref);
+                        if !new_brush.is_null() {
+                            let old_brush = ed.hbrush;
+                            ed.hbrush = new_brush;
+                            if !old_brush.is_null() {
+                                DeleteObject(old_brush as _);
+                            }
+                        }
+                    }
+                }
+
+                // Auto-fit the live EDIT control to the updated font metrics.
+                let text = ed.read_text();
+                let (tw, th) = measure_text(&text, next_font_size.round() as i32, false, Some(480));
+                let sel_max_w = selection
+                    .map(|s| (s.right - ed.origin_x - 4).clamp(120, 480))
+                    .unwrap_or(480);
+                let sel_max_h = selection
+                    .map(|s| (s.bottom - ed.origin_y - 4).clamp(32, 360))
+                    .unwrap_or(320);
+                let min_h = ((next_font_size * 1.55) as i32).max(28);
+                let next_w = (tw + 28).clamp(120, sel_max_w);
+                let next_h = (th + 14).clamp(min_h, sel_max_h.max(min_h));
+                ed.width = next_w;
+                ed.height = next_h;
+                let cx = ed.origin_x - vbounds_left;
+                let cy = ed.origin_y - vbounds_top;
+                // SAFETY: Repositions and repaints our live child EDIT control cleanly.
+                unsafe {
+                    MoveWindow(ed.hwnd, cx, cy, next_w, next_h, 1);
+                    InvalidateRect(ed.hwnd, std::ptr::null(), 1);
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn adjust_active_tool_size_by_wheel(&mut self, delta: i16) {
+        let Some(tool) = self.active_tool else {
+            return;
+        };
+        let steps = self.wheel_accum.push_delta(delta);
+        if steps == 0 {
+            return;
+        }
+        let _ = self.tool_sizes.step_by(tool, steps);
+        if tool == AnnotationTool::Text && self.inline_text.is_some() {
+            self.sync_inline_text_style();
+        }
+        self.show_size_hud(self.tool_sizes.hud_label(tool));
+        self.request_redraw();
+    }
+
+    /// Unified `WM_MOUSEWHEEL` dispatcher:
+    /// - Normal capture: wheel adjusts the active tool's continuous size directly.
+    /// - Stitched long-image review: plain wheel scrolls the long image; `Ctrl + wheel`,
+    ///   hovering over the style sub-bar, or scrolling while editing inline text resizes the tool.
+    fn handle_mouse_wheel(&mut self, wx: i32, wy: i32, delta: i16, ctrl: bool) {
+        self.cursor_x = wx;
+        self.cursor_y = wy;
+        let over_subbar = self
+            .subbar_layout
+            .as_ref()
+            .is_some_and(|sb| sb.bar_rect.contains(wx, wy));
+
+        if self.is_stitched_review() {
+            if self.active_tool.is_some() && (ctrl || over_subbar || self.inline_text.is_some()) {
+                self.adjust_active_tool_size_by_wheel(delta);
+            } else {
+                let step = -(f32::from(delta) / 120.0) * 120.0;
+                self.scroll_stitched_by(step);
+            }
+        } else if self.active_tool.is_some() {
+            self.adjust_active_tool_size_by_wheel(delta);
+        }
+    }
+
     fn request_redraw(&mut self) {
         self.dirty = true;
         if !self.hwnd.is_null() {
@@ -631,7 +807,7 @@ impl OverlayState {
             return;
         };
         let mon = self.active_monitor_for_selection();
-        let font_size = self.size_preset.font_size(mon.scale());
+        let font_size = self.tool_sizes.font_size(mon.scale());
         let color = self.current_color();
 
         let client_x = vx - self.capture.virtual_bounds.left;
@@ -855,6 +1031,8 @@ impl OverlayState {
 
     fn toggle_tool(&mut self, tool: AnnotationTool) {
         self.commit_inline_text();
+        self.wheel_accum.reset();
+        self.clear_size_hud();
         if self.active_tool == Some(tool) {
             self.active_tool = None;
         } else {
@@ -921,9 +1099,24 @@ impl OverlayState {
 
     fn handle_subbar_click(&mut self, item: SubBarItem) {
         match item {
-            SubBarItem::SizeSmall => self.size_preset = SizePreset::Small,
-            SubBarItem::SizeMedium => self.size_preset = SizePreset::Medium,
-            SubBarItem::SizeLarge => self.size_preset = SizePreset::Large,
+            SubBarItem::SizeSmall => {
+                if let Some(tool) = self.active_tool {
+                    self.tool_sizes.apply_preset(tool, SizePreset::Small);
+                    self.wheel_accum.reset();
+                }
+            }
+            SubBarItem::SizeMedium => {
+                if let Some(tool) = self.active_tool {
+                    self.tool_sizes.apply_preset(tool, SizePreset::Medium);
+                    self.wheel_accum.reset();
+                }
+            }
+            SubBarItem::SizeLarge => {
+                if let Some(tool) = self.active_tool {
+                    self.tool_sizes.apply_preset(tool, SizePreset::Large);
+                    self.wheel_accum.reset();
+                }
+            }
             SubBarItem::MosaicPixelate => self.mosaic_mode = MosaicMode::Pixelate,
             SubBarItem::MosaicBlur => self.mosaic_mode = MosaicMode::Blur,
             SubBarItem::Color(idx) => {
@@ -932,7 +1125,7 @@ impl OverlayState {
                 }
             }
         }
-        // If inline text editor is active, update its font/color immediately on next spawn or commit.
+        self.sync_inline_text_style();
         self.request_redraw();
     }
 
@@ -1179,6 +1372,9 @@ impl OverlayState {
             );
         }
 
+        // 7b. Live Snipaste-style brush / badge cursor preview inside selection (below toolbars).
+        self.render_cursor_tool_preview();
+
         // 8. Floating toolbar & style sub-bar.
         self.render_toolbar();
         self.render_subbar();
@@ -1192,6 +1388,9 @@ impl OverlayState {
         ) {
             self.render_magnifier();
         }
+
+        // 9b. Transient wheel-sizing numeric HUD capsule near cursor.
+        self.render_size_hud();
 
         // 10. Optional transient toast inside overlay (e.g. Session 7C scroll placeholder).
         if let Some((msg, until)) = &self.toast_message {
@@ -1470,7 +1669,8 @@ impl OverlayState {
                         SubBarItem::SizeMedium => SizePreset::Medium,
                         _ => SizePreset::Large,
                     };
-                    let active = self.size_preset == preset;
+                    let active =
+                        self.active_tool.map(|t| self.tool_sizes.nearest_preset(t)) == Some(preset);
                     if active {
                         fill_rounded_rect(
                             &mut self.frame_pixmap,
@@ -1626,6 +1826,306 @@ impl OverlayState {
                 }
             }
         }
+
+        // Compact numeric value readout pill next to the S/M/L quick dots.
+        if let Some(tool) = self.active_tool {
+            let vr = sb.value_rect;
+            let vrx = (vr.left - ox) as f32;
+            let vry = (vr.top - oy) as f32;
+            let vrw = vr.width() as f32;
+            let vrh = vr.height() as f32;
+            fill_rounded_rect(
+                &mut self.frame_pixmap,
+                vrx,
+                vry + 2.0 * s,
+                vrw,
+                (vrh - 4.0 * s).max(1.0),
+                5.0 * s,
+                Color::from_rgba8(241, 245, 249, 255),
+            );
+            let label = self.tool_sizes.compact_value_label(tool);
+            draw_text_onto_pixmap(
+                &mut self.frame_pixmap,
+                &label,
+                vr.left - ox,
+                vr.top - oy,
+                (11.0 * s).round() as i32,
+                false,
+                TextColor {
+                    r: 51,
+                    g: 65,
+                    b: 85,
+                    a: 255,
+                },
+                None,
+                Some((vr.width(), vr.height())),
+            );
+        }
+    }
+
+    /// Renders Snipaste-style anti-aliased live cursor previews inside the active selection:
+    /// - Mosaic: high-contrast dual-ring circle (semi-transparent dark outer + pure white inner)
+    ///   matching the exact brush diameter.
+    /// - Number badge: lightweight translucent placement circle matching the active badge diameter.
+    fn render_cursor_tool_preview(&mut self) {
+        let Some(tool) = self.active_tool else {
+            return;
+        };
+        let Some(sel) = self.selection else {
+            return;
+        };
+        if !sel.contains(self.cursor_x, self.cursor_y) {
+            return;
+        }
+        if self
+            .toolbar_layout
+            .as_ref()
+            .is_some_and(|tb| tb.bar_rect.contains(self.cursor_x, self.cursor_y))
+            || self
+                .subbar_layout
+                .as_ref()
+                .is_some_and(|sb| sb.bar_rect.contains(self.cursor_x, self.cursor_y))
+        {
+            return;
+        }
+
+        let mon = self.active_monitor_for_selection();
+        let s = mon.scale();
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let cx = (self.cursor_x - ox) as f32;
+        let cy = (self.cursor_y - oy) as f32;
+
+        match tool {
+            AnnotationTool::Mosaic
+                if matches!(
+                    self.mode,
+                    InteractionMode::Ready | InteractionMode::DrawingAnnotation
+                ) =>
+            {
+                let r = self.tool_sizes.mosaic_brush_radius(s).max(3.0);
+                let mut pb = PathBuilder::new();
+                pb.push_circle(cx, cy, r);
+                if let Some(circle) = pb.finish() {
+                    let mut outer_paint = Paint::default();
+                    outer_paint.set_color(Color::from_rgba8(15, 23, 42, 200));
+                    outer_paint.anti_alias = true;
+                    let outer_stroke = Stroke {
+                        width: (2.6 * s).max(2.2),
+                        ..Stroke::default()
+                    };
+                    self.frame_pixmap.stroke_path(
+                        &circle,
+                        &outer_paint,
+                        &outer_stroke,
+                        Transform::identity(),
+                        None,
+                    );
+
+                    let mut inner_paint = Paint::default();
+                    inner_paint.set_color(Color::from_rgba8(255, 255, 255, 245));
+                    inner_paint.anti_alias = true;
+                    let inner_stroke = Stroke {
+                        width: (1.25 * s).max(1.0),
+                        ..Stroke::default()
+                    };
+                    self.frame_pixmap.stroke_path(
+                        &circle,
+                        &inner_paint,
+                        &inner_stroke,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+
+                // Subtle center dot for precision when brush is wide.
+                if r >= 12.0 * s {
+                    let mut halo_pb = PathBuilder::new();
+                    halo_pb.push_circle(cx, cy, (2.1 * s).max(2.0));
+                    if let Some(p) = halo_pb.finish() {
+                        let mut hp = Paint::default();
+                        hp.set_color(Color::from_rgba8(15, 23, 42, 165));
+                        hp.anti_alias = true;
+                        self.frame_pixmap.fill_path(
+                            &p,
+                            &hp,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                    let mut dot_pb = PathBuilder::new();
+                    dot_pb.push_circle(cx, cy, (1.15 * s).max(1.0));
+                    if let Some(p) = dot_pb.finish() {
+                        let mut dp = Paint::default();
+                        dp.set_color(Color::from_rgba8(255, 255, 255, 235));
+                        dp.anti_alias = true;
+                        self.frame_pixmap.fill_path(
+                            &p,
+                            &dp,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
+            AnnotationTool::Number
+                if self.mode == InteractionMode::Ready && self.inline_text.is_none() =>
+            {
+                let (ax, ay) = self.screen_to_ann_point(self.cursor_x, self.cursor_y);
+                if self.history.hit_test_badge(ax, ay).is_some() {
+                    return;
+                }
+                let r = self.tool_sizes.badge_radius(s).max(6.0);
+                let c = self.current_color();
+                let mut pb = PathBuilder::new();
+                pb.push_circle(cx, cy, r);
+                if let Some(circle) = pb.finish() {
+                    let mut fill_p = Paint::default();
+                    fill_p.set_color(Color::from_rgba8(c.r, c.g, c.b, 56));
+                    fill_p.anti_alias = true;
+                    self.frame_pixmap.fill_path(
+                        &circle,
+                        &fill_p,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+
+                    let mut outer_p = Paint::default();
+                    outer_p.set_color(Color::from_rgba8(15, 23, 42, 165));
+                    outer_p.anti_alias = true;
+                    let outer_st = Stroke {
+                        width: (2.2 * s).max(1.8),
+                        ..Stroke::default()
+                    };
+                    self.frame_pixmap.stroke_path(
+                        &circle,
+                        &outer_p,
+                        &outer_st,
+                        Transform::identity(),
+                        None,
+                    );
+
+                    let mut inner_p = Paint::default();
+                    inner_p.set_color(Color::from_rgba8(255, 255, 255, 230));
+                    inner_p.anti_alias = true;
+                    let inner_st = Stroke {
+                        width: (1.1 * s).max(1.0),
+                        ..Stroke::default()
+                    };
+                    self.frame_pixmap.stroke_path(
+                        &circle,
+                        &inner_p,
+                        &inner_st,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Renders the minimalist floating dark translucent numeric HUD capsule near the top-right
+    /// of the cursor when adjusting tool size via mouse wheel, clamping inside active monitor bounds.
+    fn render_size_hud(&mut self) {
+        let Some((label, until)) = self.size_hud.clone() else {
+            return;
+        };
+        if Instant::now() >= until {
+            self.clear_size_hud();
+            return;
+        }
+
+        let mon = find_monitor_at(
+            &self.capture.monitors,
+            self.cursor_x,
+            self.cursor_y,
+            self.capture.virtual_bounds,
+        );
+        let s = mon.scale();
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let font_px = (12.0 * s).round() as i32;
+        let (tw, th) = measure_text(&label, font_px, false, None);
+        let pad_x = (10.0 * s).round() as i32;
+        let pad_y = (5.0 * s).round() as i32;
+        let w = tw + pad_x * 2;
+        let h = th + pad_y * 2;
+        let margin = (8.0 * s).round() as i32;
+
+        // Avoid overlapping a large mosaic brush circle while staying close to the cursor.
+        let extra_clearance = if self.active_tool == Some(AnnotationTool::Mosaic) {
+            (self.tool_sizes.mosaic_brush_radius(s) * 0.72)
+                .round()
+                .min(54.0 * s) as i32
+        } else {
+            0
+        };
+        let off_x = (14.0 * s).round() as i32 + extra_clearance;
+        let off_y = (14.0 * s).round() as i32 + extra_clearance;
+
+        let left = if self.cursor_x + off_x + w <= mon.bounds.right - margin {
+            self.cursor_x + off_x
+        } else {
+            (self.cursor_x - off_x - w).clamp(
+                mon.bounds.left + margin,
+                (mon.bounds.right - margin - w).max(mon.bounds.left + margin),
+            )
+        };
+        let top = if self.cursor_y - off_y - h >= mon.bounds.top + margin {
+            self.cursor_y - off_y - h
+        } else {
+            (self.cursor_y + off_y).clamp(
+                mon.bounds.top + margin,
+                (mon.bounds.bottom - margin - h).max(mon.bounds.top + margin),
+            )
+        };
+
+        let lx = (left - ox) as f32;
+        let ly = (top - oy) as f32;
+        let radius = 6.0 * s;
+        draw_floating_shadow(
+            &mut self.frame_pixmap,
+            lx,
+            ly,
+            w as f32,
+            h as f32,
+            radius,
+            s,
+        );
+        fill_rounded_rect(
+            &mut self.frame_pixmap,
+            lx,
+            ly,
+            w as f32,
+            h as f32,
+            radius,
+            Color::from_rgba8(15, 23, 42, 224),
+        );
+        stroke_rounded_rect(
+            &mut self.frame_pixmap,
+            lx + 0.5,
+            ly + 0.5,
+            (w as f32 - 1.0).max(1.0),
+            (h as f32 - 1.0).max(1.0),
+            radius,
+            (1.0 * s).max(1.0),
+            Color::from_rgba8(255, 255, 255, 38),
+        );
+        draw_text_onto_pixmap(
+            &mut self.frame_pixmap,
+            &label,
+            left - ox,
+            top - oy,
+            font_px,
+            false,
+            TextColor::WHITE,
+            None,
+            Some((w, h)),
+        );
     }
 
     fn render_tooltip(&mut self, text: &str, anchor: ScreenRect, scale: f32) {
@@ -2066,6 +2566,15 @@ unsafe extern "system" fn inline_edit_subclass_proc(
                 return 0;
             }
         }
+        WM_MOUSEWHEEL => {
+            // Forward mouse wheel while editing text to the overlay so font size updates live.
+            if !parent.is_null() {
+                unsafe {
+                    SendMessageW(parent, WM_MOUSEWHEEL, wparam, lparam);
+                }
+                return 0;
+            }
+        }
         _ => {}
     }
 
@@ -2161,6 +2670,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                     KillTimer(hwnd, TIMER_TOAST_CLEAR);
                 }
                 state.toast_message = None;
+                state.request_redraw();
+            } else if wparam == TIMER_SIZE_HUD_CLEAR {
+                state.clear_size_hud();
                 state.request_redraw();
             }
             0
@@ -2305,9 +2817,17 @@ unsafe extern "system" fn overlay_wnd_proc(
                         .subbar_layout
                         .as_ref()
                         .and_then(|sb| sb.hit_test(vx, vy));
-                    if next_tb != state.hovered_action || next_sb != state.hovered_subbar {
+                    let hover_changed =
+                        next_tb != state.hovered_action || next_sb != state.hovered_subbar;
+                    if hover_changed {
                         state.hovered_action = next_tb;
                         state.hovered_subbar = next_sb;
+                    }
+                    let needs_cursor_preview = matches!(
+                        state.active_tool,
+                        Some(AnnotationTool::Mosaic | AnnotationTool::Number)
+                    ) || state.size_hud.is_some();
+                    if hover_changed || needs_cursor_preview {
                         state.request_redraw();
                     }
                 }
@@ -2388,7 +2908,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                                         state.active_draft = Some(Annotation::Rect {
                                             rect: ScreenRect::new(ix, iy, ix, iy),
                                             color,
-                                            stroke_width: state.size_preset.stroke_width(s),
+                                            stroke_width: state.tool_sizes.stroke_width(s),
                                         });
                                         state.mode = InteractionMode::DrawingAnnotation;
                                         unsafe {
@@ -2400,7 +2920,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                                             start: (ax, ay),
                                             end: (ax, ay),
                                             color,
-                                            stroke_width: state.size_preset.stroke_width(s),
+                                            stroke_width: state.tool_sizes.stroke_width(s),
                                         });
                                         state.mode = InteractionMode::DrawingAnnotation;
                                         unsafe {
@@ -2410,8 +2930,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                                     AnnotationTool::Mosaic => {
                                         state.active_draft = Some(Annotation::Mosaic {
                                             mode: state.mosaic_mode,
-                                            brush_radius: state.size_preset.mosaic_brush_radius(s),
-                                            block_size: state.size_preset.mosaic_block_size(s),
+                                            brush_radius: state.tool_sizes.mosaic_brush_radius(s),
+                                            block_size: state.tool_sizes.mosaic_block_size(s),
                                             points: vec![(ax, ay)],
                                         });
                                         state.mode = InteractionMode::DrawingAnnotation;
@@ -2440,7 +2960,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                                                 center: (ax, ay),
                                                 number: num,
                                                 color,
-                                                radius: state.size_preset.badge_radius(s),
+                                                radius: state.tool_sizes.badge_radius(s),
                                             });
                                             state.request_redraw();
                                         }
@@ -2500,11 +3020,11 @@ unsafe extern "system" fn overlay_wnd_proc(
             0
         }
         WM_MOUSEWHEEL => {
-            if state.is_stitched_review() {
-                let delta = ((wparam >> 16) as u16 as i16) as f32;
-                let step = -(delta / 120.0) * 120.0;
-                state.scroll_stitched_by(step);
-            }
+            let wx = (lparam & 0xFFFF) as i16 as i32;
+            let wy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let delta = ((wparam >> 16) as u16) as i16;
+            let ctrl = is_key_down(VK_CONTROL as i32) || ((wparam & 0x0008) != 0);
+            state.handle_mouse_wheel(wx, wy, delta, ctrl);
             0
         }
         WM_RBUTTONUP => {
@@ -2516,6 +3036,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                 // In stitched long-image review, right-click safely deactivates the active tool without discarding the stitched image.
                 if state.active_tool.is_some() {
                     state.active_tool = None;
+                    state.wheel_accum.reset();
+                    state.clear_size_hud();
                     state.recompute_bars();
                     state.request_redraw();
                 }
@@ -2526,6 +3048,8 @@ unsafe extern "system" fn overlay_wnd_proc(
             if state.selection.is_some() {
                 state.selection = None;
                 state.active_tool = None;
+                state.wheel_accum.reset();
+                state.clear_size_hud();
                 state.history.clear();
                 state.active_draft = None;
                 state.toolbar_layout = None;
@@ -2661,6 +3185,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             state.hwnd = std::ptr::null_mut();
             unsafe {
                 KillTimer(hwnd, TIMER_TOAST_CLEAR);
+                KillTimer(hwnd, TIMER_SIZE_HUD_CLEAR);
                 if GetCapture() == hwnd {
                     ReleaseCapture();
                 }
@@ -2876,6 +3401,7 @@ mod tests {
             state.recompute_bars();
 
             let s = mon.scale();
+            let sizes = ToolSizeState::default();
             state.history.push(Annotation::Mosaic {
                 mode: MosaicMode::Pixelate,
                 brush_radius: 20.0 * s,
@@ -2891,31 +3417,31 @@ mod tests {
             state.history.push(Annotation::Rect {
                 rect: ScreenRect::new(150, 128, 390, 230),
                 color: ANNOTATION_PALETTE[0],
-                stroke_width: SizePreset::Medium.stroke_width(s),
+                stroke_width: sizes.stroke_width(s),
             });
             state.history.push(Annotation::Arrow {
                 start: (420.0, 260.0),
                 end: (590.0, 165.0),
                 color: ANNOTATION_PALETTE[3],
-                stroke_width: SizePreset::Medium.stroke_width(s),
+                stroke_width: sizes.stroke_width(s),
             });
             state.history.push(Annotation::NumberBadge {
                 center: (150.0, 128.0),
                 number: 1,
                 color: ANNOTATION_PALETTE[0],
-                radius: SizePreset::Medium.badge_radius(s),
+                radius: sizes.badge_radius(s),
             });
             state.history.push(Annotation::NumberBadge {
                 center: (608.0, 156.0),
                 number: 2,
                 color: ANNOTATION_PALETTE[3],
-                radius: SizePreset::Medium.badge_radius(s),
+                radius: sizes.badge_radius(s),
             });
             state.history.push(Annotation::Text {
                 origin: (440.0, 295.0),
                 content: "重点核对：施工图配筋 V2.3\n支持中文清晰渲染".to_string(),
                 color: ANNOTATION_PALETTE[0],
-                font_size: SizePreset::Medium.font_size(s),
+                font_size: sizes.font_size(s),
             });
 
             state.dirty = true;
@@ -3152,5 +3678,80 @@ mod tests {
         assert_eq!(state.mode, InteractionMode::Ready);
         assert!(state.active_draft.is_none());
         assert!(state.history.items().is_empty());
+    }
+
+    #[test]
+    fn normal_mode_wheel_resizes_active_tool_and_renders_brush_ring_and_hud() {
+        let mut state = make_synthetic_overlay(vec![]);
+        let sel = ScreenRect::new(80, 60, 640, 460);
+        state.selection = Some(sel);
+        state.mode = InteractionMode::Ready;
+        state.active_tool = Some(AnnotationTool::Mosaic);
+        state.recompute_bars();
+
+        let initial_r = state.tool_sizes.mosaic_brush_radius_dp;
+        // Fractional touchpad scroll accumulates smoothly before stepping.
+        state.handle_mouse_wheel(260, 220, 60, false);
+        assert!((state.tool_sizes.mosaic_brush_radius_dp - initial_r).abs() < 1e-4);
+        assert!(state.size_hud.is_none());
+
+        state.handle_mouse_wheel(260, 220, 60, false);
+        assert!((state.tool_sizes.mosaic_brush_radius_dp - (initial_r + 3.0)).abs() < 1e-4);
+        assert_eq!(
+            state.size_hud.as_ref().map(|(s, _)| s.as_str()),
+            Some("马赛克 21 px")
+        );
+
+        // Render frame with active Mosaic brush preview ring + floating HUD near cursor.
+        state.dirty = true;
+        state.render_frame();
+
+        // Also test near screen top-right corner so HUD edge-clamping never panics.
+        state.handle_mouse_wheel(795, 5, 120, false);
+        assert!((state.tool_sizes.mosaic_brush_radius_dp - (initial_r + 6.0)).abs() < 1e-4);
+        state.dirty = true;
+        state.render_frame();
+    }
+
+    #[test]
+    fn stitched_review_wheel_scrolls_by_default_and_resizes_with_ctrl_or_subbar() {
+        let img_w = 480u32;
+        let img_h = 1400u32;
+        let rgba = vec![255u8; (img_w as usize) * (img_h as usize) * 4];
+        let mon = MonitorInfo {
+            bounds: ScreenRect::new(0, 0, 1280, 760),
+            work_area: ScreenRect::new(0, 0, 1280, 720),
+            dpi: 96,
+        };
+        let mut state = OverlayState::new_stitched_review(rgba, img_w, img_h, mon, None)
+            .expect("stitched review state");
+        state.active_tool = Some(AnnotationTool::Rect);
+        state.recompute_bars();
+
+        let vp = state.selection.expect("viewport");
+        let initial_stroke = state.tool_sizes.stroke_width_dp;
+
+        // 1. Plain wheel over image scrolls vertically without altering stroke width.
+        state.handle_mouse_wheel(vp.left + 40, vp.top + 40, -120, false);
+        assert!(state.stitched_view.as_ref().unwrap().scroll_y > 0.0);
+        assert!((state.tool_sizes.stroke_width_dp - initial_stroke).abs() < 1e-4);
+
+        let scroll_after_plain = state.stitched_view.as_ref().unwrap().scroll_y;
+
+        // 2. Ctrl + wheel resizes active tool without changing scroll offset.
+        state.handle_mouse_wheel(vp.left + 40, vp.top + 40, 120, true);
+        assert!((state.stitched_view.as_ref().unwrap().scroll_y - scroll_after_plain).abs() < 1e-3);
+        assert!((state.tool_sizes.stroke_width_dp - (initial_stroke + 0.5)).abs() < 1e-4);
+
+        // 3. Wheel hovering over the style sub-bar also resizes active tool without scrolling.
+        let sb_center = state
+            .subbar_layout
+            .as_ref()
+            .expect("subbar")
+            .bar_rect
+            .center();
+        state.handle_mouse_wheel(sb_center.0, sb_center.1, 120, false);
+        assert!((state.stitched_view.as_ref().unwrap().scroll_y - scroll_after_plain).abs() < 1e-3);
+        assert!((state.tool_sizes.stroke_width_dp - (initial_stroke + 1.0)).abs() < 1e-4);
     }
 }

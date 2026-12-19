@@ -36,7 +36,6 @@ import {
   FolderUp,
   Forward,
   Image as ImageIcon,
-  MessageSquare,
   Monitor,
   Paperclip,
   Pin,
@@ -57,6 +56,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  DEFAULT_EMPTY_STATE_QUOTE,
   getWallpaperPresetStyle,
   WALLPAPER_PRESETS,
 } from "../lib/appearance";
@@ -152,6 +152,7 @@ interface ChatPaneProps {
   wallpaperOpacity: number;
   wallpaperBlur: number;
   wallpaperDarkDim: boolean;
+  emptyStateQuote?: string;
   onUpdateConvWallpaper: (
     convId: string,
     wallpaperRef: string | null,
@@ -521,6 +522,7 @@ export const ChatPane = memo(function ChatPane({
   wallpaperOpacity,
   wallpaperBlur,
   wallpaperDarkDim,
+  emptyStateQuote = "",
   onUpdateConvWallpaper,
   hasMoreOlder,
   loadingOlder,
@@ -587,6 +589,9 @@ export const ChatPane = memo(function ChatPane({
   const [wallpaperBusy, setWallpaperBusy] = useState(false);
   const [wallpaperDataCache, setWallpaperDataCache] = useState<
     Record<string, string>
+  >({});
+  const [failedWallpapers, setFailedWallpapers] = useState<
+    Record<string, boolean>
   >({});
 
   const [composerHeight, setComposerHeight] = useState<number>(
@@ -665,7 +670,7 @@ export const ChatPane = memo(function ChatPane({
 
   const effectiveWallpaper = convWallpaperOverride ?? globalWallpaper ?? "none";
 
-  // Load local image wallpaper into memory cache when needed
+  // Load local image wallpaper into memory cache when needed (runs even when no conversation is selected)
   useEffect(() => {
     if (!effectiveWallpaper.startsWith("image:")) return;
     if (wallpaperDataCache[effectiveWallpaper]) return;
@@ -683,6 +688,10 @@ export const ChatPane = memo(function ChatPane({
       })
       .catch((err) => {
         console.warn("Failed to load chat wallpaper:", err);
+        setFailedWallpapers((prev) => ({
+          ...prev,
+          [effectiveWallpaper]: true,
+        }));
       });
   }, [effectiveWallpaper, wallpaperDataCache]);
 
@@ -1911,19 +1920,81 @@ export const ChatPane = memo(function ChatPane({
   ]);
 
   if (!conversation) {
+    const idleWallpaperRef = globalWallpaper || "none";
+    const isCustomImageWallpaper = idleWallpaperRef.startsWith("image:");
+    const idleWallpaperImageUrl = isCustomImageWallpaper
+      ? (wallpaperDataCache[idleWallpaperRef] ?? null)
+      : null;
+    const idleWallpaperFailed =
+      isCustomImageWallpaper && Boolean(failedWallpapers[idleWallpaperRef]);
+    const idleWallpaperLoading =
+      isCustomImageWallpaper &&
+      !idleWallpaperImageUrl &&
+      !idleWallpaperFailed &&
+      isTauriRuntime();
+    const idlePresetStyle = !isCustomImageWallpaper
+      ? getWallpaperPresetStyle(idleWallpaperRef, isDark)
+      : null;
+    const resolvedQuote = emptyStateQuote.trim() || DEFAULT_EMPTY_STATE_QUOTE;
+
     return (
-      <main className="flex min-w-0 flex-1 flex-col items-center justify-center bg-[var(--lm-canvas-bg)] p-8 text-center">
-        <MessageSquare
-          size={32}
-          strokeWidth={1.5}
-          className="mb-3 text-[var(--lm-text-muted)] opacity-45"
-        />
-        <p className="text-sm font-medium text-[var(--lm-text-secondary)]">
-          选择一个会话开始沟通
-        </p>
-        <p className="mt-1 text-xs text-[var(--lm-text-muted)]">
-          可直接发送消息，或拖入文件与文件夹
-        </p>
+      <main className="relative flex min-w-0 flex-1 flex-col items-center justify-center overflow-hidden bg-[var(--lm-canvas-bg)] p-8">
+        {idleWallpaperImageUrl ? (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-0 overflow-hidden"
+          >
+            <div
+              style={{
+                backgroundImage: `url("${idleWallpaperImageUrl}")`,
+                backgroundSize: "cover",
+                backgroundPosition: "center",
+                opacity: Math.max(0.05, wallpaperOpacity / 100),
+                filter:
+                  wallpaperBlur > 0 ? `blur(${wallpaperBlur}px)` : undefined,
+                transform: wallpaperBlur > 0 ? "scale(1.06)" : undefined,
+              }}
+              className="absolute inset-0 transition-opacity duration-200"
+            />
+            {isDark && wallpaperDarkDim ? (
+              <div className="absolute inset-0 bg-[#0e1014]/55" />
+            ) : null}
+          </div>
+        ) : idlePresetStyle ? (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-0 overflow-hidden"
+          >
+            <div
+              style={{
+                ...idlePresetStyle,
+                opacity: Math.min(
+                  1,
+                  Math.max(0.2, (wallpaperOpacity + 40) / 100),
+                ),
+                filter:
+                  wallpaperBlur > 0 ? `blur(${wallpaperBlur}px)` : undefined,
+                transform: wallpaperBlur > 0 ? "scale(1.04)" : undefined,
+              }}
+              className="absolute inset-0 transition-opacity duration-200"
+            />
+            {isDark && wallpaperDarkDim ? (
+              <div className="absolute inset-0 bg-[#0e1014]/25" />
+            ) : null}
+          </div>
+        ) : null}
+
+        {!idleWallpaperImageUrl && !idleWallpaperLoading ? (
+          <p
+            className="relative z-10 max-w-md select-none px-4 text-center font-serif text-[15px] leading-relaxed tracking-[0.04em] text-[var(--lm-text-muted)]/85 italic dark:text-[var(--lm-text-secondary)]/65"
+            style={{
+              fontFamily:
+                'Georgia, "Kaiti SC", "STKaiti", "KaiTi", "Songti SC", serif',
+            }}
+          >
+            {resolvedQuote}
+          </p>
+        ) : null}
       </main>
     );
   }

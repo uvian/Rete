@@ -800,6 +800,7 @@ function buildDefaultSettings(dataDir = "D:\\LimesData"): AppSettingsDto {
     wallpaper_opacity: 40,
     wallpaper_blur: 0,
     wallpaper_dark_dim: true,
+    empty_state_quote: "",
   };
 }
 
@@ -999,9 +1000,7 @@ export function App() {
       if (opts?.switchToMessages) {
         setActiveTab("messages");
       }
-      if (isCompactRef.current && convId) {
-        setCompactView("detail");
-      }
+      setCompactView(convId ? "detail" : "list");
     },
     [],
   );
@@ -1211,7 +1210,11 @@ export function App() {
         return;
       }
       setActiveTab(tab);
-      setCompactView("list");
+      if (!isCompact && tab === "messages" && activeConvIdRef.current) {
+        setCompactView("detail");
+      } else {
+        setCompactView("list");
+      }
     },
     [activeTab, compactView, isCompact],
   );
@@ -1340,7 +1343,6 @@ export function App() {
       setMessagesByConv((prev) =>
         Object.keys(prev).length > 0 ? prev : preview.messages,
       );
-      setActiveConvId((prev) => prev ?? preview.snapshot.conversations[1]?.conv_id ?? "self");
       return;
     }
     if (refreshSnapshotInFlightRef.current) {
@@ -1378,8 +1380,14 @@ export function App() {
             if (prev && snap.conversations.some((c) => c.conv_id === prev)) {
               return prev;
             }
-            return snap.conversations[0]?.conv_id ?? null;
+            return null;
           });
+          if (
+            activeConvIdRef.current &&
+            !snap.conversations.some((c) => c.conv_id === activeConvIdRef.current)
+          ) {
+            setCompactView("list");
+          }
         } while (refreshSnapshotDirtyRef.current);
       } catch (err) {
         if (!hasSnapshotRef.current) {
@@ -1635,6 +1643,16 @@ export function App() {
       void loadConversationMessages(activeConvId, true);
     }
   }, [activeConvId, historyWindowConvId, loadConversationMessages]);
+
+  useEffect(() => {
+    if (
+      activeTab === "messages" &&
+      activeConvId === null &&
+      compactView === "detail"
+    ) {
+      setCompactView("list");
+    }
+  }, [activeTab, activeConvId, compactView]);
 
   // Keep Rust backend informed about which conversation is actively viewed so foreground
   // desktop notifications do not interrupt the active chat window.
@@ -2656,7 +2674,7 @@ export function App() {
         text,
       });
       setActiveTab("messages");
-      if (isCompactRef.current) setCompactView("detail");
+      setCompactView("detail");
     },
     [notify],
   );
@@ -3275,7 +3293,7 @@ export function App() {
       const reqId = ++jumpReqSeqRef.current;
       setActiveTab("messages");
       setActiveConvId(convId);
-      if (isCompactRef.current) setCompactView("detail");
+      setCompactView("detail");
 
       if (!targetMsgId) {
         setHistoryWindowConvId(null);
@@ -3652,10 +3670,7 @@ export function App() {
               peersById={peersById}
               activeConvId={activeConvId}
               onSelectConversation={(cid) => {
-                setHistoryWindowConvId(null);
-                setJumpTargetMsgId(null);
-                setActiveConvId(cid);
-                if (isCompact) setCompactView("detail");
+                selectConversation(cid);
               }}
             onTogglePin={(cid, pinned) => {
               if (!isTauriRuntime()) {
@@ -3762,6 +3777,7 @@ export function App() {
                 }
                 if (activeConvIdRef.current === cid) {
                   setActiveConvId(null);
+                  setCompactView("list");
                 }
               };
               if (!isTauriRuntime()) {
@@ -3825,6 +3841,7 @@ export function App() {
               wallpaperOpacity={appSettings.wallpaper_opacity}
               wallpaperBlur={appSettings.wallpaper_blur}
               wallpaperDarkDim={appSettings.wallpaper_dark_dim}
+              emptyStateQuote={appSettings.empty_state_quote}
               onUpdateConvWallpaper={handleUpdateConvWallpaper}
               hasMoreOlder={
                 activeConvId ? (hasMoreOlderByConv[activeConvId] ?? false) : false

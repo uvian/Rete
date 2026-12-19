@@ -1024,6 +1024,7 @@ pub struct AppSettingsDto {
     pub wallpaper_opacity: u8,
     pub wallpaper_blur: u8,
     pub wallpaper_dark_dim: bool,
+    pub empty_state_quote: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

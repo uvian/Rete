@@ -948,6 +948,7 @@ export interface AppSettingsDto {
   wallpaper_opacity: number;
   wallpaper_blur: number;
   wallpaper_dark_dim: boolean;
+  empty_state_quote: string;
 }
 
 export type UpdateAppSettingsPatch = Partial<
