@@ -1,0 +1,2450 @@
+//! Pure Win32 (`windows-sys`) + `tiny-skia` interactive screenshot overlay window.
+//!
+//! Runs on its own dedicated OS thread with Per-Monitor V2 DPI awareness — zero WebView2,
+//! zero `winit`/`tao` event loop conflict, flicker-free double-buffered rendering across
+//! mixed-DPI / mixed-refresh multi-monitor desktops.
+
+#![cfg(target_os = "windows")]
+
+use std::path::PathBuf;
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    CreateFontW, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, GdiFlush,
+    HBITMAP, HBRUSH, HDC, HFONT, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CS_DBLCLKS, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HCURSOR, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MSG, MoveWindow, PostQuitMessage,
+    RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WM_CHAR, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
+    WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+};
+
+use super::annotation::{
+    ANNOTATION_PALETTE, Annotation, AnnotationHistory, AnnotationTool, MosaicMode, RgbaColor,
+    SizePreset, render_annotation, render_final_cropped_rgba,
+};
+use super::capture_win::{
+    DesktopCapture, copy_pixmap_rgba_to_bgra, enable_per_monitor_v2_for_thread,
+    show_native_save_png_dialog,
+};
+use super::clipboard_img::encode_rgba_to_png;
+use super::geometry::{
+    MonitorInfo, ResizeHandle, ScreenRect, SubBarItem, SubBarLayout, ToolbarAction, ToolbarLayout,
+    compute_magnifier_rect, find_monitor_at, hit_test_resize_handle, pick_snap_rect,
+    resize_rect_with_handle,
+};
+use super::icons::{
+    build_rounded_rect_path, draw_floating_shadow, draw_toolbar_icon, fill_rounded_rect,
+    stroke_rounded_rect,
+};
+use super::text_gdi::{TextColor, draw_text_onto_pixmap, measure_text};
+
+const OVERLAY_CLASS_NAME: &str = "LimesNativeScreenshotOverlayV1";
+const TIMER_TOAST_CLEAR: usize = 101;
+const WM_COMMIT_INLINE_TEXT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 11;
+const WM_CANCEL_INLINE_TEXT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 12;
+
+static REGISTER_OVERLAY_CLASS: Once = Once::new();
+
+#[derive(Debug)]
+pub enum OverlayOutcome {
+    Cancelled,
+    CopyColorHex(String),
+    CopyImage {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    PinImage {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        screen_x: i32,
+        screen_y: i32,
+    },
+    OcrImage {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    SendToChat {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    SavedFile {
+        path: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum InteractionMode {
+    Hover,
+    DraggingSelection {
+        start_x: i32,
+        start_y: i32,
+    },
+    Ready,
+    MovingSelection {
+        last_x: i32,
+        last_y: i32,
+    },
+    ResizingSelection {
+        handle: ResizeHandle,
+        orig_rect: ScreenRect,
+    },
+    DrawingAnnotation,
+    DraggingBadge {
+        index: usize,
+        offset_x: f32,
+        offset_y: f32,
+    },
+}
+
+struct InlineTextEditor {
+    hwnd: HWND,
+    hfont: HFONT,
+    hbrush: HBRUSH,
+    /// Virtual desktop coordinates of the text origin.
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+    color: RgbaColor,
+    font_size: f32,
+}
+
+impl InlineTextEditor {
+    fn destroy(self) {
+        // SAFETY: Destroys child EDIT control and frees owned GDI font/brush handles.
+        unsafe {
+            if !self.hwnd.is_null() {
+                DestroyWindow(self.hwnd);
+            }
+            if !self.hfont.is_null() {
+                DeleteObject(self.hfont as _);
+            }
+            if !self.hbrush.is_null() {
+                DeleteObject(self.hbrush as _);
+            }
+        }
+    }
+
+    fn read_text(&self) -> String {
+        // SAFETY: Queries UTF-16 length and text from our live child EDIT control.
+        unsafe {
+            let len = GetWindowTextLengthW(self.hwnd);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let copied = GetWindowTextW(self.hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if copied <= 0 {
+                return String::new();
+            }
+            String::from_utf16_lossy(&buf[..copied as usize])
+                .replace("\r\n", "\n")
+                .trim_end_matches('\n')
+                .to_string()
+        }
+    }
+}
+
+struct BackBuffer {
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_bmp: *mut std::ffi::c_void,
+    bits: *mut u8,
+    byte_len: usize,
+    width: i32,
+    height: i32,
+}
+
+impl BackBuffer {
+    fn new(width: i32, height: i32) -> Result<Self, String> {
+        // SAFETY: Allocates memory DC + 32bpp top-down DIB section for double-buffered painting.
+        unsafe {
+            let mem_dc = CreateCompatibleDC(std::ptr::null_mut());
+            if mem_dc.is_null() {
+                return Err("创建双缓冲 DC 失败".to_string());
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [std::mem::zeroed(); 1],
+            };
+            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hbmp = CreateDIBSection(
+                mem_dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                std::ptr::null_mut(),
+                0,
+            );
+            if hbmp.is_null() || bits_ptr.is_null() {
+                DeleteDC(mem_dc);
+                return Err("创建双缓冲 DIB 失败".to_string());
+            }
+            let old_bmp = SelectObject(mem_dc, hbmp as _);
+            Ok(Self {
+                mem_dc,
+                hbmp,
+                old_bmp,
+                bits: bits_ptr as *mut u8,
+                byte_len: (width as usize) * (height as usize) * 4,
+                width,
+                height,
+            })
+        }
+    }
+
+    fn as_bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `bits` is valid for `byte_len` bytes until `hbmp` is deleted in `Drop`.
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.byte_len) }
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        // SAFETY: Restores original bitmap and deletes GDI resources cleanly.
+        unsafe {
+            SelectObject(self.mem_dc, self.old_bmp);
+            DeleteObject(self.hbmp as _);
+            DeleteDC(self.mem_dc);
+        }
+    }
+}
+
+struct OverlayState {
+    hwnd: HWND,
+    capture: DesktopCapture,
+    frame_pixmap: Pixmap,
+    backbuffer: BackBuffer,
+    mode: InteractionMode,
+    cursor_x: i32,
+    cursor_y: i32,
+    hover_snap_rect: ScreenRect,
+    selection: Option<ScreenRect>,
+    active_tool: Option<AnnotationTool>,
+    color_idx: usize,
+    size_preset: SizePreset,
+    mosaic_mode: MosaicMode,
+    history: AnnotationHistory,
+    active_draft: Option<Annotation>,
+    inline_text: Option<InlineTextEditor>,
+    toolbar_layout: Option<ToolbarLayout>,
+    subbar_layout: Option<SubBarLayout>,
+    hovered_action: Option<ToolbarAction>,
+    hovered_subbar: Option<SubBarItem>,
+    toast_message: Option<(String, Instant)>,
+    dirty: bool,
+    outcome: Option<OverlayOutcome>,
+}
+
+impl OverlayState {
+    fn new(capture: DesktopCapture) -> Result<Self, String> {
+        let vw = capture.virtual_bounds.width();
+        let vh = capture.virtual_bounds.height();
+        let frame_pixmap =
+            Pixmap::new(vw as u32, vh as u32).ok_or_else(|| "创建渲染帧缓冲失败".to_string())?;
+        let backbuffer = BackBuffer::new(vw, vh)?;
+
+        let mut pt = POINT { x: 0, y: 0 };
+        // SAFETY: Standard Win32 cursor query.
+        unsafe {
+            GetCursorPos(&mut pt);
+        }
+        let hover_snap_rect = pick_snap_rect(
+            &capture.window_rects,
+            &capture.monitors,
+            pt.x,
+            pt.y,
+            capture.virtual_bounds,
+        );
+
+        Ok(Self {
+            hwnd: std::ptr::null_mut(),
+            capture,
+            frame_pixmap,
+            backbuffer,
+            mode: InteractionMode::Hover,
+            cursor_x: pt.x,
+            cursor_y: pt.y,
+            hover_snap_rect,
+            selection: None,
+            active_tool: None,
+            color_idx: 0,
+            size_preset: SizePreset::Medium,
+            mosaic_mode: MosaicMode::Pixelate,
+            history: AnnotationHistory::new(),
+            active_draft: None,
+            inline_text: None,
+            toolbar_layout: None,
+            subbar_layout: None,
+            hovered_action: None,
+            hovered_subbar: None,
+            toast_message: None,
+            dirty: true,
+            outcome: None,
+        })
+    }
+
+    fn current_color(&self) -> RgbaColor {
+        ANNOTATION_PALETTE[self.color_idx.min(ANNOTATION_PALETTE.len() - 1)]
+    }
+
+    fn active_monitor_for_selection(&self) -> MonitorInfo {
+        let (x, y) = if let Some(sel) = self.selection {
+            sel.center()
+        } else {
+            (self.cursor_x, self.cursor_y)
+        };
+        find_monitor_at(&self.capture.monitors, x, y, self.capture.virtual_bounds)
+    }
+
+    fn recompute_bars(&mut self) {
+        if let Some(sel) = self.selection
+            && !matches!(
+                self.mode,
+                InteractionMode::DraggingSelection { .. } | InteractionMode::Hover
+            )
+        {
+            let mon = self.active_monitor_for_selection();
+            let tb = ToolbarLayout::compute(sel, mon);
+            let sb = self.active_tool.map(|tool| {
+                SubBarLayout::compute(
+                    &tb,
+                    mon,
+                    tool == AnnotationTool::Mosaic,
+                    ANNOTATION_PALETTE.len(),
+                )
+            });
+            self.toolbar_layout = Some(tb);
+            self.subbar_layout = sb;
+        } else {
+            self.toolbar_layout = None;
+            self.subbar_layout = None;
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast_message = Some((msg.into(), Instant::now() + Duration::from_millis(2400)));
+        if !self.hwnd.is_null() {
+            // SAFETY: Valid overlay window timer.
+            unsafe {
+                SetTimer(self.hwnd, TIMER_TOAST_CLEAR, 2450, None);
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn request_redraw(&mut self) {
+        self.dirty = true;
+        if !self.hwnd.is_null() {
+            // SAFETY: Invalidates entire overlay client rect without background erase.
+            unsafe {
+                InvalidateRect(self.hwnd, std::ptr::null(), 0);
+            }
+        }
+    }
+
+    fn commit_inline_text(&mut self) {
+        if let Some(editor) = self.inline_text.take() {
+            let text = editor.read_text();
+            let origin = (editor.origin_x as f32, editor.origin_y as f32);
+            let color = editor.color;
+            let font_size = editor.font_size;
+            editor.destroy();
+            if !text.trim().is_empty() {
+                self.history.push(Annotation::Text {
+                    origin,
+                    content: text,
+                    color,
+                    font_size,
+                });
+            }
+            if !self.hwnd.is_null() {
+                // SAFETY: Returns keyboard focus to the overlay window so shortcuts keep working.
+                unsafe {
+                    SetFocus(self.hwnd);
+                }
+            }
+            self.request_redraw();
+        }
+    }
+
+    fn cancel_inline_text(&mut self) {
+        if let Some(editor) = self.inline_text.take() {
+            editor.destroy();
+            if !self.hwnd.is_null() {
+                // SAFETY: Returns keyboard focus to the overlay window.
+                unsafe {
+                    SetFocus(self.hwnd);
+                }
+            }
+            self.request_redraw();
+        }
+    }
+
+    fn spawn_inline_text_at(&mut self, vx: i32, vy: i32) {
+        self.commit_inline_text();
+        let Some(sel) = self.selection else {
+            return;
+        };
+        let mon = self.active_monitor_for_selection();
+        let font_size = self.size_preset.font_size(mon.scale());
+        let color = self.current_color();
+
+        let client_x = vx - self.capture.virtual_bounds.left;
+        let client_y = vy - self.capture.virtual_bounds.top;
+        let max_w = (sel.right - vx - 4).clamp(120, 480);
+        let init_w = max_w.min((180.0 * mon.scale()) as i32).max(120);
+        let init_h = ((font_size * 1.55) as i32).max(28);
+
+        let class_edit: Vec<u16> = "EDIT\0".encode_utf16().collect();
+        let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+
+        // SAFETY: Creates a child Win32 EDIT control owned by our overlay window for full native IME input.
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(std::ptr::null());
+            let edit_hwnd = CreateWindowExW(
+                0,
+                class_edit.as_ptr(),
+                std::ptr::null(),
+                WS_CHILD | WS_VISIBLE | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
+                client_x,
+                client_y,
+                init_w,
+                init_h,
+                self.hwnd,
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            if edit_hwnd.is_null() {
+                return;
+            }
+
+            let hfont = CreateFontW(
+                -(font_size.round() as i32),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                1, // DEFAULT_CHARSET
+                0,
+                0,
+                4, // ANTIALIASED_QUALITY
+                0,
+                face.as_ptr(),
+            );
+            if !hfont.is_null() {
+                SendMessageW(edit_hwnd, WM_SETFONT, hfont as WPARAM, 1);
+            }
+
+            let bg_ref: COLORREF = if color.is_very_light() {
+                0x0024_1B14 // Dark slate backdrop so white text is visible while typing
+            } else {
+                0x00FF_FFFF // Crisp white backdrop
+            };
+            let hbrush = CreateSolidBrush(bg_ref);
+
+            // Subclass the EDIT control to intercept Esc & Ctrl+Enter cleanly without breaking IME.
+            let prev_proc = SetWindowLongPtrW(
+                edit_hwnd,
+                GWLP_WNDPROC,
+                inline_edit_subclass_proc as *const () as usize as isize,
+            );
+            SetWindowLongPtrW(edit_hwnd, GWLP_USERDATA, prev_proc);
+            SetFocus(edit_hwnd);
+
+            self.inline_text = Some(InlineTextEditor {
+                hwnd: edit_hwnd,
+                hfont,
+                hbrush,
+                origin_x: vx,
+                origin_y: vy,
+                width: init_w,
+                height: init_h,
+                color,
+                font_size,
+            });
+        }
+        self.request_redraw();
+    }
+
+    fn export_current_selection(&mut self) -> Option<(Vec<u8>, u32, u32, ScreenRect)> {
+        self.commit_inline_text();
+        let sel = self.selection?;
+        match render_final_cropped_rgba(
+            &self.capture.base_pixmap,
+            self.capture.virtual_bounds.left,
+            self.capture.virtual_bounds.top,
+            sel,
+            self.history.items(),
+        ) {
+            Ok((rgba, w, h)) => Some((rgba, w, h, sel)),
+            Err(_) => None,
+        }
+    }
+
+    fn finish_with(&mut self, outcome: OverlayOutcome) {
+        self.cancel_inline_text();
+        self.outcome = Some(outcome);
+        if !self.hwnd.is_null() {
+            // SAFETY: Closes our overlay window and exits the thread message loop.
+            unsafe {
+                DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    fn execute_action(&mut self, action: ToolbarAction) {
+        match action {
+            ToolbarAction::ToolRect => self.toggle_tool(AnnotationTool::Rect),
+            ToolbarAction::ToolArrow => self.toggle_tool(AnnotationTool::Arrow),
+            ToolbarAction::ToolNumber => self.toggle_tool(AnnotationTool::Number),
+            ToolbarAction::ToolText => self.toggle_tool(AnnotationTool::Text),
+            ToolbarAction::ToolMosaic => self.toggle_tool(AnnotationTool::Mosaic),
+            ToolbarAction::Undo => {
+                self.commit_inline_text();
+                if self.history.undo().is_some() {
+                    self.request_redraw();
+                }
+            }
+            ToolbarAction::Redo => {
+                self.commit_inline_text();
+                if self.history.redo().is_some() {
+                    self.request_redraw();
+                }
+            }
+            ToolbarAction::ScrollCapture => {
+                self.show_toast("滚动长截屏拼接引擎将在 Session 7C 上线");
+            }
+            ToolbarAction::Ocr => {
+                if let Some((rgba, width, height, _)) = self.export_current_selection() {
+                    self.finish_with(OverlayOutcome::OcrImage {
+                        rgba,
+                        width,
+                        height,
+                    });
+                }
+            }
+            ToolbarAction::Pin => {
+                if let Some((rgba, width, height, sel)) = self.export_current_selection() {
+                    self.finish_with(OverlayOutcome::PinImage {
+                        rgba,
+                        width,
+                        height,
+                        screen_x: sel.left,
+                        screen_y: sel.top,
+                    });
+                }
+            }
+            ToolbarAction::SendToChat => {
+                if let Some((rgba, width, height, _)) = self.export_current_selection() {
+                    self.finish_with(OverlayOutcome::SendToChat {
+                        rgba,
+                        width,
+                        height,
+                    });
+                }
+            }
+            ToolbarAction::Save => {
+                self.handle_save_as();
+            }
+            ToolbarAction::Cancel => {
+                self.finish_with(OverlayOutcome::Cancelled);
+            }
+            ToolbarAction::CopyPrimary => {
+                if let Some((rgba, width, height, _)) = self.export_current_selection() {
+                    self.finish_with(OverlayOutcome::CopyImage {
+                        rgba,
+                        width,
+                        height,
+                    });
+                }
+            }
+        }
+    }
+
+    fn toggle_tool(&mut self, tool: AnnotationTool) {
+        self.commit_inline_text();
+        if self.active_tool == Some(tool) {
+            self.active_tool = None;
+        } else {
+            self.active_tool = Some(tool);
+        }
+        self.recompute_bars();
+        self.request_redraw();
+    }
+
+    fn handle_save_as(&mut self) {
+        let Some((rgba, w, h, _)) = self.export_current_selection() else {
+            return;
+        };
+        let Ok(png_bytes) = encode_rgba_to_png(&rgba, w, h) else {
+            self.show_toast("图片编码失败，请重试");
+            return;
+        };
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let ts = lm_storage::format_timestamp_local(now_ms, 480).replace(['-', ':', ' '], "");
+        let default_name = format!("Limes_截图_{ts}.png");
+
+        // Temporarily drop TOPMOST and hide overlay while the native Explorer Save dialog is open.
+        // SAFETY: Valid overlay HWND owned by this thread.
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            ShowWindow(self.hwnd, SW_HIDE);
+        }
+
+        let picked = show_native_save_png_dialog(std::ptr::null_mut(), &default_name);
+        if let Some(path) = picked {
+            if let Err(err) = std::fs::write(&path, &png_bytes) {
+                // Restore overlay and inform user.
+                unsafe {
+                    ShowWindow(self.hwnd, SW_SHOW);
+                    SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                    SetForegroundWindow(self.hwnd);
+                }
+                self.show_toast(format!("保存失败：{err}"));
+            } else {
+                self.finish_with(OverlayOutcome::SavedFile { path });
+            }
+        } else {
+            // User cancelled Save dialog -> restore overlay so annotations are preserved.
+            unsafe {
+                ShowWindow(self.hwnd, SW_SHOW);
+                SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                SetForegroundWindow(self.hwnd);
+            }
+            self.request_redraw();
+        }
+    }
+
+    fn handle_subbar_click(&mut self, item: SubBarItem) {
+        match item {
+            SubBarItem::SizeSmall => self.size_preset = SizePreset::Small,
+            SubBarItem::SizeMedium => self.size_preset = SizePreset::Medium,
+            SubBarItem::SizeLarge => self.size_preset = SizePreset::Large,
+            SubBarItem::MosaicPixelate => self.mosaic_mode = MosaicMode::Pixelate,
+            SubBarItem::MosaicBlur => self.mosaic_mode = MosaicMode::Blur,
+            SubBarItem::Color(idx) => {
+                if idx < ANNOTATION_PALETTE.len() {
+                    self.color_idx = idx;
+                }
+            }
+        }
+        // If inline text editor is active, update its font/color immediately on next spawn or commit.
+        self.request_redraw();
+    }
+
+    /// Reads the RGB color of the desktop capture at virtual desktop coordinate `(vx, vy)`.
+    fn sample_desktop_rgb(&self, vx: i32, vy: i32) -> (u8, u8, u8) {
+        let lx = (vx - self.capture.virtual_bounds.left)
+            .clamp(0, (self.capture.base_pixmap.width() as i32) - 1) as usize;
+        let ly = (vy - self.capture.virtual_bounds.top)
+            .clamp(0, (self.capture.base_pixmap.height() as i32) - 1) as usize;
+        let idx = (ly * (self.capture.base_pixmap.width() as usize) + lx) * 4;
+        let data = self.capture.base_pixmap.data();
+        (data[idx], data[idx + 1], data[idx + 2])
+    }
+
+    fn render_frame(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let vw = self.capture.virtual_bounds.width();
+        let vh = self.capture.virtual_bounds.height();
+
+        // 1. Copy pre-dimmed desktop backdrop.
+        self.frame_pixmap
+            .data_mut()
+            .copy_from_slice(self.capture.dimmed_pixmap.data());
+
+        // 2. Highlighted selection or smart-snapped window rect.
+        let active_rect = match self.mode {
+            InteractionMode::Hover => Some(self.hover_snap_rect),
+            _ => self.selection,
+        };
+
+        if let Some(sel) = active_rect {
+            let local = sel
+                .offset_by(-ox, -oy)
+                .clamp_to(ScreenRect::new(0, 0, vw, vh));
+            if !local.is_empty() {
+                // Copy crisp undimmed pixels for the selected region.
+                let base_data = self.capture.base_pixmap.data();
+                let dst_data = self.frame_pixmap.data_mut();
+                let stride = (vw as usize) * 4;
+                let row_len = (local.width() as usize) * 4;
+                for y in local.top..local.bottom {
+                    let off = (y as usize) * stride + (local.left as usize) * 4;
+                    dst_data[off..off + row_len].copy_from_slice(&base_data[off..off + row_len]);
+                }
+
+                // 3. Render committed + in-progress annotations clipped cleanly to selection.
+                if self.selection.is_some() {
+                    for ann in self.history.items() {
+                        render_annotation(&mut self.frame_pixmap, ann, ox, oy, Some(sel));
+                    }
+                    if let Some(draft) = &self.active_draft {
+                        render_annotation(&mut self.frame_pixmap, draft, ox, oy, Some(sel));
+                    }
+                }
+
+                // 4. Crisp Limes Indigo selection border.
+                let mon = self.active_monitor_for_selection();
+                let s = mon.scale();
+                let border_w = if self.mode == InteractionMode::Hover {
+                    (2.5 * s).max(2.0)
+                } else {
+                    (1.5 * s).max(1.5)
+                };
+                let mut border_paint = Paint::default();
+                border_paint.set_color(Color::from_rgba8(51, 112, 255, 255));
+                border_paint.anti_alias = false;
+                if let Some(rect) = tiny_skia::Rect::from_xywh(
+                    local.left as f32 + 0.5,
+                    local.top as f32 + 0.5,
+                    (local.width() as f32 - 1.0).max(1.0),
+                    (local.height() as f32 - 1.0).max(1.0),
+                ) {
+                    let path = PathBuilder::from_rect(rect);
+                    let stroke = Stroke {
+                        width: border_w,
+                        ..Stroke::default()
+                    };
+                    self.frame_pixmap.stroke_path(
+                        &path,
+                        &border_paint,
+                        &stroke,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+
+                // 5. 8-direction resize handles when selection is committed.
+                if self.selection.is_some()
+                    && !matches!(
+                        self.mode,
+                        InteractionMode::Hover | InteractionMode::DraggingSelection { .. }
+                    )
+                {
+                    let hr = (3.5 * s).round();
+                    let mut fill_p = Paint::default();
+                    fill_p.set_color(Color::WHITE);
+                    fill_p.anti_alias = true;
+                    let mut stroke_p = Paint::default();
+                    stroke_p.set_color(Color::from_rgba8(51, 112, 255, 255));
+                    stroke_p.anti_alias = true;
+                    let hstroke = Stroke {
+                        width: (1.5 * s).max(1.2),
+                        ..Stroke::default()
+                    };
+                    for handle in ResizeHandle::ALL {
+                        let (hx, hy) = handle.anchor_point(sel);
+                        let lx = (hx - ox) as f32;
+                        let ly = (hy - oy) as f32;
+                        let mut pb = PathBuilder::new();
+                        pb.push_circle(lx, ly, hr);
+                        if let Some(p) = pb.finish() {
+                            self.frame_pixmap.fill_path(
+                                &p,
+                                &fill_p,
+                                FillRule::Winding,
+                                Transform::identity(),
+                                None,
+                            );
+                            self.frame_pixmap.stroke_path(
+                                &p,
+                                &stroke_p,
+                                &hstroke,
+                                Transform::identity(),
+                                None,
+                            );
+                        }
+                    }
+                }
+
+                // 6. Selection dimensions badge (`W × H`) above top-left.
+                self.render_size_badge(sel, mon);
+            }
+        }
+
+        // 7. Inline text edit border guide.
+        if let Some(ed) = &self.inline_text {
+            let lx = (ed.origin_x - ox) as f32;
+            let ly = (ed.origin_y - oy) as f32;
+            stroke_rounded_rect(
+                &mut self.frame_pixmap,
+                lx - 2.0,
+                ly - 2.0,
+                ed.width as f32 + 4.0,
+                ed.height as f32 + 4.0,
+                4.0,
+                1.5,
+                Color::from_rgba8(51, 112, 255, 235),
+            );
+        }
+
+        // 8. Floating toolbar & style sub-bar.
+        self.render_toolbar();
+        self.render_subbar();
+
+        // 9. Pixel-level magnifier during Hover, Drag-Selecting, or Handle-Resizing.
+        if matches!(
+            self.mode,
+            InteractionMode::Hover
+                | InteractionMode::DraggingSelection { .. }
+                | InteractionMode::ResizingSelection { .. }
+        ) {
+            self.render_magnifier();
+        }
+
+        // 10. Optional transient toast inside overlay (e.g. Session 7C scroll placeholder).
+        if let Some((msg, until)) = &self.toast_message {
+            if Instant::now() < *until {
+                self.render_toast(msg.clone());
+            } else {
+                self.toast_message = None;
+            }
+        }
+
+        // Flush RGBA -> Win32 BGRA backbuffer.
+        copy_pixmap_rgba_to_bgra(&self.frame_pixmap, self.backbuffer.as_bytes_mut());
+    }
+
+    fn render_size_badge(&mut self, sel: ScreenRect, mon: MonitorInfo) {
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let s = mon.scale();
+        let font_px = (12.0 * s).round() as i32;
+        let label = format!("{} × {}", sel.width(), sel.height());
+        let (tw, th) = measure_text(&label, font_px, false, None);
+        let pad_x = (8.0 * s).round() as i32;
+        let pad_y = (3.0 * s).round() as i32;
+        let badge_w = tw + pad_x * 2;
+        let badge_h = th + pad_y * 2;
+        let gap = (6.0 * s).round() as i32;
+
+        let bx = sel.left.clamp(
+            mon.bounds.left + gap,
+            (mon.bounds.right - gap - badge_w).max(mon.bounds.left),
+        );
+        let by = if sel.top - gap - badge_h >= mon.bounds.top + 4 {
+            sel.top - gap - badge_h
+        } else {
+            sel.top + gap
+        };
+
+        fill_rounded_rect(
+            &mut self.frame_pixmap,
+            (bx - ox) as f32,
+            (by - oy) as f32,
+            badge_w as f32,
+            badge_h as f32,
+            5.0 * s,
+            Color::from_rgba8(15, 23, 42, 224),
+        );
+        draw_text_onto_pixmap(
+            &mut self.frame_pixmap,
+            &label,
+            bx - ox,
+            by - oy,
+            font_px,
+            false,
+            TextColor::WHITE,
+            None,
+            Some((badge_w, badge_h)),
+        );
+    }
+
+    fn render_toolbar(&mut self) {
+        let Some(tb) = self.toolbar_layout.clone() else {
+            return;
+        };
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let s = tb.scale;
+        let bx = (tb.bar_rect.left - ox) as f32;
+        let by = (tb.bar_rect.top - oy) as f32;
+        let bw = tb.bar_rect.width() as f32;
+        let bh = tb.bar_rect.height() as f32;
+        let radius = 10.0 * s;
+
+        draw_floating_shadow(&mut self.frame_pixmap, bx, by, bw, bh, radius, s);
+        fill_rounded_rect(
+            &mut self.frame_pixmap,
+            bx,
+            by,
+            bw,
+            bh,
+            radius,
+            Color::from_rgba8(255, 255, 255, 248),
+        );
+        stroke_rounded_rect(
+            &mut self.frame_pixmap,
+            bx + 0.5,
+            by + 0.5,
+            bw - 1.0,
+            bh - 1.0,
+            radius,
+            (1.0 * s).max(1.0),
+            Color::from_rgba8(203, 213, 225, 230),
+        );
+
+        // 1px vertical group dividers.
+        let mut div_paint = Paint::default();
+        div_paint.set_color(Color::from_rgba8(226, 232, 240, 255));
+        for &(dx, dt, db) in &tb.dividers {
+            if let Some(r) = tiny_skia::Rect::from_xywh(
+                (dx - ox) as f32,
+                (dt - oy) as f32,
+                (1.0 * s).max(1.0),
+                (db - dt).max(1) as f32,
+            ) {
+                self.frame_pixmap
+                    .fill_rect(r, &div_paint, Transform::identity(), None);
+            }
+        }
+
+        // Render each button with crisp active / hover / disabled / primary state.
+        let mut hovered_btn_rect: Option<(ToolbarAction, ScreenRect)> = None;
+        for btn in &tb.buttons {
+            let is_hovered = self.hovered_action == Some(btn.action);
+            let is_active = match btn.action {
+                ToolbarAction::ToolRect => self.active_tool == Some(AnnotationTool::Rect),
+                ToolbarAction::ToolArrow => self.active_tool == Some(AnnotationTool::Arrow),
+                ToolbarAction::ToolNumber => self.active_tool == Some(AnnotationTool::Number),
+                ToolbarAction::ToolText => self.active_tool == Some(AnnotationTool::Text),
+                ToolbarAction::ToolMosaic => self.active_tool == Some(AnnotationTool::Mosaic),
+                _ => false,
+            };
+            let is_disabled = match btn.action {
+                ToolbarAction::Undo => !self.history.can_undo(),
+                ToolbarAction::Redo => !self.history.can_redo(),
+                _ => false,
+            };
+
+            let rx = (btn.rect.left - ox) as f32;
+            let ry = (btn.rect.top - oy) as f32;
+            let rw = btn.rect.width() as f32;
+            let rh = btn.rect.height() as f32;
+            let btn_r = 6.0 * s;
+
+            if btn.action.is_primary() {
+                let bg = if is_hovered {
+                    Color::from_rgba8(37, 99, 235, 255)
+                } else {
+                    Color::from_rgba8(51, 112, 255, 255)
+                };
+                fill_rounded_rect(&mut self.frame_pixmap, rx, ry, rw, rh, btn_r, bg);
+                draw_toolbar_icon(
+                    &mut self.frame_pixmap,
+                    btn.action,
+                    btn.rect,
+                    ox,
+                    oy,
+                    s,
+                    Color::WHITE,
+                );
+            } else {
+                if is_active {
+                    fill_rounded_rect(
+                        &mut self.frame_pixmap,
+                        rx,
+                        ry,
+                        rw,
+                        rh,
+                        btn_r,
+                        Color::from_rgba8(235, 241, 255, 255),
+                    );
+                } else if is_hovered && !is_disabled {
+                    let hover_bg = if btn.action == ToolbarAction::Cancel {
+                        Color::from_rgba8(254, 226, 226, 255)
+                    } else {
+                        Color::from_rgba8(241, 245, 249, 255)
+                    };
+                    fill_rounded_rect(&mut self.frame_pixmap, rx, ry, rw, rh, btn_r, hover_bg);
+                }
+
+                let icon_color = if is_disabled {
+                    Color::from_rgba8(148, 163, 184, 115)
+                } else if is_active {
+                    Color::from_rgba8(51, 112, 255, 255)
+                } else if btn.action == ToolbarAction::Cancel && is_hovered {
+                    Color::from_rgba8(220, 38, 38, 255)
+                } else if btn.action == ToolbarAction::ScrollCapture {
+                    Color::from_rgba8(100, 116, 139, 220)
+                } else {
+                    Color::from_rgba8(51, 65, 85, 255)
+                };
+                draw_toolbar_icon(
+                    &mut self.frame_pixmap,
+                    btn.action,
+                    btn.rect,
+                    ox,
+                    oy,
+                    s,
+                    icon_color,
+                );
+            }
+
+            if is_hovered {
+                hovered_btn_rect = Some((btn.action, btn.rect));
+            }
+        }
+
+        // Render crisp tooltip bubble for hovered toolbar button.
+        if let Some((act, rect)) = hovered_btn_rect {
+            self.render_tooltip(act.tooltip(), rect, s);
+        }
+    }
+
+    fn render_subbar(&mut self) {
+        let Some(sb) = self.subbar_layout.clone() else {
+            return;
+        };
+        let mon = self.active_monitor_for_selection();
+        let s = mon.scale();
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let bx = (sb.bar_rect.left - ox) as f32;
+        let by = (sb.bar_rect.top - oy) as f32;
+        let bw = sb.bar_rect.width() as f32;
+        let bh = sb.bar_rect.height() as f32;
+        let radius = 8.0 * s;
+
+        draw_floating_shadow(&mut self.frame_pixmap, bx, by, bw, bh, radius, s);
+        fill_rounded_rect(
+            &mut self.frame_pixmap,
+            bx,
+            by,
+            bw,
+            bh,
+            radius,
+            Color::from_rgba8(255, 255, 255, 248),
+        );
+        stroke_rounded_rect(
+            &mut self.frame_pixmap,
+            bx + 0.5,
+            by + 0.5,
+            bw - 1.0,
+            bh - 1.0,
+            radius,
+            (1.0 * s).max(1.0),
+            Color::from_rgba8(203, 213, 225, 230),
+        );
+
+        if let Some((dx, dt, db)) = sb.divider {
+            let mut div_paint = Paint::default();
+            div_paint.set_color(Color::from_rgba8(226, 232, 240, 255));
+            if let Some(r) = tiny_skia::Rect::from_xywh(
+                (dx - ox) as f32,
+                (dt - oy) as f32,
+                (1.0 * s).max(1.0),
+                (db - dt).max(1) as f32,
+            ) {
+                self.frame_pixmap
+                    .fill_rect(r, &div_paint, Transform::identity(), None);
+            }
+        }
+
+        let font_px = (11.5 * s).round() as i32;
+        for (item, rect) in &sb.items {
+            let rx = (rect.left - ox) as f32;
+            let ry = (rect.top - oy) as f32;
+            let rw = rect.width() as f32;
+            let rh = rect.height() as f32;
+            let cx = rx + rw * 0.5;
+            let cy = ry + rh * 0.5;
+            let hovered = self.hovered_subbar == Some(*item);
+
+            match *item {
+                SubBarItem::SizeSmall | SubBarItem::SizeMedium | SubBarItem::SizeLarge => {
+                    let preset = match *item {
+                        SubBarItem::SizeSmall => SizePreset::Small,
+                        SubBarItem::SizeMedium => SizePreset::Medium,
+                        _ => SizePreset::Large,
+                    };
+                    let active = self.size_preset == preset;
+                    if active {
+                        fill_rounded_rect(
+                            &mut self.frame_pixmap,
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            5.0 * s,
+                            Color::from_rgba8(235, 241, 255, 255),
+                        );
+                    } else if hovered {
+                        fill_rounded_rect(
+                            &mut self.frame_pixmap,
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            5.0 * s,
+                            Color::from_rgba8(241, 245, 249, 255),
+                        );
+                    }
+                    let dot_r = match preset {
+                        SizePreset::Small => 2.6 * s,
+                        SizePreset::Medium => 4.2 * s,
+                        SizePreset::Large => 6.0 * s,
+                    };
+                    let mut pb = PathBuilder::new();
+                    pb.push_circle(cx, cy, dot_r);
+                    if let Some(p) = pb.finish() {
+                        let mut paint = Paint::default();
+                        paint.set_color(if active {
+                            Color::from_rgba8(51, 112, 255, 255)
+                        } else {
+                            Color::from_rgba8(71, 85, 105, 255)
+                        });
+                        paint.anti_alias = true;
+                        self.frame_pixmap.fill_path(
+                            &p,
+                            &paint,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+                SubBarItem::MosaicPixelate | SubBarItem::MosaicBlur => {
+                    let is_pix = *item == SubBarItem::MosaicPixelate;
+                    let active = (is_pix && self.mosaic_mode == MosaicMode::Pixelate)
+                        || (!is_pix && self.mosaic_mode == MosaicMode::Blur);
+                    if active {
+                        fill_rounded_rect(
+                            &mut self.frame_pixmap,
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            5.0 * s,
+                            Color::from_rgba8(235, 241, 255, 255),
+                        );
+                    } else if hovered {
+                        fill_rounded_rect(
+                            &mut self.frame_pixmap,
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            5.0 * s,
+                            Color::from_rgba8(241, 245, 249, 255),
+                        );
+                    }
+                    let label = if is_pix { "像素" } else { "模糊" };
+                    let tc = if active {
+                        TextColor {
+                            r: 51,
+                            g: 112,
+                            b: 255,
+                            a: 255,
+                        }
+                    } else {
+                        TextColor {
+                            r: 51,
+                            g: 65,
+                            b: 85,
+                            a: 255,
+                        }
+                    };
+                    draw_text_onto_pixmap(
+                        &mut self.frame_pixmap,
+                        label,
+                        rect.left - ox,
+                        rect.top - oy,
+                        font_px,
+                        active,
+                        tc,
+                        None,
+                        Some((rect.width(), rect.height())),
+                    );
+                }
+                SubBarItem::Color(idx) => {
+                    let c = ANNOTATION_PALETTE[idx];
+                    let active = self.color_idx == idx;
+                    let swatch_r = 7.2 * s;
+                    if active {
+                        let mut ring_pb = PathBuilder::new();
+                        ring_pb.push_circle(cx, cy, swatch_r + 2.6 * s);
+                        if let Some(p) = ring_pb.finish() {
+                            let mut rp = Paint::default();
+                            rp.set_color(Color::from_rgba8(51, 112, 255, 255));
+                            rp.anti_alias = true;
+                            let st = Stroke {
+                                width: 1.75 * s,
+                                ..Stroke::default()
+                            };
+                            self.frame_pixmap.stroke_path(
+                                &p,
+                                &rp,
+                                &st,
+                                Transform::identity(),
+                                None,
+                            );
+                        }
+                    }
+                    let mut pb = PathBuilder::new();
+                    pb.push_circle(cx, cy, swatch_r);
+                    if let Some(p) = pb.finish() {
+                        let mut fp = Paint::default();
+                        fp.set_color(c.to_skia());
+                        fp.anti_alias = true;
+                        self.frame_pixmap.fill_path(
+                            &p,
+                            &fp,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+                        if c.is_very_light() {
+                            let mut bp = Paint::default();
+                            bp.set_color(Color::from_rgba8(148, 163, 184, 230));
+                            bp.anti_alias = true;
+                            let st = Stroke {
+                                width: 1.0 * s,
+                                ..Stroke::default()
+                            };
+                            self.frame_pixmap.stroke_path(
+                                &p,
+                                &bp,
+                                &st,
+                                Transform::identity(),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_tooltip(&mut self, text: &str, anchor: ScreenRect, scale: f32) {
+        let mon = find_monitor_at(
+            &self.capture.monitors,
+            anchor.left,
+            anchor.top,
+            self.capture.virtual_bounds,
+        );
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let font_px = (11.5 * scale).round() as i32;
+        let (tw, th) = measure_text(text, font_px, false, None);
+        let pad_x = (8.0 * scale).round() as i32;
+        let pad_y = (4.0 * scale).round() as i32;
+        let w = tw + pad_x * 2;
+        let h = th + pad_y * 2;
+        let gap = (8.0 * scale).round() as i32;
+
+        let cx = anchor.left + anchor.width() / 2;
+        let left = (cx - w / 2).clamp(
+            mon.bounds.left + 6,
+            (mon.bounds.right - 6 - w).max(mon.bounds.left + 6),
+        );
+        let top = if anchor.top - gap - h >= mon.bounds.top + 6 {
+            anchor.top - gap - h
+        } else {
+            anchor.bottom + gap
+        };
+
+        fill_rounded_rect(
+            &mut self.frame_pixmap,
+            (left - ox) as f32,
+            (top - oy) as f32,
+            w as f32,
+            h as f32,
+            6.0 * scale,
+            Color::from_rgba8(15, 23, 42, 238),
+        );
+        draw_text_onto_pixmap(
+            &mut self.frame_pixmap,
+            text,
+            left - ox,
+            top - oy,
+            font_px,
+            false,
+            TextColor::WHITE,
+            None,
+            Some((w, h)),
+        );
+    }
+
+    fn render_magnifier(&mut self) {
+        let mon = find_monitor_at(
+            &self.capture.monitors,
+            self.cursor_x,
+            self.cursor_y,
+            self.capture.virtual_bounds,
+        );
+        let s = mon.scale();
+        let rect = compute_magnifier_rect(self.cursor_x, self.cursor_y, mon);
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let lx = (rect.left - ox) as f32;
+        let ly = (rect.top - oy) as f32;
+        let lw = rect.width() as f32;
+        let lh = rect.height() as f32;
+        let radius = 8.0 * s;
+
+        draw_floating_shadow(&mut self.frame_pixmap, lx, ly, lw, lh, radius, s);
+        fill_rounded_rect(
+            &mut self.frame_pixmap,
+            lx,
+            ly,
+            lw,
+            lh,
+            radius,
+            Color::from_rgba8(15, 23, 42, 240),
+        );
+
+        // Zoomed 15 x 11 pixel grid
+        let cols = 15i32;
+        let rows = 11i32;
+        let pad = (4.0 * s).round() as i32;
+        let grid_w = (rect.width() - pad * 2).max(30);
+        let grid_h = ((104.0 * s).round() as i32).min(rect.height() - pad * 2);
+        let cell_w = grid_w as f32 / cols as f32;
+        let cell_h = grid_h as f32 / rows as f32;
+        let gx0 = (rect.left - ox + pad) as f32;
+        let gy0 = (rect.top - oy + pad) as f32;
+
+        let mut p = Paint {
+            anti_alias: false,
+            ..Paint::default()
+        };
+        for row in 0..rows {
+            for col in 0..cols {
+                let sx = self.cursor_x + (col - cols / 2);
+                let sy = self.cursor_y + (row - rows / 2);
+                let (r, g, b) = self.sample_desktop_rgb(sx, sy);
+                p.set_color(Color::from_rgba8(r, g, b, 255));
+                if let Some(cell) = tiny_skia::Rect::from_xywh(
+                    gx0 + col as f32 * cell_w,
+                    gy0 + row as f32 * cell_h,
+                    cell_w + 0.5,
+                    cell_h + 0.5,
+                ) {
+                    self.frame_pixmap
+                        .fill_rect(cell, &p, Transform::identity(), None);
+                }
+            }
+        }
+
+        // Crosshair over center pixel
+        let center_x = gx0 + (cols / 2) as f32 * cell_w;
+        let center_y = gy0 + (rows / 2) as f32 * cell_h;
+        let mut cross_p = Paint::default();
+        cross_p.set_color(Color::from_rgba8(51, 112, 255, 220));
+        if let Some(h_bar) =
+            tiny_skia::Rect::from_xywh(gx0, center_y + cell_h * 0.5 - 0.5, grid_w as f32, 1.0)
+        {
+            self.frame_pixmap
+                .fill_rect(h_bar, &cross_p, Transform::identity(), None);
+        }
+        if let Some(v_bar) =
+            tiny_skia::Rect::from_xywh(center_x + cell_w * 0.5 - 0.5, gy0, 1.0, grid_h as f32)
+        {
+            self.frame_pixmap
+                .fill_rect(v_bar, &cross_p, Transform::identity(), None);
+        }
+        if let Some(center_box) = build_rounded_rect_path(center_x, center_y, cell_w, cell_h, 0.0) {
+            let mut cp = Paint::default();
+            cp.set_color(Color::WHITE);
+            let st = Stroke {
+                width: (1.5 * s).max(1.2),
+                ..Stroke::default()
+            };
+            self.frame_pixmap
+                .stroke_path(&center_box, &cp, &st, Transform::identity(), None);
+        }
+
+        // Footer coordinates + hex color swatch + shortcut hint
+        let (cr, cg, cb) = self.sample_desktop_rgb(self.cursor_x, self.cursor_y);
+        let hex = format!("#{cr:02X}{cg:02X}{cb:02X}");
+        let info_y = rect.top - oy + pad + grid_h + (5.0 * s).round() as i32;
+        let font_px = (11.0 * s).round() as i32;
+
+        // Color swatch square
+        let sw_size = (10.0 * s).round();
+        fill_rounded_rect(
+            &mut self.frame_pixmap,
+            (rect.left - ox + pad + 2) as f32,
+            info_y as f32 + 2.0 * s,
+            sw_size,
+            sw_size,
+            2.0 * s,
+            Color::from_rgba8(cr, cg, cb, 255),
+        );
+
+        let line1 = format!("{hex}  ({}, {})", self.cursor_x, self.cursor_y);
+        draw_text_onto_pixmap(
+            &mut self.frame_pixmap,
+            &line1,
+            rect.left - ox + pad + (16.0 * s).round() as i32,
+            info_y,
+            font_px,
+            false,
+            TextColor::WHITE,
+            None,
+            None,
+        );
+        draw_text_onto_pixmap(
+            &mut self.frame_pixmap,
+            "按 C 复制色值 · Esc 退出",
+            rect.left - ox + pad + 2,
+            info_y + (18.0 * s).round() as i32,
+            (10.0 * s).round() as i32,
+            false,
+            TextColor {
+                r: 148,
+                g: 163,
+                b: 184,
+                a: 255,
+            },
+            None,
+            None,
+        );
+
+        stroke_rounded_rect(
+            &mut self.frame_pixmap,
+            lx + 0.5,
+            ly + 0.5,
+            lw - 1.0,
+            lh - 1.0,
+            radius,
+            (1.0 * s).max(1.0),
+            Color::from_rgba8(71, 85, 105, 220),
+        );
+    }
+
+    fn render_toast(&mut self, msg: String) {
+        let mon = self.active_monitor_for_selection();
+        let s = mon.scale();
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let font_px = (12.5 * s).round() as i32;
+        let (tw, th) = measure_text(&msg, font_px, false, None);
+        let pad_x = (14.0 * s).round() as i32;
+        let pad_y = (8.0 * s).round() as i32;
+        let w = tw + pad_x * 2;
+        let h = th + pad_y * 2;
+        let cx = mon.bounds.left + mon.bounds.width() / 2;
+        let left = cx - w / 2;
+        let top = mon.bounds.top + (28.0 * s).round() as i32;
+
+        draw_floating_shadow(
+            &mut self.frame_pixmap,
+            (left - ox) as f32,
+            (top - oy) as f32,
+            w as f32,
+            h as f32,
+            8.0 * s,
+            s,
+        );
+        fill_rounded_rect(
+            &mut self.frame_pixmap,
+            (left - ox) as f32,
+            (top - oy) as f32,
+            w as f32,
+            h as f32,
+            8.0 * s,
+            Color::from_rgba8(15, 23, 42, 236),
+        );
+        draw_text_onto_pixmap(
+            &mut self.frame_pixmap,
+            &msg,
+            left - ox,
+            top - oy,
+            font_px,
+            false,
+            TextColor::WHITE,
+            None,
+            Some((w, h)),
+        );
+    }
+
+    fn update_cursor_shape(&self) {
+        let cur_id = if let Some(tb) = &self.toolbar_layout
+            && tb.hit_test(self.cursor_x, self.cursor_y).is_some()
+        {
+            IDC_HAND
+        } else if let Some(sb) = &self.subbar_layout
+            && sb.hit_test(self.cursor_x, self.cursor_y).is_some()
+        {
+            IDC_HAND
+        } else if let Some(sel) = self.selection {
+            let mon = self.active_monitor_for_selection();
+            let hit_r = (7.0 * mon.scale()).round() as i32;
+            if let Some(h) = hit_test_resize_handle(sel, self.cursor_x, self.cursor_y, hit_r) {
+                match h {
+                    ResizeHandle::NorthWest | ResizeHandle::SouthEast => IDC_SIZENWSE,
+                    ResizeHandle::NorthEast | ResizeHandle::SouthWest => IDC_SIZENESW,
+                    ResizeHandle::North | ResizeHandle::South => IDC_SIZENS,
+                    ResizeHandle::East | ResizeHandle::West => IDC_SIZEWE,
+                }
+            } else if sel.contains(self.cursor_x, self.cursor_y) {
+                match self.active_tool {
+                    None => IDC_SIZEALL,
+                    Some(AnnotationTool::Text) => IDC_IBEAM,
+                    Some(_) => IDC_CROSS,
+                }
+            } else {
+                IDC_ARROW
+            }
+        } else {
+            IDC_CROSS
+        };
+
+        // SAFETY: Loads standard system cursor and applies it for the current hit location.
+        unsafe {
+            let hcur: HCURSOR = LoadCursorW(std::ptr::null_mut(), cur_id);
+            if !hcur.is_null() {
+                SetCursor(hcur);
+            }
+        }
+    }
+}
+
+fn is_key_down(vk: i32) -> bool {
+    // SAFETY: Queries current key state synchronously on the UI thread.
+    (unsafe { GetKeyState(vk) } as u16 & 0x8000) != 0
+}
+
+fn client_to_virtual(state: &OverlayState, lparam: LPARAM) -> (i32, i32) {
+    let lx = (lparam & 0xFFFF) as i16 as i32;
+    let ly = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+    (
+        lx + state.capture.virtual_bounds.left,
+        ly + state.capture.virtual_bounds.top,
+    )
+}
+
+unsafe extern "system" fn inline_edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let prev = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    let parent = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd) };
+    match msg {
+        WM_KEYDOWN => {
+            let vk = wparam as i32;
+            if vk == VK_ESCAPE as i32 {
+                if !parent.is_null() {
+                    unsafe {
+                        SendMessageW(parent, WM_CANCEL_INLINE_TEXT, 0, 0);
+                    }
+                }
+                return 0;
+            }
+            if vk == VK_RETURN as i32 && is_key_down(VK_CONTROL as i32) {
+                if !parent.is_null() {
+                    unsafe {
+                        SendMessageW(parent, WM_COMMIT_INLINE_TEXT, 0, 0);
+                    }
+                }
+                return 0;
+            }
+        }
+        WM_CHAR => {
+            // Suppress beep on Ctrl+Enter (LF = 0x0A) or Escape (0x1B).
+            if wparam == 0x1B || (wparam == 0x0A && is_key_down(VK_CONTROL as i32)) {
+                return 0;
+            }
+        }
+        _ => {}
+    }
+
+    type WndProcFn = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+    let prev_fn: Option<WndProcFn> = if prev != 0 {
+        Some(unsafe { std::mem::transmute::<isize, WndProcFn>(prev) })
+    } else {
+        None
+    };
+    let ret = unsafe { CallWindowProcW(prev_fn, hwnd, msg, wparam, lparam) };
+
+    // Auto-grow the inline EDIT control neatly after text input.
+    if matches!(msg, WM_CHAR | WM_KEYDOWN) && !parent.is_null() {
+        let state_ptr = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut OverlayState };
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            if let Some(ed) = &mut state.inline_text {
+                let text = ed.read_text();
+                let (tw, th) = measure_text(&text, ed.font_size.round() as i32, false, Some(480));
+                let sel_max_w = state
+                    .selection
+                    .map(|s| (s.right - ed.origin_x - 4).clamp(120, 480))
+                    .unwrap_or(480);
+                let sel_max_h = state
+                    .selection
+                    .map(|s| (s.bottom - ed.origin_y - 4).clamp(32, 320))
+                    .unwrap_or(280);
+                let next_w = (tw + 28).clamp(120, sel_max_w);
+                let next_h = (th + 14).clamp((ed.font_size * 1.55) as i32, sel_max_h);
+                if next_w != ed.width || next_h != ed.height {
+                    ed.width = next_w;
+                    ed.height = next_h;
+                    let cx = ed.origin_x - state.capture.virtual_bounds.left;
+                    let cy = ed.origin_y - state.capture.virtual_bounds.top;
+                    unsafe {
+                        MoveWindow(ed.hwnd, cx, cy, next_w, next_h, 1);
+                    }
+                    state.request_redraw();
+                }
+            }
+        }
+    }
+
+    ret
+}
+
+unsafe extern "system" fn overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayState };
+    if state_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let state = unsafe { &mut *state_ptr };
+
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_SETCURSOR => {
+            state.update_cursor_shape();
+            1
+        }
+        WM_CTLCOLOREDIT => {
+            if let Some(ed) = &state.inline_text {
+                let hdc = wparam as HDC;
+                unsafe {
+                    SetTextColor(hdc, ed.color.to_win32_colorref());
+                    let bg = if ed.color.is_very_light() {
+                        0x0024_1B14
+                    } else {
+                        0x00FF_FFFF
+                    };
+                    SetBkColor(hdc, bg);
+                    SetBkMode(hdc, TRANSPARENT as i32);
+                }
+                return ed.hbrush as LRESULT;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_COMMIT_INLINE_TEXT => {
+            state.commit_inline_text();
+            0
+        }
+        WM_CANCEL_INLINE_TEXT => {
+            state.cancel_inline_text();
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_TOAST_CLEAR {
+                unsafe {
+                    KillTimer(hwnd, TIMER_TOAST_CLEAR);
+                }
+                state.toast_message = None;
+                state.request_redraw();
+            }
+            0
+        }
+        WM_PAINT => {
+            state.render_frame();
+            let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if !hdc.is_null() {
+                unsafe {
+                    GdiFlush();
+                    BitBlt(
+                        hdc,
+                        0,
+                        0,
+                        state.backbuffer.width,
+                        state.backbuffer.height,
+                        state.backbuffer.mem_dc,
+                        0,
+                        0,
+                        SRCCOPY,
+                    );
+                    EndPaint(hwnd, &ps);
+                }
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            let (vx, vy) = client_to_virtual(state, lparam);
+            state.cursor_x = vx;
+            state.cursor_y = vy;
+
+            match state.mode {
+                InteractionMode::Hover => {
+                    let snap = pick_snap_rect(
+                        &state.capture.window_rects,
+                        &state.capture.monitors,
+                        vx,
+                        vy,
+                        state.capture.virtual_bounds,
+                    );
+                    state.hover_snap_rect = snap;
+                    state.request_redraw();
+                }
+                InteractionMode::DraggingSelection { start_x, start_y } => {
+                    let r = ScreenRect::from_points(start_x, start_y, vx, vy)
+                        .clamp_to(state.capture.virtual_bounds);
+                    state.selection = Some(r);
+                    state.request_redraw();
+                }
+                InteractionMode::MovingSelection { last_x, last_y } => {
+                    if let Some(sel) = state.selection {
+                        let moved = sel.move_clamped(
+                            vx - last_x,
+                            vy - last_y,
+                            state.capture.virtual_bounds,
+                        );
+                        state.selection = Some(moved);
+                        state.mode = InteractionMode::MovingSelection {
+                            last_x: vx,
+                            last_y: vy,
+                        };
+                        state.recompute_bars();
+                        state.request_redraw();
+                    }
+                }
+                InteractionMode::ResizingSelection { handle, orig_rect } => {
+                    let resized = resize_rect_with_handle(
+                        orig_rect,
+                        handle,
+                        vx,
+                        vy,
+                        state.capture.virtual_bounds,
+                        12,
+                    );
+                    state.selection = Some(resized);
+                    state.recompute_bars();
+                    state.request_redraw();
+                }
+                InteractionMode::DrawingAnnotation => {
+                    if let Some(draft) = &mut state.active_draft {
+                        match draft {
+                            Annotation::Rect { rect, .. } => {
+                                let (sx, sy) = (rect.left, rect.top);
+                                // Keep anchor via active_draft start trick? Store anchor in draft properly:
+                                let _ = (sx, sy);
+                            }
+                            Annotation::Arrow { end, .. } => {
+                                *end = (vx as f32, vy as f32);
+                            }
+                            Annotation::Mosaic { points, .. } => {
+                                let should_push = points
+                                    .last()
+                                    .map(|&(px, py)| {
+                                        let dx = vx as f32 - px;
+                                        let dy = vy as f32 - py;
+                                        dx * dx + dy * dy >= 9.0
+                                    })
+                                    .unwrap_or(true);
+                                if should_push {
+                                    points.push((vx as f32, vy as f32));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // For Rect tool, compute live rect using `hover_snap_rect` as start anchor storage.
+                    if let Some(Annotation::Rect { rect, .. }) = &mut state.active_draft {
+                        let anchor_x = state.hover_snap_rect.left;
+                        let anchor_y = state.hover_snap_rect.top;
+                        let (mut ex, mut ey) = (vx, vy);
+                        if is_key_down(VK_SHIFT as i32) {
+                            let dx = ex - anchor_x;
+                            let dy = ey - anchor_y;
+                            let side = dx.abs().max(dy.abs());
+                            ex = anchor_x + if dx >= 0 { side } else { -side };
+                            ey = anchor_y + if dy >= 0 { side } else { -side };
+                        }
+                        *rect = ScreenRect::from_points(anchor_x, anchor_y, ex, ey);
+                    }
+                    state.request_redraw();
+                }
+                InteractionMode::DraggingBadge {
+                    index,
+                    offset_x,
+                    offset_y,
+                } => {
+                    if let Some(Annotation::NumberBadge { center, .. }) =
+                        state.history.items_mut().get_mut(index)
+                    {
+                        *center = (vx as f32 - offset_x, vy as f32 - offset_y);
+                        state.request_redraw();
+                    }
+                }
+                InteractionMode::Ready => {
+                    let next_tb = state
+                        .toolbar_layout
+                        .as_ref()
+                        .and_then(|tb| tb.hit_test(vx, vy));
+                    let next_sb = state
+                        .subbar_layout
+                        .as_ref()
+                        .and_then(|sb| sb.hit_test(vx, vy));
+                    if next_tb != state.hovered_action || next_sb != state.hovered_subbar {
+                        state.hovered_action = next_tb;
+                        state.hovered_subbar = next_sb;
+                        state.request_redraw();
+                    }
+                }
+            }
+            state.update_cursor_shape();
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let (vx, vy) = client_to_virtual(state, lparam);
+            state.cursor_x = vx;
+            state.cursor_y = vy;
+
+            // Check floating toolbar & sub-bar hits first.
+            if let Some(act) = state
+                .toolbar_layout
+                .as_ref()
+                .and_then(|tb| tb.hit_test(vx, vy))
+            {
+                state.execute_action(act);
+                return 0;
+            }
+            if let Some(sb_item) = state
+                .subbar_layout
+                .as_ref()
+                .and_then(|sb| sb.hit_test(vx, vy))
+            {
+                state.handle_subbar_click(sb_item);
+                return 0;
+            }
+
+            // Clicking anywhere else commits an open inline text editor first.
+            if state.inline_text.is_some() {
+                state.commit_inline_text();
+                if state.active_tool != Some(AnnotationTool::Text) {
+                    return 0;
+                }
+            }
+
+            match state.mode {
+                InteractionMode::Hover => {
+                    state.mode = InteractionMode::DraggingSelection {
+                        start_x: vx,
+                        start_y: vy,
+                    };
+                    state.selection = Some(ScreenRect::new(vx, vy, vx, vy));
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    state.request_redraw();
+                }
+                InteractionMode::Ready => {
+                    if let Some(sel) = state.selection {
+                        let mon = state.active_monitor_for_selection();
+                        let hit_r = (7.0 * mon.scale()).round() as i32;
+                        if let Some(handle) = hit_test_resize_handle(sel, vx, vy, hit_r) {
+                            state.mode = InteractionMode::ResizingSelection {
+                                handle,
+                                orig_rect: sel,
+                            };
+                            unsafe {
+                                SetCapture(hwnd);
+                            }
+                            return 0;
+                        }
+
+                        if sel.contains(vx, vy) {
+                            if let Some(tool) = state.active_tool {
+                                let s = mon.scale();
+                                let color = state.current_color();
+                                match tool {
+                                    AnnotationTool::Rect => {
+                                        // Store drag start anchor in hover_snap_rect.left/top.
+                                        state.hover_snap_rect = ScreenRect::new(vx, vy, vx, vy);
+                                        state.active_draft = Some(Annotation::Rect {
+                                            rect: ScreenRect::new(vx, vy, vx, vy),
+                                            color,
+                                            stroke_width: state.size_preset.stroke_width(s),
+                                        });
+                                        state.mode = InteractionMode::DrawingAnnotation;
+                                        unsafe {
+                                            SetCapture(hwnd);
+                                        }
+                                    }
+                                    AnnotationTool::Arrow => {
+                                        state.active_draft = Some(Annotation::Arrow {
+                                            start: (vx as f32, vy as f32),
+                                            end: (vx as f32, vy as f32),
+                                            color,
+                                            stroke_width: state.size_preset.stroke_width(s),
+                                        });
+                                        state.mode = InteractionMode::DrawingAnnotation;
+                                        unsafe {
+                                            SetCapture(hwnd);
+                                        }
+                                    }
+                                    AnnotationTool::Mosaic => {
+                                        state.active_draft = Some(Annotation::Mosaic {
+                                            mode: state.mosaic_mode,
+                                            brush_radius: state.size_preset.mosaic_brush_radius(s),
+                                            block_size: state.size_preset.mosaic_block_size(s),
+                                            points: vec![(vx as f32, vy as f32)],
+                                        });
+                                        state.mode = InteractionMode::DrawingAnnotation;
+                                        unsafe {
+                                            SetCapture(hwnd);
+                                        }
+                                    }
+                                    AnnotationTool::Number => {
+                                        if let Some(idx) =
+                                            state.history.hit_test_badge(vx as f32, vy as f32)
+                                        {
+                                            if let Some(Annotation::NumberBadge {
+                                                center, ..
+                                            }) = state.history.items().get(idx)
+                                            {
+                                                state.mode = InteractionMode::DraggingBadge {
+                                                    index: idx,
+                                                    offset_x: vx as f32 - center.0,
+                                                    offset_y: vy as f32 - center.1,
+                                                };
+                                                unsafe {
+                                                    SetCapture(hwnd);
+                                                }
+                                            }
+                                        } else {
+                                            let num = state.history.next_badge_number();
+                                            state.history.push(Annotation::NumberBadge {
+                                                center: (vx as f32, vy as f32),
+                                                number: num,
+                                                color,
+                                                radius: state.size_preset.badge_radius(s),
+                                            });
+                                            state.request_redraw();
+                                        }
+                                    }
+                                    AnnotationTool::Text => {
+                                        state.spawn_inline_text_at(vx, vy);
+                                    }
+                                }
+                            } else {
+                                state.mode = InteractionMode::MovingSelection {
+                                    last_x: vx,
+                                    last_y: vy,
+                                };
+                                unsafe {
+                                    SetCapture(hwnd);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            unsafe {
+                ReleaseCapture();
+            }
+            match state.mode {
+                InteractionMode::DraggingSelection { start_x, start_y } => {
+                    let (vx, vy) = client_to_virtual(state, lparam);
+                    let dragged = ScreenRect::from_points(start_x, start_y, vx, vy)
+                        .clamp_to(state.capture.virtual_bounds);
+                    // Small click (< 6px drag) locks the smart-snapped window rect!
+                    let final_sel = if dragged.width() < 6 && dragged.height() < 6 {
+                        state.hover_snap_rect
+                    } else {
+                        dragged
+                    };
+                    if final_sel.width() >= 4 && final_sel.height() >= 4 {
+                        state.selection = Some(final_sel);
+                        state.mode = InteractionMode::Ready;
+                        state.recompute_bars();
+                    } else {
+                        state.selection = None;
+                        state.mode = InteractionMode::Hover;
+                    }
+                    state.request_redraw();
+                }
+                InteractionMode::MovingSelection { .. }
+                | InteractionMode::ResizingSelection { .. }
+                | InteractionMode::DraggingBadge { .. } => {
+                    state.mode = InteractionMode::Ready;
+                    state.recompute_bars();
+                    state.request_redraw();
+                }
+                InteractionMode::DrawingAnnotation => {
+                    if let Some(draft) = state.active_draft.take() {
+                        let valid = match &draft {
+                            Annotation::Rect { rect, .. } => {
+                                rect.width() >= 4 && rect.height() >= 4
+                            }
+                            Annotation::Arrow { start, end, .. } => {
+                                let dx = end.0 - start.0;
+                                let dy = end.1 - start.1;
+                                dx * dx + dy * dy >= 36.0
+                            }
+                            Annotation::Mosaic { points, .. } => !points.is_empty(),
+                            _ => true,
+                        };
+                        if valid {
+                            state.history.push(draft);
+                        }
+                    }
+                    state.mode = InteractionMode::Ready;
+                    state.request_redraw();
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            let (vx, vy) = client_to_virtual(state, lparam);
+            // Ignore double-clicks on toolbar/sub-bar or while typing text.
+            if state
+                .toolbar_layout
+                .as_ref()
+                .is_some_and(|tb| tb.bar_rect.contains(vx, vy))
+                || state
+                    .subbar_layout
+                    .as_ref()
+                    .is_some_and(|sb| sb.bar_rect.contains(vx, vy))
+            {
+                return 0;
+            }
+            if state.active_tool.is_none()
+                && state.inline_text.is_none()
+                && state.selection.is_some_and(|sel| sel.contains(vx, vy))
+            {
+                state.execute_action(ToolbarAction::CopyPrimary);
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            if state.inline_text.is_some() {
+                state.cancel_inline_text();
+                return 0;
+            }
+            // Snipaste UX: first right-click clears active selection back to window-snap hover;
+            // second right-click exits screenshot cleanly.
+            if state.selection.is_some() {
+                state.selection = None;
+                state.active_tool = None;
+                state.history.clear();
+                state.active_draft = None;
+                state.toolbar_layout = None;
+                state.subbar_layout = None;
+                state.mode = InteractionMode::Hover;
+                state.hover_snap_rect = pick_snap_rect(
+                    &state.capture.window_rects,
+                    &state.capture.monitors,
+                    state.cursor_x,
+                    state.cursor_y,
+                    state.capture.virtual_bounds,
+                );
+                state.request_redraw();
+            } else {
+                state.finish_with(OverlayOutcome::Cancelled);
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam as i32;
+            let ctrl = is_key_down(VK_CONTROL as i32);
+            let shift = is_key_down(VK_SHIFT as i32);
+
+            if vk == VK_ESCAPE as i32 {
+                if state.inline_text.is_some() {
+                    state.cancel_inline_text();
+                } else {
+                    state.finish_with(OverlayOutcome::Cancelled);
+                }
+                return 0;
+            }
+
+            if vk == VK_RETURN as i32 && state.selection.is_some() && state.inline_text.is_none() {
+                state.execute_action(ToolbarAction::CopyPrimary);
+                return 0;
+            }
+
+            // Copy pixel hex color (`C`) in Hover mode.
+            if vk == 'C' as i32 && !ctrl && state.mode == InteractionMode::Hover {
+                let (r, g, b) = state.sample_desktop_rgb(state.cursor_x, state.cursor_y);
+                state.finish_with(OverlayOutcome::CopyColorHex(format!(
+                    "#{r:02X}{g:02X}{b:02X}"
+                )));
+                return 0;
+            }
+
+            if ctrl {
+                match vk {
+                    x if x == 'Z' as i32 && shift => state.execute_action(ToolbarAction::Redo),
+                    x if x == 'Z' as i32 => state.execute_action(ToolbarAction::Undo),
+                    x if x == 'Y' as i32 => state.execute_action(ToolbarAction::Redo),
+                    x if x == 'C' as i32 && state.selection.is_some() => {
+                        state.execute_action(ToolbarAction::CopyPrimary)
+                    }
+                    x if x == 'S' as i32 && state.selection.is_some() => {
+                        state.execute_action(ToolbarAction::Save)
+                    }
+                    x if x == 'T' as i32 && state.selection.is_some() => {
+                        state.execute_action(ToolbarAction::Pin)
+                    }
+                    _ => {}
+                }
+                return 0;
+            }
+
+            // Single-key tool switching & pixel nudging when selection is ready.
+            if state.selection.is_some() && state.inline_text.is_none() {
+                let step = if shift { 10 } else { 1 };
+                match vk {
+                    x if x == 'R' as i32 => state.execute_action(ToolbarAction::ToolRect),
+                    x if x == 'A' as i32 => state.execute_action(ToolbarAction::ToolArrow),
+                    x if x == 'N' as i32 => state.execute_action(ToolbarAction::ToolNumber),
+                    x if x == 'T' as i32 => state.execute_action(ToolbarAction::ToolText),
+                    x if x == 'M' as i32 => state.execute_action(ToolbarAction::ToolMosaic),
+                    x if x == VK_LEFT as i32 => {
+                        if let Some(sel) = state.selection {
+                            state.selection =
+                                Some(sel.move_clamped(-step, 0, state.capture.virtual_bounds));
+                            state.recompute_bars();
+                            state.request_redraw();
+                        }
+                    }
+                    x if x == VK_RIGHT as i32 => {
+                        if let Some(sel) = state.selection {
+                            state.selection =
+                                Some(sel.move_clamped(step, 0, state.capture.virtual_bounds));
+                            state.recompute_bars();
+                            state.request_redraw();
+                        }
+                    }
+                    x if x == VK_UP as i32 => {
+                        if let Some(sel) = state.selection {
+                            state.selection =
+                                Some(sel.move_clamped(0, -step, state.capture.virtual_bounds));
+                            state.recompute_bars();
+                            state.request_redraw();
+                        }
+                    }
+                    x if x == VK_DOWN as i32 => {
+                        if let Some(sel) = state.selection {
+                            state.selection =
+                                Some(sel.move_clamped(0, step, state.capture.virtual_bounds));
+                            state.recompute_bars();
+                            state.request_redraw();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_DESTROY => {
+            unsafe {
+                PostQuitMessage(0);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Runs the blocking native Win32 screenshot overlay session on the calling thread and returns
+/// the user's chosen `OverlayOutcome`.
+pub fn run_screenshot_overlay(capture: DesktopCapture) -> Result<OverlayOutcome, String> {
+    enable_per_monitor_v2_for_thread();
+
+    let class_w: Vec<u16> = OVERLAY_CLASS_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let title_w: Vec<u16> = "Limes Screenshot\0".encode_utf16().collect();
+
+    // SAFETY: Registers the overlay window class once per process.
+    let hinst: HINSTANCE = unsafe { GetModuleHandleW(std::ptr::null()) };
+    REGISTER_OVERLAY_CLASS.call_once(|| unsafe {
+        let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(overlay_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: std::ptr::null_mut(),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_CROSS),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_w.as_ptr(),
+        };
+        RegisterClassW(&wc);
+    });
+
+    let vbounds = capture.virtual_bounds;
+    let mut state = Box::new(OverlayState::new(capture)?);
+    let state_ptr = (&mut *state) as *mut OverlayState;
+
+    // SAFETY: Creates borderless topmost native popup covering the full multi-monitor virtual desktop.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class_w.as_ptr(),
+            title_w.as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            vbounds.left,
+            vbounds.top,
+            vbounds.width(),
+            vbounds.height(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        return Err("创建原生截图窗口失败".to_string());
+    }
+
+    state.hwnd = hwnd;
+    // SAFETY: Stores raw pointer to `state` (which outlives `hwnd` in this function) in GWLP_USERDATA.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            vbounds.left,
+            vbounds.top,
+            vbounds.width(),
+            vbounds.height(),
+            0,
+        );
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+
+    // Standard Win32 message loop isolated to this thread (zero conflict with Tauri `tao`).
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+        if ret <= 0 {
+            break;
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // Clear userdata pointer before dropping `state`.
+    Ok(state.outcome.take().unwrap_or(OverlayOutcome::Cancelled))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screenshot::capture_win::capture_virtual_desktop;
+
+    #[test]
+    fn real_machine_capture_and_multidpi_toolbar_render_check() {
+        // 1. Exercise real Windows Per-Monitor V2 capture & DWM window enumeration on this host.
+        let live = capture_virtual_desktop().expect("live virtual desktop capture");
+        assert!(live.virtual_bounds.width() > 0);
+        assert!(live.virtual_bounds.height() > 0);
+        assert!(!live.monitors.is_empty());
+
+        // 2. Render actual `OverlayState::render_frame()` at both 100% (96 DPI) and 150% (144 DPI)
+        //    with all 5 annotations, active toolbar, style sub-bar, tooltip, and size badge.
+        for (dpi, filename) in [(96u32, "visual_100dpi.png"), (144u32, "visual_150dpi.png")] {
+            let w = 1120u32;
+            let h = 680u32;
+            let mut base = Pixmap::new(w, h).expect("base");
+            // Office document-like clean light backdrop with subtle grid lines so mosaic & white edges show clearly.
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = ((y * w + x) * 4) as usize;
+                    let is_grid = x % 24 == 0 || y % 24 == 0;
+                    let (r, g, b) = if y < 56 {
+                        (241, 245, 249)
+                    } else if is_grid {
+                        (226, 232, 240)
+                    } else {
+                        (250, 251, 253)
+                    };
+                    base.data_mut()[idx..idx + 4].copy_from_slice(&[r, g, b, 255]);
+                }
+            }
+            // Add a colorful bar inside selection to make mosaic pixelation & blur clearly visible.
+            for y in 260..340 {
+                for x in 170..360 {
+                    let idx = ((y * w + x) * 4) as usize;
+                    let r = ((x - 170) * 255 / 190) as u8;
+                    let g = ((y - 260) * 255 / 80) as u8;
+                    base.data_mut()[idx..idx + 4].copy_from_slice(&[r, g, 180, 255]);
+                }
+            }
+            let mut dimmed = Pixmap::new(w, h).expect("dimmed");
+            for (s, d) in base
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dimmed.data_mut().as_chunks_mut::<4>().0.iter_mut())
+            {
+                d[0] = ((u16::from(s[0]) * 118) >> 8) as u8;
+                d[1] = ((u16::from(s[1]) * 118) >> 8) as u8;
+                d[2] = ((u16::from(s[2]) * 118) >> 8) as u8;
+                d[3] = 255;
+            }
+
+            let vbounds = ScreenRect::new(0, 0, w as i32, h as i32);
+            let mon = MonitorInfo {
+                bounds: vbounds,
+                work_area: vbounds,
+                dpi,
+            };
+            let capture = DesktopCapture {
+                virtual_bounds: vbounds,
+                base_pixmap: base,
+                dimmed_pixmap: dimmed,
+                monitors: vec![mon],
+                window_rects: vec![],
+            };
+
+            let mut state = OverlayState::new(capture).expect("overlay state");
+            let sel = ScreenRect::new(110, 88, 920, 490);
+            state.selection = Some(sel);
+            state.mode = InteractionMode::Ready;
+            state.active_tool = Some(AnnotationTool::Arrow);
+            state.hovered_action = Some(ToolbarAction::CopyPrimary);
+            state.recompute_bars();
+
+            let s = mon.scale();
+            state.history.push(Annotation::Mosaic {
+                mode: MosaicMode::Pixelate,
+                brush_radius: 20.0 * s,
+                block_size: (12.0 * s) as u32,
+                points: vec![(190.0, 285.0), (265.0, 285.0)],
+            });
+            state.history.push(Annotation::Mosaic {
+                mode: MosaicMode::Blur,
+                brush_radius: 18.0 * s,
+                block_size: (10.0 * s) as u32,
+                points: vec![(275.0, 320.0), (345.0, 320.0)],
+            });
+            state.history.push(Annotation::Rect {
+                rect: ScreenRect::new(150, 128, 390, 230),
+                color: ANNOTATION_PALETTE[0],
+                stroke_width: SizePreset::Medium.stroke_width(s),
+            });
+            state.history.push(Annotation::Arrow {
+                start: (420.0, 260.0),
+                end: (590.0, 165.0),
+                color: ANNOTATION_PALETTE[3],
+                stroke_width: SizePreset::Medium.stroke_width(s),
+            });
+            state.history.push(Annotation::NumberBadge {
+                center: (150.0, 128.0),
+                number: 1,
+                color: ANNOTATION_PALETTE[0],
+                radius: SizePreset::Medium.badge_radius(s),
+            });
+            state.history.push(Annotation::NumberBadge {
+                center: (608.0, 156.0),
+                number: 2,
+                color: ANNOTATION_PALETTE[3],
+                radius: SizePreset::Medium.badge_radius(s),
+            });
+            state.history.push(Annotation::Text {
+                origin: (440.0, 295.0),
+                content: "重点核对：施工图配筋 V2.3\n支持中文清晰渲染".to_string(),
+                color: ANNOTATION_PALETTE[0],
+                font_size: SizePreset::Medium.font_size(s),
+            });
+
+            state.dirty = true;
+            state.render_frame();
+
+            // Verify toolbar & sub-bar stayed cleanly inside viewport without clipping.
+            let tb = state.toolbar_layout.as_ref().expect("toolbar layout");
+            let sb = state.subbar_layout.as_ref().expect("subbar layout");
+            assert!(tb.bar_rect.left >= 0 && tb.bar_rect.right <= w as i32);
+            assert!(tb.bar_rect.top >= 0 && tb.bar_rect.bottom <= h as i32);
+            assert!(sb.bar_rect.left >= 0 && sb.bar_rect.right <= w as i32);
+            assert!(sb.bar_rect.top >= 0 && sb.bar_rect.bottom <= h as i32);
+
+            if let Ok(dir) = std::env::var("LIMES_DUMP_VISUAL_CHECK_DIR") {
+                let out_path = PathBuf::from(dir).join(filename);
+                if let Some(parent) = out_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let png = encode_rgba_to_png(state.frame_pixmap.data(), w, h).expect("png");
+                std::fs::write(&out_path, png).expect("write visual png");
+            }
+        }
+    }
+}

@@ -104,6 +104,19 @@ export function ImageLightbox({
   if (!current) return null;
 
   const handleCopy = async () => {
+    if (isTauriRuntime() && (current.localPath || current.casHash)) {
+      try {
+        await limesApi.copyImageToClipboard({
+          path: current.localPath || null,
+          casHash: current.casHash || null,
+        });
+        onNotify("图片已复制到系统剪贴板（CF_DIB + PNG 无损双格式）");
+        return;
+      } catch (err) {
+        onNotify(`复制图片失败：${String(err)}`, "error");
+        return;
+      }
+    }
     if (!activeSrc) {
       onNotify("图片尚未加载完成，请稍候再试", "error");
       return;
@@ -121,6 +134,22 @@ export function ImageLightbox({
       }
     } catch (err) {
       onNotify(`复制图片失败：${String(err)}`, "error");
+    }
+  };
+
+  const handlePinToScreen = async () => {
+    if (!isTauriRuntime()) {
+      onNotify("桌面贴图需在 Windows 桌面端运行");
+      return;
+    }
+    try {
+      await limesApi.pinImageToScreen({
+        path: current.localPath || null,
+        casHash: current.casHash || null,
+      });
+      onNotify("已贴图到桌面（支持拖拽、滚轮缩放、Ctrl+滚轮调透明度）");
+    } catch (err) {
+      onNotify(`创建贴图失败：${String(err)}`, "error");
     }
   };
 
@@ -253,11 +282,11 @@ export function ImageLightbox({
 
           <div className="mx-1 h-4 w-px bg-slate-700" />
 
-          <Tooltip label="屏幕贴图" side="bottom">
+          <Tooltip label="将图片钉在桌面置顶（滚轮缩放 / Ctrl+滚轮透明度）" side="bottom">
             <button
               type="button"
-              onClick={() => onNotify("桌面贴图功能即将开放")}
-              className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+              onClick={() => void handlePinToScreen()}
+              className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-white"
             >
               <Pin size={14} strokeWidth={1.75} />
               贴图

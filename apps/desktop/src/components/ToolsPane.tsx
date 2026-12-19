@@ -82,20 +82,17 @@ interface ToolsPaneProps {
   onOpenManualIp: () => void;
   onOpenNetworkDiagnostic: () => void;
   onOpenImageOcr: () => void;
+  onStartScreenshot: (hideMain: boolean) => void;
+  onPinLocalImage: () => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
 }
 
 const UPCOMING_TOOLS = [
   {
     icon: Scissors,
-    title: "屏幕截图与长截屏",
-    desc: "窗口吸附、矢量标注、马赛克与滚动长截屏",
-    shortcut: "Ctrl+Alt+A",
-  },
-  {
-    icon: Pin,
-    title: "桌面贴图",
-    desc: "参考信息置顶悬浮于桌面，支持滚轮缩放与透明度",
+    title: "滚动长截屏（Session 7C）",
+    desc: "支持自动/手动滚轮采集、固定顶栏智能剔除与无缝 NCC 长图拼接",
+    shortcut: "即将上线",
   },
 ];
 
@@ -132,6 +129,8 @@ export function ToolsPane({
   onOpenManualIp,
   onOpenNetworkDiagnostic,
   onOpenImageOcr,
+  onStartScreenshot,
+  onPinLocalImage,
   onNotify,
 }: ToolsPaneProps) {
   const [upcomingOpen, setUpcomingOpen] = useState(false);
@@ -172,6 +171,27 @@ export function ToolsPane({
 
       {/* Ready-to-use Core Productivity Grid */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <ToolCard
+          icon={Scissors}
+          title="屏幕截图"
+          desc="多屏窗口智能吸附、像素放大镜、5 种矢量标注、一键复制与识别文字。"
+          meta="全局热键 Ctrl+Alt+A"
+          onClick={() => onStartScreenshot(false)}
+        />
+        <ToolCard
+          icon={Scissors}
+          title="隐藏主窗截图"
+          desc="自动隐藏 Limes 主窗口并等待画面刷新后截取桌面，完成后自动恢复窗口。"
+          meta="全局热键 Ctrl+Alt+Shift+A"
+          onClick={() => onStartScreenshot(true)}
+        />
+        <ToolCard
+          icon={Pin}
+          title="桌面贴图"
+          desc="将本地图片或截图置顶悬浮在屏幕任意位置，支持滚轮缩放、透明度与 OCR。"
+          meta="无边框置顶 · 支持右键菜单"
+          onClick={onPinLocalImage}
+        />
         <ToolCard
           icon={ClipboardList}
           title="剪贴板历史"

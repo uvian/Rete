@@ -213,6 +213,11 @@ export function SettingsPane({
   const [showMainShortcutDraft, setShowMainShortcutDraft] = useState(
     appSettings.shortcut_show_main,
   );
+  const [screenshotShortcutDraft, setScreenshotShortcutDraft] = useState(
+    appSettings.shortcut_screenshot,
+  );
+  const [hideScreenshotShortcutDraft, setHideScreenshotShortcutDraft] =
+    useState(appSettings.shortcut_hide_screenshot);
   const [exportingDiag, setExportingDiag] = useState(false);
 
   // Appearance customization local drafts
@@ -238,6 +243,8 @@ export function SettingsPane({
     setAutoAcceptLimitInput(String(appSettings.desktop_auto_accept_max_mb));
     setLockShortcutDraft(appSettings.shortcut_quick_lock);
     setShowMainShortcutDraft(appSettings.shortcut_show_main);
+    setScreenshotShortcutDraft(appSettings.shortcut_screenshot);
+    setHideScreenshotShortcutDraft(appSettings.shortcut_hide_screenshot);
     setAccentHexDraft(appSettings.accent_color);
     if (!FONT_PRESETS.some((p) => p.id === appSettings.font_family)) {
       setCustomFontDraft(appSettings.font_family);
@@ -381,6 +388,8 @@ export function SettingsPane({
     await onUpdateSettings({
       shortcut_quick_lock: lockShortcutDraft.trim(),
       shortcut_show_main: showMainShortcutDraft.trim(),
+      shortcut_screenshot: screenshotShortcutDraft.trim(),
+      shortcut_hide_screenshot: hideScreenshotShortcutDraft.trim(),
     });
     await refreshShortcutStatus();
     onNotify("全局快捷键已更新并重新向系统注册");
@@ -1917,6 +1926,8 @@ export function SettingsPane({
         const statusById = new Map(shortcutStatuses.map((s) => [s.id, s]));
         const lockStatus = statusById.get("quick_lock");
         const showStatus = statusById.get("show_main_window");
+        const screenshotStatus = statusById.get("screenshot");
+        const hideScreenshotStatus = statusById.get("hide_screenshot");
 
         const localRows = [
           { label: "全局搜索（联系人、群聊、消息与文件）", keys: "Ctrl + K / Ctrl + F" },
@@ -1981,9 +1992,61 @@ export function SettingsPane({
                   />
                 </div>
 
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--lm-border-subtle)] pt-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
+                      <span>屏幕截图</span>
+                      {screenshotStatus ? (
+                        screenshotStatus.registered ? (
+                          <span className="rounded bg-[#E8F8E7] px-1.5 py-0.5 text-[10px] font-medium text-[#1D7F14] dark:bg-[#1D3521] dark:text-[#6CD368]">
+                            已注册生效
+                          </span>
+                        ) : (
+                          <span className="rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+                            冲突：{screenshotStatus.conflict_reason}
+                          </span>
+                        )
+                      ) : null}
+                    </div>
+                  </div>
+                  <input
+                    value={screenshotShortcutDraft}
+                    onChange={(e) => setScreenshotShortcutDraft(e.target.value)}
+                    placeholder="Ctrl+Alt+A"
+                    className="h-8 w-44 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 font-mono text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--lm-border-subtle)] pt-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--lm-text-primary)]">
+                      <span>隐藏主窗截图</span>
+                      {hideScreenshotStatus ? (
+                        hideScreenshotStatus.registered ? (
+                          <span className="rounded bg-[#E8F8E7] px-1.5 py-0.5 text-[10px] font-medium text-[#1D7F14] dark:bg-[#1D3521] dark:text-[#6CD368]">
+                            已注册生效
+                          </span>
+                        ) : (
+                          <span className="rounded bg-[#FFF3E5] px-1.5 py-0.5 text-[10px] font-medium text-[#C86600] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+                            冲突：{hideScreenshotStatus.conflict_reason}
+                          </span>
+                        )
+                      ) : null}
+                    </div>
+                  </div>
+                  <input
+                    value={hideScreenshotShortcutDraft}
+                    onChange={(e) =>
+                      setHideScreenshotShortcutDraft(e.target.value)
+                    }
+                    placeholder="Ctrl+Alt+Shift+A"
+                    className="h-8 w-44 rounded-md border border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-2.5 font-mono text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:outline-none"
+                  />
+                </div>
+
                 <div className="flex items-center justify-between border-t border-[var(--lm-border-subtle)] pt-3">
                   <span className="text-[11px] text-[var(--lm-text-muted)]">
-                    格式示例：Ctrl+Alt+Shift+L、Ctrl+Alt+W（需含修饰键）
+                    格式示例：Ctrl+Alt+A、Ctrl+Alt+Shift+A（需含修饰键）
                   </span>
                   <button
                     type="button"

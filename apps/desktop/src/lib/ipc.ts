@@ -32,6 +32,7 @@ import type {
   OcrRecognizeResponseDto,
   OcrStatusDto,
   PairingQrDto,
+  PendingOcrTargetDto,
   PollMode,
   QuickPhraseDto,
   RaffleSubMode,
@@ -658,6 +659,40 @@ export const limesApi = {
 
   webShareRemoveFile(fileId: string): Promise<WebShareStatusDto> {
     return invoke<WebShareStatusDto>("web_share_remove_file", { fileId });
+  },
+
+  // --- Session 7B: Native Win32 Screenshot, Pin-to-Screen & Dual-Format Copy ---
+
+  startScreenshot(hideMain = false): Promise<void> {
+    return invoke<void>("start_screenshot", { hideMain });
+  },
+
+  pinImageToScreen(payload: {
+    path?: string | null;
+    casHash?: string | null;
+  }): Promise<void> {
+    return invoke<void>("pin_image_to_screen", {
+      path: payload.path ?? null,
+      casHash: payload.casHash ?? null,
+    });
+  },
+
+  copyImageToClipboard(payload: {
+    path?: string | null;
+    casHash?: string | null;
+  }): Promise<void> {
+    return invoke<void>("copy_image_to_clipboard", {
+      path: payload.path ?? null,
+      casHash: payload.casHash ?? null,
+    });
+  },
+
+  takePendingOcrTarget(): Promise<PendingOcrTargetDto | null> {
+    return invoke<PendingOcrTargetDto | null>("take_pending_ocr_target");
+  },
+
+  getActivePinCount(): Promise<number> {
+    return invoke<number>("get_active_pin_count");
   },
 
   // --- Session 6B: Global Search, Media & Calendar Jump ---

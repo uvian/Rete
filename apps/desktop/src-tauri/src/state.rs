@@ -7,12 +7,19 @@ use lm_core::LimesCore;
 use lm_core::web_share::WebShareManager;
 use lm_ocr::{OcrConfig, OcrEngine, resolve_model_dir};
 use lm_storage::LimesConfig;
+use serde::Serialize;
 use tauri::Wry;
 use tauri::menu::MenuItem;
 
 use crate::notify::DesktopNotificationDto;
 use crate::nudge::ActiveNudgeDto;
 use crate::system_win::GlobalHotkeyManager;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingOcrTargetDto {
+    pub file_name: String,
+    pub local_path: String,
+}
 
 /// Managed Tauri state encapsulating the headless `LimesCore` engine, persisted `LimesConfig`,
 /// tray lifecycle flags, active nudge/notification popup state, and Win32 global hotkey manager.
@@ -33,6 +40,7 @@ pub struct DesktopAppState {
     pub tray_blinking: Arc<AtomicBool>,
     pub tray_blink_running: Arc<AtomicBool>,
     pub pending_nav_conv: Mutex<Option<String>>,
+    pub pending_ocr_target: Mutex<Option<PendingOcrTargetDto>>,
     pub hotkeys: Mutex<Option<GlobalHotkeyManager>>,
     pub thumb_cache: Mutex<BoundedThumbCache>,
     pub clipboard_paused: Arc<AtomicBool>,
@@ -104,6 +112,7 @@ impl DesktopAppState {
             tray_blinking: Arc::new(AtomicBool::new(false)),
             tray_blink_running: Arc::new(AtomicBool::new(false)),
             pending_nav_conv: Mutex::new(None),
+            pending_ocr_target: Mutex::new(None),
             hotkeys: Mutex::new(None),
             thumb_cache: Mutex::new(BoundedThumbCache::default()),
             clipboard_paused: Arc::new(AtomicBool::new(false)),
@@ -182,6 +191,19 @@ impl DesktopAppState {
 
     pub fn take_pending_navigation(&self) -> Option<String> {
         self.pending_nav_conv.lock().ok().and_then(|mut g| g.take())
+    }
+
+    pub fn set_pending_ocr_target(&self, target: Option<PendingOcrTargetDto>) {
+        if let Ok(mut guard) = self.pending_ocr_target.lock() {
+            *guard = target;
+        }
+    }
+
+    pub fn take_pending_ocr_target(&self) -> Option<PendingOcrTargetDto> {
+        self.pending_ocr_target
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
     }
 
     pub fn set_hotkey_manager(&self, manager: GlobalHotkeyManager) {

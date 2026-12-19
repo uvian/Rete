@@ -185,6 +185,10 @@ pub enum UiCoreEvent {
         message: String,
         tone: String,
     },
+    OpenOcrResult {
+        file_name: String,
+        local_path: String,
+    },
 }
 
 fn route_summary(route: &Route) -> (UiConnectionKind, String) {

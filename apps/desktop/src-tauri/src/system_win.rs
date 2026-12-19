@@ -619,16 +619,16 @@ fn run_win32_hotkey_loop(
             (
                 HOTKEY_ID_SCREENSHOT,
                 "screenshot",
-                "屏幕截图（Session 7B）",
+                "屏幕截图",
                 cfg.screenshot.as_str(),
-                true,
+                false,
             ),
             (
                 HOTKEY_ID_HIDE_SCREENSHOT,
                 "hide_screenshot",
-                "隐藏主窗截图（Session 7B）",
+                "隐藏主窗截图",
                 cfg.hide_screenshot.as_str(),
-                true,
+                false,
             ),
         ];
 
@@ -755,15 +755,21 @@ fn run_win32_hotkey_loop(
                             warn!(%err, "failed to show main window via global hotkey");
                         }
                     }
-                    HOTKEY_ID_SCREENSHOT | HOTKEY_ID_HIDE_SCREENSHOT => {
-                        let _ = ensure_main_window(&app);
-                        let _ = app.emit(
-                            CORE_EVENT_CHANNEL,
-                            UiCoreEvent::SystemNotice {
-                                message: "原生超级截图引擎将在下一阶段上线（当前可通过剪贴板 Ctrl+V 直接发送截图）".to_string(),
-                                tone: "info".to_string(),
-                            },
-                        );
+                    HOTKEY_ID_SCREENSHOT => {
+                        info!("Global hotkey triggered: Native Screenshot");
+                        if let Err(err) =
+                            crate::screenshot::start_screenshot_session(app.clone(), false)
+                        {
+                            warn!(%err, "failed to launch native screenshot via hotkey");
+                        }
+                    }
+                    HOTKEY_ID_HIDE_SCREENSHOT => {
+                        info!("Global hotkey triggered: Hide Main Window & Native Screenshot");
+                        if let Err(err) =
+                            crate::screenshot::start_screenshot_session(app.clone(), true)
+                        {
+                            warn!(%err, "failed to launch hide-main screenshot via hotkey");
+                        }
                     }
                     _ => {}
                 }

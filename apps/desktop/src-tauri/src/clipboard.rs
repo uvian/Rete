@@ -333,58 +333,9 @@ mod win_impl {
             .map_err(|e| format!("解码图片失败: {e}"))?;
         let rgba = img.to_rgba8();
         let (w, h) = (rgba.width(), rgba.height());
-        let row_bytes = (w as usize) * 4;
-        let pixel_bytes = row_bytes * (h as usize);
-        let total_len = 40 + pixel_bytes;
-
-        let mut dib = Vec::with_capacity(total_len);
-        // BITMAPINFOHEADER (40 bytes), bottom-up 32bpp BGRA
-        dib.extend_from_slice(&40u32.to_le_bytes());
-        dib.extend_from_slice(&(w as i32).to_le_bytes());
-        dib.extend_from_slice(&(h as i32).to_le_bytes());
-        dib.extend_from_slice(&1u16.to_le_bytes()); // planes
-        dib.extend_from_slice(&32u16.to_le_bytes()); // bitCount
-        dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-        dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
-        dib.extend_from_slice(&0i32.to_le_bytes());
-        dib.extend_from_slice(&0i32.to_le_bytes());
-        dib.extend_from_slice(&0u32.to_le_bytes());
-        dib.extend_from_slice(&0u32.to_le_bytes());
-
-        for y in (0..h).rev() {
-            for x in 0..w {
-                let px = rgba.get_pixel(x, y);
-                // Convert RGBA -> BGRA (pre-blended over white if transparent for better paste compat)
-                let a = u16::from(px[3]);
-                let blend = |c: u8| -> u8 { ((u16::from(c) * a + 255 * (255 - a)) / 255) as u8 };
-                dib.push(blend(px[2]));
-                dib.push(blend(px[1]));
-                dib.push(blend(px[0]));
-                dib.push(255);
-            }
-        }
-
-        let _guard = open_clipboard_retry()?;
-        // SAFETY: Standard Win32 `EmptyClipboard` + `GlobalAlloc` + `SetClipboardData(CF_DIB)`.
-        unsafe {
-            if EmptyClipboard() == 0 {
-                return Err("清空剪贴板失败".to_string());
-            }
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, dib.len());
-            if hmem.is_null() {
-                return Err("分配剪贴板图片内存失败".to_string());
-            }
-            let ptr = GlobalLock(hmem);
-            if ptr.is_null() {
-                return Err("锁定剪贴板图片内存失败".to_string());
-            }
-            std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr as *mut u8, dib.len());
-            GlobalUnlock(hmem);
-            if SetClipboardData(u32::from(CF_DIB), hmem as HANDLE).is_null() {
-                return Err("写入剪贴板图片失败".to_string());
-            }
-        }
-        Ok(sequence_number())
+        let dib = crate::screenshot::clipboard_img::encode_rgba_to_dib_v3(rgba.as_raw(), w, h)?;
+        let png = crate::screenshot::clipboard_img::encode_rgba_to_png(rgba.as_raw(), w, h)?;
+        crate::screenshot::clipboard_img::write_dual_format_image_to_clipboard(&dib, &png)
     }
 }
 

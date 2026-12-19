@@ -241,6 +241,7 @@ interface ChatPaneProps {
     content: string,
     replyToId: string | null,
   ) => void;
+  onStartScreenshot: (hideMain: boolean) => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
 }
 
@@ -569,6 +570,7 @@ export function ChatPane({
   onRevealFile,
   onOpenFile,
   onSaveDraftLocal,
+  onStartScreenshot,
   onNotify,
 }: ChatPaneProps) {
   const [inputText, setInputText] = useState("");
@@ -3203,10 +3205,18 @@ export function ChatPane({
                 </button>
               </Tooltip>
 
-              <Tooltip label="屏幕截图" shortcut="Ctrl+Alt+A" side="top">
+              <Tooltip
+                label="屏幕截图（Shift+点击隐藏主窗）"
+                shortcut="Ctrl+Alt+A"
+                side="top"
+              >
                 <button
                   type="button"
-                  onClick={() => onNotify("屏幕截图功能即将开放")}
+                  onClick={(e) => onStartScreenshot(e.shiftKey)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    onStartScreenshot(true);
+                  }}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                   aria-label="屏幕截图"
                 >

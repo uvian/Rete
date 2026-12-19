@@ -2,6 +2,7 @@ mod clipboard;
 mod commands;
 mod commands_6b;
 mod commands_7a;
+mod commands_7b;
 mod commands_fix5;
 mod diag_zip;
 mod dto;
@@ -9,6 +10,7 @@ mod events;
 mod notify;
 mod nudge;
 mod qr;
+mod screenshot;
 mod state;
 mod system_win;
 mod tray;
@@ -302,6 +304,12 @@ pub fn run() {
             commands_7a::web_share_select_ip,
             commands_7a::web_share_add_files,
             commands_7a::web_share_remove_file,
+            // Session 7B commands (Native Win32 Screenshot, Pin-to-Screen, Dual-Format Copy & OCR Handoff)
+            commands_7b::start_screenshot,
+            commands_7b::pin_image_to_screen,
+            commands_7b::copy_image_to_clipboard,
+            commands_7b::take_pending_ocr_target,
+            commands_7b::get_active_pin_count,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();

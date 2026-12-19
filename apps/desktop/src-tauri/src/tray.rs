@@ -154,6 +154,8 @@ pub fn sync_all_windows_theme(app: &AppHandle, mode: &str) {
 }
 
 const MENU_SHOW: &str = "tray_show";
+const MENU_SCREENSHOT: &str = "tray_screenshot";
+const MENU_HIDE_SCREENSHOT: &str = "tray_hide_screenshot";
 const MENU_LOCK: &str = "tray_lock";
 const MENU_TOGGLE_RELAY: &str = "tray_toggle_relay";
 const MENU_REFRESH_NET: &str = "tray_refresh_net";
@@ -233,6 +235,12 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
     };
 
     let show_item = MenuItemBuilder::with_id(MENU_SHOW, "显示 Limes 主窗口").build(app)?;
+    let screenshot_item =
+        MenuItemBuilder::with_id(MENU_SCREENSHOT, "屏幕截图 (Ctrl+Alt+A)").build(app)?;
+    let hide_screenshot_item =
+        MenuItemBuilder::with_id(MENU_HIDE_SCREENSHOT, "隐藏主窗截图 (Ctrl+Alt+Shift+A)")
+            .build(app)?;
+    let sep0 = PredefinedMenuItem::separator(app)?;
     let lock_item = MenuItemBuilder::with_id(MENU_LOCK, "立即锁屏").build(app)?;
     let relay_item = MenuItemBuilder::with_id(MENU_TOGGLE_RELAY, relay_label).build(app)?;
     let refresh_item =
@@ -245,6 +253,9 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
     let menu = MenuBuilder::new(app)
         .items(&[
             &show_item,
+            &screenshot_item,
+            &hide_screenshot_item,
+            &sep0,
             &lock_item,
             &relay_item,
             &refresh_item,
@@ -263,6 +274,19 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
                 MENU_SHOW => {
                     if let Err(err) = ensure_main_window(app) {
                         warn!(%err, "tray show main window failed");
+                    }
+                }
+                MENU_SCREENSHOT => {
+                    if let Err(err) =
+                        crate::screenshot::start_screenshot_session(app.clone(), false)
+                    {
+                        warn!(%err, "tray screenshot failed");
+                    }
+                }
+                MENU_HIDE_SCREENSHOT => {
+                    if let Err(err) = crate::screenshot::start_screenshot_session(app.clone(), true)
+                    {
+                        warn!(%err, "tray hide screenshot failed");
                     }
                 }
                 MENU_LOCK => {
@@ -294,6 +318,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
                 }
                 MENU_QUIT => {
                     info!("Tray quit requested: shutting down Limes cleanly");
+                    crate::screenshot::close_all_pins();
                     let _ = state.web_share.stop();
                     let _ = state.ocr_engine.unload_now();
                     state.allow_exit.store(true, Ordering::Release);

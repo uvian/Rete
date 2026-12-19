@@ -656,6 +656,11 @@ export type UiCoreEvent =
       type: "system_notice";
       message: string;
       tone: "info" | "error";
+    }
+  | {
+      type: "open_ocr_result";
+      file_name: string;
+      local_path: string;
     };
 
 // ---------------------------------------------------------------------------
@@ -975,6 +980,11 @@ export interface OcrStatusDto {
   has_cls_model: boolean;
   intra_threads: number;
   idle_unload_secs: number;
+}
+
+export interface PendingOcrTargetDto {
+  file_name: string;
+  local_path: string;
 }
 
 export interface OcrTextLineDto {

@@ -1,0 +1,428 @@
+//! Session 7B: Native Windows Snipaste-class Super Screenshot, 5-Tool Annotations,
+//! Pin-to-Screen, Dual-Format One-Click Copy (`CF_DIB` + `PNG`), and Offline `lm-ocr` Integration.
+//!
+//! Architecture strictly follows AGENTS.md:
+//! - Pure Win32 API (`windows-sys`) + `tiny-skia` software rendering in isolated native OS threads.
+//! - Zero WebView2 instances spawned for capture or pins; zero `winit`/`tao` event loop conflict.
+//! - Per-Monitor V2 DPI aware across mixed-DPI & mixed-refresh multi-monitor setups.
+
+pub mod annotation;
+#[cfg(target_os = "windows")]
+pub mod capture_win;
+pub mod clipboard_img;
+pub mod geometry;
+pub mod icons;
+#[cfg(target_os = "windows")]
+pub mod overlay_win;
+#[cfg(target_os = "windows")]
+pub mod pin_win;
+pub mod text_gdi;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use lm_core::SELF_CONV_ID;
+use tauri::{AppHandle, Emitter, Manager};
+use tracing::{info, warn};
+
+use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
+use crate::state::{DesktopAppState, PendingOcrTargetDto};
+use crate::tray::{MAIN_WINDOW_LABEL, ensure_main_window};
+
+use self::clipboard_img::{encode_rgba_to_png, write_rgba_to_clipboard_dual};
+
+/// Guards against launching overlapping fullscreen screenshot overlays simultaneously.
+static CAPTURE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+pub fn active_pin_count() -> usize {
+    #[cfg(target_os = "windows")]
+    {
+        pin_win::active_pin_count()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
+pub fn close_all_pins() {
+    #[cfg(target_os = "windows")]
+    {
+        pin_win::close_all_pin_windows();
+    }
+}
+
+/// Starts a native Win32 screenshot capture session on a dedicated OS thread.
+///
+/// When `hide_main` is true (`Ctrl+Alt+Shift+A`), temporarily hides the Limes main window and
+/// waits `120ms` for Windows DWM composition refresh before capturing so there is zero ghosting,
+/// then restores the main window automatically when the capture finishes or cancels.
+pub fn start_screenshot_session(app: AppHandle, hide_main: bool) -> Result<(), String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, hide_main);
+        return Err("原生截图与桌面贴图仅支持 Windows 桌面端".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if CAPTURE_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            info!("Screenshot overlay already active; ignoring duplicate trigger");
+            return Ok(());
+        }
+
+        std::thread::Builder::new()
+            .name("limes-screenshot-overlay".to_string())
+            .spawn(move || {
+                struct ActiveGuard;
+                impl Drop for ActiveGuard {
+                    fn drop(&mut self) {
+                        CAPTURE_IN_PROGRESS.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ActiveGuard;
+
+                // Optionally hide main window and wait 120ms for DWM refresh so Limes doesn't occlude the desktop.
+                let mut hid_main = false;
+                if hide_main
+                    && let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL)
+                    && main_win.is_visible().unwrap_or(false)
+                    && main_win.hide().is_ok()
+                {
+                    hid_main = true;
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+
+                let capture = match capture_win::capture_virtual_desktop() {
+                    Ok(c) => c,
+                    Err(err) => {
+                        warn!(%err, "failed to capture virtual desktop");
+                        if hid_main
+                            && let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL)
+                        {
+                            let _ = main_win.show();
+                        }
+                        emit_notice(&app, format!("截图初始化失败：{err}"), "error");
+                        return;
+                    }
+                };
+
+                let outcome = match overlay_win::run_screenshot_overlay(capture) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        warn!(%err, "screenshot overlay loop failed");
+                        emit_notice(&app, format!("截图界面异常：{err}"), "error");
+                        overlay_win::OverlayOutcome::Cancelled
+                    }
+                };
+
+                // Restore main window if we temporarily hid it for capture (unless outcome opens it explicitly).
+                let outcome_wants_main = matches!(
+                    outcome,
+                    overlay_win::OverlayOutcome::OcrImage { .. }
+                        | overlay_win::OverlayOutcome::SendToChat { .. }
+                );
+                if hid_main
+                    && !outcome_wants_main
+                    && let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL)
+                {
+                    let _ = main_win.show();
+                }
+
+                handle_overlay_outcome(&app, outcome);
+            })
+            .map_err(|e| {
+                CAPTURE_IN_PROGRESS.store(false, Ordering::Release);
+                format!("启动截图线程失败：{e}")
+            })?;
+
+        Ok(())
+    }
+}
+
+/// Pins an arbitrary straight RGBA8 image onto the Windows desktop as a topmost layered window.
+pub fn pin_rgba_to_screen(
+    app: &AppHandle,
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    screen_x: Option<i32>,
+    screen_y: Option<i32>,
+) -> Result<(), String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, rgba, width, height, screen_x, screen_y);
+        return Err("桌面贴图仅支持 Windows 桌面端".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let (x, y) = match (screen_x, screen_y) {
+            (Some(px), Some(py)) => (px, py),
+            _ => default_pin_position(width, height),
+        };
+        let app_cb = app.clone();
+        let callback: pin_win::PinActionCallback = Arc::new(move |action| {
+            handle_pin_callback(&app_cb, action);
+        });
+        pin_win::spawn_pin_window(pin_win::PinCreateRequest {
+            rgba,
+            width,
+            height,
+            screen_x: x,
+            screen_y: y,
+            callback,
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn default_pin_position(width: u32, height: u32) -> (i32, i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    // SAFETY: Standard primary monitor dimension query.
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let cascade = (active_pin_count() as i32 % 6) * 28;
+    let x = ((sw - width as i32) / 2 + cascade).max(40);
+    let y = ((sh - height as i32) / 2 + cascade).max(40);
+    (x, y)
+}
+
+#[cfg(target_os = "windows")]
+fn handle_overlay_outcome(app: &AppHandle, outcome: overlay_win::OverlayOutcome) {
+    match outcome {
+        overlay_win::OverlayOutcome::Cancelled => {}
+        overlay_win::OverlayOutcome::CopyColorHex(hex) => {
+            let state = app.state::<DesktopAppState>();
+            match crate::clipboard::write_text_to_system_clipboard(&state, &hex) {
+                Ok(()) => emit_notice(app, format!("已复制像素色值 {hex}"), "info"),
+                Err(err) => emit_notice(app, format!("复制色值失败：{err}"), "error"),
+            }
+        }
+        overlay_win::OverlayOutcome::CopyImage {
+            rgba,
+            width,
+            height,
+        } => {
+            copy_rgba_image_and_notify(app, &rgba, width, height);
+        }
+        overlay_win::OverlayOutcome::PinImage {
+            rgba,
+            width,
+            height,
+            screen_x,
+            screen_y,
+        } => {
+            if let Err(err) =
+                pin_rgba_to_screen(app, rgba, width, height, Some(screen_x), Some(screen_y))
+            {
+                emit_notice(app, format!("创建桌面贴图失败：{err}"), "error");
+            }
+        }
+        overlay_win::OverlayOutcome::OcrImage {
+            rgba,
+            width,
+            height,
+        } => {
+            dispatch_rgba_to_ocr(app, &rgba, width, height, "截图识别.png");
+        }
+        overlay_win::OverlayOutcome::SendToChat {
+            rgba,
+            width,
+            height,
+        } => {
+            dispatch_rgba_to_active_chat(app, &rgba, width, height);
+        }
+        overlay_win::OverlayOutcome::SavedFile { path } => {
+            emit_notice(app, format!("截图已保存至 {}", path.display()), "info");
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn handle_pin_callback(app: &AppHandle, action: pin_win::PinCallbackAction) {
+    match action {
+        pin_win::PinCallbackAction::CopyImage {
+            rgba,
+            width,
+            height,
+        } => copy_rgba_image_and_notify(app, &rgba, width, height),
+        pin_win::PinCallbackAction::SendToChat {
+            rgba,
+            width,
+            height,
+        } => dispatch_rgba_to_active_chat(app, &rgba, width, height),
+        pin_win::PinCallbackAction::OcrImage {
+            rgba,
+            width,
+            height,
+        } => dispatch_rgba_to_ocr(app, &rgba, width, height, "贴图文字识别.png"),
+        pin_win::PinCallbackAction::SavedFile { path } => {
+            emit_notice(app, format!("贴图已保存至 {path}"), "info");
+        }
+        pin_win::PinCallbackAction::Error(err) => emit_notice(app, err, "error"),
+    }
+}
+
+fn copy_rgba_image_and_notify(app: &AppHandle, rgba: &[u8], width: u32, height: u32) {
+    match write_rgba_to_clipboard_dual(rgba, width, height) {
+        Ok(_seq) => {
+            info!(
+                width,
+                height, "Screenshot copied to clipboard (CF_DIB + PNG)"
+            );
+            emit_notice(
+                app,
+                format!("截图已复制到剪贴板（{width}×{height}，支持直接 Ctrl+V 粘贴）"),
+                "info",
+            );
+        }
+        Err(err) => {
+            warn!(%err, "failed to copy screenshot to clipboard");
+            emit_notice(app, format!("复制截图失败：{err}"), "error");
+        }
+    }
+}
+
+/// Encodes straight RGBA8 to PNG in `<data_dir>/TempOcr/`, brings up the main window if needed,
+/// and triggers `OcrResultModal` backed by Session 7A's offline `lm-ocr` engine.
+fn dispatch_rgba_to_ocr(app: &AppHandle, rgba: &[u8], width: u32, height: u32, display_name: &str) {
+    let png_bytes = match encode_rgba_to_png(rgba, width, height) {
+        Ok(b) => b,
+        Err(err) => {
+            emit_notice(app, format!("准备识别图片失败：{err}"), "error");
+            return;
+        }
+    };
+
+    let state = app.state::<DesktopAppState>();
+    let ocr_dir = state.data_dir.join("TempOcr");
+    if let Err(err) = std::fs::create_dir_all(&ocr_dir) {
+        emit_notice(app, format!("创建临时目录失败：{err}"), "error");
+        return;
+    }
+
+    // Best-effort housekeeping: keep TempOcr clean (prune older temp PNGs > 20).
+    prune_temp_ocr_dir(&ocr_dir, 20);
+
+    let file_path = ocr_dir.join(format!("ocr_{}.png", ulid::Ulid::new()));
+    if let Err(err) = std::fs::write(&file_path, &png_bytes) {
+        emit_notice(app, format!("写入临时识别图片失败：{err}"), "error");
+        return;
+    }
+
+    let local_path = file_path.to_string_lossy().into_owned();
+    let payload = PendingOcrTargetDto {
+        file_name: display_name.to_string(),
+        local_path: local_path.clone(),
+    };
+
+    // Store in pending slot so even if main WebView2 was destroyed to tray, it opens immediately on mount.
+    state.set_pending_ocr_target(Some(payload));
+    if let Err(err) = ensure_main_window(app) {
+        warn!(%err, "failed to bring up main window for screenshot OCR");
+    }
+
+    let _ = app.emit(
+        CORE_EVENT_CHANNEL,
+        UiCoreEvent::OpenOcrResult {
+            file_name: display_name.to_string(),
+            local_path,
+        },
+    );
+}
+
+fn prune_temp_ocr_dir(dir: &PathBuf, keep_latest: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("png") {
+                let mtime = e
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((mtime, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if files.len() <= keep_latest {
+        return;
+    }
+    files.sort_by_key(|(t, _)| *t);
+    for (_, path) in files.iter().take(files.len().saturating_sub(keep_latest)) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Encodes straight RGBA8 to PNG and sends it directly into the currently active chat conversation
+/// (falling back to "文件传输助手" `self` if no conversation is open).
+fn dispatch_rgba_to_active_chat(app: &AppHandle, rgba: &[u8], width: u32, height: u32) {
+    let png_bytes = match encode_rgba_to_png(rgba, width, height) {
+        Ok(b) => b,
+        Err(err) => {
+            emit_notice(app, format!("编码截图失败：{err}"), "error");
+            return;
+        }
+    };
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app_handle.state::<DesktopAppState>();
+        let conv_id = state
+            .get_active_conv_id()
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| SELF_CONV_ID.to_string());
+
+        let staging_dir = state.data_dir.join("PastedMedia");
+        if let Err(err) = tokio::fs::create_dir_all(&staging_dir).await {
+            emit_notice(&app_handle, format!("创建图片暂存目录失败：{err}"), "error");
+            return;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let ts = lm_storage::format_timestamp_local(now_ms, 480).replace(['-', ':', ' '], "");
+        let target = staging_dir.join(format!("{}_screenshot_{ts}.png", ulid::Ulid::new()));
+        if let Err(err) = tokio::fs::write(&target, &png_bytes).await {
+            emit_notice(&app_handle, format!("保存截图临时文件失败：{err}"), "error");
+            return;
+        }
+
+        match crate::commands::send_single_path_to_conv(&state.core, &conv_id, target).await {
+            Ok(()) => {
+                let _ = ensure_main_window(&app_handle);
+                emit_notice(
+                    &app_handle,
+                    format!("截图已发送至当前会话（{width}×{height}）"),
+                    "info",
+                );
+            }
+            Err(err) => {
+                warn!(%err, %conv_id, "failed sending screenshot to conversation");
+                emit_notice(&app_handle, format!("发送截图失败：{err}"), "error");
+            }
+        }
+    });
+}
+
+fn emit_notice(app: &AppHandle, message: String, tone: &str) {
+    let _ = app.emit(
+        CORE_EVENT_CHANNEL,
+        UiCoreEvent::SystemNotice {
+            message,
+            tone: tone.to_string(),
+        },
+    );
+}

@@ -1135,6 +1135,10 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    /// Serializes localhost `axum::serve` tests to avoid Windows loopback `WSAECONNRESET`
+    /// contention across concurrent `#[tokio::test]` current-thread runtimes.
+    static WEB_SHARE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     async fn raw_http_request(port: u16, req: &[u8]) -> (u16, String, Vec<u8>) {
         let mut stream = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -1208,6 +1212,7 @@ mod tests {
 
     #[tokio::test]
     async fn web_share_enforces_auth_sanitization_size_limit_and_bidirectional_transfer() {
+        let _guard = WEB_SHARE_TEST_LOCK.lock().await;
         let tmp_root =
             std::env::temp_dir().join(format!("limes-webshare-test-{}", ulid::Ulid::new()));
         let recv_dir = tmp_root.join("RecvFiles");
@@ -1325,6 +1330,7 @@ mod tests {
 
     #[tokio::test]
     async fn web_share_auto_expires_and_rejects_expired_token() {
+        let _guard = WEB_SHARE_TEST_LOCK.lock().await;
         let tmp_root =
             std::env::temp_dir().join(format!("limes-webshare-exp-{}", ulid::Ulid::new()));
         let recv_dir = tmp_root.join("RecvFiles");
@@ -1379,6 +1385,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_session_handler_returns_410_gone() {
+        let _guard = WEB_SHARE_TEST_LOCK.lock().await;
         let tmp_root =
             std::env::temp_dir().join(format!("limes-webshare-410-{}", ulid::Ulid::new()));
         let recv_dir = tmp_root.join("RecvFiles");

@@ -1327,6 +1327,18 @@ export function App() {
       .catch(() => {});
 
     void limesApi
+      .takePendingOcrTarget()
+      .then((pendingOcr) => {
+        if (pendingOcr) {
+          setWorkbenchOcrTarget({
+            fileName: pendingOcr.file_name,
+            localPath: pendingOcr.local_path,
+          });
+        }
+      })
+      .catch(() => {});
+
+    void limesApi
       .subscribeNavigateConv((cid) => navigateToConv(cid))
       .then((fn) => {
         unlisten = fn;
@@ -1479,6 +1491,13 @@ export function App() {
         }
         case "system_notice": {
           notify(ev.message, ev.tone);
+          break;
+        }
+        case "open_ocr_result": {
+          setWorkbenchOcrTarget({
+            fileName: ev.file_name,
+            localPath: ev.local_path,
+          });
           break;
         }
         case "message_reaction_updated": {
@@ -3106,6 +3125,15 @@ export function App() {
             }}
             onRevealFile={handleRevealFile}
             onOpenFile={handleOpenFile}
+            onStartScreenshot={(hideMain) => {
+              if (!isTauriRuntime()) {
+                notify("原生超级截图需在 Windows 桌面客户端中使用");
+                return;
+              }
+              void limesApi.startScreenshot(hideMain).catch((err) => {
+                notify(`启动截图失败：${String(err)}`, "error");
+              });
+            }}
             onSaveDraftLocal={(convId, content, replyId) => {
               setDraftsByConv((prev) => {
                 const next = { ...prev };
@@ -3590,6 +3618,34 @@ export function App() {
               })
               .catch((err) => {
                 notify(`选择图片失败：${String(err)}`, "error");
+              });
+          }}
+          onStartScreenshot={(hideMain) => {
+            if (!isTauriRuntime()) {
+              notify("原生超级截图需在 Windows 桌面客户端中使用");
+              return;
+            }
+            void limesApi.startScreenshot(hideMain).catch((err) => {
+              notify(`启动截图失败：${String(err)}`, "error");
+            });
+          }}
+          onPinLocalImage={() => {
+            if (!isTauriRuntime()) {
+              notify("桌面贴图需在 Windows 桌面客户端中使用");
+              return;
+            }
+            void limesApi
+              .pickImageFile("选择需要置顶贴图的图片")
+              .then((picked) => {
+                if (!picked) return;
+                return limesApi
+                  .pinImageToScreen({ path: picked })
+                  .then(() => {
+                    notify("已将图片贴图到桌面（支持拖拽、滚轮缩放、Ctrl+滚轮调透明度）");
+                  });
+              })
+              .catch((err) => {
+                notify(`创建贴图失败：${String(err)}`, "error");
               });
           }}
           onNotify={notify}
