@@ -102,19 +102,29 @@ export function ContextMenu({
       }
     };
     const handleDismiss = () => onClose();
+    const handleScroll = (e: Event) => {
+      if (
+        containerRef.current &&
+        e.target instanceof Node &&
+        containerRef.current.contains(e.target)
+      ) {
+        return;
+      }
+      onClose();
+    };
 
     window.addEventListener("mousedown", handlePointerDown, true);
     window.addEventListener("keydown", handleKeyDown);
     window.addEventListener("resize", handleDismiss);
     window.addEventListener("blur", handleDismiss);
-    window.addEventListener("scroll", handleDismiss, true);
+    window.addEventListener("scroll", handleScroll, true);
 
     return () => {
       window.removeEventListener("mousedown", handlePointerDown, true);
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("resize", handleDismiss);
       window.removeEventListener("blur", handleDismiss);
-      window.removeEventListener("scroll", handleDismiss, true);
+      window.removeEventListener("scroll", handleScroll, true);
     };
   }, [open, onClose]);
 
@@ -140,7 +150,7 @@ export function ContextMenu({
       {/* Reserved mount slot for Fix-4 Telegram-style quick reaction pill bar */}
       {headerSlot ? <div className="shrink-0">{headerSlot}</div> : null}
 
-      <div className="min-w-[180px] max-w-[240px] overflow-y-auto rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-1.5 shadow-xl">
+      <div className="min-w-[180px] max-w-[240px] overflow-y-auto overscroll-contain rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-1.5 shadow-xl">
         {nonEmptyGroups.map((group, groupIdx) => (
           <div key={group.id}>
             {groupIdx > 0 ? (

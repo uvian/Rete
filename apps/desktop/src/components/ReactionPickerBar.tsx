@@ -106,7 +106,7 @@ export function QuickReactionCapsule({
             ) : null}
           </div>
 
-          <div className="max-h-44 overflow-y-auto">
+          <div className="max-h-44 overflow-y-auto overscroll-contain">
             {!searchQuery.trim() && recent.length > 0 ? (
               <>
                 <div className="mb-1 text-[10px] font-medium text-[var(--lm-text-muted)]">
@@ -225,16 +225,26 @@ export function FloatingReactionPopover({
       if (e.key === "Escape") onClose();
     };
     const onDismiss = () => onClose();
+    const onScroll = (e: Event) => {
+      if (
+        containerRef.current &&
+        e.target instanceof Node &&
+        containerRef.current.contains(e.target)
+      ) {
+        return;
+      }
+      onClose();
+    };
 
     window.addEventListener("mousedown", onOutside, true);
     window.addEventListener("keydown", onKey);
     window.addEventListener("resize", onDismiss);
-    window.addEventListener("scroll", onDismiss, true);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
       window.removeEventListener("mousedown", onOutside, true);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("resize", onDismiss);
-      window.removeEventListener("scroll", onDismiss, true);
+      window.removeEventListener("scroll", onScroll, true);
     };
   }, [open, onClose]);
 
