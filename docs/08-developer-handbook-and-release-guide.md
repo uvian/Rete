@@ -161,14 +161,13 @@ New-Item -ItemType Directory -Path "D:\Cache\limes\cargo-target" -Force | Out-Nu
 
 ## 六、完整手动发版与局域网 P2P 签名升级指南
 
-### 步骤 1：首次正式发版前的关键准备 — 生成你自己的发布者签名密钥（只需做一次！）
+### 步骤 1：发布者正式 Ed25519 签名密钥管理（已完成固化）
 
-> ⚠️ **重要安全提示**：目前 [crates/lm-crypto/src/update.rs](file:///d:/Anti/Limes/crates/lm-crypto/src/update.rs#L19-L26) 中的 `OFFICIAL_RELEASE_PUBLISHER_PK` 是开发期默认公钥。**在首次向全办公室派发安装包前，强烈建议替换为由你自己离线保管私钥的专属 Ed25519 公钥**，否则后续无法对新版安装包签发受全部同事信任的更新清单！
+正式发布者 Ed25519 公钥已生成并固化于 [crates/lm-crypto/src/update.rs](file:///d:/Anti/Limes/crates/lm-crypto/src/update.rs#L19-L26)（`OFFICIAL_RELEASE_PUBLISHER_PK` / `OFFICIAL_RELEASE_PUBLISHER_PK_HEX`）：
 
-1. 生成一对你专属的 32 字节 Ed25519 发布者密钥对（可使用 `openssl genpkey -algorithm ED25519` 或一段临时 Rust `ReleasePublisherKeypair::generate()` 打印 64 位 hex 私钥与公钥）。
-2. **严格离线妥善保管私钥**（例如放入 `D:\Secrets\rete-release-publisher.key` 并加密备份，**绝不可提交至 Git 仓库**）。
-3. 将对应的 32 字节公钥替换写入 `crates/lm-crypto/src/update.rs` 的 `OFFICIAL_RELEASE_PUBLISHER_PK` 与 `OFFICIAL_RELEASE_PUBLISHER_PK_HEX`。
-   > （若仅在小范围测试，也可不改源码，直接在测试机 `<DataDir>/limes.toml` 的 `[update]` 节配置 `trusted_publisher_pks = ["<你的64位hex公钥>"]` 临时覆盖信任公钥。）
+- **正式私钥**：严格保存在仓库外部的 `D:\Secrets\rete-release-publisher.key`（64 位小写 hex，**严禁写入 Git 仓库、源码、文档或 Commit**），建议另行加密离线备份。
+- **公钥备份**：`D:\Secrets\rete-release-publisher.pub`。
+- （若仅在小范围测试环境临时切换信任公钥，可在测试机 `<DataDir>/limes.toml` 的 `[update]` 节配置 `trusted_publisher_pks = ["<64位hex公钥>"]` 覆盖内置公钥。）
 
 ### 步骤 2：升级版本号（每次发新版时同步改 3 处）
 将版本号（如 `0.1.0` → `0.1.1`）同步更新于以下 3 个文件：
@@ -176,25 +175,28 @@ New-Item -ItemType Directory -Path "D:\Cache\limes\cargo-target" -Force | Out-Nu
 2. [apps/desktop/package.json](file:///d:/Anti/Limes/apps/desktop/package.json) → `"version"`
 3. [apps/desktop/src-tauri/tauri.conf.json](file:///d:/Anti/Limes/apps/desktop/src-tauri/tauri.conf.json) 与 [apps/desktop/src-tauri/Cargo.toml](file:///d:/Anti/Limes/apps/desktop/src-tauri/Cargo.toml) → `"version"`
 
-### 步骤 3：跑通全部验收门禁并构建 Windows Release 安装包
+### 步骤 3：跑通全部验收门禁并一键构建 Inno Setup 7 简体中文安装包
 ```powershell
-# 1) 全仓检查
+# 1) 全仓检查（fmt + clippy -D warnings + test）
 powershell -ExecutionPolicy Bypass -File d:\Anti\Limes\scripts\verify.ps1
 
-# 2) 构建前端与 NSIS 安装包
-cd d:\Anti\Limes\apps\desktop
-pnpm typecheck
-pnpm build
-pnpm tauri build
+# 2) 一键构建前端 → Tauri Release 可执行文件 → Inno Setup 7 现代简体中文安装向导
+powershell -ExecutionPolicy Bypass -File d:\Anti\Limes\scripts\build-installer.ps1
 ```
-构建完成后，安装包位于：
-- `D:\Cache\limes\cargo-target\release\bundle\nsis\Rete_<版本号>_x64-setup.exe`
+脚本依次执行：
+1. `apps/desktop` 下的 `pnpm build`（含 `tsc --noEmit` 类型检查与 `vite build`）；
+2. `pnpm tauri build --no-bundle`（产出内置前端的 Release 可执行文件 `D:\Cache\limes\cargo-target\release\limes-desktop.exe`）；
+3. 调用 `D:\Software\Inno Setup 7\ISCC.exe` 编译 [packaging/inno/Rete.iss](file:///d:/Anti/Limes/packaging/inno/Rete.iss)（`WizardStyle=modern dynamic` 原生 Win11 明暗自适应、内置简体中文语言包、`PrivilegesRequired=lowest` 非管理员友好安装、`CloseApplications=yes` 覆盖升级自动优雅关闭旧版且绝不触碰数据目录），使用 [packaging/inno/assets/](file:///d:/Anti/Limes/packaging/inno/assets/) 侧边图与图标；
+4. 直接归档输出至：
+   - `D:\Cache\limes\releases\Rete_<版本号>_x64-setup.exe`
 
-建议顺手归档一份至稳定目录：
-```powershell
-New-Item -ItemType Directory -Path "D:\Cache\limes\releases" -Force | Out-Null
-Copy-Item "D:\Cache\limes\cargo-target\release\bundle\nsis\Rete_0.1.0_x64-setup.exe" "D:\Cache\limes\releases\" -Force
-```
+> 如需在打包时**同步签发并校验** `.limes-release.json` 更新清单，可直接传入 `-SignKey` 参数：
+> ```powershell
+> powershell -ExecutionPolicy Bypass -File d:\Anti\Limes\scripts\build-installer.ps1 `
+>   -SignKey "D:\Secrets\rete-release-publisher.key" `
+>   -MinVersion "0.1.0" `
+>   -Changelog "本次版本更新说明"
+> ```
 
 ### 步骤 4：（可选）配置纯离线 OCR 模型包
 离线 PP-OCRv4 模型（约 15–18 MB，不随 Git 提交）包含 4 个文件（详见 [06-environment-and-models.md](file:///d:/Anti/Limes/docs/06-environment-and-models.md)）：
@@ -206,7 +208,7 @@ Copy-Item "D:\Cache\limes\cargo-target\release\bundle\nsis\Rete_0.1.0_x64-setup.
 将这 4 个文件放到程序安装目录旁的 `assets\models\ocr\`（或在客户端「设置 / `limes.toml`」的 `[ocr].model_dir` 指向内网共享/本地存放目录）即可启用纯离线截图与图片识字；缺失模型时客户端会自动优雅降级，不影响通讯与传文件。
 
 ### 步骤 5：为新版安装包生成 Ed25519 签名清单（用于内网 P2P 自动更新）
-当同事们电脑上已装好首版后，此后发新版（如 `0.1.1`）**不再需要挨个发安装包**，只需执行签名命令生成 `.limes-release.json` 清单：
+若未在步骤 3 中传入 `-SignKey`，可在打包完成后单独执行签名命令生成 `.limes-release.json` 清单：
 ```powershell
 cargo run --release -p cli-node -- sign-release `
   --key "D:\Secrets\rete-release-publisher.key" `
@@ -214,9 +216,10 @@ cargo run --release -p cli-node -- sign-release `
   --version "0.1.1" `
   --min-version "0.1.0" `
   --platform "windows-x86_64" `
-  --changelog "修复截图单击锁定与快捷键录制，升级 Noto Color Emoji" `
+  --changelog "本次版本更新说明" `
   --out "D:\Cache\limes\releases\Rete_0.1.1_x64-setup.limes-release.json"
 ```
+命令会自动使用 `D:\Secrets\rete-release-publisher.key` 签名，并立即对清单与安装包执行一轮 Ed25519 签名 + 全文件 BLAKE3 闭环回环校验。
 
 ### 步骤 6：局域网内一键推送更新给全体同事
 1. 在你自己的 **Rete** 桌面端进入 **「设置 → 关于与更新」**；

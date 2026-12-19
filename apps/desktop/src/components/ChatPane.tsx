@@ -2549,17 +2549,15 @@ export const ChatPane = memo(function ChatPane({
 
                               {/* Bubble container with strict narrow-window constraints */}
                               <div
-                                className={`flex min-w-0 max-w-full items-end gap-1.5 ${
-                                  msg.ack_card || msg.poll_card || msg.raffle_card
-                                    ? "w-full"
-                                    : ""
-                                } ${isSelf ? "flex-row-reverse" : "flex-row"}`}
+                                className={`flex w-full min-w-0 max-w-full items-end gap-1.5 ${
+                                  isSelf ? "flex-row-reverse" : "flex-row"
+                                }`}
                               >
                                 <div
-                                  className={`relative min-w-0 max-w-[calc(100%-28px)] sm:max-w-[82%] ${
+                                  className={`relative min-w-0 max-w-[calc(100%-44px)] sm:max-w-[78%] ${
                                     msg.ack_card || msg.poll_card || msg.raffle_card
                                       ? "w-full sm:w-auto"
-                                      : ""
+                                      : "w-fit"
                                   }`}
                                 >
                                   {msg.ack_card ? (
@@ -3083,7 +3081,7 @@ export const ChatPane = memo(function ChatPane({
                                     }}
                                     title="添加表情评论"
                                     aria-label="添加表情评论"
-                                    className={`absolute bottom-0.5 z-10 inline-flex h-6 w-6 items-center justify-center rounded-full border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-muted)] shadow-xs transition-opacity duration-150 hover:border-[var(--lm-brand)]/45 hover:text-[var(--lm-brand-text)] ${
+                                    className={`absolute bottom-0.5 z-10 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-muted)] shadow-xs transition-opacity duration-150 hover:border-[var(--lm-brand)]/45 hover:text-[var(--lm-brand-text)] ${
                                       isSelf ? "-left-7" : "-right-7"
                                     } ${
                                       floatingReaction?.msgId === msg.msg_id
