@@ -21,6 +21,7 @@ import type {
 import { NetworkCapsule } from "./NetworkCapsule";
 import { Avatar } from "./ui/Avatar";
 import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
+import { EmojiText } from "./ui/EmojiGlyph";
 import { Tooltip } from "./ui/Tooltip";
 
 interface ConversationSidebarProps {
@@ -313,13 +314,14 @@ export function ConversationSidebar({
                             <span className="mr-1 font-medium text-[#F54A45]">
                               [草稿]
                             </span>
-                            {conv.draft_content}
+                            <EmojiText text={conv.draft_content} />
                           </>
+                        ) : conv.last_msg_preview ? (
+                          <EmojiText text={conv.last_msg_preview} />
+                        ) : conv.conv_type === "self_chat" ? (
+                          "跨设备互传文件、图片与备忘"
                         ) : (
-                          conv.last_msg_preview ||
-                          (conv.conv_type === "self_chat"
-                            ? "跨设备互传文件、图片与备忘"
-                            : "点击开始对话")
+                          "点击开始对话"
                         )}
                       </p>
 

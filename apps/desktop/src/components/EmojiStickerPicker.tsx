@@ -33,6 +33,7 @@ import {
   type EmojiCategoryId,
 } from "../lib/emojiData";
 import type { CustomStickerDto } from "../types/limes";
+import { EmojiGlyph } from "./ui/EmojiGlyph";
 
 interface EmojiStickerPickerProps {
   open: boolean;
@@ -366,9 +367,10 @@ export function EmojiStickerPicker({
                       key={`recent-${char}`}
                       type="button"
                       onClick={() => handlePickEmoji(char)}
-                      className="flex h-9 w-full items-center justify-center rounded-md text-[20px] leading-none transition hover:scale-110 hover:bg-[var(--lm-hover)]"
+                      aria-label={char}
+                      className="flex h-9 w-full items-center justify-center rounded-md transition hover:scale-110 hover:bg-[var(--lm-hover)]"
                     >
-                      {char}
+                      <EmojiGlyph emoji={char} size={22} />
                     </button>
                   ))}
                 </div>
@@ -394,10 +396,11 @@ export function EmojiStickerPicker({
                     key={`${entry.category}-${entry.char}-${entry.name}`}
                     type="button"
                     title={entry.name}
+                    aria-label={entry.name}
                     onClick={() => handlePickEmoji(entry.char)}
-                    className="flex h-9 w-full items-center justify-center rounded-md text-[20px] leading-none transition hover:scale-110 hover:bg-[var(--lm-hover)]"
+                    className="flex h-9 w-full items-center justify-center rounded-md transition hover:scale-110 hover:bg-[var(--lm-hover)]"
                   >
-                    {entry.char}
+                    <EmojiGlyph emoji={entry.char} size={22} />
                   </button>
                 ))}
               </div>

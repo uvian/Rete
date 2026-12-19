@@ -36,9 +36,11 @@ import type {
   QuickPhraseDto,
   RaffleSubMode,
   RecvDirMigrationDto,
+  RevealFileResultDto,
   SendMessageReport,
   ShortcutStatusDto,
   StorageStatsDto,
+  TransferCleanupScope,
   TransferDto,
   UiCoreEvent,
   UiPresence,
@@ -206,8 +208,22 @@ export const limesApi = {
     return invoke<TransferDto[]>("list_all_transfers");
   },
 
-  revealInExplorer(path: string): Promise<void> {
-    return invoke<void>("reveal_in_explorer", { path });
+  deleteTransferRecord(transferId: string): Promise<boolean> {
+    return invoke<boolean>("delete_transfer_record", { transferId });
+  },
+
+  clearTransferRecords(scope: TransferCleanupScope): Promise<number> {
+    return invoke<number>("clear_transfer_records", { scope });
+  },
+
+  revealInExplorer(
+    path: string,
+    openParentIfMissing = false,
+  ): Promise<RevealFileResultDto> {
+    return invoke<RevealFileResultDto>("reveal_in_explorer", {
+      path,
+      openParentIfMissing,
+    });
   },
 
   openLocalFile(path: string): Promise<void> {

@@ -889,6 +889,36 @@ impl Storage {
             .await
     }
 
+    pub async fn list_all_file_transfers_with_conv(
+        &self,
+    ) -> Result<Vec<(FileTransferRecord, Option<String>)>, StorageError> {
+        self.db
+            .with_reader_async(repo::list_all_file_transfers_with_conv)
+            .await
+    }
+
+    /// Removes a single ended (`done`, `failed`, `canceled`) transfer record from SQLite.
+    /// Never removes any local file on disk.
+    pub async fn delete_ended_file_transfer(
+        &self,
+        transfer_id: String,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::delete_ended_file_transfer(conn, &transfer_id))
+            .await
+    }
+
+    /// Bulk-removes ended transfer records matching `states` from SQLite while skipping active
+    /// transfers. Never removes any local file on disk.
+    pub async fn clear_ended_file_transfers(
+        &self,
+        states: Vec<TransferState>,
+    ) -> Result<usize, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::clear_ended_file_transfers(conn, &states))
+            .await
+    }
+
     pub async fn list_conversation_transfers(
         &self,
         conv_id: String,

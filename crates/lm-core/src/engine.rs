@@ -75,6 +75,32 @@ pub struct LimesCore {
     send_queue_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// Scope for bulk-clearing ended file transfer history records.
+///
+/// Only terminal records are ever deleted; in-progress tasks are always preserved and local
+/// files on disk are never touched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferCleanupScope {
+    Done,
+    FailedAndCanceled,
+    AllEnded,
+}
+
+impl TransferCleanupScope {
+    pub fn target_states(self) -> Vec<TransferState> {
+        match self {
+            Self::Done => vec![TransferState::Done],
+            Self::FailedAndCanceled => vec![TransferState::Failed, TransferState::Canceled],
+            Self::AllEnded => vec![
+                TransferState::Done,
+                TransferState::Failed,
+                TransferState::Canceled,
+            ],
+        }
+    }
+}
+
 impl LimesCore {
     /// Initializes storage, loads/creates dual-tier identity, starts `lm-net` (`DirectNetNode`),
     /// and launches background event, outbox, and streaming folder-send queue workers.
@@ -2033,6 +2059,44 @@ impl LimesCore {
             )
             .await?;
         Ok(updated)
+    }
+
+    /// Deletes a single ended (`done`, `failed`, or `canceled`) transfer history record.
+    ///
+    /// Rejects active transfers and never deletes real files on disk.
+    pub async fn delete_transfer_record(&self, transfer_id: String) -> Result<bool, CoreError> {
+        let Some(rec) = self
+            .state
+            .storage
+            .get_file_transfer(transfer_id.clone())
+            .await?
+        else {
+            return Ok(false);
+        };
+        if !rec.state.is_ended() {
+            return Err(CoreError::InvalidArgument(
+                "进行中的传输任务不可删除，请先取消或等待完成".to_string(),
+            ));
+        }
+        Ok(self
+            .state
+            .storage
+            .delete_ended_file_transfer(transfer_id)
+            .await?)
+    }
+
+    /// Bulk-clears ended transfer history records according to `scope`.
+    ///
+    /// Always skips in-progress transfers and never deletes real files on disk.
+    pub async fn clear_transfer_records(
+        &self,
+        scope: TransferCleanupScope,
+    ) -> Result<usize, CoreError> {
+        Ok(self
+            .state
+            .storage
+            .clear_ended_file_transfers(scope.target_states())
+            .await?)
     }
 
     /// Approves an incoming large file waiting in `pending_manual` (desktop `[Accept]` or `[Save As...]`).

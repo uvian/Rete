@@ -2541,3 +2541,114 @@ async fn live_group_raffle_signup_blindbox_and_offline_sync() {
     charlie_back.shutdown().await;
     let _ = alice_ev.try_recv();
 }
+
+#[tokio::test]
+async fn fix6_core_transfer_record_delete_and_clear_scopes() {
+    let dir = TempDir::new("fix6-core-transfer-cleanup");
+    let port = reserve_free_udp_ports(1)[0];
+    let sub = SimulatedSubnet::with_port(
+        "lan-fix6",
+        Ipv4Addr::new(192, 168, 96, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        port,
+    );
+    let cfg = fast_loopback_config(dir.path(), "Fix6User", "Fix6-PC", DeviceType::Desktop, sub);
+    let core = LimesCore::start(cfg).await.expect("start core");
+
+    let conv_id = "self".to_string();
+    core.storage()
+        .upsert_conversation(lm_storage::ConversationRecord {
+            conv_id: conv_id.clone(),
+            conv_type: lm_storage::ConversationType::SelfChat,
+            title: "我的设备".to_string(),
+            is_pinned: true,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 1000,
+        })
+        .await
+        .expect("conv");
+    core.storage()
+        .insert_message(
+            lm_storage::MessageRecord {
+                msg_id: "m_fix6_1".to_string(),
+                conv_id: conv_id.clone(),
+                sender_uid: id_to_hex(&core.user_id()),
+                sender_did: id_to_hex(&core.device_id()),
+                msg_type: lm_storage::MessageType::File,
+                content: "方案.pdf".to_string(),
+                reply_to_id: None,
+                status: lm_storage::MessageStatus::Delivered,
+                created_at: 1000,
+                extra_json: None,
+            },
+            None,
+        )
+        .await
+        .expect("msg");
+
+    let real_file = dir.path().join("方案.pdf");
+    std::fs::write(&real_file, b"PDF-CONTENT").expect("write file");
+    let real_path = real_file.to_string_lossy().into_owned();
+
+    for (tid, st) in [
+        ("t_done", lm_storage::TransferState::Done),
+        ("t_fail", lm_storage::TransferState::Failed),
+        ("t_cancel", lm_storage::TransferState::Canceled),
+        ("t_running", lm_storage::TransferState::Transferring),
+    ] {
+        core.storage()
+            .upsert_file_transfer(lm_storage::FileTransferRecord {
+                transfer_id: tid.to_string(),
+                msg_id: "m_fix6_1".to_string(),
+                direction: lm_storage::TransferDirection::Send,
+                peer_did: id_to_hex(&core.device_id()),
+                file_name: "方案.pdf".to_string(),
+                rel_path: String::new(),
+                total_size: 11,
+                chunk_size: 1024,
+                blake3_hash: None,
+                local_path: real_path.clone(),
+                chunk_bitmap: vec![],
+                transferred: 11,
+                state: st,
+                updated_at: 1000,
+            })
+            .await
+            .expect("upsert ft");
+    }
+
+    // Active transfer cannot be deleted directly.
+    assert!(
+        core.delete_transfer_record("t_running".to_string())
+            .await
+            .is_err()
+    );
+
+    // Ended transfer can be deleted without touching disk file.
+    assert!(
+        core.delete_transfer_record("t_done".to_string())
+            .await
+            .expect("delete done")
+    );
+    assert!(real_file.is_file());
+
+    // Bulk clear failed & canceled leaves active transfer intact.
+    let cleared = core
+        .clear_transfer_records(lm_core::TransferCleanupScope::FailedAndCanceled)
+        .await
+        .expect("clear failed/canceled");
+    assert_eq!(cleared, 2);
+    assert!(real_file.is_file());
+
+    let remaining = core
+        .storage()
+        .list_all_file_transfers_with_conv()
+        .await
+        .expect("list");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].0.transfer_id, "t_running");
+
+    core.shutdown().await;
+}

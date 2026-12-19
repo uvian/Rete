@@ -237,6 +237,12 @@ impl TransferState {
             }),
         }
     }
+
+    /// Returns `true` when the transfer has reached a terminal state and its history record
+    /// can be safely removed without interrupting an active transfer.
+    pub const fn is_ended(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Canceled)
+    }
 }
 
 /// Contact record (`peers` table).

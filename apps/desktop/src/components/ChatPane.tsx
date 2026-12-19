@@ -27,6 +27,7 @@ import {
   CornerUpLeft,
   Dices,
   ExternalLink,
+  Eye,
   FileText,
   Folder,
   FolderOpen,
@@ -107,6 +108,7 @@ import {
 } from "./ReactionPickerBar";
 import { Avatar } from "./ui/Avatar";
 import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
+import { EmojiGlyph, EmojiText } from "./ui/EmojiGlyph";
 import { LazyThumbImage } from "./ui/LazyThumbImage";
 import { Tooltip } from "./ui/Tooltip";
 import type { UnifiedSearchTab } from "./UnifiedSearchModal";
@@ -257,24 +259,167 @@ function parseFolderSummary(content: string): {
   folderName: string;
   totalFiles?: number;
   totalBytes?: number;
+  localPath?: string;
 } {
   try {
     const parsed = JSON.parse(content) as {
       folder_name?: string;
       total_files?: number;
       total_bytes?: number;
+      local_path?: string;
     };
     if (parsed && typeof parsed.folder_name === "string") {
       return {
         folderName: parsed.folder_name,
         totalFiles: parsed.total_files,
         totalBytes: parsed.total_bytes,
+        localPath:
+          typeof parsed.local_path === "string" && parsed.local_path.trim()
+            ? parsed.local_path.trim()
+            : undefined,
       };
     }
   } catch {
     // Plain folder name fallback
   }
   return { folderName: content };
+}
+
+function hasUsableLocalTransferPath(ft: TransferDto): boolean {
+  return (
+    Boolean(ft.local_path && ft.local_path.trim().length > 0) &&
+    (ft.local_exists || ft.state === "done" || ft.direction === "send")
+  );
+}
+
+function stripTrailingPathSegments(rawPath: string, count: number): string {
+  if (count <= 0) return rawPath;
+  const trimmed = rawPath.replace(/[\\/]+$/, "");
+  let current = trimmed;
+  for (let i = 0; i < count; i += 1) {
+    const idx = Math.max(current.lastIndexOf("\\"), current.lastIndexOf("/"));
+    if (idx <= 0) return rawPath;
+    // Preserve drive root like "D:\"
+    if (idx === 2 && current[1] === ":") {
+      return current.slice(0, 3);
+    }
+    current = current.slice(0, idx);
+  }
+  return current || rawPath;
+}
+
+function resolveFolderRootFromTransfer(ft: TransferDto): string {
+  const local = ft.local_path.trim();
+  const relSegments = ft.rel_path
+    .split(/[\\/]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (relSegments.length > 1) {
+    return stripTrailingPathSegments(local, relSegments.length - 1);
+  }
+  return stripTrailingPathSegments(local, 1);
+}
+
+interface ResolvedMessageMediaTarget {
+  openPath: string | null;
+  revealPath: string | null;
+  lightboxId: string | null;
+  imageTransfer: TransferDto | null;
+  isFolder: boolean;
+}
+
+function resolveMessageMediaTarget(
+  msg: MessageDto,
+  preferredTransferId?: string | null,
+): ResolvedMessageMediaTarget {
+  if (preferredTransferId) {
+    const exact = msg.transfers.find(
+      (ft) => ft.transfer_id === preferredTransferId && hasUsableLocalTransferPath(ft),
+    );
+    if (exact) {
+      const isImg =
+        exact.is_image ||
+        msg.msg_type === "image" ||
+        isImageName(exact.file_name);
+      return {
+        openPath: exact.local_path,
+        revealPath: exact.local_path,
+        lightboxId: isImg ? exact.transfer_id : null,
+        imageTransfer: isImg ? exact : null,
+        isFolder: false,
+      };
+    }
+  }
+
+  if (msg.sticker) {
+    const casPath = msg.sticker.local_path?.trim() || null;
+    return {
+      openPath: null,
+      revealPath: casPath,
+      lightboxId: `sticker:${msg.msg_id}`,
+      imageTransfer: null,
+      isFolder: false,
+    };
+  }
+
+  const usableTransfers = msg.transfers.filter(hasUsableLocalTransferPath);
+
+  if (msg.msg_type === "folder") {
+    const summary = parseFolderSummary(msg.content);
+    if (summary.localPath) {
+      return {
+        openPath: summary.localPath,
+        revealPath: summary.localPath,
+        lightboxId: null,
+        imageTransfer: null,
+        isFolder: true,
+      };
+    }
+    const firstFt = usableTransfers[0];
+    if (firstFt) {
+      const folderRoot = resolveFolderRootFromTransfer(firstFt);
+      return {
+        openPath: folderRoot,
+        revealPath: folderRoot,
+        lightboxId: null,
+        imageTransfer: null,
+        isFolder: true,
+      };
+    }
+  }
+
+  const firstImg = usableTransfers.find(
+    (ft) =>
+      ft.is_image || msg.msg_type === "image" || isImageName(ft.file_name),
+  );
+  if (firstImg) {
+    return {
+      openPath: firstImg.local_path,
+      revealPath: firstImg.local_path,
+      lightboxId: firstImg.transfer_id,
+      imageTransfer: firstImg,
+      isFolder: false,
+    };
+  }
+
+  const firstFile = usableTransfers[0];
+  if (firstFile) {
+    return {
+      openPath: firstFile.local_path,
+      revealPath: firstFile.local_path,
+      lightboxId: null,
+      imageTransfer: null,
+      isFolder: false,
+    };
+  }
+
+  return {
+    openPath: null,
+    revealPath: null,
+    lightboxId: null,
+    imageTransfer: null,
+    isFolder: false,
+  };
 }
 
 function buildReplyPreviewFromMessage(msg: MessageDto): ReplyPreviewDto {
@@ -449,6 +594,7 @@ export function ChatPane({
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const [msgContextMenu, setMsgContextMenu] = useState<{
     msgId: string;
+    transferId: string | null;
     x: number;
     y: number;
     selectedText: string;
@@ -652,11 +798,18 @@ export function ChatPane({
     const list: LightboxImageItem[] = [];
     for (const m of messages) {
       if (m.status === "recalled") continue;
+      if (m.sticker) {
+        list.push({
+          id: `sticker:${m.msg_id}`,
+          fileName: m.sticker.name || "图片表情",
+          localPath: m.sticker.local_path ?? "",
+          casHash: m.sticker.cas_hash,
+        });
+      }
       for (const ft of m.transfers) {
         if (
-          ft.local_path &&
-          (ft.is_image || m.msg_type === "image" || isImageName(ft.file_name)) &&
-          (ft.state === "done" || ft.direction === "send")
+          hasUsableLocalTransferPath(ft) &&
+          (ft.is_image || m.msg_type === "image" || isImageName(ft.file_name))
         ) {
           list.push({
             id: ft.transfer_id,
@@ -1263,7 +1416,11 @@ export function ChatPane({
   );
 
   const handleOpenMessageContextMenu = useCallback(
-    (e: ReactMouseEvent<HTMLElement>, msg: MessageDto) => {
+    (
+      e: ReactMouseEvent<HTMLElement>,
+      msg: MessageDto,
+      transferId: string | null = null,
+    ) => {
       e.preventDefault();
       e.stopPropagation();
       const selectedText = window.getSelection()?.toString().trim() ?? "";
@@ -1271,6 +1428,7 @@ export function ChatPane({
       setFloatingReaction(null);
       setMsgContextMenu({
         msgId: msg.msg_id,
+        transferId,
         x: e.clientX,
         y: e.clientY,
         selectedText,
@@ -1290,15 +1448,14 @@ export function ChatPane({
     const msg = contextMenuMsg;
     const isSelf = msg.sender_uid === selfUserId;
     const hasSelection = msgContextMenu.selectedText.length > 0;
-    const doneLocalTransfer = msg.transfers.find(
-      (ft) => ft.local_path && (ft.state === "done" || ft.direction === "send"),
+    const mediaTarget = resolveMessageMediaTarget(
+      msg,
+      msgContextMenu.transferId,
     );
-    const doneImageTransfer = msg.transfers.find(
-      (ft) =>
-        ft.local_path &&
-        (ft.is_image || msg.msg_type === "image" || isImageName(ft.file_name)) &&
-        (ft.state === "done" || ft.direction === "send"),
-    );
+    const doneImageTransfer = mediaTarget.imageTransfer;
+    const lightboxIdx = mediaTarget.lightboxId
+      ? conversationImages.findIndex((it) => it.id === mediaTarget.lightboxId)
+      : -1;
 
     const primaryItems: ContextMenuGroup["items"] = [];
     if (msg.status !== "recalled" && msg.msg_type !== "system") {
@@ -1396,21 +1553,33 @@ export function ChatPane({
       );
     }
 
-    if (doneLocalTransfer) {
-      primaryItems.push(
-        {
+    if (msg.status !== "recalled") {
+      if (lightboxIdx >= 0) {
+        primaryItems.push({
+          id: "view-original-image",
+          label: "查看原图",
+          icon: Eye,
+          onSelect: () => setLightboxIndex(lightboxIdx),
+        });
+      }
+      if (mediaTarget.openPath) {
+        const targetOpen = mediaTarget.openPath;
+        primaryItems.push({
           id: "open-file",
-          label: "打开文件",
+          label: mediaTarget.isFolder ? "打开文件夹" : "打开文件",
           icon: ExternalLink,
-          onSelect: () => void onOpenFile(doneLocalTransfer.local_path),
-        },
-        {
+          onSelect: () => void onOpenFile(targetOpen),
+        });
+      }
+      if (mediaTarget.revealPath) {
+        const targetReveal = mediaTarget.revealPath;
+        primaryItems.push({
           id: "reveal-file",
           label: "在文件夹中显示",
           icon: FolderSearch,
-          onSelect: () => void onRevealFile(doneLocalTransfer.local_path),
-        },
-      );
+          onSelect: () => void onRevealFile(targetReveal),
+        });
+      }
     }
 
     const lifecycleItems: ContextMenuGroup["items"] = [];
@@ -1453,6 +1622,7 @@ export function ChatPane({
     return groups;
   }, [
     conversation,
+    conversationImages,
     contextMenuMsg,
     msgContextMenu,
     selfUserId,
@@ -1786,7 +1956,7 @@ export function ChatPane({
                         : "line-clamp-1"
                     }
                   >
-                    {group.announcement}
+                    <EmojiText text={group.announcement} />
                   </span>
                 </div>
               </div>
@@ -2013,7 +2183,7 @@ export function ChatPane({
                                 className="shrink-0 text-[var(--lm-brand)]"
                               />
                               <span className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">
-                                {msg.content}
+                                <EmojiText text={msg.content} />
                               </span>
                               {conversation.conv_type === "group" && group ? (
                                 <button
@@ -2220,7 +2390,7 @@ export function ChatPane({
                                       ) : null}
 
                                       <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
-                                        {msg.content}
+                                        <EmojiText text={msg.content} />
                                       </p>
                                     </div>
                                   ) : msg.sticker ? (
@@ -2244,7 +2414,18 @@ export function ChatPane({
                                           />
                                         </div>
                                       ) : null}
-                                      <StickerBubble sticker={msg.sticker} />
+                                      <StickerBubble
+                                        sticker={msg.sticker}
+                                        onOpenPreview={() => {
+                                          const idx =
+                                            conversationImages.findIndex(
+                                              (it) =>
+                                                it.id ===
+                                                `sticker:${msg.msg_id}`,
+                                            );
+                                          if (idx >= 0) setLightboxIndex(idx);
+                                        }}
+                                      />
                                     </div>
                                   ) : (
                                     <div className="min-w-0 max-w-full space-y-2">
@@ -2252,6 +2433,8 @@ export function ChatPane({
                                       msg.transfers.length === 0 ? (
                                         <FolderSummaryCard
                                           content={msg.content}
+                                          onOpenFile={onOpenFile}
+                                          onRevealFile={onRevealFile}
                                         />
                                       ) : null}
 
@@ -2270,13 +2453,13 @@ export function ChatPane({
                                       ) : null}
 
                                       {msg.transfers.slice(0, 6).map((ft) => {
+                                        const canOpenLocal =
+                                          hasUsableLocalTransferPath(ft);
                                         const isImageTransfer =
-                                          Boolean(ft.local_path) &&
+                                          canOpenLocal &&
                                           (ft.is_image ||
                                             msg.msg_type === "image" ||
-                                            isImageName(ft.file_name)) &&
-                                          (ft.state === "done" ||
-                                            ft.direction === "send");
+                                            isImageName(ft.file_name));
                                         const live =
                                           liveProgress[ft.transfer_id];
                                         const transferred =
@@ -2311,6 +2494,13 @@ export function ChatPane({
                                           return (
                                             <div
                                               key={ft.transfer_id}
+                                              onContextMenu={(e) =>
+                                                handleOpenMessageContextMenu(
+                                                  e,
+                                                  msg,
+                                                  ft.transfer_id,
+                                                )
+                                              }
                                               className="min-w-0 max-w-full overflow-hidden rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)]"
                                             >
                                               <button
@@ -2333,9 +2523,53 @@ export function ChatPane({
                                                 <span className="min-w-0 truncate">
                                                   {ft.file_name}
                                                 </span>
-                                                <span className="shrink-0 tabular-nums">
-                                                  {formatBytes(ft.total_size)}
-                                                </span>
+                                                <div className="flex shrink-0 items-center gap-1.5">
+                                                  <span className="tabular-nums">
+                                                    {formatBytes(ft.total_size)}
+                                                  </span>
+                                                  {lbIdx >= 0 ? (
+                                                    <Tooltip
+                                                      label="查看原图"
+                                                      side="top"
+                                                    >
+                                                      <button
+                                                        type="button"
+                                                        onClick={() =>
+                                                          setLightboxIndex(
+                                                            lbIdx,
+                                                          )
+                                                        }
+                                                        aria-label="查看原图"
+                                                        className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                                                      >
+                                                        <Eye
+                                                          size={12}
+                                                          strokeWidth={1.75}
+                                                        />
+                                                      </button>
+                                                    </Tooltip>
+                                                  ) : null}
+                                                  <Tooltip
+                                                    label="在文件夹中显示"
+                                                    side="top"
+                                                  >
+                                                    <button
+                                                      type="button"
+                                                      onClick={() =>
+                                                        void onRevealFile(
+                                                          ft.local_path,
+                                                        )
+                                                      }
+                                                      aria-label="在文件夹中显示"
+                                                      className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                                                    >
+                                                      <FolderSearch
+                                                        size={12}
+                                                        strokeWidth={1.75}
+                                                      />
+                                                    </button>
+                                                  </Tooltip>
+                                                </div>
                                               </div>
                                             </div>
                                           );
@@ -2344,6 +2578,13 @@ export function ChatPane({
                                         return (
                                           <div
                                             key={ft.transfer_id}
+                                            onContextMenu={(e) =>
+                                              handleOpenMessageContextMenu(
+                                                e,
+                                                msg,
+                                                ft.transfer_id,
+                                              )
+                                            }
                                             className="w-full min-w-0 max-w-full overflow-hidden rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 sm:w-80"
                                           >
                                             <div className="flex min-w-0 items-start gap-2.5">
@@ -2445,56 +2686,61 @@ export function ChatPane({
                                               </div>
                                             ) : null}
 
-                                            {ft.state === "done" &&
-                                            ft.local_path ? (
-                                              <div className="mt-2 flex items-center gap-1 border-t border-[var(--lm-border-subtle)] pt-2">
-                                                <button
-                                                  type="button"
-                                                  onClick={() =>
-                                                    void onOpenFile(
-                                                      ft.local_path,
-                                                    )
-                                                  }
-                                                  className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                                                >
-                                                  <ExternalLink
-                                                    size={12}
-                                                    strokeWidth={1.75}
-                                                  />
-                                                  打开
-                                                </button>
-                                                <button
-                                                  type="button"
-                                                  onClick={() =>
-                                                    void onRevealFile(
-                                                      ft.local_path,
-                                                    )
-                                                  }
-                                                  className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                                                >
-                                                  <FolderSearch
-                                                    size={12}
-                                                    strokeWidth={1.75}
-                                                  />
-                                                  定位文件
-                                                </button>
-                                              </div>
-                                            ) : null}
-
-                                            {ft.state === "queued" ||
+                                            {canOpenLocal ||
+                                            ft.state === "queued" ||
                                             ft.state === "transferring" ? (
-                                              <div className="mt-2 flex justify-end">
-                                                <button
-                                                  type="button"
-                                                  onClick={() =>
-                                                    void onCancelTransfer(
-                                                      ft.transfer_id,
-                                                    )
-                                                  }
-                                                  className="text-[11px] text-[var(--lm-text-muted)] hover:text-[#D83931]"
-                                                >
-                                                  取消
-                                                </button>
+                                              <div className="mt-2 flex flex-wrap items-center justify-between gap-1 border-t border-[var(--lm-border-subtle)] pt-2">
+                                                <div className="flex items-center gap-1">
+                                                  {canOpenLocal ? (
+                                                    <>
+                                                      <button
+                                                        type="button"
+                                                        onClick={() =>
+                                                          void onOpenFile(
+                                                            ft.local_path,
+                                                          )
+                                                        }
+                                                        className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                                                      >
+                                                        <ExternalLink
+                                                          size={12}
+                                                          strokeWidth={1.75}
+                                                        />
+                                                        打开文件
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        onClick={() =>
+                                                          void onRevealFile(
+                                                            ft.local_path,
+                                                          )
+                                                        }
+                                                        className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                                                      >
+                                                        <FolderSearch
+                                                          size={12}
+                                                          strokeWidth={1.75}
+                                                        />
+                                                        在文件夹中显示
+                                                      </button>
+                                                    </>
+                                                  ) : null}
+                                                </div>
+
+                                                {ft.state === "queued" ||
+                                                ft.state === "transferring" ? (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                      void onCancelTransfer(
+                                                        ft.transfer_id,
+                                                      )
+                                                    }
+                                                    className="inline-flex h-6 items-center rounded px-1.5 text-[11px] text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[#D83931]"
+                                                  >
+                                                    取消
+                                                  </button>
+                                                ) : null}
                                               </div>
                                             ) : null}
                                           </div>
@@ -2571,9 +2817,10 @@ export function ChatPane({
                                             : "border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
                                         }`}
                                       >
-                                        <span className="text-[13px] leading-none">
-                                          {rxn.emoji}
-                                        </span>
+                                        <EmojiGlyph
+                                          emoji={rxn.emoji}
+                                          size={14}
+                                        />
                                         <span className="text-[11px] tabular-nums">
                                           {rxn.count}
                                         </span>
@@ -2747,7 +2994,7 @@ export function ChatPane({
                       回复 {composerReply.sender_name}
                     </div>
                     <div className="truncate text-[11px] text-[var(--lm-text-secondary)]">
-                      {composerReply.summary}
+                      <EmojiText text={composerReply.summary} />
                     </div>
                   </div>
                 </div>
@@ -3092,6 +3339,7 @@ export function ChatPane({
             items={conversationImages}
             initialIndex={lightboxIndex}
             onClose={() => setLightboxIndex(null)}
+            onRevealFile={onRevealFile}
             onRequestOcr={(req) => setOcrTarget(req)}
             onNotify={onNotify}
           />
@@ -3223,13 +3471,21 @@ export function ChatPane({
   );
 }
 
-function StickerBubble({ sticker }: { sticker: StickerMetaDto }) {
+function StickerBubble({
+  sticker,
+  onOpenPreview,
+}: {
+  sticker: StickerMetaDto;
+  onOpenPreview?: () => void;
+}) {
   const src = useCasMediaSrc(sticker.cas_hash);
 
   return (
-    <div
+    <button
+      type="button"
+      onClick={onOpenPreview}
       title={sticker.name || "自定义表情"}
-      className="inline-flex max-h-[140px] max-w-[140px] items-center justify-center overflow-hidden rounded-lg border border-black/[0.05] bg-transparent p-0.5 transition hover:border-[var(--lm-border)] dark:border-white/[0.06]"
+      className="inline-flex max-h-[140px] max-w-[140px] items-center justify-center overflow-hidden rounded-lg border border-black/[0.05] bg-transparent p-0.5 transition hover:border-[var(--lm-border)] focus:outline-none dark:border-white/[0.06]"
     >
       {src ? (
         <img
@@ -3243,7 +3499,7 @@ function StickerBubble({ sticker }: { sticker: StickerMetaDto }) {
           加载表情...
         </div>
       )}
-    </div>
+    </button>
   );
 }
 
@@ -3302,30 +3558,60 @@ function ReplyQuoteCard({
               : "text-[var(--lm-text-secondary)]"
           }`}
         >
-          {summaryText}
+          <EmojiText text={summaryText} />
         </div>
       </div>
     </button>
   );
 }
 
-function FolderSummaryCard({ content }: { content: string }) {
+function FolderSummaryCard({
+  content,
+  onOpenFile,
+  onRevealFile,
+}: {
+  content: string;
+  onOpenFile: (path: string) => Promise<void>;
+  onRevealFile: (path: string) => Promise<void>;
+}) {
   const info = parseFolderSummary(content);
   return (
-    <div className="flex w-full min-w-0 max-w-full items-center gap-2.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 sm:max-w-72">
-      <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[#FFF3E5] text-[#E37318] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
-        <Folder size={18} strokeWidth={1.75} />
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-[13px] font-medium text-[var(--lm-text-primary)]">
-          {info.folderName}
-        </div>
-        <div className="mt-0.5 text-[11px] text-[var(--lm-text-muted)] tabular-nums">
-          {info.totalFiles !== undefined
-            ? `共 ${info.totalFiles} 个文件 · ${formatBytes(info.totalBytes ?? 0)}`
-            : "文件夹传输"}
+    <div className="w-full min-w-0 max-w-full rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 sm:w-80">
+      <div className="flex min-w-0 items-center gap-2.5">
+        <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[#FFF3E5] text-[#E37318] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+          <Folder size={18} strokeWidth={1.75} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[13px] font-medium text-[var(--lm-text-primary)]">
+            {info.folderName}
+          </div>
+          <div className="mt-0.5 text-[11px] text-[var(--lm-text-muted)] tabular-nums">
+            {info.totalFiles !== undefined
+              ? `共 ${info.totalFiles} 个文件 · ${formatBytes(info.totalBytes ?? 0)}`
+              : "文件夹传输"}
+          </div>
         </div>
       </div>
+      {info.localPath ? (
+        <div className="mt-2 flex items-center gap-1 border-t border-[var(--lm-border-subtle)] pt-2">
+          <button
+            type="button"
+            onClick={() => void onOpenFile(info.localPath!)}
+            className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+          >
+            <ExternalLink size={12} strokeWidth={1.75} />
+            打开文件
+          </button>
+          <button
+            type="button"
+            onClick={() => void onRevealFile(info.localPath!)}
+            className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+          >
+            <FolderSearch size={12} strokeWidth={1.75} />
+            在文件夹中显示
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -13,7 +13,7 @@ pub mod state;
 pub mod web_share;
 
 pub use config::{AutoReplyConfig, CoreConfig, FileTransferPolicyConfig};
-pub use engine::LimesCore;
+pub use engine::{LimesCore, TransferCleanupScope};
 pub use error::CoreError;
 pub use events::{
     AppLockResetResult, AppLockStatus, BroadcastRecipientOutcome, BroadcastReport, BroadcastStatus,

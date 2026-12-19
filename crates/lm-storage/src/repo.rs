@@ -1438,6 +1438,72 @@ pub fn list_file_transfers_by_state(
         .collect())
 }
 
+/// Lists all file transfers joined with their owning message's `conv_id` (newest first).
+pub fn list_all_file_transfers_with_conv(
+    conn: &Connection,
+) -> Result<Vec<(FileTransferRecord, Option<String>)>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
+                ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
+                ft.transferred, ft.state, ft.updated_at, m.conv_id
+         FROM file_transfers ft
+         LEFT JOIN messages m ON m.msg_id = ft.msg_id
+         ORDER BY ft.updated_at DESC",
+    )?;
+    collect_rows(stmt, [], |row| {
+        let ft = map_file_transfer(row)?;
+        let conv_id: Option<String> = row.get(14)?;
+        Ok((ft, conv_id))
+    })
+}
+
+/// Deletes a single ended (`done`, `failed`, or `canceled`) file transfer history row.
+///
+/// Only removes the database record; never touches any file on disk or the parent message row.
+pub fn delete_ended_file_transfer(
+    conn: &Connection,
+    transfer_id: &str,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "DELETE FROM file_transfers
+         WHERE transfer_id = ?1
+           AND state IN ('done', 'failed', 'canceled')",
+        params![transfer_id],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Bulk-deletes ended file transfer history rows matching `states`.
+///
+/// In-progress states (`pending_manual`, `queued`, `transferring`, `paused`) are always filtered
+/// out so active transfers can never be removed. Only removes database records; never deletes
+/// files on disk.
+pub fn clear_ended_file_transfers(
+    conn: &Connection,
+    states: &[TransferState],
+) -> Result<usize, StorageError> {
+    let mut allowed: Vec<&'static str> = Vec::new();
+    for state in states {
+        if state.is_ended() {
+            let s = state.as_str();
+            if !allowed.contains(&s) {
+                allowed.push(s);
+            }
+        }
+    }
+    if allowed.is_empty() {
+        return Ok(0);
+    }
+
+    let placeholders = (1..=allowed.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("DELETE FROM file_transfers WHERE state IN ({placeholders})");
+    let changed = conn.execute(&sql, rusqlite::params_from_iter(allowed))?;
+    Ok(changed)
+}
+
 /// Lists all non-recalled file/image transfers belonging to `conv_id`, newest first,
 /// returning `(transfer, message_created_at, sender_uid)`.
 pub fn list_conversation_transfers(

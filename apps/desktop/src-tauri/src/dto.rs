@@ -318,6 +318,7 @@ impl GroupDto {
 pub struct TransferDto {
     pub transfer_id: String,
     pub msg_id: String,
+    pub conv_id: Option<String>,
     pub direction: TransferDirection,
     pub peer_did: String,
     pub peer_name: String,
@@ -327,6 +328,7 @@ pub struct TransferDto {
     pub chunk_size: u32,
     pub blake3_hash: Option<String>,
     pub local_path: String,
+    pub local_exists: bool,
     pub transferred: u64,
     pub state: TransferState,
     pub connection_kind: UiConnectionKind,
@@ -337,13 +339,16 @@ pub struct TransferDto {
 impl TransferDto {
     pub fn from_record(
         rec: FileTransferRecord,
+        conv_id: Option<String>,
         peer_name: String,
         connection_kind: UiConnectionKind,
+        local_exists: bool,
     ) -> Self {
         let is_image = is_image_file_name(&rec.file_name);
         Self {
             transfer_id: rec.transfer_id,
             msg_id: rec.msg_id,
+            conv_id,
             direction: rec.direction,
             peer_did: rec.peer_did,
             peer_name,
@@ -353,6 +358,7 @@ impl TransferDto {
             chunk_size: rec.chunk_size,
             blake3_hash: rec.blake3_hash,
             local_path: rec.local_path,
+            local_exists,
             transferred: rec.transferred,
             state: rec.state,
             connection_kind,
@@ -360,6 +366,14 @@ impl TransferDto {
             updated_at: rec.updated_at,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevealFileResultDto {
+    /// `"revealed"` | `"parent_opened"` | `"missing_with_parent"` | `"not_found"`
+    pub status: String,
+    pub message: Option<String>,
+    pub parent_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +405,7 @@ pub struct StickerMetaDto {
     pub width: u32,
     pub height: u32,
     pub name: String,
+    pub local_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -589,17 +604,24 @@ impl MessageDto {
         ack_card: Option<AckNoticeCardDto>,
         poll_card: Option<PollCardDto>,
         raffle_card: Option<RaffleCardDto>,
+        cas_dir: &std::path::Path,
     ) -> Self {
         let sticker = rec
             .extra_json
             .as_deref()
             .and_then(lm_core::StickerExtra::parse)
-            .map(|s| StickerMetaDto {
-                cas_hash: s.cas_hash,
-                mime_type: s.mime_type,
-                width: s.width,
-                height: s.height,
-                name: s.name,
+            .map(|s| {
+                let local_path = lm_storage::cas_object_path(cas_dir, &s.cas_hash)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned());
+                StickerMetaDto {
+                    cas_hash: s.cas_hash,
+                    mime_type: s.mime_type,
+                    width: s.width,
+                    height: s.height,
+                    name: s.name,
+                    local_path,
+                }
             });
         Self {
             msg_id: rec.msg_id,

@@ -185,6 +185,8 @@ pub fn run() {
             commands::reject_pending_transfer,
             commands::cancel_transfer,
             commands::list_all_transfers,
+            commands::delete_transfer_record,
+            commands::clear_transfer_records,
             commands::reveal_in_explorer,
             commands::open_local_file,
             commands::read_image_preview,

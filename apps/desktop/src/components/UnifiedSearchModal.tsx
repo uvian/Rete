@@ -2008,6 +2008,7 @@ export function UnifiedSearchModal({
           items={lightboxItems}
           initialIndex={lightboxIndex}
           onClose={() => setLightboxIndex(null)}
+          onRevealFile={onRevealFile}
           onNotify={onNotify}
         />
       ) : null}

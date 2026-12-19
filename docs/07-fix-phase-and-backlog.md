@@ -19,6 +19,7 @@
 | **Fix-4** | Schema v2 无损升级地基、离线表情生态与 Telegram 表情评论 | `lm-storage` (`0002`)、`lm-proto`、`lm-core`、`apps/desktop` | **v1 → v2（自动备份+增量无损）** | ✅ 已完成 | `feat(core,desktop): add lossless schema v2 migration, offline emoji/stickers, telegram reactions, and invisible/dnd presence polish` |
 | **Fix-5** | 重构「工作台」（剪贴板历史 / 常用短语 / 抓阄）与强回执/投票卡片 | `lm-storage`、`lm-proto`、`lm-core`、`apps/desktop` | 复用 v2 表与 `extra_json` | ✅ 已完成 | `feat(desktop,core): redesign workbench with clipboard history, quick phrases, and ack/poll cards` |
 | **Fix-5B** | 群聊实时互动抓阄 / 盲盒抽签卡片（可复验公平性 & 离线同步补偿） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 无（复用 v2 `messages.extra_json`） | ✅ 已完成 | `feat(desktop,core): add live interactive group raffle cards with verifiable fairness` |
+| **Fix-6** | 全链路「直达文件所在位置」、传输中心检索/清理/消息溯源与离线无黑边 Emoji | `lm-storage`、`lm-core`、`apps/desktop` | 无 | ✅ 已完成 | `fix(desktop,storage): add transfer history search/cleanup, reliable file reveal, and clean offline emoji` |
 | **V1.1-A** | 局域网 P2P Ed25519 签名自动更新（最高优先级） | `lm-proto`、`lm-crypto`、`lm-net`、`lm-core`、`apps/desktop` | 无 | 🗓️ Backlog | - |
 | **V1.1-B** | 局域网“临时共享柜”（替代 Windows SMB 共享） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 按需增量 v3 | 🗓️ Backlog | - |
 | **V1.1-C** | 纯内网低延迟“看屏幕 + 画笔标注”（依赖 Session 7B 捕获底座） | `lm-proto`、`lm-net`、`lm-core`、`apps/desktop` | 无 | 🗓️ Backlog | - |
@@ -206,6 +207,22 @@
 - **验收标准**：
   - `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1`、`pnpm typecheck && pnpm build`、`apps/desktop/src-tauri` `cargo clippy --all-targets -- -D warnings` 全绿，覆盖 `lm-proto` 编解码校验与 `lm-core` 端到端确定性、公平性及离线 `SyncBatch` 同步测试。
 - **完成 Commit**：`feat(desktop,core): add live interactive group raffle cards with verifiable fairness`
+
+---
+
+### Fix-6：全链路「直达文件所在位置」、传输中心检索清理与离线无黑边 Emoji
+
+- **目标**：修复 Windows 资源管理器定位含空格/中文路径时的失效问题，补齐聊天与传输中心全链路文件定位/历史管理/消息跳转，并用 100% 离线无黑边 Twemoji SVG 替代 Windows 粗黑边系统 Emoji。
+- **具体任务**：
+  1. **全链路「直达文件所在位置」**：
+     - `apps/desktop/src-tauri/src/commands.rs` 重构 `reveal_in_explorer`：Windows 下优先调用 Win32 原生 `SHOpenFolderAndSelectItems`，并以 `raw_arg` 正确转义的 `explorer.exe /select,"..."` 作为兜底，规范化 `\\?\` / `\\?\UNC\` / 斜杠路径；当目标文件已被外部移动或删除时返回明确提示并支持一键打开尚存在的父目录。
+     - `ChatPane.tsx` 与 `ImageLightbox.tsx` 补全普通文件、文件夹、图片（含粘贴发送与 CAS 图片、已发送但非 `done` 态本地文件、已接收文件）的路径解析，右键菜单与卡片底部稳定提供「打开文件」「在文件夹中显示」（图片同时提供「查看原图」）。
+  2. **「传输中心」记录检索、管理与溯源**：
+     - `lm-storage`、`lm-core` 与 `src-tauri` 补齐单条删除已结束记录与按范围批量清理（已完成 / 失败与取消 / 全部已结束）接口，自动跳过进行中任务且绝不删除本地磁盘文件。
+     - `TransferCenterPane.tsx` 顶部新增紧凑实时搜索栏（支持文件名、相对路径、同事名）与「清理记录」Portal 下拉菜单（带二次确认弹窗），每条记录补齐单条删除、「定位文件」与「定位消息」（跳转至对应会话并高亮原消息）。
+  3. **100% 离线无黑边 Emoji**：
+     - 基于 `@twemoji/svg` 按需静态打包 `emojiData.ts` 与快捷反应覆盖的 184 个离线 SVG 资源（零公网 CDN URL），封装 `<EmojiGlyph />` 与 `<EmojiText />`，全面覆盖表情选择器、快捷反应条、消息底部反应胶囊、聊天气泡正文、引用摘要与会话列表预览，底层仍保留标准 Unicode 文本。
+- **完成 Commit**：`fix(desktop,storage): add transfer history search/cleanup, reliable file reveal, and clean offline emoji`
 
 ---
 

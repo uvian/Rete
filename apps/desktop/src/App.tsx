@@ -51,6 +51,7 @@ import type {
   PollMode,
   QuickPhraseDto,
   ThemeMode,
+  TransferCleanupScope,
   UiCoreEvent,
   UiPresence,
   UpdateAppSettingsPatch,
@@ -65,6 +66,10 @@ interface ToastNotice {
   id: number;
   message: string;
   tone: "info" | "error";
+  action?: {
+    label: string;
+    onClick: () => void;
+  };
 }
 
 function getInitialSendMode(): "enter" | "ctrl_enter" {
@@ -264,6 +269,7 @@ function buildBrowserPreviewData(): {
       {
         transfer_id: "preview-tr-1",
         msg_id: "preview-m2",
+        conv_id: `dm:${peer1Uid}`,
         direction: "recv",
         peer_did: "dev-p1",
         peer_name: "张建国",
@@ -272,12 +278,33 @@ function buildBrowserPreviewData(): {
         total_size: 28_450_120,
         chunk_size: 1_048_576,
         blake3_hash: null,
-        local_path: "",
+        local_path: "D:\\LimesData\\RecvFiles\\2026-12\\张建国\\B2地下室配筋校审意见_20261218.pdf",
+        local_exists: true,
         transferred: 28_450_120,
         state: "done",
         connection_kind: "direct",
         is_image: false,
         updated_at: now - 180_000,
+      },
+      {
+        transfer_id: "preview-tr-2",
+        msg_id: "preview-g2",
+        conv_id: "grp:preview-group-1",
+        direction: "send",
+        peer_did: "dev-p2",
+        peer_name: "陈思雨",
+        file_name: "A3地块结构终版图纸.dwg",
+        rel_path: "施工图会审\\结构专业",
+        total_size: 46_200_000,
+        chunk_size: 1_048_576,
+        blake3_hash: null,
+        local_path: "D:\\Projects\\施工图会审\\结构专业\\A3地块结构终版图纸.dwg",
+        local_exists: true,
+        transferred: 12_400_000,
+        state: "canceled",
+        connection_kind: "relayed",
+        is_image: false,
+        updated_at: now - 540_000,
       },
     ],
     network_status: {
@@ -421,7 +448,7 @@ function buildBrowserPreviewData(): {
         sender_did: "dev-self",
         sender_name: "林工",
         msg_type: "text",
-        content: "收到，我这边核对完地下室配筋图马上发你。",
+        content: "收到👍，我这边核对完地下室配筋图马上发你🙏🎉",
         extra_json: null,
         sticker: null,
         ack_card: null,
@@ -867,14 +894,63 @@ export function App() {
   activeConvIdRef.current = activeConvId;
 
   const notify = useCallback(
-    (message: string, tone: "info" | "error" = "info") => {
+    (
+      message: string,
+      tone: "info" | "error" = "info",
+      action?: { label: string; onClick: () => void },
+    ) => {
       const id = toastIdRef.current++;
-      setToasts((prev) => [...prev.slice(-2), { id, message, tone }]);
+      setToasts((prev) => [...prev.slice(-2), { id, message, tone, action }]);
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 3600);
+      }, action ? 6500 : 3600);
     },
     [],
+  );
+
+  const handleOpenFile = useCallback(
+    async (path: string) => {
+      if (!isTauriRuntime()) {
+        notify(`预览模式：打开文件 ${path}`);
+        return;
+      }
+      try {
+        await limesApi.openLocalFile(path);
+      } catch (err) {
+        notify(`打开文件失败：${String(err)}`, "error");
+      }
+    },
+    [notify],
+  );
+
+  const handleRevealFile = useCallback(
+    async (path: string) => {
+      if (!isTauriRuntime()) {
+        notify(`预览模式：定位文件 ${path}`);
+        return;
+      }
+      try {
+        const res = await limesApi.revealInExplorer(path, false);
+        if (res.status === "missing_with_parent" && res.parent_path) {
+          const parentDir = res.parent_path;
+          notify(res.message ?? "原文件已被移动或删除", "info", {
+            label: "打开所在目录",
+            onClick: () => {
+              void limesApi.openLocalFile(parentDir).catch((e) => {
+                notify(`打开所在目录失败：${String(e)}`, "error");
+              });
+            },
+          });
+        } else if (res.status === "parent_opened" && res.message) {
+          notify(res.message, "info");
+        } else if (res.status === "not_found") {
+          notify(res.message ?? "原文件及所在目录均已不存在", "error");
+        }
+      } catch (err) {
+        notify(`定位文件失败：${String(err)}`, "error");
+      }
+    },
+    [notify],
   );
 
   useEffect(() => {
@@ -3028,20 +3104,8 @@ export function App() {
                 notify(`取消失败：${String(err)}`, "error");
               }
             }}
-            onRevealFile={async (path) => {
-              try {
-                await limesApi.revealInExplorer(path);
-              } catch (err) {
-                notify(`定位文件失败：${String(err)}`, "error");
-              }
-            }}
-            onOpenFile={async (path) => {
-              try {
-                await limesApi.openLocalFile(path);
-              } catch (err) {
-                notify(`打开文件失败：${String(err)}`, "error");
-              }
-            }}
+            onRevealFile={handleRevealFile}
+            onOpenFile={handleOpenFile}
             onSaveDraftLocal={(convId, content, replyId) => {
               setDraftsByConv((prev) => {
                 const next = { ...prev };
@@ -3190,20 +3254,66 @@ export function App() {
               notify(`取消失败：${String(err)}`, "error");
             }
           }}
-          onRevealFile={async (path) => {
+          onDeleteTransfer={async (tid) => {
+            if (!isTauriRuntime()) {
+              setSnapshot((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      transfers: prev.transfers.filter(
+                        (tr) => tr.transfer_id !== tid,
+                      ),
+                    }
+                  : prev,
+              );
+              notify("已删除传输记录");
+              return;
+            }
             try {
-              await limesApi.revealInExplorer(path);
+              await limesApi.deleteTransferRecord(tid);
+              notify("已删除传输记录");
+              await refreshSnapshot();
             } catch (err) {
-              notify(`定位文件失败：${String(err)}`, "error");
+              notify(`删除记录失败：${String(err)}`, "error");
             }
           }}
-          onOpenFile={async (path) => {
+          onClearTransfers={async (scope: TransferCleanupScope) => {
+            if (!isTauriRuntime()) {
+              setSnapshot((prev) => {
+                if (!prev) return prev;
+                const keep = prev.transfers.filter((tr) => {
+                  if (scope === "done") return tr.state !== "done";
+                  if (scope === "failed_and_canceled") {
+                    return tr.state !== "failed" && tr.state !== "canceled";
+                  }
+                  return (
+                    tr.state !== "done" &&
+                    tr.state !== "failed" &&
+                    tr.state !== "canceled"
+                  );
+                });
+                return { ...prev, transfers: keep };
+              });
+              notify("已清理传输记录");
+              return;
+            }
             try {
-              await limesApi.openLocalFile(path);
+              const removed = await limesApi.clearTransferRecords(scope);
+              notify(
+                removed > 0
+                  ? `已清理 ${removed} 条传输记录（本地文件未受影响）`
+                  : "没有可清理的已结束记录",
+              );
+              await refreshSnapshot();
             } catch (err) {
-              notify(`打开文件失败：${String(err)}`, "error");
+              notify(`清理记录失败：${String(err)}`, "error");
             }
           }}
+          onJumpToMessage={(convId, msgId) => {
+            void handleJumpToConversation(convId, msgId);
+          }}
+          onRevealFile={handleRevealFile}
+          onOpenFile={handleOpenFile}
           onToggleRelay={handleToggleRelay}
           onRefreshDiscovery={handleRefreshDiscovery}
         />
@@ -3589,20 +3699,8 @@ export function App() {
             void handleJumpToConversation(cid, mid);
           }}
           onJumpToDate={handleJumpToDate}
-          onOpenFile={async (path) => {
-            try {
-              await limesApi.openLocalFile(path);
-            } catch (err) {
-              notify(`打开文件失败：${String(err)}`, "error");
-            }
-          }}
-          onRevealFile={async (path) => {
-            try {
-              await limesApi.revealInExplorer(path);
-            } catch (err) {
-              notify(`定位文件失败：${String(err)}`, "error");
-            }
-          }}
+          onOpenFile={handleOpenFile}
+          onRevealFile={handleRevealFile}
           onNotify={notify}
           onClose={() => setSearchModalState(null)}
         />
@@ -3656,6 +3754,18 @@ export function App() {
                 />
               )}
               <span className="flex-1">{t.message}</span>
+              {t.action ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    t.action?.onClick();
+                    setToasts((prev) => prev.filter((item) => item.id !== t.id));
+                  }}
+                  className="shrink-0 rounded bg-[var(--lm-brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--lm-brand)] transition hover:bg-[var(--lm-brand)] hover:text-white"
+                >
+                  {t.action.label}
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={() =>

@@ -124,9 +124,18 @@ export interface GroupDto {
   updated_at: number;
 }
 
+export type TransferCleanupScope = "done" | "failed_and_canceled" | "all_ended";
+
+export interface RevealFileResultDto {
+  status: "revealed" | "parent_opened" | "missing_with_parent" | "not_found";
+  message: string | null;
+  parent_path: string | null;
+}
+
 export interface TransferDto {
   transfer_id: string;
   msg_id: string;
+  conv_id: string | null;
   direction: TransferDirection;
   peer_did: string;
   peer_name: string;
@@ -136,6 +145,7 @@ export interface TransferDto {
   chunk_size: number;
   blake3_hash: string | null;
   local_path: string;
+  local_exists: boolean;
   transferred: number;
   state: TransferState;
   connection_kind: UiConnectionKind;
@@ -169,6 +179,7 @@ export interface StickerMetaDto {
   width: number;
   height: number;
   name: string;
+  local_path: string | null;
 }
 
 export interface CustomStickerDto {

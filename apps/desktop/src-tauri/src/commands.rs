@@ -5,7 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use lm_core::{
-    BroadcastStatus, LimesCore, SELF_CONV_ID, SendMessageReport, dm_conv_id, hex_to_id, id_to_hex,
+    BroadcastStatus, LimesCore, SELF_CONV_ID, SendMessageReport, TransferCleanupScope, dm_conv_id,
+    hex_to_id, id_to_hex,
 };
 use lm_net::{PeerRoute, Route};
 use lm_proto::UserId;
@@ -22,8 +23,8 @@ use crate::dto::{
     ConversationDto, CustomStickerDto, DraftDto, DroppedItemInfoDto, GroupDto, GroupReadStatusDto,
     MessageDto, MessageReactionDto, NetworkStatusDto, PeerDto, PollCardDto, PollJielongEntryDto,
     PollOptionDto, RaffleBlindBoxDrawDto, RaffleCardDto, RaffleGroupTeamDto, RaffleParticipantDto,
-    RaffleUnclaimedLotDto, ReplyPreviewDto, SelfProfileDto, TransferDto, UiConnectionKind,
-    UiPresence, WorkbenchSnapshotDto, is_image_file_name, mime_for_image_name,
+    RaffleUnclaimedLotDto, ReplyPreviewDto, RevealFileResultDto, SelfProfileDto, TransferDto,
+    UiConnectionKind, UiPresence, WorkbenchSnapshotDto, is_image_file_name, mime_for_image_name,
 };
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::state::DesktopAppState;
@@ -213,19 +214,27 @@ async fn ensure_self_conversation_exists(core: &LimesCore) -> Result<(), String>
     Ok(())
 }
 
+async fn check_paths_exist_batch(paths: Vec<String>) -> Vec<bool> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|p| {
+                let trimmed = p.trim();
+                !trimmed.is_empty() && Path::new(trimmed).exists()
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 async fn list_all_transfers_inner(core: &LimesCore) -> Result<Vec<TransferDto>, String> {
-    let states = vec![
-        TransferState::PendingManual,
-        TransferState::Queued,
-        TransferState::Transferring,
-        TransferState::Paused,
-        TransferState::Done,
-        TransferState::Failed,
-        TransferState::Canceled,
-    ];
     let records = core
         .storage()
-        .list_file_transfers_by_state(states)
+        .list_all_file_transfers_with_conv()
         .await
         .map_err(err_str)?;
     let routes = core.routes();
@@ -233,8 +242,16 @@ async fn list_all_transfers_inner(core: &LimesCore) -> Result<Vec<TransferDto>, 
     let peer_names = build_peer_name_map(core).await;
     let self_did_hex = id_to_hex(&core.device_id());
 
+    let exist_flags = check_paths_exist_batch(
+        records
+            .iter()
+            .map(|(rec, _)| rec.local_path.clone())
+            .collect(),
+    )
+    .await;
+
     let mut out = Vec::with_capacity(records.len());
-    for rec in records {
+    for (idx, (rec, conv_id)) in records.into_iter().enumerate() {
         let conn_kind = conn_map
             .get(&rec.peer_did)
             .cloned()
@@ -251,7 +268,14 @@ async fn list_all_transfers_inner(core: &LimesCore) -> Result<Vec<TransferDto>, 
         } else {
             rec.peer_did.chars().take(10).collect()
         };
-        out.push(TransferDto::from_record(rec, peer_name, conn_kind));
+        let local_exists = exist_flags.get(idx).copied().unwrap_or(false);
+        out.push(TransferDto::from_record(
+            rec,
+            conv_id,
+            peer_name,
+            conn_kind,
+            local_exists,
+        ));
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
     Ok(out)
@@ -694,6 +718,7 @@ pub(crate) async fn hydrate_messages(
         }
     };
 
+    let cas_dir = core.storage().layout().cas_dir();
     let mut out = Vec::with_capacity(records.len());
     for rec in records {
         let sender_name = peer_names
@@ -715,9 +740,18 @@ pub(crate) async fn hydrate_messages(
             .list_file_transfers_for_message(rec.msg_id.clone())
             .await
             .unwrap_or_default();
+        let exist_flags = check_paths_exist_batch(
+            transfers_raw
+                .iter()
+                .map(|ft| ft.local_path.clone())
+                .collect(),
+        )
+        .await;
+        let msg_conv_id = rec.conv_id.clone();
         let transfers = transfers_raw
             .into_iter()
-            .map(|ft| {
+            .enumerate()
+            .map(|(idx, ft)| {
                 let conn_kind = conn_map
                     .get(&ft.peer_did)
                     .cloned()
@@ -726,7 +760,14 @@ pub(crate) async fn hydrate_messages(
                     .get(&ft.peer_did)
                     .cloned()
                     .unwrap_or_else(|| sender_name.clone());
-                TransferDto::from_record(ft, p_name, conn_kind)
+                let local_exists = exist_flags.get(idx).copied().unwrap_or(false);
+                TransferDto::from_record(
+                    ft,
+                    Some(msg_conv_id.clone()),
+                    p_name,
+                    conn_kind,
+                    local_exists,
+                )
             })
             .collect();
 
@@ -1074,6 +1115,7 @@ pub(crate) async fn hydrate_messages(
             ack_card,
             poll_card,
             raffle_card,
+            &cas_dir,
         ));
     }
 
@@ -1588,6 +1630,22 @@ async fn record_local_self_file(core: &LimesCore, path: &Path) -> Result<(), Str
         MessageType::File
     };
 
+    let content = if meta.is_dir() {
+        let dir_path = path.to_path_buf();
+        let inspected = tokio::task::spawn_blocking(move || inspect_path_blocking(&dir_path))
+            .await
+            .map_err(err_str)??;
+        serde_json::json!({
+            "folder_name": inspected.name,
+            "total_files": inspected.file_count,
+            "total_bytes": inspected.total_bytes,
+            "local_path": inspected.path,
+        })
+        .to_string()
+    } else {
+        name.clone()
+    };
+
     ensure_self_conversation_exists(core).await?;
     core.storage()
         .insert_message(
@@ -1597,7 +1655,7 @@ async fn record_local_self_file(core: &LimesCore, path: &Path) -> Result<(), Str
                 sender_uid: self_uid,
                 sender_did: self_did.clone(),
                 msg_type,
-                content: name.clone(),
+                content,
                 reply_to_id: None,
                 status: MessageStatus::Delivered,
                 created_at: now_ms,
@@ -1803,59 +1861,286 @@ pub async fn list_all_transfers(
 }
 
 #[tauri::command]
-pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
-    let target = PathBuf::from(&path);
-    if !target.exists() {
-        return Err(format!("文件或目录不存在: {path}"));
-    }
-    let canonical = target.canonicalize().unwrap_or(target);
-    let display_path = canonical
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_string();
+pub async fn delete_transfer_record(
+    state: State<'_, DesktopAppState>,
+    transfer_id: String,
+) -> Result<bool, String> {
+    state
+        .core
+        .delete_transfer_record(transfer_id)
+        .await
+        .map_err(err_str)
+}
 
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{display_path}"))
-            .spawn()
-            .map_err(|e| format!("无法启动资源管理器: {e}"))?;
-        Ok(())
+#[tauri::command]
+pub async fn clear_transfer_records(
+    state: State<'_, DesktopAppState>,
+    scope: TransferCleanupScope,
+) -> Result<usize, String> {
+    state
+        .core
+        .clear_transfer_records(scope)
+        .await
+        .map_err(err_str)
+}
+
+pub(crate) fn normalize_windows_shell_path_str(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let without_prefix = if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = trimmed.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut normalized = without_prefix.replace('/', r"\");
+    // Collapse redundant inner backslashes while preserving leading UNC `\\`.
+    if let Some(rest) = normalized.strip_prefix(r"\\") {
+        let mut collapsed = String::from(r"\\");
+        let mut prev_slash = false;
+        for ch in rest.chars() {
+            if ch == '\\' {
+                if !prev_slash {
+                    collapsed.push(ch);
+                }
+                prev_slash = true;
+            } else {
+                collapsed.push(ch);
+                prev_slash = false;
+            }
+        }
+        normalized = collapsed;
+    } else {
+        let mut collapsed = String::with_capacity(normalized.len());
+        let mut prev_slash = false;
+        for ch in normalized.chars() {
+            if ch == '\\' {
+                if !prev_slash {
+                    collapsed.push(ch);
+                }
+                prev_slash = true;
+            } else {
+                collapsed.push(ch);
+                prev_slash = false;
+            }
+        }
+        normalized = collapsed;
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = display_path;
-        Err("当前系统暂不支持 explorer /select".to_string())
+    // Preserve drive root `D:\`, strip trailing `\` elsewhere.
+    while normalized.ends_with('\\') {
+        let bytes = normalized.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        normalized.pop();
     }
+    normalized
+}
+
+fn normalize_existing_path(path: &Path) -> String {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    normalize_windows_shell_path_str(&resolved.to_string_lossy())
+}
+
+fn find_existing_parent_dir(path: &Path) -> Option<PathBuf> {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if !dir.as_os_str().is_empty() && dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn reveal_path_windows_blocking(display_path: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+
+    let wide: Vec<u16> = display_path
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // Primary: Win32 native `SHOpenFolderAndSelectItems` (exact selection regardless of spaces,
+    // CJK characters, commas, or parentheses, and reuses existing Explorer windows cleanly).
+    let native_ok = unsafe {
+        let hr_init = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let need_uninit = hr_init == 0 || hr_init == 1;
+        let pidl = ILCreateFromPathW(wide.as_ptr());
+        let ok = if !pidl.is_null() {
+            let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+            ILFree(pidl);
+            hr >= 0
+        } else {
+            false
+        };
+        if need_uninit {
+            CoUninitialize();
+        }
+        ok
+    };
+
+    if native_ok {
+        return Ok(());
+    }
+
+    // Fallback: `explorer.exe /select,"<path>"` passed with `raw_arg` so `/select,` is never
+    // wrapped inside quotes by Rust's default Windows argument quoting.
+    let safe_path = display_path.replace('"', "");
+    std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{safe_path}\""))
+        .spawn()
+        .map_err(|e| format!("无法启动资源管理器: {e}"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn open_path_windows_blocking(display_path: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = display_path
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: Null-terminated UTF-16 strings passed to Win32 `ShellExecuteW`.
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (ret as isize) > 32 {
+        return Ok(());
+    }
+
+    std::process::Command::new("explorer.exe")
+        .arg(display_path)
+        .spawn()
+        .map_err(|e| format!("无法打开目标路径: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn reveal_in_explorer(
+    path: String,
+    open_parent_if_missing: Option<bool>,
+) -> Result<RevealFileResultDto, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("文件路径为空".to_string());
+    }
+    let open_parent = open_parent_if_missing.unwrap_or(false);
+
+    tokio::task::spawn_blocking(move || -> Result<RevealFileResultDto, String> {
+        let target = PathBuf::from(&trimmed);
+        let file_label = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&trimmed)
+            .to_string();
+
+        if target.exists() {
+            let display_path = normalize_existing_path(&target);
+            #[cfg(target_os = "windows")]
+            {
+                reveal_path_windows_blocking(&display_path)?;
+                return Ok(RevealFileResultDto {
+                    status: "revealed".to_string(),
+                    message: None,
+                    parent_path: None,
+                });
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = display_path;
+                return Err("当前系统暂不支持在文件夹中定位文件".to_string());
+            }
+        }
+
+        if let Some(parent_dir) = find_existing_parent_dir(&target) {
+            let parent_display = normalize_existing_path(&parent_dir);
+            if open_parent {
+                #[cfg(target_os = "windows")]
+                {
+                    open_path_windows_blocking(&parent_display)?;
+                    return Ok(RevealFileResultDto {
+                        status: "parent_opened".to_string(),
+                        message: Some(format!(
+                            "原文件「{file_label}」已被移动或删除，已打开所在目录"
+                        )),
+                        parent_path: Some(parent_display),
+                    });
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    return Err("当前系统暂不支持打开所在目录".to_string());
+                }
+            }
+            return Ok(RevealFileResultDto {
+                status: "missing_with_parent".to_string(),
+                message: Some(format!("原文件「{file_label}」已被移动或删除")),
+                parent_path: Some(parent_display),
+            });
+        }
+
+        Ok(RevealFileResultDto {
+            status: "not_found".to_string(),
+            message: Some(format!("原文件「{file_label}」及所在目录均已不存在")),
+            parent_path: None,
+        })
+    })
+    .await
+    .map_err(err_str)?
 }
 
 #[tauri::command]
 pub async fn open_local_file(path: String) -> Result<(), String> {
-    let target = PathBuf::from(&path);
-    if !target.exists() {
-        return Err(format!("文件不存在: {path}"));
-    }
-    let canonical = target.canonicalize().unwrap_or(target);
-    let display_path = canonical
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_string();
-
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer.exe")
-            .arg(&display_path)
-            .spawn()
-            .map_err(|e| format!("无法打开文件: {e}"))?;
-        Ok(())
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("文件路径为空".to_string());
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = display_path;
-        Err("当前系统暂不支持打开本地文件".to_string())
-    }
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let target = PathBuf::from(&trimmed);
+        if !target.exists() {
+            let label = target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&trimmed);
+            return Err(format!("文件「{label}」不存在，可能已被移动或删除"));
+        }
+        let display_path = normalize_existing_path(&target);
+
+        #[cfg(target_os = "windows")]
+        {
+            open_path_windows_blocking(&display_path)
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = display_path;
+            Err("当前系统暂不支持打开本地文件".to_string())
+        }
+    })
+    .await
+    .map_err(err_str)?
 }
 
 #[tauri::command]
@@ -2745,5 +3030,22 @@ mod tests {
 
         let pdf_file = sample_msg(MessageType::File, "会审纪要.pdf", MessageStatus::Sent);
         assert_eq!(format_reply_summary(&pdf_file).0, "[文件] 会审纪要.pdf");
+    }
+
+    #[test]
+    fn windows_shell_path_normalization_handles_spaces_cjk_unc_and_drive_roots() {
+        assert_eq!(
+            normalize_windows_shell_path_str(r"\\?\D:\Limes Data\2026-12\图纸 终版.pdf"),
+            r"D:\Limes Data\2026-12\图纸 终版.pdf"
+        );
+        assert_eq!(
+            normalize_windows_shell_path_str(r"\\?\UNC\fileserver\share\设计 图纸\a.dwg"),
+            r"\\fileserver\share\设计 图纸\a.dwg"
+        );
+        assert_eq!(
+            normalize_windows_shell_path_str("D:/RecvFiles//2026-12/报告.docx/"),
+            r"D:\RecvFiles\2026-12\报告.docx"
+        );
+        assert_eq!(normalize_windows_shell_path_str(r"\\?\D:\"), r"D:\");
     }
 }

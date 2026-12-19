@@ -2200,3 +2200,124 @@ async fn workbench_clipboard_fts5_eviction_and_quick_phrases_crud() {
             .contains("ack_notice")
     );
 }
+
+#[tokio::test]
+async fn fix6_transfer_history_delete_and_bulk_cleanup_preserves_active_and_disk_files() {
+    let tmp = TestDir::new("fix6-transfer-cleanup");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    let conv_id = "dm:u_li".to_string();
+    storage
+        .upsert_conversation(make_conv(&conv_id, ConversationType::Dm, "李工"))
+        .await
+        .expect("conv");
+    storage
+        .insert_message(
+            make_text_msg("m_ft_1", &conv_id, "u_li", "图纸包.zip", 10_000),
+            None,
+        )
+        .await
+        .expect("msg");
+
+    let real_file = tmp.path().join("图纸包.zip");
+    std::fs::write(&real_file, b"REAL-FILE-MUST-STAY").expect("write real file");
+    let real_path = real_file.to_string_lossy().into_owned();
+
+    let states = [
+        ("tr_done_1", TransferState::Done, 1001),
+        ("tr_done_2", TransferState::Done, 1002),
+        ("tr_failed_1", TransferState::Failed, 1003),
+        ("tr_canceled_1", TransferState::Canceled, 1004),
+        ("tr_active_q", TransferState::Queued, 1005),
+        ("tr_active_t", TransferState::Transferring, 1006),
+        ("tr_active_p", TransferState::Paused, 1007),
+        ("tr_active_m", TransferState::PendingManual, 1008),
+    ];
+
+    for (tid, st, ts) in states {
+        storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: tid.to_string(),
+                msg_id: "m_ft_1".to_string(),
+                direction: TransferDirection::Recv,
+                peer_did: "dev_li".to_string(),
+                file_name: format!("{tid}.zip"),
+                rel_path: String::new(),
+                total_size: 19,
+                chunk_size: 1024,
+                blake3_hash: None,
+                local_path: real_path.clone(),
+                chunk_bitmap: vec![],
+                transferred: 19,
+                state: st,
+                updated_at: ts,
+            })
+            .await
+            .expect("upsert ft");
+    }
+
+    // 1. Joined query exposes owning conv_id for jump-to-message.
+    let joined = storage
+        .list_all_file_transfers_with_conv()
+        .await
+        .expect("list with conv");
+    assert_eq!(joined.len(), 8);
+    assert!(
+        joined
+            .iter()
+            .all(|(_, cid)| cid.as_deref() == Some(conv_id.as_str()))
+    );
+
+    // 2. Single delete refuses active transfer rows, succeeds on ended row, preserves disk file & message.
+    assert!(
+        !storage
+            .delete_ended_file_transfer("tr_active_t".to_string())
+            .await
+            .expect("active not deleted")
+    );
+    assert!(
+        storage
+            .delete_ended_file_transfer("tr_done_1".to_string())
+            .await
+            .expect("done deleted")
+    );
+    assert!(real_file.is_file(), "disk file must never be deleted");
+    assert!(
+        storage
+            .get_message("m_ft_1".to_string())
+            .await
+            .expect("msg lookup")
+            .is_some(),
+        "owning chat message must remain intact"
+    );
+
+    // 3. Bulk clear failed + canceled skips active and done rows.
+    let removed_fc = storage
+        .clear_ended_file_transfers(vec![
+            TransferState::Failed,
+            TransferState::Canceled,
+            TransferState::Transferring, // Must be ignored!
+        ])
+        .await
+        .expect("clear failed/canceled");
+    assert_eq!(removed_fc, 2);
+
+    // 4. Bulk clear all ended removes remaining done row, keeping all 4 active rows untouched.
+    let removed_done = storage
+        .clear_ended_file_transfers(vec![
+            TransferState::Done,
+            TransferState::Failed,
+            TransferState::Canceled,
+        ])
+        .await
+        .expect("clear done");
+    assert_eq!(removed_done, 1);
+
+    let remaining = storage
+        .list_all_file_transfers_with_conv()
+        .await
+        .expect("remaining");
+    assert_eq!(remaining.len(), 4);
+    assert!(remaining.iter().all(|(ft, _)| !ft.state.is_ended()));
+    assert!(real_file.is_file(), "disk file must still exist on disk");
+}

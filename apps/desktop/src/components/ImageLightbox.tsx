@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  FolderSearch,
   Pin,
   RotateCcw,
   RotateCw,
@@ -20,6 +21,7 @@ export interface LightboxImageItem {
   id: string;
   fileName: string;
   localPath: string;
+  casHash?: string;
   src?: string;
 }
 
@@ -27,6 +29,7 @@ interface ImageLightboxProps {
   items: LightboxImageItem[];
   initialIndex: number;
   onClose: () => void;
+  onRevealFile?: (path: string) => Promise<void>;
   onRequestOcr?: (target: OcrTargetRequest) => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
 }
@@ -35,6 +38,7 @@ export function ImageLightbox({
   items,
   initialIndex,
   onClose,
+  onRevealFile,
   onRequestOcr,
   onNotify,
 }: ImageLightboxProps) {
@@ -50,8 +54,10 @@ export function ImageLightbox({
 
   const current = items[index];
   const currentPath = current?.localPath ?? "";
+  const currentCasHash = current?.casHash ?? "";
+  const cacheKey = currentCasHash ? `cas:${currentCasHash}` : currentPath;
   const activeSrc =
-    (currentPath ? fullSrcMap[currentPath] : undefined) || current?.src || "";
+    (cacheKey ? fullSrcMap[cacheKey] : undefined) || current?.src || "";
 
   useEffect(() => {
     setScale(1);
@@ -59,21 +65,25 @@ export function ImageLightbox({
   }, [index]);
 
   useEffect(() => {
-    if (!currentPath || !isTauriRuntime()) return;
-    if (fullSrcMap[currentPath]) return;
+    if (!cacheKey || !isTauriRuntime()) return;
+    if (fullSrcMap[cacheKey]) return;
     let active = true;
-    void limesApi
-      .readImagePreview(currentPath)
+    const loader = currentCasHash
+      ? limesApi.readCasMediaByHash(currentCasHash)
+      : currentPath
+        ? limesApi.readImagePreview(currentPath)
+        : Promise.resolve(null);
+    void loader
       .then((dataUrl) => {
         if (active && dataUrl) {
-          setFullSrcMap((prev) => ({ ...prev, [currentPath]: dataUrl }));
+          setFullSrcMap((prev) => ({ ...prev, [cacheKey]: dataUrl }));
         }
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, [currentPath, fullSrcMap]);
+  }, [cacheKey, currentCasHash, currentPath, fullSrcMap]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -216,16 +226,30 @@ export function ImageLightbox({
               复制
             </button>
           </Tooltip>
-          <Tooltip label="另存为本地文件" side="bottom">
-            <button
-              type="button"
-              onClick={() => void handleSaveAs()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
-            >
-              <Download size={15} strokeWidth={1.75} />
-              另存为
-            </button>
-          </Tooltip>
+          {current.localPath ? (
+            <Tooltip label="另存为本地文件" side="bottom">
+              <button
+                type="button"
+                onClick={() => void handleSaveAs()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              >
+                <Download size={15} strokeWidth={1.75} />
+                另存为
+              </button>
+            </Tooltip>
+          ) : null}
+          {current.localPath && onRevealFile ? (
+            <Tooltip label="在文件夹中显示" side="bottom">
+              <button
+                type="button"
+                onClick={() => void onRevealFile(current.localPath)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              >
+                <FolderSearch size={15} strokeWidth={1.75} />
+                定位文件
+              </button>
+            </Tooltip>
+          ) : null}
 
           <div className="mx-1 h-4 w-px bg-slate-700" />
 
@@ -243,11 +267,17 @@ export function ImageLightbox({
             <button
               type="button"
               onClick={() => {
-                const req: OcrTargetRequest = {
-                  fileName: current.fileName,
-                  localPath: current.localPath,
-                  previewSrc: activeSrc || null,
-                };
+                const req: OcrTargetRequest = current.casHash
+                  ? {
+                      fileName: current.fileName,
+                      casHash: current.casHash,
+                      previewSrc: activeSrc || null,
+                    }
+                  : {
+                      fileName: current.fileName,
+                      localPath: current.localPath,
+                      previewSrc: activeSrc || null,
+                    };
                 if (onRequestOcr) {
                   onRequestOcr(req);
                 } else {

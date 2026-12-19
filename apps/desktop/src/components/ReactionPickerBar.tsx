@@ -8,6 +8,7 @@ import {
   recordRecentEmoji,
   searchOfflineEmojis,
 } from "../lib/emojiData";
+import { EmojiGlyph } from "./ui/EmojiGlyph";
 
 interface QuickReactionCapsuleProps {
   reactedByMeEmojis: Set<string>;
@@ -51,14 +52,14 @@ export function QuickReactionCapsule({
               key={emoji}
               type="button"
               onClick={() => handleSelect(emoji)}
-              className={`flex h-7 w-7 items-center justify-center rounded-full text-[16px] leading-none transition hover:scale-125 ${
+              className={`flex h-7 w-7 items-center justify-center rounded-full transition hover:scale-125 ${
                 active
                   ? "bg-[var(--lm-brand-soft)] ring-1 ring-[var(--lm-brand)]/45"
                   : "hover:bg-[var(--lm-hover)]"
               }`}
               aria-label={`回应 ${emoji}`}
             >
-              {emoji}
+              <EmojiGlyph emoji={emoji} size={18} />
             </button>
           );
         })}
@@ -117,13 +118,14 @@ export function QuickReactionCapsule({
                       key={`qrec-${char}`}
                       type="button"
                       onClick={() => handleSelect(char)}
-                      className={`flex h-7 w-full items-center justify-center rounded text-[16px] leading-none transition hover:scale-115 hover:bg-[var(--lm-hover)] ${
+                      aria-label={`回应 ${char}`}
+                      className={`flex h-7 w-full items-center justify-center rounded transition hover:scale-115 hover:bg-[var(--lm-hover)] ${
                         reactedByMeEmojis.has(char)
                           ? "bg-[var(--lm-brand-soft)]"
                           : ""
                       }`}
                     >
-                      {char}
+                      <EmojiGlyph emoji={char} size={18} />
                     </button>
                   ))}
                 </div>
@@ -137,14 +139,15 @@ export function QuickReactionCapsule({
                   key={`qall-${entry.char}-${entry.name}`}
                   type="button"
                   title={entry.name}
+                  aria-label={entry.name}
                   onClick={() => handleSelect(entry.char)}
-                  className={`flex h-7 w-full items-center justify-center rounded text-[16px] leading-none transition hover:scale-115 hover:bg-[var(--lm-hover)] ${
+                  className={`flex h-7 w-full items-center justify-center rounded transition hover:scale-115 hover:bg-[var(--lm-hover)] ${
                     reactedByMeEmojis.has(entry.char)
                       ? "bg-[var(--lm-brand-soft)]"
                       : ""
                   }`}
                 >
-                  {entry.char}
+                  <EmojiGlyph emoji={entry.char} size={18} />
                 </button>
               ))}
             </div>
