@@ -1152,10 +1152,15 @@ impl ReteMobileEngine {
         let core = self.core_handle()?;
         let capped = (limit as usize).clamp(1, 500);
         self.block_on(async move {
-            let list = core
+            let mut list = core
                 .storage()
                 .list_messages(conv_id, before_seq, capped)
                 .await?;
+            list.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.msg_id.cmp(&b.msg_id))
+            });
             Ok(list.into_iter().map(Into::into).collect())
         })
     }
@@ -1523,7 +1528,11 @@ impl ReteMobileEngine {
         let qr = decode_pairing_qr(&payload)?;
         let core = self.core_handle()?;
         self.block_on(async move {
-            let resp = core.pair_with_qr(&qr).await?;
+            let resp = tokio::time::timeout(Duration::from_secs(20), core.pair_with_qr(&qr))
+                .await
+                .map_err(|_| FfiError::Pairing {
+                    msg: "pairing request timed out".to_string(),
+                })??;
             Ok(FfiPairingResult {
                 user_id: id_to_hex(&qr.user_id),
                 display_name: resp.display_name,
@@ -3356,6 +3365,79 @@ mod tests {
         let left = engine.list_transfers().expect("remaining transfers");
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].transfer_id, "t_active");
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_messages_returns_oldest_to_newest() {
+        let dir = temp_data_dir("rete_ffi_msg_order");
+        let engine = start_isolated_test_engine(&dir, "Order-Test").expect("engine should start");
+
+        let core = engine.core_handle().expect("core handle");
+        let uid_hex = id_to_hex(&core.user_id());
+        let did_hex = id_to_hex(&core.device_id());
+        engine
+            .block_on(async move {
+                core.storage()
+                    .upsert_conversation(lm_storage::ConversationRecord {
+                        conv_id: SELF_CONV_ID.to_string(),
+                        conv_type: lm_storage::ConversationType::SelfChat,
+                        title: "self".to_string(),
+                        is_pinned: false,
+                        is_muted: false,
+                        unread_count: 0,
+                        last_msg_id: None,
+                        last_msg_at: 3000,
+                    })
+                    .await?;
+                // Insert out of chronological order, including tied timestamps for msg_id tie-break.
+                for (id, ts, text) in [
+                    ("m_003", 3000, "third"),
+                    ("m_001", 1000, "first"),
+                    ("m_002b", 2000, "second-b"),
+                    ("m_002a", 2000, "second-a"),
+                ] {
+                    core.storage()
+                        .insert_message(
+                            MessageRecord {
+                                msg_id: id.to_string(),
+                                conv_id: SELF_CONV_ID.to_string(),
+                                sender_uid: uid_hex.clone(),
+                                sender_did: did_hex.clone(),
+                                msg_type: MessageType::Text,
+                                content: text.to_string(),
+                                reply_to_id: None,
+                                status: MessageStatus::Sent,
+                                created_at: ts,
+                                extra_json: None,
+                            },
+                            None,
+                        )
+                        .await?;
+                }
+                Ok(())
+            })
+            .expect("seed messages");
+
+        let all = engine
+            .get_messages(SELF_CONV_ID.to_string(), 20, None)
+            .expect("get_messages");
+        let ids: Vec<&str> = all.iter().map(|m| m.msg_id.as_str()).collect();
+        assert_eq!(ids, vec!["m_001", "m_002a", "m_002b", "m_003"]);
+
+        let page = engine
+            .get_messages(SELF_CONV_ID.to_string(), 2, None)
+            .expect("latest page");
+        let page_ids: Vec<&str> = page.iter().map(|m| m.msg_id.as_str()).collect();
+        assert_eq!(page_ids, vec!["m_002b", "m_003"]);
+
+        let older = engine
+            .get_messages(SELF_CONV_ID.to_string(), 20, Some(3000))
+            .expect("older page");
+        let older_ids: Vec<&str> = older.iter().map(|m| m.msg_id.as_str()).collect();
+        assert_eq!(older_ids, vec!["m_001", "m_002a", "m_002b"]);
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

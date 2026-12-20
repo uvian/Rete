@@ -66,10 +66,20 @@ export function DevicesAndPairingModal({
   const [qrBusy, setQrBusy] = useState(false);
   const [remainingSecs, setRemainingSecs] = useState(0);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [copiedPayload, setCopiedPayload] = useState(false);
+  const copiedTimerRef = useRef<number | null>(null);
   const qrActiveRef = useRef(false);
   qrActiveRef.current = qr !== null;
   const canClose = !qrBusy && revokingId === null;
   useEscapeClose(true, onClose, canClose);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
 
   const loadDevices = async () => {
     if (!isTauriRuntime()) {
@@ -136,10 +146,33 @@ export function DevicesAndPairingModal({
     try {
       const res = await limesApi.createPairingQr();
       setQr(res);
+      setCopiedPayload(false);
     } catch (err) {
       onNotify(`生成配对二维码失败：${String(err)}`, "error");
     } finally {
       setQrBusy(false);
+    }
+  };
+
+  const handleCopyPayload = async () => {
+    if (!qr) return;
+    try {
+      if (isTauriRuntime()) {
+        await limesApi.copyPlainText(qr.payload_json);
+      } else {
+        await navigator.clipboard.writeText(qr.payload_json);
+      }
+      setCopiedPayload(true);
+      onNotify("已复制配对码内容");
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedPayload(false);
+      }, 2000);
+    } catch (err) {
+      onNotify(`复制配对码失败：${String(err)}`, "error");
     }
   };
 
@@ -213,7 +246,7 @@ export function DevicesAndPairingModal({
                 <div className="flex flex-col items-center">
                   <div className="relative overflow-hidden rounded-lg border border-[var(--lm-border)] bg-white p-2.5 shadow-xs">
                     <div
-                      className={`h-44 w-44 ${remainingSecs === 0 ? "opacity-20 blur-[1px]" : ""}`}
+                      className={`h-56 w-56 ${remainingSecs === 0 ? "opacity-20 blur-[1px]" : ""}`}
                       dangerouslySetInnerHTML={{ __html: qr.qr_svg }}
                     />
                     {remainingSecs === 0 ? (
@@ -235,9 +268,31 @@ export function DevicesAndPairingModal({
                       ? ` · 中继 ${qr.bridge_addrs.length} 个`
                       : ""}
                   </div>
+                  <button
+                    type="button"
+                    disabled={remainingSecs === 0}
+                    onClick={() => void handleCopyPayload()}
+                    className={`${secondaryBtnClass} mt-2.5`}
+                  >
+                    {copiedPayload ? (
+                      <>
+                        <Check
+                          size={13}
+                          strokeWidth={2}
+                          className="text-[#2EA121] dark:text-[#6CD368]"
+                        />
+                        已复制配对码
+                      </>
+                    ) : (
+                      <>
+                        <Copy size={13} strokeWidth={1.75} />
+                        复制配对码
+                      </>
+                    )}
+                  </button>
                 </div>
               ) : (
-                <div className="flex h-44 w-44 flex-col items-center justify-center rounded-lg border border-dashed border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-center">
+                <div className="flex h-56 w-56 flex-col items-center justify-center rounded-lg border border-dashed border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-center">
                   <QrCode
                     size={28}
                     strokeWidth={1.5}
@@ -257,6 +312,7 @@ export function DevicesAndPairingModal({
                     type="button"
                     onClick={() => {
                       setQr(null);
+                      setCopiedPayload(false);
                       if (isTauriRuntime()) {
                         void limesApi.cancelPairingQr().catch(() => {});
                       }

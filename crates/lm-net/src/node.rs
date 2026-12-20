@@ -3,8 +3,8 @@
 //! Stream `0x01` (Control/Chat), Stream `0x02` (Resumable File), Stream `0x03` zero-disk E2EE
 //! relay, and network-change / sleep-wake self-healing.
 
-use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -59,6 +59,12 @@ const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bounded timeout for manual IP:port peer probes so unreachable LAN addresses fail promptly.
 const MANUAL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounded per-candidate timeout for Stream `0x05` pairing attempts so dead NICs/IPs fail fast.
+const PAIRING_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Bounded total timeout for the entire Stream `0x05` pairing fallback sequence.
+const PAIRING_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Configuration for spinning up a [`DirectNetNode`].
 pub struct NetNodeConfig {
@@ -818,9 +824,13 @@ impl DirectNetNode {
         run_pairing_stream_on(send, recv, pairing_secret, request).await
     }
 
-    /// Runs Stream `0x05` one-time QR pairing targeting `target_device_id`: tries `direct_addrs`
-    /// first, then local `RouteTable` routes (including `BridgeGossip` bridges via Stream `0x03`),
-    /// then explicit `bridge_addrs` embedded in the QR payload.
+    /// Runs Stream `0x05` one-time QR pairing targeting `target_device_id`:
+    /// 1. Verified reachable `Route::Direct` entries from discovery.
+    /// 2. Deduplicated QR `direct_addrs` (preferring IPs matching a local NIC subnet).
+    /// 3. `Route::Relayed` discovery routes and deduplicated explicit QR `bridge_addrs`.
+    ///
+    /// Each candidate attempt is bounded by `PAIRING_ATTEMPT_TIMEOUT` (4s) and the entire sequence
+    /// by `PAIRING_TOTAL_TIMEOUT` (15s). `NetError::PairingRejected` aborts immediately.
     pub async fn run_pairing_to_peer(
         &self,
         target_device_id: DeviceId,
@@ -830,118 +840,192 @@ impl DirectNetNode {
         pairing_secret: [u8; 32],
         request: PairingRequest,
     ) -> Result<PairingResponse, NetError> {
-        let mut last_err: Option<NetError> = None;
+        tokio::time::timeout(PAIRING_TOTAL_TIMEOUT, async {
+            let mut last_err: Option<NetError> = None;
+            let mut tried_direct: HashSet<SocketAddr> = HashSet::new();
+            let mut tried_bridges: HashSet<SocketAddr> = HashSet::new();
 
-        // 1. Try direct addresses advertised in the QR payload.
-        for &addr in direct_addrs {
-            match self
-                .run_pairing_direct(addr, Some(target_dev_pk), pairing_secret, request.clone())
-                .await
-            {
-                Ok(resp) => return Ok(resp),
-                Err(err) => {
-                    if matches!(err, NetError::PairingRejected(_)) {
-                        return Err(err);
-                    }
-                    debug!(%addr, %err, "direct pairing attempt failed; trying next candidate");
-                    last_err = Some(err);
+            let candidates = self.discovery.candidate_routes(&target_device_id);
+            let mut direct_routes = Vec::new();
+            let mut relayed_routes = Vec::new();
+            for route in candidates {
+                match route {
+                    Route::Direct(addr) => direct_routes.push(addr),
+                    relayed @ Route::Relayed { .. } => relayed_routes.push(relayed),
                 }
             }
-        }
 
-        // 2. Try local RouteTable candidates (Direct or TTL=1 BridgeGossip bridges).
-        let profile = self.local_profile();
-        for route in self.discovery.candidate_routes(&target_device_id) {
-            match route {
-                Route::Direct(addr) => {
-                    match self
-                        .run_pairing_direct(
-                            addr,
-                            Some(target_dev_pk),
-                            pairing_secret,
-                            request.clone(),
-                        )
-                        .await
-                    {
-                        Ok(resp) => return Ok(resp),
-                        Err(err) => {
-                            if matches!(err, NetError::PairingRejected(_)) {
-                                return Err(err);
-                            }
-                            last_err = Some(err);
+            // 1. Try verified reachable Route::Direct entries from discovery first.
+            for addr in direct_routes {
+                if !tried_direct.insert(addr) {
+                    continue;
+                }
+                match tokio::time::timeout(
+                    PAIRING_ATTEMPT_TIMEOUT,
+                    self.run_pairing_direct(
+                        addr,
+                        Some(target_dev_pk),
+                        pairing_secret,
+                        request.clone(),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) => return Ok(resp),
+                    Ok(Err(err)) => {
+                        if matches!(err, NetError::PairingRejected(_)) {
+                            return Err(err);
                         }
+                        debug!(%addr, %err, "discovered direct pairing attempt failed; trying next candidate");
+                        last_err = Some(err);
+                    }
+                    Err(_) => {
+                        debug!(%addr, "discovered direct pairing attempt timed out; trying next candidate");
+                        last_err = Some(NetError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("pairing attempt to {addr} timed out"),
+                        )));
                     }
                 }
-                Route::Relayed {
+            }
+
+            // 2. Try deduplicated QR direct_addrs, preferring IPs matching a local NIC subnet.
+            let nic_snap = self.nic_snapshot();
+            let ordered_direct =
+                order_direct_pairing_addrs(direct_addrs, &nic_snap, &mut tried_direct);
+            for addr in ordered_direct {
+                match tokio::time::timeout(
+                    PAIRING_ATTEMPT_TIMEOUT,
+                    self.run_pairing_direct(
+                        addr,
+                        Some(target_dev_pk),
+                        pairing_secret,
+                        request.clone(),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) => return Ok(resp),
+                    Ok(Err(err)) => {
+                        if matches!(err, NetError::PairingRejected(_)) {
+                            return Err(err);
+                        }
+                        debug!(%addr, %err, "direct pairing attempt failed; trying next candidate");
+                        last_err = Some(err);
+                    }
+                    Err(_) => {
+                        debug!(%addr, "direct pairing attempt timed out; trying next candidate");
+                        last_err = Some(NetError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("pairing attempt to {addr} timed out"),
+                        )));
+                    }
+                }
+            }
+
+            // 3. Try Route::Relayed discovery routes, then deduplicated explicit QR bridge_addrs.
+            let profile = self.local_profile();
+            for route in relayed_routes {
+                let Route::Relayed {
                     bridge_id,
                     bridge_dev_pk,
                     bridge_addr,
                     ..
-                } => {
-                    let res = async {
-                        let (bridge_conn, _) = get_or_connect_pooled(
-                            &self.quic,
-                            &self.conn_pool,
-                            &self.rtt_cache,
-                            bridge_id,
-                            bridge_addr,
-                            Some(bridge_dev_pk),
-                        )
-                        .await?;
-                        let (e2ee_send, e2ee_recv, _) = open_relayed_e2ee_stream(
-                            &bridge_conn,
-                            &self.device_keypair,
-                            profile.device_cert.clone(),
-                            target_device_id,
-                        )
-                        .await?;
-                        run_pairing_stream_on(e2ee_send, e2ee_recv, pairing_secret, request.clone())
-                            .await
-                    }
-                    .await;
-                    match res {
-                        Ok(resp) => return Ok(resp),
-                        Err(err) => {
-                            if matches!(err, NetError::PairingRejected(_)) {
-                                return Err(err);
-                            }
-                            self.handle_bridge_attempt_error(&bridge_id, &target_device_id, &err);
-                            last_err = Some(err);
+                } = route
+                else {
+                    continue;
+                };
+                if !tried_bridges.insert(bridge_addr) {
+                    continue;
+                }
+                let res = tokio::time::timeout(PAIRING_ATTEMPT_TIMEOUT, async {
+                    let (bridge_conn, _) = get_or_connect_pooled(
+                        &self.quic,
+                        &self.conn_pool,
+                        &self.rtt_cache,
+                        bridge_id,
+                        bridge_addr,
+                        Some(bridge_dev_pk),
+                    )
+                    .await?;
+                    let (e2ee_send, e2ee_recv, _) = open_relayed_e2ee_stream(
+                        &bridge_conn,
+                        &self.device_keypair,
+                        profile.device_cert.clone(),
+                        target_device_id,
+                    )
+                    .await?;
+                    run_pairing_stream_on(e2ee_send, e2ee_recv, pairing_secret, request.clone())
+                        .await
+                })
+                .await;
+                match res {
+                    Ok(Ok(resp)) => return Ok(resp),
+                    Ok(Err(err)) => {
+                        if matches!(err, NetError::PairingRejected(_)) {
+                            return Err(err);
                         }
+                        self.handle_bridge_attempt_error(&bridge_id, &target_device_id, &err);
+                        last_err = Some(err);
+                    }
+                    Err(_) => {
+                        let err = NetError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("relayed pairing attempt via {bridge_addr} timed out"),
+                        ));
+                        self.handle_bridge_attempt_error(&bridge_id, &target_device_id, &err);
+                        last_err = Some(err);
                     }
                 }
             }
-        }
 
-        // 3. Try explicit bridge addresses embedded in the QR payload (via Stream 0x03 E2EE).
-        for &bridge_addr in bridge_addrs {
-            let res = async {
-                let (bridge_conn, _) = self.connect_peer(bridge_addr, None).await?;
-                let (e2ee_send, e2ee_recv, _) = open_relayed_e2ee_stream(
-                    &bridge_conn,
-                    &self.device_keypair,
-                    profile.device_cert.clone(),
-                    target_device_id,
-                )
-                .await?;
-                run_pairing_stream_on(e2ee_send, e2ee_recv, pairing_secret, request.clone()).await
-            }
-            .await;
-            match res {
-                Ok(resp) => return Ok(resp),
-                Err(err) => {
-                    if matches!(err, NetError::PairingRejected(_)) {
-                        return Err(err);
+            for &bridge_addr in bridge_addrs {
+                if !tried_bridges.insert(bridge_addr) {
+                    continue;
+                }
+                let res = tokio::time::timeout(PAIRING_ATTEMPT_TIMEOUT, async {
+                    let (bridge_conn, _) = self.connect_peer(bridge_addr, None).await?;
+                    let (e2ee_send, e2ee_recv, _) = open_relayed_e2ee_stream(
+                        &bridge_conn,
+                        &self.device_keypair,
+                        profile.device_cert.clone(),
+                        target_device_id,
+                    )
+                    .await?;
+                    run_pairing_stream_on(e2ee_send, e2ee_recv, pairing_secret, request.clone())
+                        .await
+                })
+                .await;
+                match res {
+                    Ok(Ok(resp)) => return Ok(resp),
+                    Ok(Err(err)) => {
+                        if matches!(err, NetError::PairingRejected(_)) {
+                            return Err(err);
+                        }
+                        debug!(%bridge_addr, %err, "QR bridge pairing attempt failed");
+                        last_err = Some(err);
                     }
-                    debug!(%bridge_addr, %err, "QR bridge pairing attempt failed");
-                    last_err = Some(err);
+                    Err(_) => {
+                        debug!(%bridge_addr, "QR bridge pairing attempt timed out");
+                        last_err = Some(NetError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("QR bridge pairing attempt via {bridge_addr} timed out"),
+                        )));
+                    }
                 }
             }
-        }
 
-        Err(last_err.unwrap_or_else(|| NetError::PeerUnreachable {
-            device_id: short_did_hex(&target_device_id),
-        }))
+            Err(last_err.unwrap_or_else(|| NetError::PeerUnreachable {
+                device_id: short_did_hex(&target_device_id),
+            }))
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(NetError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "pairing request timed out",
+            )))
+        })
     }
 
     /// Sends a file directly to `addr` over Stream `0x02` with full resumable `.part` and instant-match support.
@@ -2186,7 +2270,369 @@ fn is_terminal_app_error(err: &NetError) -> bool {
     )
 }
 
+fn order_direct_pairing_addrs(
+    direct_addrs: &[SocketAddr],
+    nic_snapshot: &NicSnapshot,
+    already_tried: &mut HashSet<SocketAddr>,
+) -> Vec<SocketAddr> {
+    let mut same_subnet = Vec::new();
+    let mut other_subnet = Vec::new();
+    for &addr in direct_addrs {
+        if !already_tried.insert(addr) {
+            continue;
+        }
+        let matches_local_subnet = match addr.ip() {
+            IpAddr::V4(ip) => nic_snapshot.match_peer_nic(ip).is_some(),
+            IpAddr::V6(_) => false,
+        };
+        if matches_local_subnet {
+            same_subnet.push(addr);
+        } else {
+            other_subnet.push(addr);
+        }
+    }
+    same_subnet.extend(other_subnet);
+    same_subnet
+}
+
 fn short_did_hex(did: &DeviceId) -> String {
     let hex = blake3::Hash::from(*did).to_hex();
     hex[..12].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nic::{NicFilterConfig, PhysicalNic, enumerate_physical_nics};
+    use crate::stream_pairing::PairingFuture;
+    use lm_crypto::{E2eeSession, PairingServerHandshake, UserKeypair, derive_network_hash};
+    use lm_proto::{
+        CAP_DEFAULT_DESKTOP, DeviceType, PairingClientHello, PairingServerHello, PresenceStatus,
+    };
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    struct TestPairingHandler {
+        user_kp: Arc<UserKeypair>,
+        secret: [u8; 32],
+        reject_reason: Option<String>,
+    }
+
+    impl PairingHandler for TestPairingHandler {
+        fn accept_client_hello(
+            &self,
+            client_hello: &PairingClientHello,
+        ) -> Result<(PairingServerHello, E2eeSession), String> {
+            if let Some(ref reason) = self.reject_reason {
+                return Err(reason.clone());
+            }
+            PairingServerHandshake::accept(&self.secret, client_hello).map_err(|e| e.to_string())
+        }
+
+        fn handle_pairing_request<'a>(
+            &'a self,
+            request: PairingRequest,
+        ) -> PairingFuture<'a, Result<PairingResponse, String>> {
+            let cert = self.user_kp.issue_device_cert(
+                request.dev_pk,
+                request.dev_dh_pk,
+                request.device_name,
+                request.device_type,
+                1_700_000_000_000,
+            );
+            let user_pk = self.user_kp.public_key();
+            Box::pin(async move {
+                Ok(PairingResponse {
+                    device_cert: cert.map_err(|e| e.to_string())?,
+                    user_pk,
+                    display_name: "Desktop".to_string(),
+                    department: "QA".to_string(),
+                    avatar_hash: None,
+                })
+            })
+        }
+    }
+
+    fn test_nic_and_ip() -> (Ipv4Addr, NicSnapshot) {
+        if let Ok(snap) = enumerate_physical_nics(&NicFilterConfig::default())
+            && let Some(first) = snap.nics.first().cloned()
+        {
+            let ip = first.ip;
+            return (
+                ip,
+                NicSnapshot {
+                    nics: vec![first],
+                    is_bridge: false,
+                },
+            );
+        }
+        (
+            Ipv4Addr::LOCALHOST,
+            NicSnapshot {
+                nics: vec![PhysicalNic {
+                    name: "Loopback-Test".to_string(),
+                    ip: Ipv4Addr::LOCALHOST,
+                    netmask: Ipv4Addr::new(255, 0, 0, 0),
+                    network: Ipv4Addr::new(127, 0, 0, 0),
+                    broadcast: Ipv4Addr::new(127, 255, 255, 255),
+                    prefix_len: 8,
+                }],
+                is_bridge: false,
+            },
+        )
+    }
+
+    fn temp_recv_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lm_net_node_{label}_{}_{}",
+            std::process::id(),
+            ulid::Ulid::new()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn make_node_cfg(
+        user_kp: &UserKeypair,
+        dev_kp: &DeviceKeypair,
+        name: &str,
+        network_hash: HashBytes,
+        recv_dir: PathBuf,
+        pairing_handler: Option<Arc<dyn PairingHandler>>,
+    ) -> NetNodeConfig {
+        let (bind_ip, nic_snap) = test_nic_and_ip();
+        let cert = user_kp
+            .issue_device_cert(
+                dev_kp.public_key(),
+                dev_kp.dh_public_key(),
+                name.to_string(),
+                DeviceType::Desktop,
+                1_700_000_000_000,
+            )
+            .expect("cert");
+        let mut disc = DiscoveryConfig::new(user_kp.user_id(), name, name, 0, network_hash);
+        disc.discovery_port = 0;
+        disc.override_nic_snapshot = Some(nic_snap);
+        disc.beacon_interval = Duration::from_secs(60);
+        disc.burst_delays = Vec::new();
+        let profile = LocalControlProfile {
+            app_version: "0.1.0".to_string(),
+            network_hash,
+            device_cert: cert,
+            capability_flags: CAP_DEFAULT_DESKTOP,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+        let mut cfg = NetNodeConfig::new(disc, profile, FileReceiveConfig::new(recv_dir));
+        cfg.bind_ip = bind_ip;
+        cfg.quic_port = 0;
+        cfg.quic_auto_increment = false;
+        cfg.pairing_handler = pairing_handler;
+        cfg
+    }
+
+    fn sample_pairing_request(dev_kp: &DeviceKeypair) -> PairingRequest {
+        PairingRequest {
+            dev_pk: dev_kp.public_key(),
+            dev_dh_pk: dev_kp.dh_public_key(),
+            device_name: "Phone-Test".to_string(),
+            device_type: DeviceType::Android,
+        }
+    }
+
+    #[test]
+    fn order_direct_pairing_addrs_dedups_skips_tried_and_prefers_local_subnet() {
+        let nic_snap = NicSnapshot {
+            nics: vec![PhysicalNic {
+                name: "wlan0".to_string(),
+                ip: Ipv4Addr::new(192, 168, 10, 22),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                network: Ipv4Addr::new(192, 168, 10, 0),
+                broadcast: Ipv4Addr::new(192, 168, 10, 255),
+                prefix_len: 24,
+            }],
+            is_bridge: false,
+        };
+        let already: SocketAddr = "192.168.10.10:47682".parse().expect("addr");
+        let other: SocketAddr = "10.0.0.5:47682".parse().expect("addr");
+        let local_a: SocketAddr = "192.168.10.50:47682".parse().expect("addr");
+        let local_b: SocketAddr = "192.168.10.60:47682".parse().expect("addr");
+        let mut tried = HashSet::from([already]);
+
+        let ordered = order_direct_pairing_addrs(
+            &[other, already, local_a, other, local_b, local_a],
+            &nic_snap,
+            &mut tried,
+        );
+        assert_eq!(ordered, vec![local_a, local_b, other]);
+    }
+
+    #[tokio::test]
+    async fn run_pairing_to_peer_skips_unreachable_first_addr_and_succeeds() {
+        let network_hash = derive_network_hash(&format!("lm-net-pair-skip-{}", ulid::Ulid::new()));
+        let server_user = Arc::new(UserKeypair::generate());
+        let server_dev = Arc::new(DeviceKeypair::generate());
+        let client_user = UserKeypair::generate();
+        let client_dev = Arc::new(DeviceKeypair::generate());
+        let secret = [0x42u8; 32];
+
+        let dir_s = temp_recv_dir("pair_skip_s");
+        let dir_c = temp_recv_dir("pair_skip_c");
+        let server = DirectNetNode::start(
+            Arc::clone(&server_dev),
+            make_node_cfg(
+                &server_user,
+                &server_dev,
+                "PC",
+                network_hash,
+                dir_s.clone(),
+                Some(Arc::new(TestPairingHandler {
+                    user_kp: Arc::clone(&server_user),
+                    secret,
+                    reject_reason: None,
+                })),
+            ),
+        )
+        .await
+        .expect("start server");
+        let client = DirectNetNode::start(
+            Arc::clone(&client_dev),
+            make_node_cfg(
+                &client_user,
+                &client_dev,
+                "Phone",
+                network_hash,
+                dir_c.clone(),
+                None,
+            ),
+        )
+        .await
+        .expect("start client");
+
+        // Bind a silent UDP socket on the same NIC so the first same-subnet candidate
+        // deterministically times out at PAIRING_ATTEMPT_TIMEOUT (4s) before skipping to server.
+        let silent_sock =
+            std::net::UdpSocket::bind((server.quic_addr().ip(), 0)).expect("bind silent udp");
+        let unreachable = silent_sock.local_addr().expect("silent local_addr");
+        let direct_addrs = [unreachable, server.quic_addr()];
+        let started = Instant::now();
+        let resp = client
+            .run_pairing_to_peer(
+                server.local_device_id(),
+                server_dev.public_key(),
+                &direct_addrs,
+                &[],
+                secret,
+                sample_pairing_request(&client_dev),
+            )
+            .await
+            .expect("pairing should skip unreachable first address and succeed");
+        assert_eq!(resp.display_name, "Desktop");
+        assert_eq!(resp.user_pk, server_user.public_key());
+        assert!(
+            started.elapsed() >= Duration::from_secs(3)
+                && started.elapsed() < Duration::from_secs(12),
+            "pairing skip should hit 4s attempt timeout once and succeed promptly: {:?}",
+            started.elapsed()
+        );
+        drop(silent_sock);
+
+        server.shutdown().await;
+        client.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir_s);
+        let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    #[tokio::test]
+    async fn run_pairing_to_peer_prefers_discovered_direct_route_and_aborts_on_rejection() {
+        let network_hash = derive_network_hash(&format!("lm-net-pair-route-{}", ulid::Ulid::new()));
+        let server_user = Arc::new(UserKeypair::generate());
+        let server_dev = Arc::new(DeviceKeypair::generate());
+        let client_user = UserKeypair::generate();
+        let client_dev = Arc::new(DeviceKeypair::generate());
+        let secret = [0x55u8; 32];
+
+        let dir_s = temp_recv_dir("pair_route_s");
+        let dir_c = temp_recv_dir("pair_route_c");
+        let server = DirectNetNode::start(
+            Arc::clone(&server_dev),
+            make_node_cfg(
+                &server_user,
+                &server_dev,
+                "PC",
+                network_hash,
+                dir_s.clone(),
+                Some(Arc::new(TestPairingHandler {
+                    user_kp: Arc::clone(&server_user),
+                    secret,
+                    reject_reason: Some("pairing auth failed".to_string()),
+                })),
+            ),
+        )
+        .await
+        .expect("start server");
+        let client = DirectNetNode::start(
+            Arc::clone(&client_dev),
+            make_node_cfg(
+                &client_user,
+                &client_dev,
+                "Phone",
+                network_hash,
+                dir_c.clone(),
+                None,
+            ),
+        )
+        .await
+        .expect("start client");
+
+        // Register server in discovery so Route::Direct is tried BEFORE dead QR address.
+        client.discovery.register_manual_peer(DiscoveredPeer {
+            user_id: server_user.user_id(),
+            device_id: server.local_device_id(),
+            dev_pk: server_dev.public_key(),
+            display_name: "PC".to_string(),
+            department: String::new(),
+            device_name: "PC".to_string(),
+            device_type: DeviceType::Desktop,
+            presence: PresenceStatus::Online,
+            status_text: String::new(),
+            profile_version: 1,
+            app_version: "0.1.0".to_string(),
+            quic_addr: server.quic_addr(),
+            nic_name: None,
+            subnet: None,
+            is_bridge: false,
+            bridge_load: 0,
+            capability_flags: CAP_DEFAULT_DESKTOP,
+            last_seen: Instant::now(),
+        });
+
+        let silent_sock =
+            std::net::UdpSocket::bind((server.quic_addr().ip(), 0)).expect("bind silent udp");
+        let unreachable = silent_sock.local_addr().expect("silent local_addr");
+        let started = Instant::now();
+        let err = client
+            .run_pairing_to_peer(
+                server.local_device_id(),
+                server_dev.public_key(),
+                &[unreachable],
+                &[],
+                secret,
+                sample_pairing_request(&client_dev),
+            )
+            .await
+            .expect_err("server rejection must abort immediately");
+        assert!(matches!(err, NetError::PairingRejected(ref msg) if msg == "pairing auth failed"));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "should try discovered Route::Direct first and abort immediately on rejection, took {:?}",
+            started.elapsed()
+        );
+        drop(silent_sock);
+
+        server.shutdown().await;
+        client.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir_s);
+        let _ = std::fs::remove_dir_all(&dir_c);
+    }
 }

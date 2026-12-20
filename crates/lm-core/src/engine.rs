@@ -84,6 +84,9 @@ use crate::update::{
 const OUTBOX_MAX_BACKOFF_MS: i64 = 30_000;
 const SYNC_PAGE_LIMIT: u32 = 200;
 const MAX_AVATAR_BYTES: usize = 512 * 1024;
+/// Tolerate modest clock skew between offline devices during the client-side pre-check; the
+/// desktop host's `CorePairingHandler` enforces the strict 120s authoritative expiry.
+const PAIRING_CLIENT_CLOCK_SKEW_MS: u64 = 10 * 60 * 1000;
 
 /// Unified headless core engine for Desktop, Android FFI, and `cli-node`.
 pub struct LimesCore {
@@ -712,7 +715,10 @@ impl LimesCore {
     /// adopting ONLY the issued `DeviceCert` + `user_pk` (never holding `user_sk`), updating local
     /// persistence and live network identity, and triggering an immediate same-account history sync.
     pub async fn pair_with_qr(&self, qr: &PairingQrPayload) -> Result<PairingResponse, CoreError> {
-        if now_unix_ms() > qr.expires_at_ms {
+        if now_unix_ms()
+            > qr.expires_at_ms
+                .saturating_add(PAIRING_CLIENT_CLOCK_SKEW_MS)
+        {
             return Err(CoreError::PairingExpired);
         }
 
@@ -848,19 +854,30 @@ impl LimesCore {
             device_type: response.device_cert.device_type,
         });
 
-        // Immediately catch up history & full profile from the desktop we just paired with.
-        if let Err(err) = sync_with_own_device_inner(&self.state, qr.device_id).await {
-            debug!(%err, "route-based post-pairing sync unavailable yet; trying direct QR addr");
-            for addr in &direct_addrs {
-                if sync_with_own_device_at_inner(&self.state, *addr, Some(qr.dev_pk), qr.device_id)
+        // Catch up history & full profile asynchronously so pairing returns immediately once
+        // the paired identity and DeviceCert are persisted.
+        let bg_state = Arc::clone(&self.state);
+        let peer_device_id = qr.device_id;
+        let peer_dev_pk = qr.dev_pk;
+        tokio::spawn(async move {
+            if let Err(err) = sync_with_own_device_inner(&bg_state, peer_device_id).await {
+                debug!(%err, "route-based post-pairing sync unavailable yet; trying direct QR addr");
+                for addr in &direct_addrs {
+                    if sync_with_own_device_at_inner(
+                        &bg_state,
+                        *addr,
+                        Some(peer_dev_pk),
+                        peer_device_id,
+                    )
                     .await
                     .is_ok()
-                {
-                    break;
+                    {
+                        break;
+                    }
                 }
             }
-        }
-        let _ = pull_peer_profile_inner(&self.state, qr.device_id, true).await;
+            let _ = pull_peer_profile_inner(&bg_state, peer_device_id, true).await;
+        });
 
         Ok(response)
     }

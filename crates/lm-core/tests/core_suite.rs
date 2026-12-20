@@ -504,13 +504,23 @@ async fn cross_subnet_qr_pairing_via_relay_bridge() {
         "bridge B must have relayed the encrypted Stream 0x05 pairing tunnel"
     );
 
-    let synced = phone_c
-        .storage()
-        .list_messages(SELF_CONV_ID.to_string(), None, 10)
-        .await
-        .unwrap();
+    // Post-pairing history sync runs asynchronously in the background after `pair_with_qr` returns.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut synced_ok = false;
+    while tokio::time::Instant::now() < deadline {
+        let synced = phone_c
+            .storage()
+            .list_messages(SELF_CONV_ID.to_string(), None, 10)
+            .await
+            .unwrap();
+        if synced.iter().any(|m| m.msg_id == note.msg_id) {
+            synced_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(
-        synced.iter().any(|m| m.msg_id == note.msg_id),
+        synced_ok,
         "phone C should sync desktop A's note through the relay bridge"
     );
 

@@ -5,8 +5,10 @@ import android.util.Log
 import android.util.Size
 import android.view.HapticFeedbackConstants
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
@@ -23,6 +25,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -79,6 +82,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
@@ -98,19 +102,25 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.ffi.FfiPairingQrInfo
+import com.limes.android.ui.components.ErrorHumanizer
 import com.limes.android.ui.components.SectionCard
 import com.limes.android.ui.components.shortHexId
 import com.limes.android.ui.theme.ReteVermilion
 import com.limes.android.ui.theme.StatusBusy
 import com.limes.android.ui.theme.reteColors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.EnumMap
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val SCAN_TAG = "QrScannerScreen"
@@ -143,6 +153,7 @@ fun QrScannerScreen(
     var parsedInfo by remember { mutableStateOf<FfiPairingQrInfo?>(null) }
     var isParsing by remember { mutableStateOf(false) }
     var isConfirming by remember { mutableStateOf(false) }
+    var confirmJob by remember { mutableStateOf<Job?>(null) }
     var scanError by remember { mutableStateOf<String?>(null) }
 
     val analysisPaused = remember { AtomicBoolean(false) }
@@ -155,13 +166,41 @@ fun QrScannerScreen(
         }
     }
 
-    fun resumeScanning() {
+    fun cancelConfirmAndResume() {
+        val job = confirmJob
+        confirmJob = null
+        job?.cancel()
         pendingPayload = null
         parsedInfo = null
         isParsing = false
         isConfirming = false
         scanDebouncer.reset()
         analysisPaused.set(false)
+    }
+
+    fun cancelAndExit(action: () -> Unit) {
+        val job = confirmJob
+        confirmJob = null
+        job?.cancel()
+        isParsing = false
+        isConfirming = false
+        action()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            val job = confirmJob
+            confirmJob = null
+            job?.cancel()
+        }
+    }
+
+    BackHandler {
+        if (parsedInfo != null || isParsing || isConfirming) {
+            cancelConfirmAndResume()
+        } else {
+            cancelAndExit(onBack)
+        }
     }
 
     fun onRawQrDecoded(rawText: String) {
@@ -184,7 +223,7 @@ fun QrScannerScreen(
                     isParsing = false
                     pendingPayload = null
                     parsedInfo = null
-                    scanError = err.message ?: "无法识别该二维码，请扫描 Rete 桌面端配对码"
+                    scanError = ErrorHumanizer.humanize(err, "无法识别该二维码，请扫描 Rete 桌面端配对码")
                     delay(1400)
                     analysisPaused.set(false)
                 }
@@ -278,7 +317,23 @@ fun QrScannerScreen(
         if (cameraError == null) {
             AndroidView(
                 factory = { previewView },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(camera) {
+                        detectTapGestures { offset ->
+                            val activeCamera = camera ?: return@detectTapGestures
+                            runCatching {
+                                val point = previewView.meteringPointFactory.createPoint(offset.x, offset.y)
+                                val action = FocusMeteringAction.Builder(
+                                    point,
+                                    FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
+                                )
+                                    .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                    .build()
+                                activeCamera.cameraControl.startFocusAndMetering(action)
+                            }
+                        }
+                    },
             )
             ScannerViewfinderOverlay(
                 isActive = parsedInfo == null && !isParsing,
@@ -302,7 +357,7 @@ fun QrScannerScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color.White,
                 )
-                OutlinedButton(onClick = onFallbackToPaste) {
+                OutlinedButton(onClick = { cancelAndExit(onFallbackToPaste) }) {
                     Text("改用粘贴配对码", color = Color.White)
                 }
             }
@@ -318,7 +373,7 @@ fun QrScannerScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(
-                onClick = onBack,
+                onClick = { cancelAndExit(onBack) },
                 modifier = Modifier
                     .size(40.dp)
                     .background(Color.Black.copy(alpha = 0.35f), CircleShape),
@@ -432,7 +487,7 @@ fun QrScannerScreen(
                 color = Color.White.copy(alpha = 0.16f),
             ) {
                 TextButton(
-                    onClick = onFallbackToPaste,
+                    onClick = { cancelAndExit(onFallbackToPaste) },
                     modifier = Modifier.padding(horizontal = 8.dp),
                 ) {
                     Icon(
@@ -457,31 +512,56 @@ fun QrScannerScreen(
     val rawPayload = pendingPayload
     if (info != null && rawPayload != null) {
         ModalBottomSheet(
-            onDismissRequest = { if (!isConfirming) resumeScanning() },
+            onDismissRequest = { cancelConfirmAndResume() },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
             PairingConfirmSheetContent(
                 info = info,
                 isConfirming = isConfirming,
-                onRescan = { if (!isConfirming) resumeScanning() },
+                onRescan = { cancelConfirmAndResume() },
                 onConfirm = {
                     if (isConfirming) return@PairingConfirmSheetContent
                     isConfirming = true
-                    scope.launch {
-                        ReteEngineHolder.confirmPairingPayload(rawPayload)
-                            .onSuccess { msg ->
-                                isConfirming = false
-                                onPairedSuccess(msg)
+                    val payloadToConfirm = rawPayload
+                    confirmJob = scope.launch {
+                        val activeJob = currentCoroutineContext()[Job]
+                        try {
+                            val result = withTimeoutOrNull(18_000L) {
+                                ReteEngineHolder.confirmPairingPayload(payloadToConfirm)
                             }
-                            .onFailure { err ->
+                            if (confirmJob !== activeJob) return@launch
+                            if (result == null) {
                                 isConfirming = false
                                 Toast.makeText(
                                     context,
-                                    err.message ?: "绑定失败，请确认两台设备在同一局域网",
+                                    "连接超时，请确认两台设备在同一局域网",
                                     Toast.LENGTH_LONG,
                                 ).show()
+                                return@launch
                             }
+                            result
+                                .onSuccess { msg ->
+                                    isConfirming = false
+                                    onPairedSuccess(msg)
+                                }
+                                .onFailure { err ->
+                                    if (err is CancellationException) throw err
+                                    isConfirming = false
+                                    Toast.makeText(
+                                        context,
+                                        ErrorHumanizer.humanize(err, "绑定失败，请确认两台设备在同一局域网"),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                        } catch (ce: CancellationException) {
+                            isConfirming = false
+                            throw ce
+                        } finally {
+                            if (confirmJob === activeJob) {
+                                confirmJob = null
+                            }
+                        }
                     }
                 },
             )
@@ -532,7 +612,7 @@ fun PairingConfirmSheetContent(
                 )
                 Text(
                     text = if (info.isExpired) {
-                        "二维码已过期，请在电脑端重新生成"
+                        "手机时间显示该码可能已过期（以电脑端校验为准，若时间不一致仍可尝试绑定）"
                     } else {
                         "确认后将与此电脑共享同一账号身份并自动同步"
                     },
@@ -565,7 +645,7 @@ fun PairingConfirmSheetContent(
                 HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
                 PairingKvRow(
                     "有效期至",
-                    if (info.isExpired) "$expiryText（已过期）" else expiryText,
+                    if (info.isExpired) "$expiryText（按本机时间已过）" else expiryText,
                     highlightError = info.isExpired,
                 )
             }
@@ -577,14 +657,14 @@ fun PairingConfirmSheetContent(
         ) {
             OutlinedButton(
                 onClick = onRescan,
-                enabled = !isConfirming,
+                enabled = true,
                 modifier = Modifier.weight(1f),
             ) {
-                Text(rescanLabel)
+                Text(if (isConfirming) "取消绑定" else rescanLabel)
             }
             Button(
                 onClick = onConfirm,
-                enabled = !info.isExpired && !isConfirming,
+                enabled = !isConfirming,
                 modifier = Modifier.weight(1f),
             ) {
                 if (isConfirming) {

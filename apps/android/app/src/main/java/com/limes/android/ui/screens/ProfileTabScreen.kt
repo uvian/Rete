@@ -75,6 +75,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -118,9 +119,13 @@ import com.limes.android.ui.components.SectionCard
 import com.limes.android.ui.components.presenceLabel
 import com.limes.android.ui.components.shortHexId
 import com.limes.android.ui.theme.reteColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -662,10 +667,29 @@ fun ProfileTabScreen(
         var previewInfo by remember { mutableStateOf<FfiPairingQrInfo?>(null) }
         var isParsing by remember { mutableStateOf(false) }
         var isConfirming by remember { mutableStateOf(false) }
+        var confirmJob by remember { mutableStateOf<Job?>(null) }
         var pairingError by remember { mutableStateOf<String?>(null) }
 
+        fun cancelConfirm() {
+            val job = confirmJob
+            confirmJob = null
+            job?.cancel()
+            isConfirming = false
+        }
+
+        DisposableEffect(Unit) {
+            onDispose {
+                val job = confirmJob
+                confirmJob = null
+                job?.cancel()
+            }
+        }
+
         ModalBottomSheet(
-            onDismissRequest = { if (!isConfirming && !isParsing) showPairingSheet = false },
+            onDismissRequest = {
+                cancelConfirm()
+                showPairingSheet = false
+            },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
@@ -675,27 +699,58 @@ fun ProfileTabScreen(
                     info = info,
                     isConfirming = isConfirming,
                     rescanLabel = "返回修改",
-                    onRescan = { if (!isConfirming) previewInfo = null },
+                    onRescan = {
+                        if (isConfirming) {
+                            cancelConfirm()
+                        } else {
+                            previewInfo = null
+                        }
+                    },
                     onConfirm = {
                         if (isConfirming) return@PairingConfirmSheetContent
                         isConfirming = true
-                        scope.launch {
-                            ReteEngineHolder.confirmPairingPayload(rawPayload.trim())
-                                .onSuccess { msg ->
-                                    isConfirming = false
-                                    showPairingSheet = false
-                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                    showDevicesSheet = true
-                                    reloadOwnDevices()
+                        val payloadToConfirm = rawPayload.trim()
+                        confirmJob = scope.launch {
+                            val activeJob = currentCoroutineContext()[Job]
+                            try {
+                                val result = withTimeoutOrNull(18_000L) {
+                                    ReteEngineHolder.confirmPairingPayload(payloadToConfirm)
                                 }
-                                .onFailure { err ->
+                                if (confirmJob !== activeJob) return@launch
+                                if (result == null) {
                                     isConfirming = false
                                     Toast.makeText(
                                         context,
-                                        ErrorHumanizer.humanize(err, "绑定失败，请确认两台设备在同一局域网"),
+                                        "连接超时，请确认两台设备在同一局域网",
                                         Toast.LENGTH_LONG,
                                     ).show()
+                                    return@launch
                                 }
+                                result
+                                    .onSuccess { msg ->
+                                        isConfirming = false
+                                        showPairingSheet = false
+                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                        showDevicesSheet = true
+                                        reloadOwnDevices()
+                                    }
+                                    .onFailure { err ->
+                                        if (err is CancellationException) throw err
+                                        isConfirming = false
+                                        Toast.makeText(
+                                            context,
+                                            ErrorHumanizer.humanize(err, "绑定失败，请确认两台设备在同一局域网"),
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                    }
+                            } catch (ce: CancellationException) {
+                                isConfirming = false
+                                throw ce
+                            } finally {
+                                if (confirmJob === activeJob) {
+                                    confirmJob = null
+                                }
+                            }
                         }
                     },
                 )

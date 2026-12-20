@@ -5,7 +5,7 @@ use qrcode::{Color, EcLevel, QrCode};
 /// Encodes `payload` into a crisp, zero-dependency inline SVG QR code suitable for
 /// rendering directly in the desktop pairing modal and scanning by Android/iOS cameras.
 pub fn encode_qr_svg(payload: &str) -> Result<String, String> {
-    let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M)
+    let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::L)
         .map_err(|e| format!("failed to generate QR code: {e}"))?;
 
     let width = code.width();

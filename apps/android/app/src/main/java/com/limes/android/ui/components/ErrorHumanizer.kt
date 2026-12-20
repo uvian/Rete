@@ -124,6 +124,15 @@ object ErrorHumanizer {
             "incompatible pairing" in lower || "protocol version" in lower ->
                 "配对码版本不兼容，请将两端 Rete 更新到最新版本"
 
+            "no active pairing session" in lower ->
+                "电脑端当前未开启配对二维码（或已被使用/作废），请在电脑端重新生成"
+
+            "pairing auth failed" in lower ->
+                "配对口令校验失败，请确认扫描的是电脑端最新二维码"
+
+            "pairing qr code expired" in lower || "pairing expired" in lower ->
+                "配对二维码已过期，请在电脑端重新生成后重试"
+
             "invalid pairing" in lower || "pairing qr" in lower ->
                 "配对码格式无效，请在电脑端重新生成二维码"
 
