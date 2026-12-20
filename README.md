@@ -1,7 +1,7 @@
 # Rete（Limes）— 纯离线局域网加密协作与高速文件传输工具
 
-[![CI](https://github.com/uvian/Rete-Desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/uvian/Rete-Desktop/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/uvian/Rete-Desktop?include_prereleases&label=Release)](https://github.com/uvian/Rete-Desktop/releases)
+[![CI](https://github.com/uvian/Rete/actions/workflows/ci.yml/badge.svg)](https://github.com/uvian/Rete/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/uvian/Rete?include_prereleases&label=Release)](https://github.com/uvian/Rete/releases)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](Cargo.toml)
 
 **Rete**（仓库工程代号 **Limes**）是一款面向办公室 7×24 小时稳定运行的现代化、去中心化、**100% 纯离线**局域网即时通讯与高速文件传输软件（Windows 桌面端 + Android 移动端），用于替代老旧的内网通 / 飞秋类工具。
