@@ -558,12 +558,22 @@ pub fn merge_backup_sync(
                 "INSERT OR IGNORE INTO main.file_transfers (
                     transfer_id, msg_id, direction, peer_did, file_name, rel_path,
                     total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
-                    transferred, state, updated_at
+                    transferred, state, updated_at, has_remote_copy
                  )
                  SELECT transfer_id, msg_id, direction, peer_did, file_name, rel_path,
                         total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
-                        transferred, state, updated_at
+                        transferred, state, updated_at, has_remote_copy
                  FROM src.file_transfers",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE main.file_transfers
+                 SET has_remote_copy = 1
+                 WHERE has_remote_copy = 0
+                   AND direction = 'send'
+                   AND transfer_id IN (
+                       SELECT transfer_id FROM src.file_transfers WHERE has_remote_copy != 0
+                   )",
                 [],
             )?;
 

@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use lm_crypto::DeviceKeypair;
 use lm_proto::{
-    CAP_ALLOW_RELAY, ChatMessage, ControlFrame, DEFAULT_QUIC_PORT, DeliveryAck, DeviceCert,
-    DeviceId, EphemeralFrame, HashBytes, PairingRequest, PairingResponse, PublicKeyBytes, RelayAck,
-    RelayHeader, RelayRejectReason, StreamTag, UserId, has_capability,
+    CAP_ALLOW_RELAY, CAP_PRIMARY_DEVICE, ChatMessage, ControlFrame, DEFAULT_QUIC_PORT, DeliveryAck,
+    DeviceCert, DeviceId, EphemeralFrame, HashBytes, PairingRequest, PairingResponse,
+    PublicKeyBytes, RelayAck, RelayHeader, RelayRejectReason, StreamTag, UserId, has_capability,
 };
 use quinn::Connection;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -461,6 +461,25 @@ impl DirectNetNode {
                 p.capability_flags |= CAP_ALLOW_RELAY;
             } else {
                 p.capability_flags &= !CAP_ALLOW_RELAY;
+            }
+        });
+    }
+
+    /// Dynamically toggles `CAP_PRIMARY_DEVICE` in both `local_profile` (`ControlHello`/`Ack`)
+    /// and the UDP discovery dynamic profile (`DiscoveryBeacon`), broadcasting an immediate burst.
+    pub fn set_primary_device_flag(&self, is_primary: bool) {
+        self.update_local_profile(|p| {
+            if is_primary {
+                p.capability_flags |= CAP_PRIMARY_DEVICE;
+            } else {
+                p.capability_flags &= !CAP_PRIMARY_DEVICE;
+            }
+        });
+        self.discovery.update_profile(|p| {
+            if is_primary {
+                p.capability_flags |= CAP_PRIMARY_DEVICE;
+            } else {
+                p.capability_flags &= !CAP_PRIMARY_DEVICE;
             }
         });
     }
@@ -2634,5 +2653,124 @@ mod tests {
         client.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir_s);
         let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    #[tokio::test]
+    async fn set_primary_device_flag_updates_beacon_and_control_hello() {
+        use lm_proto::{CAP_MULTI_DEVICE_FILE_POLICY, CAP_PRIMARY_DEVICE};
+
+        let network_hash = derive_network_hash(&format!("lm-net-primary-{}", ulid::Ulid::new()));
+        let user_kp = UserKeypair::generate();
+        let dev_a = Arc::new(DeviceKeypair::generate());
+        let dev_b = Arc::new(DeviceKeypair::generate());
+
+        let dir_a = temp_recv_dir("primary_flag_a");
+        let dir_b = temp_recv_dir("primary_flag_b");
+
+        let mut cfg_b = make_node_cfg(&user_kp, &dev_b, "Phone", network_hash, dir_b.clone(), None);
+        cfg_b.discovery.beacon_interval = Duration::from_secs(60);
+        let node_b = DirectNetNode::start(Arc::clone(&dev_b), cfg_b)
+            .await
+            .expect("start node_b");
+
+        let mut cfg_a = make_node_cfg(&user_kp, &dev_a, "PC", network_hash, dir_a.clone(), None);
+        let disc_addr_b = SocketAddr::new(
+            std::net::IpAddr::V4(test_nic_and_ip().0),
+            node_b.discovery_addr().port(),
+        );
+        cfg_a.discovery.extra_beacon_targets = vec![disc_addr_b];
+        cfg_a.discovery.beacon_interval = Duration::from_secs(60);
+        let node_a = DirectNetNode::start(Arc::clone(&dev_a), cfg_a)
+            .await
+            .expect("start node_a");
+
+        // Initially CAP_PRIMARY_DEVICE is off while CAP_MULTI_DEVICE_FILE_POLICY is on.
+        let init_flags = node_a.local_profile().capability_flags;
+        assert!(!has_capability(init_flags, CAP_PRIMARY_DEVICE));
+        assert!(has_capability(init_flags, CAP_MULTI_DEVICE_FILE_POLICY));
+
+        let mut b_events = node_b.subscribe();
+        let target_did = node_a.local_device_id();
+        async fn wait_primary(
+            rx: &mut broadcast::Receiver<NetEvent>,
+            target_did: DeviceId,
+            expected: bool,
+        ) -> u32 {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let ev = tokio::time::timeout(rem, rx.recv())
+                    .await
+                    .expect("timed out waiting for discovery beacon")
+                    .expect("discovery event channel open");
+                if let NetEvent::Discovery(
+                    DiscoveryEvent::PeerDiscovered(p) | DiscoveryEvent::PeerUpdated(p),
+                ) = ev
+                    && p.device_id == target_did
+                    && has_capability(p.capability_flags, CAP_PRIMARY_DEVICE) == expected
+                {
+                    return p.capability_flags;
+                }
+            }
+        }
+
+        // Toggle ON -> verify local_profile, DiscoveryBeacon, and ControlHelloAck.
+        node_a.set_primary_device_flag(true);
+        assert!(has_capability(
+            node_a.local_profile().capability_flags,
+            CAP_PRIMARY_DEVICE
+        ));
+        let beacon_on_flags = wait_primary(&mut b_events, target_did, true).await;
+        assert!(has_capability(beacon_on_flags, CAP_PRIMARY_DEVICE));
+        assert!(has_capability(
+            beacon_on_flags,
+            CAP_MULTI_DEVICE_FILE_POLICY
+        ));
+        assert!(has_capability(beacon_on_flags, CAP_ALLOW_RELAY));
+
+        let hello_on = node_b
+            .probe_and_register_peer(node_a.quic_addr())
+            .await
+            .expect("probe node_a with flag on");
+        assert!(has_capability(
+            hello_on.capability_flags,
+            CAP_PRIMARY_DEVICE
+        ));
+        assert!(has_capability(
+            hello_on.capability_flags,
+            CAP_MULTI_DEVICE_FILE_POLICY
+        ));
+
+        // Toggle OFF -> verify local_profile, DiscoveryBeacon, and ControlHelloAck.
+        node_a.set_primary_device_flag(false);
+        assert!(!has_capability(
+            node_a.local_profile().capability_flags,
+            CAP_PRIMARY_DEVICE
+        ));
+        let beacon_off_flags = wait_primary(&mut b_events, target_did, false).await;
+        assert!(!has_capability(beacon_off_flags, CAP_PRIMARY_DEVICE));
+        assert!(has_capability(
+            beacon_off_flags,
+            CAP_MULTI_DEVICE_FILE_POLICY
+        ));
+        assert!(has_capability(beacon_off_flags, CAP_ALLOW_RELAY));
+
+        let hello_off = node_b
+            .probe_and_register_peer(node_a.quic_addr())
+            .await
+            .expect("probe node_a with flag off");
+        assert!(!has_capability(
+            hello_off.capability_flags,
+            CAP_PRIMARY_DEVICE
+        ));
+        assert!(has_capability(
+            hello_off.capability_flags,
+            CAP_MULTI_DEVICE_FILE_POLICY
+        ));
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

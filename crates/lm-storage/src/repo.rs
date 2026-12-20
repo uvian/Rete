@@ -135,6 +135,7 @@ fn map_file_transfer(row: &Row<'_>) -> Result<FileTransferRecord, StorageError> 
         transferred: u64::try_from(transferred_i64).unwrap_or(0),
         state: TransferState::from_db(&state_raw)?,
         updated_at: row.get(13)?,
+        has_remote_copy: row.get::<_, i64>(14)? != 0,
     })
 }
 
@@ -1549,8 +1550,8 @@ pub fn upsert_file_transfer(
         "INSERT INTO file_transfers (
             transfer_id, msg_id, direction, peer_did, file_name, rel_path,
             total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
-            transferred, state, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            transferred, state, updated_at, has_remote_copy
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
         ON CONFLICT(transfer_id) DO UPDATE SET
             msg_id = excluded.msg_id,
             direction = excluded.direction,
@@ -1564,7 +1565,8 @@ pub fn upsert_file_transfer(
             chunk_bitmap = excluded.chunk_bitmap,
             transferred = excluded.transferred,
             state = excluded.state,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            has_remote_copy = MAX(file_transfers.has_remote_copy, excluded.has_remote_copy)",
         params![
             ft.transfer_id,
             ft.msg_id,
@@ -1580,6 +1582,7 @@ pub fn upsert_file_transfer(
             transferred_i64,
             ft.state.as_str(),
             ft.updated_at,
+            i64::from(ft.has_remote_copy),
         ],
     )?;
     Ok(())
@@ -1592,7 +1595,7 @@ pub fn get_file_transfer(
     let mut stmt = conn.prepare(
         "SELECT transfer_id, msg_id, direction, peer_did, file_name, rel_path,
                 total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
-                transferred, state, updated_at
+                transferred, state, updated_at, has_remote_copy
          FROM file_transfers WHERE transfer_id = ?1",
     )?;
     let mut rows = stmt.query(params![transfer_id])?;
@@ -1609,7 +1612,7 @@ pub fn list_file_transfers_for_message(
     let stmt = conn.prepare(
         "SELECT transfer_id, msg_id, direction, peer_did, file_name, rel_path,
                 total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
-                transferred, state, updated_at
+                transferred, state, updated_at, has_remote_copy
          FROM file_transfers WHERE msg_id = ?1 ORDER BY rel_path ASC, file_name ASC",
     )?;
     collect_rows(stmt, params![msg_id], map_file_transfer)
@@ -1625,7 +1628,7 @@ pub fn list_file_transfers_by_state(
     let stmt = conn.prepare(
         "SELECT transfer_id, msg_id, direction, peer_did, file_name, rel_path,
                 total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
-                transferred, state, updated_at
+                transferred, state, updated_at, has_remote_copy
          FROM file_transfers ORDER BY updated_at DESC",
     )?;
     let all = collect_rows(stmt, [], map_file_transfer)?;
@@ -1642,14 +1645,14 @@ pub fn list_all_file_transfers_with_conv(
     let stmt = conn.prepare(
         "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
                 ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
-                ft.transferred, ft.state, ft.updated_at, m.conv_id
+                ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.conv_id
          FROM file_transfers ft
          LEFT JOIN messages m ON m.msg_id = ft.msg_id
          ORDER BY ft.updated_at DESC",
     )?;
     collect_rows(stmt, [], |row| {
         let ft = map_file_transfer(row)?;
-        let conv_id: Option<String> = row.get(14)?;
+        let conv_id: Option<String> = row.get(15)?;
         Ok((ft, conv_id))
     })
 }
@@ -1712,7 +1715,7 @@ pub fn list_conversation_transfers(
     let stmt = conn.prepare(
         "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
                 ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
-                ft.transferred, ft.state, ft.updated_at, m.created_at, m.sender_uid
+                ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.created_at, m.sender_uid
          FROM file_transfers ft
          INNER JOIN messages m ON m.msg_id = ft.msg_id
          WHERE m.conv_id = ?1 AND m.status != 'recalled'
@@ -1721,8 +1724,8 @@ pub fn list_conversation_transfers(
     )?;
     collect_rows(stmt, params![conv_id, limit_i64], |row| {
         let ft = map_file_transfer(row)?;
-        let created_at: i64 = row.get(14)?;
-        let sender_uid: String = row.get(15)?;
+        let created_at: i64 = row.get(15)?;
+        let sender_uid: String = row.get(16)?;
         Ok((ft, created_at, sender_uid))
     })
 }
@@ -1746,7 +1749,7 @@ pub fn search_file_transfers(
             let stmt = conn.prepare(
                 "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
                         ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
-                        ft.transferred, ft.state, ft.updated_at, m.conv_id, m.created_at
+                        ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.conv_id, m.created_at
                  FROM file_transfers ft
                  INNER JOIN messages m ON m.msg_id = ft.msg_id
                  WHERE m.conv_id = ?1 AND m.status != 'recalled'
@@ -1756,8 +1759,8 @@ pub fn search_file_transfers(
             )?;
             collect_rows(stmt, params![cid, pattern, limit_i64], |row| {
                 let ft = map_file_transfer(row)?;
-                let cid: String = row.get(14)?;
-                let created_at: i64 = row.get(15)?;
+                let cid: String = row.get(15)?;
+                let created_at: i64 = row.get(16)?;
                 Ok((ft, cid, created_at))
             })
         }
@@ -1765,7 +1768,7 @@ pub fn search_file_transfers(
             let stmt = conn.prepare(
                 "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
                         ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
-                        ft.transferred, ft.state, ft.updated_at, m.conv_id, m.created_at
+                        ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.conv_id, m.created_at
                  FROM file_transfers ft
                  INNER JOIN messages m ON m.msg_id = ft.msg_id
                  WHERE m.status != 'recalled'
@@ -1779,8 +1782,8 @@ pub fn search_file_transfers(
                 params![pattern, limit_i64, SHARE_CABINET_CONV_ID],
                 |row| {
                     let ft = map_file_transfer(row)?;
-                    let cid: String = row.get(14)?;
-                    let created_at: i64 = row.get(15)?;
+                    let cid: String = row.get(15)?;
+                    let created_at: i64 = row.get(16)?;
                     Ok((ft, cid, created_at))
                 },
             )
@@ -1865,7 +1868,7 @@ pub fn query_media_transfers(
     let sql = format!(
         "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
                 ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
-                ft.transferred, ft.state, ft.updated_at, m.conv_id, m.created_at, m.sender_uid
+                ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.conv_id, m.created_at, m.sender_uid
          FROM file_transfers ft
          INNER JOIN messages m ON m.msg_id = ft.msg_id
          WHERE {}
@@ -1877,9 +1880,9 @@ pub fn query_media_transfers(
     let stmt = conn.prepare(&sql)?;
     collect_rows(stmt, rusqlite::params_from_iter(values), |row| {
         let transfer = map_file_transfer(row)?;
-        let conv_id: String = row.get(14)?;
-        let created_at: i64 = row.get(15)?;
-        let sender_uid: String = row.get(16)?;
+        let conv_id: String = row.get(15)?;
+        let created_at: i64 = row.get(16)?;
+        let sender_uid: String = row.get(17)?;
         Ok(MediaTransferRow {
             transfer,
             conv_id,
@@ -1966,6 +1969,23 @@ pub fn update_transfer_state(
     Ok(changed > 0)
 }
 
+/// Monotonically marks a `send` transfer as having at least one verified remote copy
+/// (`has_remote_copy = 1`). Returns `Ok(true)` only on the `0 -> 1` transition for a `send` row;
+/// returns `Ok(false)` if not found, already marked, or `direction != 'send'`.
+pub fn mark_transfer_has_remote_copy(
+    conn: &Connection,
+    transfer_id: &str,
+    updated_at: i64,
+) -> Result<bool, StorageError> {
+    let changed = conn.execute(
+        "UPDATE file_transfers
+         SET has_remote_copy = 1, updated_at = MAX(updated_at, ?2)
+         WHERE transfer_id = ?1 AND direction = 'send' AND has_remote_copy = 0",
+        params![transfer_id, updated_at],
+    )?;
+    Ok(changed > 0)
+}
+
 /// Searches `file_transfers` for a completed record with matching `blake3_hash` AND verifies
 /// on disk that `local_path` still exists as a file with exact byte length `expected_size`.
 ///
@@ -1978,7 +1998,7 @@ pub fn find_verified_instant_match(
     let stmt = conn.prepare(
         "SELECT transfer_id, msg_id, direction, peer_did, file_name, rel_path,
                 total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
-                transferred, state, updated_at
+                transferred, state, updated_at, has_remote_copy
          FROM file_transfers
          WHERE blake3_hash = ?1 AND state = 'done'
          ORDER BY updated_at DESC",
@@ -2012,7 +2032,7 @@ pub fn find_resumable_transfer(
     let stmt = conn.prepare(
         "SELECT transfer_id, msg_id, direction, peer_did, file_name, rel_path,
                 total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
-                transferred, state, updated_at
+                transferred, state, updated_at, has_remote_copy
          FROM file_transfers
          WHERE direction = 'recv'
            AND blake3_hash = ?1

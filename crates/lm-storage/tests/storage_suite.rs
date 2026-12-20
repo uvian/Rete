@@ -730,6 +730,7 @@ async fn resumable_part_transfer_50pct_restart_atomic_rename_and_instant_match()
             transferred: 0,
             state: TransferState::Transferring,
             updated_at: 1_766_000_001_000,
+            has_remote_copy: false,
         })
         .await
         .expect("insert transfer");
@@ -1278,6 +1279,7 @@ async fn data_dir_migration_recv_dir_migration_stats_cleanup_and_app_lock() {
             transferred: 24,
             state: TransferState::Done,
             updated_at: 1_766_000_012_000,
+            has_remote_copy: false,
         })
         .await
         .expect("insert ft");
@@ -1466,6 +1468,7 @@ async fn extended_limes_config_and_search_media_jump_queries() {
                     transferred: 4096,
                     state: TransferState::Done,
                     updated_at: ts,
+                    has_remote_copy: false,
                 })
                 .await
                 .expect("upsert transfer");
@@ -1605,6 +1608,7 @@ async fn fix3_filtered_search_and_media_wall_queries() {
                     transferred: 2048,
                     state: TransferState::Done,
                     updated_at: *ts,
+                    has_remote_copy: false,
                 })
                 .await
                 .expect("upsert ft");
@@ -1818,7 +1822,7 @@ async fn schema_v1_to_v2_lossless_upgrade_with_auto_backup_and_v1_backup_merge()
         assert_eq!(bak_ver, 1);
     }
 
-    // Verify upgraded DB is at schema v2 and all original messages, transfers, and FTS5 hits are 100% intact.
+    // Verify upgraded DB is at schema v3 and all original messages, transfers, and FTS5 hits are 100% intact.
     let ver: i64 = upgraded
         .db()
         .with_reader(|conn| {
@@ -1828,9 +1832,9 @@ async fn schema_v1_to_v2_lossless_upgrade_with_auto_backup_and_v1_backup_merge()
                 })?,
             )
         })
-        .expect("v2 version");
+        .expect("v3 version");
     assert_eq!(ver, LATEST_SCHEMA_VERSION);
-    assert_eq!(ver, 2);
+    assert_eq!(ver, 3);
 
     let msgs = upgraded
         .list_messages("dm:u_alice".into(), None, 50)
@@ -1855,6 +1859,7 @@ async fn schema_v1_to_v2_lossless_upgrade_with_auto_backup_and_v1_backup_merge()
         .expect("transfers intact");
     assert_eq!(transfers.len(), 1);
     assert_eq!(transfers[0].file_name, "控规总图_v1.dwg");
+    assert!(!transfers[0].has_remote_copy);
 
     // 3. Exercise v2 tables: extra_json, message_reactions (with tombstone LWW), and custom_stickers.
     upgraded
@@ -2283,6 +2288,7 @@ async fn fix6_transfer_history_delete_and_bulk_cleanup_preserves_active_and_disk
                 transferred: 19,
                 state: st,
                 updated_at: ts,
+                has_remote_copy: false,
             })
             .await
             .expect("upsert ft");
@@ -2541,6 +2547,7 @@ async fn heal_placeholder_file_message_moves_fts_updates_last_msg_and_cleans_gho
             transferred: 1024,
             state: TransferState::Done,
             updated_at: 2_000,
+            has_remote_copy: false,
         })
         .await
         .expect("upsert tf1");
@@ -2653,4 +2660,282 @@ async fn heal_placeholder_file_message_moves_fts_updates_last_msg_and_cleans_gho
         .expect("msg_normal exists");
     assert_eq!(still_colleague.conv_id, colleague_conv);
     assert_eq!(still_colleague.sender_uid, colleague_uid);
+}
+
+#[tokio::test]
+async fn schema_v2_to_v3_upgrade_backup_and_has_remote_copy_mappings() {
+    let tmp_v2 = TestDir::new("v2-upgrade-v3");
+    let layout = lm_storage::DataDirLayout::new(tmp_v2.path());
+    layout.ensure_dirs().expect("ensure dirs");
+    let db_path = layout.db_path();
+    let sample_file = tmp_v2.path().join("sent_report.pdf");
+    let payload = b"remote-copy-test-payload";
+    std::fs::write(&sample_file, payload).expect("write sample file");
+    let sample_hash = blake3::hash(payload).to_hex().to_string();
+    let sample_path_str = sample_file.to_string_lossy().into_owned();
+
+    // 1. Construct an authentic Schema v2 SQLite database (without `has_remote_copy`).
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw v2 db");
+        lm_storage::db::apply_writer_pragmas(&conn).expect("pragmas");
+        conn.execute_batch(lm_storage::MIGRATIONS[0].1)
+            .expect("apply 0001_init.sql");
+        conn.execute_batch(lm_storage::MIGRATIONS[1].1)
+            .expect("apply 0002_social_and_workbench.sql");
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1765000000000)",
+            [],
+        )
+        .expect("record v1");
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (2, 1765000001000)",
+            [],
+        )
+        .expect("record v2");
+        conn.execute(
+            "INSERT INTO conversations (conv_id, conv_type, title, last_msg_id, last_msg_at)
+             VALUES ('dm:u_bob', 'dm', 'Bob', 'm_send_1', 1765000003000)",
+            [],
+        )
+        .expect("insert conv");
+        conn.execute(
+            "INSERT INTO messages (msg_id, conv_id, sender_uid, sender_did, msg_type, content, status, created_at)
+             VALUES ('m_send_1', 'dm:u_bob', 'u_me', 'd_me', 'file', 'sent_report.pdf', 'delivered', 1765000002000)",
+            [],
+        )
+        .expect("insert send msg");
+        conn.execute(
+            "INSERT INTO messages (msg_id, conv_id, sender_uid, sender_did, msg_type, content, status, created_at)
+             VALUES ('m_recv_1', 'dm:u_bob', 'u_bob', 'd_bob', 'file', 'recv_note.txt', 'delivered', 1765000003000)",
+            [],
+        )
+        .expect("insert recv msg");
+        conn.execute(
+            "INSERT INTO file_transfers (
+                transfer_id, msg_id, direction, peer_did, file_name, rel_path,
+                total_size, chunk_size, blake3_hash, local_path, transferred, state, updated_at
+             ) VALUES (
+                'tr_send_1', 'm_send_1', 'send', 'd_bob', 'sent_report.pdf', '',
+                ?1, 1048576, ?2, ?3, ?1, 'done', 1765000002000
+             )",
+            rusqlite::params![payload.len() as i64, sample_hash, sample_path_str],
+        )
+        .expect("insert v2 send transfer");
+        conn.execute(
+            "INSERT INTO file_transfers (
+                transfer_id, msg_id, direction, peer_did, file_name, rel_path,
+                total_size, chunk_size, blake3_hash, local_path, transferred, state, updated_at
+             ) VALUES (
+                'tr_recv_1', 'm_recv_1', 'recv', 'd_bob', 'recv_note.txt', '',
+                128, 1048576, 'aa', 'D:\\Recv\\recv_note.txt', 0, 'paused', 1765000003000
+             )",
+            [],
+        )
+        .expect("insert v2 recv transfer");
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("checkpoint v2");
+    }
+
+    // 2. Opening with Storage::open creates `limes.db.v2.bak` and migrates losslessly to v3.
+    let upgraded = Storage::open(tmp_v2.path()).expect("upgrade v2 -> v3");
+    let bak_v2 = lm_storage::pre_migration_backup_path(&db_path, 2);
+    assert!(
+        bak_v2.is_file(),
+        "automatic pre-migration backup limes.db.v2.bak must exist"
+    );
+    {
+        let bak_conn = rusqlite::Connection::open(&bak_v2).expect("open v2 bak");
+        let bak_ver: i64 = bak_conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .expect("bak version");
+        assert_eq!(bak_ver, 2);
+    }
+
+    let cur_ver: i64 = upgraded
+        .db()
+        .with_reader(|conn| {
+            Ok(
+                conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .expect("cur version");
+    assert_eq!(cur_ver, 3);
+    assert_eq!(cur_ver, LATEST_SCHEMA_VERSION);
+
+    let send_before = upgraded
+        .get_file_transfer("tr_send_1".into())
+        .await
+        .expect("get send")
+        .expect("exists");
+    assert!(!send_before.has_remote_copy);
+
+    // 3. mark_transfer_has_remote_copy rejects recv rows and missing rows, transitions send 0 -> 1 once.
+    assert!(
+        !upgraded
+            .mark_transfer_has_remote_copy("tr_recv_1".into(), 1_765_000_010_000)
+            .await
+            .expect("mark recv ignored")
+    );
+    assert!(
+        !upgraded
+            .mark_transfer_has_remote_copy("tr_missing".into(), 1_765_000_010_000)
+            .await
+            .expect("mark missing ignored")
+    );
+    assert!(
+        upgraded
+            .mark_transfer_has_remote_copy("tr_send_1".into(), 1_765_000_010_000)
+            .await
+            .expect("mark send 0 -> 1")
+    );
+    assert!(
+        !upgraded
+            .mark_transfer_has_remote_copy("tr_send_1".into(), 1_765_000_020_000)
+            .await
+            .expect("repeat mark is no-op")
+    );
+
+    // Upserting with has_remote_copy=false MUST NOT regress an existing true flag.
+    let mut stale_upsert = send_before.clone();
+    stale_upsert.has_remote_copy = false;
+    stale_upsert.updated_at = 1_765_000_011_000;
+    upgraded
+        .upsert_file_transfer(stale_upsert)
+        .await
+        .expect("upsert stale false");
+
+    // 4. Verify EVERY file_transfers query maps `has_remote_copy` and shifted join columns cleanly.
+    assert!(
+        upgraded
+            .get_file_transfer("tr_send_1".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .has_remote_copy
+    );
+    let for_msg = upgraded
+        .list_file_transfers_for_message("m_send_1".into())
+        .await
+        .unwrap();
+    assert!(for_msg[0].has_remote_copy);
+    let by_state = upgraded
+        .list_file_transfers_by_state(vec![TransferState::Done])
+        .await
+        .unwrap();
+    assert!(by_state[0].has_remote_copy);
+    let with_conv = upgraded.list_all_file_transfers_with_conv().await.unwrap();
+    let (send_wc, conv_id) = with_conv
+        .iter()
+        .find(|(ft, _)| ft.transfer_id == "tr_send_1")
+        .unwrap();
+    assert!(send_wc.has_remote_copy);
+    assert_eq!(conv_id.as_deref(), Some("dm:u_bob"));
+    let conv_tx = upgraded
+        .list_conversation_transfers("dm:u_bob".into(), 10)
+        .await
+        .unwrap();
+    let (send_ct, created_at, sender_uid) = conv_tx
+        .iter()
+        .find(|(ft, _, _)| ft.transfer_id == "tr_send_1")
+        .unwrap();
+    assert!(send_ct.has_remote_copy);
+    assert_eq!(*created_at, 1_765_000_002_000);
+    assert_eq!(sender_uid, "u_me");
+    let searched_scoped = upgraded
+        .search_file_transfers("sent_report".into(), Some("dm:u_bob".into()), 10)
+        .await
+        .unwrap();
+    assert!(searched_scoped[0].0.has_remote_copy);
+    assert_eq!(searched_scoped[0].1, "dm:u_bob");
+    assert_eq!(searched_scoped[0].2, 1_765_000_002_000);
+    let searched_global = upgraded
+        .search_file_transfers("sent_report".into(), None, 10)
+        .await
+        .unwrap();
+    assert!(searched_global[0].0.has_remote_copy);
+    assert_eq!(searched_global[0].1, "dm:u_bob");
+    let media_rows = upgraded
+        .query_media_transfers(lm_storage::MediaQuery {
+            conv_id: Some("dm:u_bob".into()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let send_media = media_rows
+        .iter()
+        .find(|r| r.transfer.transfer_id == "tr_send_1")
+        .unwrap();
+    assert!(send_media.transfer.has_remote_copy);
+    assert_eq!(send_media.conv_id, "dm:u_bob");
+    assert_eq!(send_media.sender_uid, "u_me");
+    let instant = upgraded
+        .find_verified_instant_match(sample_hash, payload.len() as u64)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(instant.has_remote_copy);
+    assert!(
+        upgraded
+            .find_resumable_transfer("aa".into(), 128, 1_048_576)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 5. Verify backup export & merge propagates has_remote_copy=1 onto an existing send row with 0.
+    let backup_path = tmp_v2.path().join("with_remote_copy.limes-backup");
+    upgraded
+        .export_backup(
+            backup_path.clone(),
+            lm_storage::BackupExportOptions {
+                include_identity_key: false,
+                passphrase: None,
+            },
+        )
+        .await
+        .expect("export backup");
+
+    let tmp_target = TestDir::new("v3-merge-target");
+    let target = Storage::open(tmp_target.path()).expect("open target");
+    target
+        .merge_backup(backup_path.clone(), None)
+        .await
+        .expect("initial merge");
+    assert!(
+        target
+            .get_file_transfer("tr_send_1".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .has_remote_copy
+    );
+    // Reset target row back to 0 to verify re-merge propagates 1 without double-counting inserts.
+    target
+        .db()
+        .with_writer(|conn| {
+            conn.execute(
+                "UPDATE file_transfers SET has_remote_copy = 0 WHERE transfer_id = 'tr_send_1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("reset flag");
+    let remerge = target
+        .merge_backup(backup_path, None)
+        .await
+        .expect("remerge");
+    assert_eq!(remerge.merged_file_transfers, 0);
+    assert!(
+        target
+            .get_file_transfer("tr_send_1".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .has_remote_copy
+    );
 }

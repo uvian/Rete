@@ -2018,6 +2018,7 @@ impl LimesCore {
                 transferred: 0,
                 state: TransferState::Queued,
                 updated_at: now_ms,
+                has_remote_copy: false,
             })
             .await?;
 
@@ -2180,6 +2181,7 @@ impl LimesCore {
                     transferred: 0,
                     state: TransferState::Queued,
                     updated_at: now_ms,
+                    has_remote_copy: false,
                 })
                 .await?;
 
@@ -5768,6 +5770,7 @@ impl LimesCore {
                 transferred: 0,
                 state: TransferState::Queued,
                 updated_at: now_ms,
+                has_remote_copy: false,
             })
             .await?;
 

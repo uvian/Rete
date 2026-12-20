@@ -1717,6 +1717,7 @@ async fn record_local_self_file(core: &LimesCore, path: &Path) -> Result<(), Str
                 transferred: meta.len(),
                 state: TransferState::Done,
                 updated_at: now_ms,
+                has_remote_copy: false,
             })
             .await
             .map_err(err_str)?;
@@ -3299,6 +3300,7 @@ mod tests {
                 transferred: 0,
                 state: TransferState::PendingManual,
                 updated_at: 1000,
+                has_remote_copy: false,
             })
             .await
             .expect("upsert synced card");

@@ -2741,6 +2741,7 @@ mod tests {
                         transferred: 12,
                         state: TransferState::Done,
                         updated_at: 1000,
+                        has_remote_copy: false,
                     })
                     .await?;
                 Ok(())
@@ -3319,6 +3320,7 @@ mod tests {
                             transferred: 50,
                             state,
                             updated_at: ts,
+                            has_remote_copy: false,
                         })
                         .await?;
                 }

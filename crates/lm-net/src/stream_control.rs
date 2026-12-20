@@ -365,5 +365,7 @@ fn frame_variant_name(frame: &ControlFrame) -> &'static str {
         ControlFrame::FilePullRequest(_) => "FilePullRequest",
         ControlFrame::FilePullResponse(_) => "FilePullResponse",
         ControlFrame::FileTransferMetaSync(_) => "FileTransferMetaSync",
+        ControlFrame::MultiDeviceFilePolicySync(_) => "MultiDeviceFilePolicySync",
+        ControlFrame::FileTransferClaimSync(_) => "FileTransferClaimSync",
     }
 }

@@ -19,10 +19,11 @@ pub use codec::{
 };
 pub use control::{
     CardAction, CardActionKind, ChatMessage, ControlFrame, ControlHello, ControlHelloAck,
-    DeliveryAck, FilePullRequest, FilePullResponse, FileTransferMetaItem, FileTransferMetaSync,
-    GroupAnnouncement, GroupMetaSync, HandshakeRejectReason, MessageKind, MessageReaction,
-    MessageRecall, NudgeAck, NudgeAckStatus, NudgeFrame, ProfileRequest, ProfileSync, RaffleAction,
-    RaffleActionKind, ReadReceipt, SyncBatch, SyncRequest, SyncScope,
+    DeliveryAck, FilePullRequest, FilePullResponse, FileTransferClaimSync, FileTransferMetaItem,
+    FileTransferMetaSync, GroupAnnouncement, GroupMetaSync, HandshakeRejectReason, MessageKind,
+    MessageReaction, MessageRecall, MultiDeviceFileMode, MultiDeviceFilePolicySync, NudgeAck,
+    NudgeAckStatus, NudgeFrame, ProfileRequest, ProfileSync, RaffleAction, RaffleActionKind,
+    ReadReceipt, SyncBatch, SyncRequest, SyncScope,
 };
 pub use discovery::{BridgeGossip, DiscoveryBeacon, RemotePeerSummary, UdpDatagram, UdpPacketType};
 pub use ephemeral::{
@@ -130,6 +131,7 @@ pub const MAX_SHARE_LIST_ENTRIES: usize = 1000;
 pub const MAX_SHARE_SEARCH_RESULTS: usize = 200;
 pub const MAX_SHARE_CABINETS_PER_NODE: usize = 16;
 pub const MAX_FILE_TRANSFER_META_ITEMS: usize = 500;
+pub const MAX_MULTI_DEVICE_POLICY_ENTRIES: usize = 64;
 
 /// Protocol timing defaults from the frozen specification.
 pub const NUDGE_COOLDOWN_SECS: u64 = 15;
@@ -159,6 +161,12 @@ pub const CAP_ON_DEMAND_FILE_PULL: u32 = 1 << 11;
 /// (`FileTransferMetaSync`) and pulling received files from own online devices with fallback to
 /// the original sender.
 pub const CAP_MULTI_DEVICE_FILE_PULL: u32 = 1 << 12;
+/// Dynamic capability bit advertised when this device is the active primary device for its account
+/// (set dynamically at runtime; MUST NOT be included in `CAP_DEFAULT_*`).
+pub const CAP_PRIMARY_DEVICE: u32 = 1 << 13;
+/// Protocol capability bit indicating support for same-account multi-device file routing policy
+/// synchronization (`MultiDeviceFilePolicySync`) and transfer claim notifications (`FileTransferClaimSync`).
+pub const CAP_MULTI_DEVICE_FILE_POLICY: u32 = 1 << 14;
 
 /// Default capability set for desktop clients.
 pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
@@ -171,7 +179,8 @@ pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
     | CAP_SIGNED_UPDATE
     | CAP_SHARE_CABINET
     | CAP_ON_DEMAND_FILE_PULL
-    | CAP_MULTI_DEVICE_FILE_PULL;
+    | CAP_MULTI_DEVICE_FILE_PULL
+    | CAP_MULTI_DEVICE_FILE_POLICY;
 /// Default capability set for Android clients.
 pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
     | CAP_CLIPBOARD
@@ -182,7 +191,8 @@ pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
     | CAP_SIGNED_UPDATE
     | CAP_SHARE_CABINET
     | CAP_ON_DEMAND_FILE_PULL
-    | CAP_MULTI_DEVICE_FILE_PULL;
+    | CAP_MULTI_DEVICE_FILE_PULL
+    | CAP_MULTI_DEVICE_FILE_POLICY;
 
 /// Checks whether all bits in `flag` are set in `capability_flags`.
 pub const fn has_capability(capability_flags: u32, flag: u32) -> bool {

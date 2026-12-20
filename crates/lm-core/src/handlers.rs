@@ -215,7 +215,9 @@ async fn handle_control_frame(
         | ControlFrame::ShareListResponse(_)
         | ControlFrame::ShareSearchResponse(_)
         | ControlFrame::SharePullResponse(_)
-        | ControlFrame::FilePullResponse(_) => None,
+        | ControlFrame::FilePullResponse(_)
+        | ControlFrame::MultiDeviceFilePolicySync(_)
+        | ControlFrame::FileTransferClaimSync(_) => None,
     }
 }
 
@@ -1249,6 +1251,7 @@ async fn handle_incoming_file_transfer_meta_sync(
                     transferred: 0,
                     state: TransferState::PendingManual,
                     updated_at: created_at,
+                    has_remote_copy: false,
                 };
                 if let Err(err) = state.storage.upsert_file_transfer(rec).await {
                     warn!(%err, transfer_id = %item.transfer_id, "failed inserting pending_manual card from FileTransferMetaSync");
@@ -2800,6 +2803,7 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                 transferred: 0,
                 state: TransferState::PendingManual,
                 updated_at: now_ms,
+                has_remote_copy: false,
             };
             let _ = state.storage.upsert_file_transfer(pending_ft.clone()).await;
             if !is_system_transfer_msg_id(&offer.msg_id) {
@@ -3371,6 +3375,7 @@ mod review1_tests {
                 transferred: 0,
                 state: TransferState::Canceled,
                 updated_at: 100,
+                has_remote_copy: false,
             })
             .await
             .expect("upsert canceled");
@@ -3406,6 +3411,7 @@ mod review1_tests {
                 transferred: 0,
                 state: TransferState::Done,
                 updated_at: 101,
+                has_remote_copy: false,
             })
             .await
             .expect("upsert sys");
@@ -3451,6 +3457,7 @@ mod review1_tests {
                 transferred: 0,
                 state: TransferState::Transferring,
                 updated_at: 102,
+                has_remote_copy: false,
             })
             .await
             .expect("upsert active");
@@ -3723,6 +3730,7 @@ mod review1_tests {
                 transferred: 42,
                 state: TransferState::Done,
                 updated_at: 2_000,
+                has_remote_copy: false,
             })
             .await
             .expect("upsert race ft");

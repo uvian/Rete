@@ -349,6 +349,10 @@ pub struct FileTransferRecord {
     pub transferred: u64,
     pub state: TransferState,
     pub updated_at: i64,
+    /// Schema v3: `true` once a `send` transfer has been fully received and persisted by at least
+    /// one other device (protects Android sender caches from premature deletion).
+    #[serde(default)]
+    pub has_remote_copy: bool,
 }
 
 /// Offline delivery retry queue entry (`delivery_outbox` table).

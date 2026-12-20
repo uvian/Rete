@@ -1736,6 +1736,7 @@ async fn ensure_transfer_record_in_storage(
             transferred,
             state,
             updated_at: now_ms,
+            has_remote_copy: false,
         })
         .await?;
     debug!(%transfer_id, "persisted FileTransferRecord in lm-storage");

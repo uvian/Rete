@@ -39,10 +39,11 @@ pub use config::{
     AppLockRecord, AppearanceConfig, AutoReplySettings, BootstrapConfig,
     DEFAULT_ANDROID_AUTO_ACCEPT_MAX_MB, DEFAULT_CAS_MAX_BYTES, DEFAULT_CAS_RETENTION_DAYS,
     DEFAULT_DESKTOP_AUTO_ACCEPT_MAX_MB, DataDirLayout, GeneralConfig, LimesConfig,
-    NetworkSettingsConfig, NotificationsConfig, OcrSettingsConfig, PrivacyConfig, ProfileConfig,
-    ShareCabinetConfig, ShareSettingsConfig, ShareVisibility, ShortcutsConfig, StorageConfig,
-    UpdateSettingsConfig, disable_app_lock, is_app_lock_enabled, reset_app_lock_with_recovery_code,
-    setup_app_lock, verify_app_lock_password,
+    MultiDeviceFileMode, MultiDeviceFileSettingsConfig, NetworkSettingsConfig, NotificationsConfig,
+    OcrSettingsConfig, PrivacyConfig, ProfileConfig, ShareCabinetConfig, ShareSettingsConfig,
+    ShareVisibility, ShortcutsConfig, StorageConfig, UpdateSettingsConfig, disable_app_lock,
+    is_app_lock_enabled, reset_app_lock_with_recovery_code, setup_app_lock,
+    verify_app_lock_password,
 };
 pub use db::DbHandle;
 pub use disk::{
@@ -1024,6 +1025,18 @@ impl Storage {
                     local_path.as_deref(),
                     updated_at,
                 )
+            })
+            .await
+    }
+
+    pub async fn mark_transfer_has_remote_copy(
+        &self,
+        transfer_id: String,
+        updated_at: i64,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::mark_transfer_has_remote_copy(conn, &transfer_id, updated_at)
             })
             .await
     }

@@ -1151,3 +1151,170 @@ fn file_transfer_meta_sync_roundtrip_validation_and_compat() {
         );
     }
 }
+
+#[test]
+fn multi_device_file_policy_and_claim_frames_roundtrip_validation_and_compat() {
+    use lm_proto::{
+        CAP_MULTI_DEVICE_FILE_POLICY, CAP_MULTI_DEVICE_FILE_PULL, CAP_PRIMARY_DEVICE,
+        FileTransferClaimSync, FileTransferMetaItem, FileTransferMetaSync,
+        MAX_MULTI_DEVICE_POLICY_ENTRIES, MultiDeviceFileMode, MultiDeviceFilePolicySync,
+    };
+
+    assert_eq!(CAP_PRIMARY_DEVICE, 1 << 13);
+    assert_eq!(CAP_MULTI_DEVICE_FILE_POLICY, 1 << 14);
+    assert!(!has_capability(CAP_DEFAULT_DESKTOP, CAP_PRIMARY_DEVICE));
+    assert!(!has_capability(CAP_DEFAULT_ANDROID, CAP_PRIMARY_DEVICE));
+    assert!(has_capability(
+        CAP_DEFAULT_DESKTOP,
+        CAP_MULTI_DEVICE_FILE_POLICY
+    ));
+    assert!(has_capability(
+        CAP_DEFAULT_ANDROID,
+        CAP_MULTI_DEVICE_FILE_POLICY
+    ));
+    assert!(has_capability(
+        CAP_DEFAULT_DESKTOP,
+        CAP_MULTI_DEVICE_FILE_PULL
+    ));
+    assert!(has_capability(
+        CAP_DEFAULT_ANDROID,
+        CAP_MULTI_DEVICE_FILE_PULL
+    ));
+
+    // Preceding variant discriminant stays frozen (31 = FileTransferMetaSync).
+    let prev = ControlFrame::FileTransferMetaSync(FileTransferMetaSync {
+        items: vec![FileTransferMetaItem {
+            transfer_id: "t1".to_string(),
+            msg_id: "m1".to_string(),
+            conv_id: "dm:1".to_string(),
+            sender_uid: [1; 32],
+            sender_did: [2; 32],
+            origin_peer_did: [3; 32],
+            file_name: "a.bin".to_string(),
+            rel_path: String::new(),
+            total_size: 1,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            blake3_hash: None,
+            created_at_ms: 1,
+        }],
+    });
+    assert_eq!(encode_postcard(&prev).unwrap()[0], 31);
+
+    let policy_primary = MultiDeviceFilePolicySync {
+        mode: MultiDeviceFileMode::PrimaryDevice,
+        primary_device_id: Some([0x11; 32]),
+        per_device_auto_receive: vec![([0x22; 32], true), ([0x33; 32], false)],
+        updated_at_ms: 1_766_100_000_001,
+    };
+    policy_primary.validate().unwrap();
+
+    let policy_ask_all = MultiDeviceFilePolicySync {
+        mode: MultiDeviceFileMode::AskAll,
+        primary_device_id: None,
+        per_device_auto_receive: Vec::new(),
+        updated_at_ms: 1_766_100_000_002,
+    };
+    policy_ask_all.validate().unwrap();
+
+    let claim_started = FileTransferClaimSync {
+        transfer_id: "01JCLAIM0001".to_string(),
+        claimed_by_device_id: [0x22; 32],
+        completed: false,
+        blake3_hash: None,
+        updated_at_ms: 1_766_100_000_003,
+    };
+    claim_started.validate().unwrap();
+
+    let claim_completed = FileTransferClaimSync {
+        transfer_id: "t".repeat(128),
+        claimed_by_device_id: [0x11; 32],
+        completed: true,
+        blake3_hash: Some([0xAB; 32]),
+        updated_at_ms: 1_766_100_000_004,
+    };
+    claim_completed.validate().unwrap();
+
+    let policy_frame = ControlFrame::MultiDeviceFilePolicySync(policy_primary.clone());
+    assert_eq!(encode_postcard(&policy_frame).unwrap()[0], 32);
+
+    let claim_frame = ControlFrame::FileTransferClaimSync(claim_completed.clone());
+    assert_eq!(encode_postcard(&claim_frame).unwrap()[0], 33);
+
+    for frame in [
+        policy_frame,
+        ControlFrame::MultiDeviceFilePolicySync(policy_ask_all),
+        ControlFrame::FileTransferClaimSync(claim_started),
+        claim_frame,
+    ] {
+        let wire = encode_length_prefixed(&frame, MAX_CONTROL_FRAME_BYTES).unwrap();
+        let (decoded, consumed): (ControlFrame, usize) =
+            decode_length_prefixed(&wire, MAX_CONTROL_FRAME_BYTES).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert_eq!(decoded, frame);
+    }
+
+    // Exact max entry count (64) passes; 65 fails; duplicate device_id fails.
+    let exact_max_entries: Vec<([u8; 32], bool)> = (0..MAX_MULTI_DEVICE_POLICY_ENTRIES)
+        .map(|i| ([i as u8; 32], i % 2 == 0))
+        .collect();
+    let max_ok = MultiDeviceFilePolicySync {
+        mode: MultiDeviceFileMode::PrimaryDevice,
+        primary_device_id: None,
+        per_device_auto_receive: exact_max_entries.clone(),
+        updated_at_ms: 1,
+    };
+    assert!(max_ok.validate().is_ok());
+
+    let mut over_max = max_ok.clone();
+    over_max.per_device_auto_receive.push(([0xFF; 32], true));
+    assert!(matches!(
+        over_max.validate(),
+        Err(ProtoError::FieldTooLong {
+            field: "per_device_auto_receive",
+            actual: 65,
+            max: 64
+        })
+    ));
+
+    let dup = MultiDeviceFilePolicySync {
+        mode: MultiDeviceFileMode::PrimaryDevice,
+        primary_device_id: None,
+        per_device_auto_receive: vec![([0x44; 32], true), ([0x44; 32], false)],
+        updated_at_ms: 1,
+    };
+    assert!(matches!(
+        dup.validate(),
+        Err(ProtoError::InvalidField {
+            field: "per_device_auto_receive",
+            ..
+        })
+    ));
+
+    // FileTransferClaimSync transfer_id bounds & trimmed enforcement.
+    for bad_tid in [
+        "".to_string(),
+        "   ".to_string(),
+        " leading".to_string(),
+        "trailing ".to_string(),
+        "bad\0id".to_string(),
+        "x".repeat(129),
+    ] {
+        let bad = FileTransferClaimSync {
+            transfer_id: bad_tid.clone(),
+            claimed_by_device_id: [0x11; 32],
+            completed: false,
+            blake3_hash: None,
+            updated_at_ms: 1,
+        };
+        assert!(
+            matches!(
+                bad.validate(),
+                Err(ProtoError::InvalidField {
+                    field: "transfer_id",
+                    ..
+                })
+            ),
+            "expected InvalidField for transfer_id={bad_tid:?}"
+        );
+    }
+}

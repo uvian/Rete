@@ -6,11 +6,12 @@ use crate::{
     DOMAIN_GROUP_MEMBERS_V1, DeviceCert, DeviceId, DeviceRevocation, HashBytes,
     MAX_ANNOUNCEMENT_BYTES, MAX_APP_VERSION_BYTES, MAX_CARD_TEXT_CHARS, MAX_CHUNK_SIZE,
     MAX_DEPARTMENT_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_FILE_TRANSFER_META_ITEMS,
-    MAX_NUDGE_MESSAGE_CHARS, MAX_OFFLINE_NOTICE_BYTES, MAX_POLL_OPTIONS, MAX_RAFFLE_ITEM_CHARS,
-    MAX_RAFFLE_PARTICIPANTS, MAX_RAFFLE_POOL_ITEMS, MAX_REACTION_EMOJI_BYTES,
-    MAX_STATUS_TEXT_BYTES, PresenceStatus, ProtoError, ShareListRequest, ShareListResponse,
-    ShareMetaRequest, ShareMetaResponse, SharePullRequest, SharePullResponse, ShareSearchRequest,
-    ShareSearchResponse, SignatureBytes, UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId,
+    MAX_MULTI_DEVICE_POLICY_ENTRIES, MAX_NUDGE_MESSAGE_CHARS, MAX_OFFLINE_NOTICE_BYTES,
+    MAX_POLL_OPTIONS, MAX_RAFFLE_ITEM_CHARS, MAX_RAFFLE_PARTICIPANTS, MAX_RAFFLE_POOL_ITEMS,
+    MAX_REACTION_EMOJI_BYTES, MAX_STATUS_TEXT_BYTES, PresenceStatus, ProtoError, ShareListRequest,
+    ShareListResponse, ShareMetaRequest, ShareMetaResponse, SharePullRequest, SharePullResponse,
+    ShareSearchRequest, ShareSearchResponse, SignatureBytes, UpdateAnnounce, UpdatePackageRequest,
+    UpdateQuery, UserId,
 };
 
 /// Top-level enum for all frames exchanged over Stream `0x01` (Control & Chat).
@@ -65,6 +66,85 @@ pub enum ControlFrame {
     FilePullResponse(FilePullResponse),
     /// Appended at end for backward compatibility (gated by `CAP_MULTI_DEVICE_FILE_PULL`).
     FileTransferMetaSync(FileTransferMetaSync),
+    /// Appended at end for backward compatibility (gated by `CAP_MULTI_DEVICE_FILE_POLICY`).
+    MultiDeviceFilePolicySync(MultiDeviceFilePolicySync),
+    /// Appended at end for backward compatibility (gated by `CAP_MULTI_DEVICE_FILE_POLICY`).
+    FileTransferClaimSync(FileTransferClaimSync),
+}
+
+/// Incoming file routing mode synchronized across devices belonging to the same `UserId`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiDeviceFileMode {
+    /// Route incoming files to the primary device (and explicitly enabled secondary devices);
+    /// other devices only receive metadata cards unless claimed or pulled on demand.
+    #[default]
+    PrimaryDevice,
+    /// Present incoming file prompts on all online devices; first device to accept/claim wins.
+    AskAll,
+}
+
+/// Same-account multi-device incoming file policy snapshot (gated by `CAP_MULTI_DEVICE_FILE_POLICY`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiDeviceFilePolicySync {
+    pub mode: MultiDeviceFileMode,
+    /// `None` means automatically elect the earliest joined/installed desktop device.
+    pub primary_device_id: Option<DeviceId>,
+    /// Explicit per-device auto-receive overrides `(device_id, enabled)`, deduplicated and `<= 64`.
+    pub per_device_auto_receive: Vec<(DeviceId, bool)>,
+    /// Unix timestamp in milliseconds for Last-Write-Wins (LWW) conflict convergence.
+    pub updated_at_ms: u64,
+}
+
+impl MultiDeviceFilePolicySync {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.per_device_auto_receive.len() > MAX_MULTI_DEVICE_POLICY_ENTRIES {
+            return Err(ProtoError::FieldTooLong {
+                field: "per_device_auto_receive",
+                actual: self.per_device_auto_receive.len(),
+                max: MAX_MULTI_DEVICE_POLICY_ENTRIES,
+            });
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.per_device_auto_receive.len());
+        for (device_id, _) in &self.per_device_auto_receive {
+            if !seen.insert(*device_id) {
+                return Err(ProtoError::InvalidField {
+                    field: "per_device_auto_receive",
+                    reason: "duplicate device_id",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Claim/completion notification for a file transfer (gated by `CAP_MULTI_DEVICE_FILE_POLICY`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTransferClaimSync {
+    pub transfer_id: String,
+    pub claimed_by_device_id: DeviceId,
+    /// `false` = transfer claimed/started (dismiss prompts on sibling devices);
+    /// `true` = transfer completely received and persisted on disk (sender may mark `has_remote_copy`).
+    pub completed: bool,
+    pub blake3_hash: Option<HashBytes>,
+    /// Unix timestamp in milliseconds for Last-Write-Wins (LWW) conflict convergence.
+    pub updated_at_ms: u64,
+}
+
+impl FileTransferClaimSync {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.transfer_id.is_empty()
+            || self.transfer_id.len() > 128
+            || self.transfer_id.trim() != self.transfer_id
+            || self.transfer_id.contains('\0')
+        {
+            return Err(ProtoError::InvalidField {
+                field: "transfer_id",
+                reason: "must be trimmed, contain no NUL, and be 1..=128 bytes",
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Single file or folder-entry metadata card synchronized across devices belonging to the same `UserId`.

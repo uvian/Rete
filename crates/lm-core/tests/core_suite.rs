@@ -2624,6 +2624,7 @@ async fn fix6_core_transfer_record_delete_and_clear_scopes() {
                 transferred: 11,
                 state: st,
                 updated_at: 1000,
+                has_remote_copy: false,
             })
             .await
             .expect("upsert ft");
@@ -4019,6 +4020,7 @@ async fn session_8b_pause_and_resume_with_part_checkpoint_and_file_pull() {
             transferred: 0,
             state: TransferState::Paused,
             updated_at: now_ms,
+            has_remote_copy: false,
         })
         .await
         .unwrap();
@@ -4086,6 +4088,7 @@ async fn session_8b_pause_and_resume_with_part_checkpoint_and_file_pull() {
             transferred: resumed_expected as u64,
             state: TransferState::Paused,
             updated_at: now_ms,
+            has_remote_copy: false,
         })
         .await
         .unwrap();
@@ -4158,6 +4161,7 @@ async fn session_8b_pause_and_resume_with_part_checkpoint_and_file_pull() {
             transferred: 0,
             state: TransferState::Transferring,
             updated_at: now_ms + 1,
+            has_remote_copy: false,
         })
         .await
         .unwrap();
@@ -4400,6 +4404,7 @@ async fn review_android_1_self_manual_peer_and_recv_cancel_cleanup() {
             transferred: 0,
             state: TransferState::PendingManual,
             updated_at: 1000,
+            has_remote_copy: false,
         })
         .await
         .unwrap();
@@ -6203,6 +6208,7 @@ async fn same_account_custom_path_pull_and_stream02_first_self_conv_healing() {
             transferred: synced_bytes.len() as u64,
             state: TransferState::Done,
             updated_at: 10_000,
+            has_remote_copy: false,
         })
         .await
         .expect("upsert pc_a send ft");

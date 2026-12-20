@@ -9,6 +9,7 @@ use lm_crypto::{
     generate_recovery_code, hash_recovery_code, hash_secret_argon2id, verify_recovery_code,
     verify_secret_argon2id,
 };
+pub use lm_proto::MultiDeviceFileMode;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -436,6 +437,19 @@ pub struct ShareSettingsConfig {
     pub cabinets: Vec<ShareCabinetConfig>,
 }
 
+/// `[multi_device_file]` section persisted in `<DataDir>/limes.toml` (same-account multi-device
+/// incoming file routing policy, converged via LWW `updated_at_ms`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MultiDeviceFileSettingsConfig {
+    pub mode: MultiDeviceFileMode,
+    /// Optional 32-byte hex-encoded `DeviceId`; `None` auto-elects the earliest desktop device.
+    pub primary_device_id: Option<String>,
+    /// Explicit per-device auto-receive overrides keyed by `device_id_hex`.
+    pub per_device_auto_receive: BTreeMap<String, bool>,
+    pub updated_at_ms: u64,
+}
+
 /// Root configuration stored in `<DataDir>/limes.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -452,6 +466,8 @@ pub struct LimesConfig {
     pub ocr: OcrSettingsConfig,
     pub update: UpdateSettingsConfig,
     pub share: ShareSettingsConfig,
+    #[serde(default)]
+    pub multi_device_file: MultiDeviceFileSettingsConfig,
 }
 
 impl LimesConfig {
@@ -707,6 +723,78 @@ hide_preview = true
         cfg.save_atomic(&layout.config_path()).expect("save config");
         let reloaded = LimesConfig::load_or_default(&layout.config_path()).expect("reload config");
         assert_eq!(reloaded.share, cfg.share);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_device_file_settings_roundtrip_and_legacy_toml_and_json_compat() {
+        // Legacy TOML without `[multi_device_file]` loads defaults.
+        let legacy_toml = "[general]\ntheme_mode = \"light\"\n";
+        let from_toml: LimesConfig = toml::from_str(legacy_toml).expect("parse legacy toml");
+        assert_eq!(
+            from_toml.multi_device_file.mode,
+            MultiDeviceFileMode::PrimaryDevice
+        );
+        assert!(from_toml.multi_device_file.primary_device_id.is_none());
+        assert!(
+            from_toml
+                .multi_device_file
+                .per_device_auto_receive
+                .is_empty()
+        );
+        assert_eq!(from_toml.multi_device_file.updated_at_ms, 0);
+
+        // Legacy JSON without `multi_device_file` loads defaults.
+        let legacy_json = r#"{"general":{"theme_mode":"dark"},"network":{"relay_enabled":false}}"#;
+        let from_json: LimesConfig = serde_json::from_str(legacy_json).expect("parse legacy json");
+        assert_eq!(from_json.general.theme_mode, "dark");
+        assert!(!from_json.network.relay_enabled);
+        assert_eq!(
+            from_json.multi_device_file,
+            MultiDeviceFileSettingsConfig::default()
+        );
+
+        // Partial JSON with only `mode` defaults remaining fields.
+        let partial_json = r#"{"multi_device_file":{"mode":"ask_all"}}"#;
+        let partial: LimesConfig = serde_json::from_str(partial_json).expect("parse partial json");
+        assert_eq!(partial.multi_device_file.mode, MultiDeviceFileMode::AskAll);
+        assert!(partial.multi_device_file.primary_device_id.is_none());
+        assert!(partial.multi_device_file.per_device_auto_receive.is_empty());
+        assert_eq!(partial.multi_device_file.updated_at_ms, 0);
+
+        // Round-trip via TOML file and JSON.
+        let base = if Path::new("D:\\").exists() {
+            PathBuf::from("D:\\Cache\\limes\\test-tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!("limes-cfg-mdfile-{}", ulid::Ulid::new()));
+        let layout = DataDirLayout::new(&dir);
+        layout.ensure_dirs().expect("ensure dirs");
+
+        let mut per_device = BTreeMap::new();
+        per_device.insert("aa".repeat(32), true);
+        per_device.insert("bb".repeat(32), false);
+
+        let cfg = LimesConfig {
+            multi_device_file: MultiDeviceFileSettingsConfig {
+                mode: MultiDeviceFileMode::AskAll,
+                primary_device_id: Some("cc".repeat(32)),
+                per_device_auto_receive: per_device,
+                updated_at_ms: 1_766_123_456_789,
+            },
+            ..Default::default()
+        };
+
+        cfg.save_atomic(&layout.config_path()).expect("save config");
+        let reloaded = LimesConfig::load_or_default(&layout.config_path()).expect("reload config");
+        assert_eq!(reloaded.multi_device_file, cfg.multi_device_file);
+
+        let json_str = serde_json::to_string(&cfg).expect("serialize json");
+        let from_roundtrip_json: LimesConfig =
+            serde_json::from_str(&json_str).expect("deserialize json");
+        assert_eq!(from_roundtrip_json.multi_device_file, cfg.multi_device_file);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
