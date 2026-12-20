@@ -49,11 +49,16 @@ if (-not (Test-Path -LiteralPath $ResolvedIscc)) {
     }
 }
 
-# 可移植查找简体中文语言包
+# 可移植查找简体中文语言包（优先使用仓库内置语言包，回退到 Inno Setup 安装目录）
+$RepoChineseIsl = Join-Path $RepoRoot "packaging\inno\Languages\ChineseSimplified.isl"
 $IsccDir = Split-Path -Parent $ResolvedIscc
-$ChineseIsl = Join-Path $IsccDir "Languages\ChineseSimplified.isl"
-if (-not (Test-Path -LiteralPath $ChineseIsl)) {
-    throw "未找到 Inno Setup 简体中文语言包: $ChineseIsl"
+$CompilerChineseIsl = Join-Path $IsccDir "Languages\ChineseSimplified.isl"
+$ChineseIsl = if (Test-Path -LiteralPath $RepoChineseIsl) {
+    $RepoChineseIsl
+} elseif (Test-Path -LiteralPath $CompilerChineseIsl) {
+    $CompilerChineseIsl
+} else {
+    throw "未找到 Inno Setup 简体中文语言包（已检查: $RepoChineseIsl 与 $CompilerChineseIsl）"
 }
 
 $OutputBaseFilename = "Rete_${AppVersion}_x64-setup"
