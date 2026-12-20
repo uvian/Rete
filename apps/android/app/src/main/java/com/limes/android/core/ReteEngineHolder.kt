@@ -15,9 +15,12 @@ import com.limes.android.ffi.FfiBlindBoxRevealMode
 import com.limes.android.ffi.FfiBroadcastReport
 import com.limes.android.ffi.FfiConversation
 import com.limes.android.ffi.FfiCoreEvent
+import com.limes.android.ffi.FfiDraft
 import com.limes.android.ffi.FfiException
 import com.limes.android.ffi.FfiGroupDetail
 import com.limes.android.ffi.FfiGroupReadStatus
+import com.limes.android.ffi.FfiMediaItem
+import com.limes.android.ffi.FfiMediaKindFilter
 import com.limes.android.ffi.FfiMessage
 import com.limes.android.ffi.FfiMessageReaction
 import com.limes.android.ffi.FfiNetworkStatus
@@ -35,6 +38,7 @@ import com.limes.android.ffi.FfiSendResult
 import com.limes.android.ffi.FfiShareListResponse
 import com.limes.android.ffi.FfiSharePullStart
 import com.limes.android.ffi.FfiTransfer
+import com.limes.android.ffi.FfiTransferCleanupScope
 import com.limes.android.ffi.FfiTransferDirection
 import com.limes.android.ffi.FfiTransferState
 import com.limes.android.ffi.ReteMobileEngine
@@ -85,6 +89,7 @@ data class ReteUiState(
     val peers: List<FfiPeerInfo> = emptyList(),
     val peerRoutes: List<FfiPeerRoute> = emptyList(),
     val conversations: List<FfiConversation> = emptyList(),
+    val draftsByConv: Map<String, FfiDraft> = emptyMap(),
     val transfers: List<FfiTransfer> = emptyList(),
     val remoteCabinets: List<FfiRemoteShareCabinet> = emptyList(),
     val wifiHintIp: String? = null,
@@ -345,6 +350,7 @@ object ReteEngineHolder {
     private var appContextRef: Context? = null
 
     private val activeLanNetworks = ConcurrentHashMap<Network, LinkProperties>()
+    private val draftRevisions = ConcurrentHashMap<String, AtomicLong>()
     private val clipboardIdSeq = AtomicLong(1L)
     private val clipboardItemsById = LinkedHashMap<Long, IncomingClipboardItem>()
     private val clipboardMapLock = Any()
@@ -665,6 +671,186 @@ object ReteEngineHolder {
             refreshTransfers()
             ok
         }
+
+    suspend fun deleteTransferRecord(transferId: String): Result<Boolean> =
+        ioCall {
+            val ok = it.deleteTransferRecord(transferId)
+            refreshTransfers()
+            ok
+        }
+
+    suspend fun clearTransferRecords(scope: FfiTransferCleanupScope): Result<UInt> =
+        ioCall {
+            val removed = it.clearTransferRecords(scope)
+            refreshTransfers()
+            removed
+        }
+
+    // -----------------------------------------------------------------------
+    // Drafts, Conversation Governance, Groups, Media Wall & Calendar Jump
+    // -----------------------------------------------------------------------
+
+    suspend fun loadDraft(convId: String): FfiDraft? =
+        withContext(Dispatchers.IO) {
+            val active = engine ?: return@withContext _uiState.value.draftsByConv[convId]
+            runCatching { active.getDraft(convId) }.getOrNull()
+        }
+
+    private fun nextDraftRevision(convId: String): Long =
+        draftRevisions.computeIfAbsent(convId) { AtomicLong(0L) }.incrementAndGet()
+
+    private fun currentDraftRevision(convId: String): Long =
+        draftRevisions[convId]?.get() ?: 0L
+
+    private fun applyLocalDraftSnapshot(
+        convId: String,
+        content: String,
+        replyToId: String?,
+        rev: Long,
+    ) {
+        val cleanReply = replyToId?.trim()?.takeIf { it.isNotEmpty() }
+        val isEmpty = content.trim().isEmpty() && cleanReply == null
+        val nowMs = System.currentTimeMillis()
+        _uiState.update { st ->
+            if (currentDraftRevision(convId) != rev) return@update st
+            val next = if (isEmpty) {
+                st.draftsByConv - convId
+            } else {
+                st.draftsByConv + (
+                    convId to FfiDraft(
+                        convId = convId,
+                        content = content,
+                        replyToId = cleanReply,
+                        updatedAtMs = nowMs,
+                    )
+                    )
+            }
+            st.copy(draftsByConv = next)
+        }
+    }
+
+    suspend fun saveDraft(
+        convId: String,
+        content: String,
+        replyToId: String?,
+    ): Result<Unit> {
+        val cleanReply = replyToId?.trim()?.takeIf { it.isNotEmpty() }
+        val rev = nextDraftRevision(convId)
+        val hadConvRow = _uiState.value.conversations.any { it.convId == convId }
+        val isNonEmpty = content.trim().isNotEmpty() || cleanReply != null
+        applyLocalDraftSnapshot(convId, content, cleanReply, rev)
+        return ioCall { active ->
+            active.saveDraft(convId, content, cleanReply)
+            if (!hadConvRow && isNonEmpty) {
+                refreshConversations()
+            }
+        }
+    }
+
+    /**
+     * Updates the in-memory `draftsByConv` map synchronously (for instant list preview on exit)
+     * and persists the draft asynchronously on the holder's IO scope so `onDispose` never blocks
+     * the main thread or drops unsaved text when a screen scope is cancelled.
+     */
+    fun saveDraftFireAndForget(
+        convId: String,
+        content: String,
+        replyToId: String?,
+    ) {
+        val cleanReply = replyToId?.trim()?.takeIf { it.isNotEmpty() }
+        val rev = nextDraftRevision(convId)
+        val hadConvRow = _uiState.value.conversations.any { it.convId == convId }
+        val isNonEmpty = content.trim().isNotEmpty() || cleanReply != null
+        applyLocalDraftSnapshot(convId, content, cleanReply, rev)
+        scope.launch {
+            val active = engine ?: return@launch
+            if (currentDraftRevision(convId) != rev) return@launch
+            runCatching {
+                active.saveDraft(convId, content, cleanReply)
+                if (!hadConvRow && isNonEmpty) {
+                    refreshConversations()
+                }
+            }.onFailure { err ->
+                Log.w(TAG, "Failed persisting draft for $convId", err)
+            }
+        }
+    }
+
+    suspend fun deleteDraft(convId: String): Result<Boolean> {
+        val rev = nextDraftRevision(convId)
+        applyLocalDraftSnapshot(convId, "", null, rev)
+        return ioCall { active ->
+            active.deleteDraft(convId)
+        }
+    }
+
+    suspend fun setConversationPinned(convId: String, pinned: Boolean): Result<Boolean> =
+        ioCall {
+            val ok = it.setConversationPinned(convId, pinned)
+            refreshConversations()
+            ok
+        }
+
+    suspend fun setConversationMuted(convId: String, muted: Boolean): Result<Boolean> =
+        ioCall {
+            val ok = it.setConversationMuted(convId, muted)
+            refreshConversations()
+            ok
+        }
+
+    suspend fun createGroup(name: String, memberUserIds: List<String>): Result<FfiGroupDetail> =
+        ioCall {
+            val detail = it.createGroup(name, memberUserIds)
+            refreshSnapshot()
+            detail
+        }
+
+    suspend fun updateGroupMembers(
+        groupId: String,
+        addUserIds: List<String> = emptyList(),
+        removeUserIds: List<String> = emptyList(),
+        newName: String? = null,
+    ): Result<FfiGroupDetail> = ioCall {
+        val detail = it.updateGroupMembers(groupId, addUserIds, removeUserIds, newName)
+        refreshSnapshot()
+        detail
+    }
+
+    suspend fun publishGroupAnnouncement(
+        groupId: String,
+        announcement: String,
+    ): Result<FfiGroupDetail> = ioCall {
+        val detail = it.publishGroupAnnouncement(groupId, announcement)
+        refreshSnapshot()
+        detail
+    }
+
+    suspend fun queryConversationMedia(
+        convId: String,
+        kindFilter: FfiMediaKindFilter,
+        limit: UInt = 100u,
+        offset: UInt = 0u,
+    ): Result<List<FfiMediaItem>> = ioCall {
+        it.queryConversationMedia(convId, kindFilter, limit, offset)
+    }
+
+    suspend fun listActiveDatesInMonth(
+        convId: String,
+        year: Int,
+        month: Int,
+        tzOffsetMinutes: Int,
+    ): Result<List<UInt>> = ioCall {
+        it.listActiveDatesInMonth(convId, year, month.toUInt(), tzOffsetMinutes)
+    }
+
+    suspend fun getMessagesAround(
+        convId: String,
+        anchorTsMs: Long,
+        beforeLimit: UInt,
+        afterLimit: UInt,
+    ): Result<List<FfiMessage>> = ioCall {
+        it.getMessagesAround(convId, anchorTsMs, beforeLimit, afterLimit)
+    }
 
     suspend fun submitCardAck(msgId: String): Result<String> =
         ioCall { it.submitCardAck(msgId) }
@@ -1134,6 +1320,7 @@ object ReteEngineHolder {
         scope.launch {
             lifecycleMutex.withLock {
                 refreshCoordinator.reset()
+                draftRevisions.clear()
                 unregisterNetworkCallback()
                 val active = engine
                 engine = null
@@ -1188,6 +1375,8 @@ object ReteEngineHolder {
             val peers = active.listPeers(includeBlocked = true)
             val routes = active.listPeerRoutes()
             val convs = active.listConversations()
+            val draftRevSnapshot = draftRevisions.mapValues { (_, v) -> v.get() }
+            val drafts = active.listDrafts().associateBy { it.convId }
             val transfers = active.listTransfers()
             transfersLoadedFromCore.set(true)
             val cabinets = active.listRemoteShareCabinets()
@@ -1203,6 +1392,7 @@ object ReteEngineHolder {
                     peers = peers,
                     peerRoutes = routes,
                     conversations = convs,
+                    draftsByConv = mergeDraftMaps(it.draftsByConv, drafts, draftRevSnapshot),
                     transfers = transfers,
                     remoteCabinets = cabinets,
                     appLockEnabled = if (canApplyLockStatus) lockStatus.enabled else it.appLockEnabled,
@@ -1219,10 +1409,43 @@ object ReteEngineHolder {
         }
     }
 
+    private fun mergeDraftMaps(
+        current: Map<String, FfiDraft>,
+        loaded: Map<String, FfiDraft>,
+        revSnapshot: Map<String, Long>,
+    ): Map<String, FfiDraft> {
+        val merged = HashMap<String, FfiDraft>(loaded)
+        for ((cid, revRef) in draftRevisions) {
+            val snap = revSnapshot[cid] ?: 0L
+            if (revRef.get() != snap) {
+                // Keep optimistic in-memory entry when a newer local edit raced this DB read.
+                val local = current[cid]
+                if (local != null) {
+                    merged[cid] = local
+                } else {
+                    merged.remove(cid)
+                }
+            }
+        }
+        return merged
+    }
+
     private fun refreshConversations() {
         val active = engine ?: return
-        runCatching { active.listConversations() }
-            .onSuccess { convs -> _uiState.update { it.copy(conversations = convs) } }
+        runCatching {
+            val convs = active.listConversations()
+            val draftRevSnapshot = draftRevisions.mapValues { (_, v) -> v.get() }
+            val drafts = active.listDrafts().associateBy { it.convId }
+            convs to (drafts to draftRevSnapshot)
+        }.onSuccess { (convs, draftPair) ->
+            val (drafts, revSnapshot) = draftPair
+            _uiState.update {
+                it.copy(
+                    conversations = convs,
+                    draftsByConv = mergeDraftMaps(it.draftsByConv, drafts, revSnapshot),
+                )
+            }
+        }
     }
 
     private fun refreshTransfers() {

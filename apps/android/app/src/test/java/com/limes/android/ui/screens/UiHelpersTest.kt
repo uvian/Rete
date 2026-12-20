@@ -1,10 +1,12 @@
 package com.limes.android.ui.screens
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.ZoneOffset
 
 class UiHelpersTest {
 
@@ -79,5 +81,47 @@ class UiHelpersTest {
         assertNull(est.record("t1", 2048L, isActive = false, nowMs = 10_000L))
         assertNull(formatTransferSpeed(null))
         assertEquals("2.0 MB/s", formatTransferSpeed(2.0 * 1024 * 1024))
+    }
+
+    @Test
+    fun formatDraftPreviewText_normalizesWhitespaceAndReplyOnly() {
+        assertNull(formatDraftPreviewText("", null))
+        assertNull(formatDraftPreviewText("   \n\t ", "   "))
+        assertEquals(
+            "下午三点开会 记得带图",
+            formatDraftPreviewText("  下午三点开会\n\t记得带图  ", null),
+        )
+        assertEquals("[引用回复]", formatDraftPreviewText("   ", "msg_123"))
+        assertEquals("收到", formatDraftPreviewText("收到", "msg_123"))
+    }
+
+    @Test
+    fun calendarHelpers_computeMondayFirstGridAndMonthShifts() {
+        // 2026-05-01 is Friday -> leading blanks = 4 (Mon..Thu), 31 days -> 35 cells (5 rows).
+        val may = buildCalendarMonthGrid(2026, 5)
+        assertEquals(2026, may.year)
+        assertEquals(5, may.month)
+        assertEquals(4, may.leadingBlanks)
+        assertEquals(31, may.daysInMonth)
+        assertEquals(35, may.totalCells)
+
+        // 2024 is leap year: February has 29 days.
+        assertEquals(29, buildCalendarMonthGrid(2024, 2).daysInMonth)
+        assertEquals(28, buildCalendarMonthGrid(2026, 2).daysInMonth)
+
+        assertEquals(2025 to 12, shiftYearMonth(2026, 1, -1))
+        assertEquals(2027 to 1, shiftYearMonth(2026, 12, 1))
+
+        val (startMs, endMs) = dayRangeEpochMs(2026, 5, 10, ZoneOffset.ofHours(8))
+        assertEquals(86_400_000L, endMs - startMs)
+        assertEquals(480, localTzOffsetMinutes(ZoneOffset.ofHours(8)))
+    }
+
+    @Test
+    fun matchesTransferSearch_filtersByNameOrRelPathCaseInsensitively() {
+        assertTrue(matchesTransferSearch("Report.PDF", "", ""))
+        assertTrue(matchesTransferSearch("Report.PDF", "", "  pdf "))
+        assertTrue(matchesTransferSearch("main.kt", "src/ui/Main.kt", "ui/main"))
+        assertFalse(matchesTransferSearch("Report.PDF", "docs/2026", "video"))
     }
 }

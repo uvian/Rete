@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderShared
+import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PeopleOutline
@@ -157,6 +158,7 @@ fun ContactsTabScreen(
     var showManualConnect by remember { mutableStateOf(false) }
     var showTeamPasscode by remember { mutableStateOf(false) }
     var showBroadcastSheet by remember { mutableStateOf(false) }
+    var showCreateGroupSheet by remember { mutableStateOf(false) }
     var showRemarkDialogFor by remember { mutableStateOf<FfiPeerInfo?>(null) }
     var showNudgeDialogFor by remember { mutableStateOf<FfiPeerInfo?>(null) }
     var blockBusyUid by remember { mutableStateOf<String?>(null) }
@@ -183,7 +185,7 @@ fun ContactsTabScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        // Quick action bar: 2x2 balanced grid (Manual IP, Team Passphrase, Shared Cabinet, Batch Broadcast)
+        // Quick action bar: 1 primary group-create CTA + balanced secondary office actions
         Surface(color = MaterialTheme.colorScheme.surface) {
             Column(
                 modifier = Modifier
@@ -191,6 +193,24 @@ fun ContactsTabScreen(
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    QuickActionTile(
+                        icon = Icons.Rounded.GroupAdd,
+                        label = "发起群聊",
+                        emphasized = true,
+                        onClick = { showCreateGroupSheet = true },
+                        modifier = Modifier.weight(1f),
+                    )
+                    QuickActionTile(
+                        icon = Icons.Rounded.Campaign,
+                        label = "批量群发",
+                        onClick = { showBroadcastSheet = true },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -207,21 +227,10 @@ fun ContactsTabScreen(
                         onClick = { showTeamPasscode = true },
                         modifier = Modifier.weight(1f),
                     )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
                     QuickActionTile(
                         icon = Icons.Rounded.FolderShared,
                         label = "共享柜",
                         onClick = onOpenSharedCabinets,
-                        modifier = Modifier.weight(1f),
-                    )
-                    QuickActionTile(
-                        icon = Icons.Rounded.Campaign,
-                        label = "批量群发",
-                        onClick = { showBroadcastSheet = true },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -546,6 +555,17 @@ fun ContactsTabScreen(
         )
     }
 
+    if (showCreateGroupSheet) {
+        CreateGroupBottomSheet(
+            colleagues = colleagues.filter { !it.isBlocked },
+            onDismiss = { showCreateGroupSheet = false },
+            onCreatedOpenChat = { convId, title ->
+                showCreateGroupSheet = false
+                onOpenChat(convId, title)
+            },
+        )
+    }
+
     showRemarkDialogFor?.let { peer ->
         RemarkEditDialog(
             peer = peer,
@@ -592,6 +612,7 @@ fun ContactsTabScreen(
 private fun QuickActionTile(
     icon: ImageVector,
     label: String,
+    emphasized: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -600,23 +621,29 @@ private fun QuickActionTile(
             .heightIn(min = 40.dp)
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+        color = if (emphasized) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+        },
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
+                tint = if (emphasized) MaterialTheme.reteColors.brandText else MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(16.dp),
             )
-            Spacer(modifier = Modifier.width(5.dp))
+            Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (emphasized) MaterialTheme.reteColors.brandText else MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1274,6 +1301,205 @@ private fun BroadcastBottomSheet(
                     Text("发送中…")
                 } else {
                     Text(if (mode == "text") "发送给 ${selectedUserIds.size} 位同事" else "群发文件给 ${selectedUserIds.size} 位同事")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CreateGroupBottomSheet(
+    colleagues: List<FfiPeerInfo>,
+    onDismiss: () -> Unit,
+    onCreatedOpenChat: (convId: String, title: String) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var groupName by remember { mutableStateOf("") }
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedUserIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var creating by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    val filtered = remember(colleagues, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) colleagues else {
+            colleagues.filter {
+                it.displayName.lowercase().contains(q) ||
+                    it.remark.lowercase().contains(q) ||
+                    it.department.lowercase().contains(q)
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!creating) onDismiss() },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("发起群聊", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    text = "已选 ${selectedUserIds.size} 人（不含自己）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            OutlinedTextField(
+                value = groupName,
+                onValueChange = {
+                    groupName = it.take(48)
+                    errorMsg = null
+                },
+                enabled = !creating,
+                label = { Text("群聊名称") },
+                placeholder = { Text("例如：设计评审小组") },
+                isError = errorMsg != null,
+                supportingText = errorMsg?.let { msg -> { Text(msg) } },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                enabled = !creating,
+                placeholder = { Text("搜索要邀请的同事") },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "清除", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (filtered.isEmpty()) {
+                Text(
+                    text = if (colleagues.isEmpty()) "暂无可邀请的同事，可先创建群聊后随时拉人。" else "未找到匹配同事",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 12.dp),
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp),
+                ) {
+                    items(filtered, key = { it.userId }) { peer ->
+                        val checked = peer.userId in selectedUserIds
+                        val name = peer.remark.ifBlank { peer.displayName }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !creating) {
+                                    selectedUserIds = if (checked) {
+                                        selectedUserIds - peer.userId
+                                    } else {
+                                        selectedUserIds + peer.userId
+                                    }
+                                }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { isChecked ->
+                                    selectedUserIds = if (isChecked) {
+                                        selectedUserIds + peer.userId
+                                    } else {
+                                        selectedUserIds - peer.userId
+                                    }
+                                },
+                                enabled = !creating,
+                            )
+                            AvatarBadge(
+                                name = name,
+                                seed = peer.userId,
+                                size = 34.dp,
+                                avatarHash = peer.avatarHash,
+                                showPresenceDot = true,
+                                isOnline = peer.isOnline,
+                                presence = peer.presence,
+                                badgeBorderColor = MaterialTheme.colorScheme.surface,
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = listOfNotNull(
+                                        presenceLabel(peer.isOnline, peer.presence),
+                                        peer.department.takeIf { it.isNotBlank() },
+                                    ).joinToString(" · "),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Button(
+                enabled = !creating && groupName.isNotBlank(),
+                onClick = {
+                    val cleanName = groupName.trim()
+                    if (cleanName.isEmpty()) {
+                        errorMsg = "请输入群聊名称"
+                        return@Button
+                    }
+                    creating = true
+                    errorMsg = null
+                    scope.launch {
+                        ReteEngineHolder.createGroup(cleanName, selectedUserIds.toList())
+                            .onSuccess { detail ->
+                                Toast.makeText(context, "已创建群聊「${detail.title}」", Toast.LENGTH_SHORT).show()
+                                onCreatedOpenChat(detail.convId, detail.title)
+                            }
+                            .onFailure { err ->
+                                errorMsg = ErrorHumanizer.humanize(err, "创建群聊失败，请重试")
+                            }
+                        creating = false
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (creating) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("创建中…")
+                } else {
+                    Text("创建群聊（${selectedUserIds.size + 1} 人）")
                 }
             }
         }

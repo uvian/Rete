@@ -476,13 +476,21 @@ fun EmptyStateView(
 }
 
 @Composable
-fun UnreadBadge(count: Long, modifier: Modifier = Modifier) {
+fun UnreadBadge(
+    count: Long,
+    modifier: Modifier = Modifier,
+    isMuted: Boolean = false,
+) {
     if (count <= 0L) return
     val text = if (count > 99L) "99+" else count.toString()
     Surface(
         modifier = modifier,
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.primary,
+        color = if (isMuted) {
+            MaterialTheme.colorScheme.surfaceVariant
+        } else {
+            MaterialTheme.colorScheme.primary
+        },
     ) {
         Box(
             modifier = Modifier
@@ -492,7 +500,11 @@ fun UnreadBadge(count: Long, modifier: Modifier = Modifier) {
         ) {
             Text(
                 text = text,
-                color = MaterialTheme.colorScheme.onPrimary,
+                color = if (isMuted) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onPrimary
+                },
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,

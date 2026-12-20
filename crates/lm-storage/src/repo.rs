@@ -2140,6 +2140,16 @@ pub fn get_draft(conn: &Connection, conv_id: &str) -> Result<Option<DraftRecord>
     }
 }
 
+pub fn list_all_drafts(conn: &Connection) -> Result<Vec<DraftRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT conv_id, content, reply_to_id, updated_at
+         FROM drafts
+         WHERE content != '' OR reply_to_id IS NOT NULL
+         ORDER BY updated_at DESC",
+    )?;
+    collect_rows(stmt, [], map_draft)
+}
+
 pub fn delete_draft(conn: &Connection, conv_id: &str) -> Result<bool, StorageError> {
     let changed = conn.execute("DELETE FROM drafts WHERE conv_id = ?1", params![conv_id])?;
     Ok(changed > 0)

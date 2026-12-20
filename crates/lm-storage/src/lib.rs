@@ -1052,6 +1052,10 @@ impl Storage {
             .await
     }
 
+    pub async fn list_all_drafts(&self) -> Result<Vec<DraftRecord>, StorageError> {
+        self.db.with_reader_async(repo::list_all_drafts).await
+    }
+
     pub async fn delete_draft(&self, conv_id: String) -> Result<bool, StorageError> {
         self.db
             .with_writer_async(move |conn| repo::delete_draft(conn, &conv_id))

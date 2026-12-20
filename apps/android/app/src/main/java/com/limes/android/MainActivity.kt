@@ -522,7 +522,9 @@ private fun ReteTabsHost(
     val currentRoute = backStack?.destination?.route ?: ReteTab.Messages.route
     val currentTab = ReteTab.entries.firstOrNull { it.route == currentRoute } ?: ReteTab.Messages
 
-    val unreadTotal = uiState.conversations.sumOf { it.unreadCount.coerceAtLeast(0L) }
+    val unreadTotal = uiState.conversations
+        .filter { !it.isMuted }
+        .sumOf { it.unreadCount.coerceAtLeast(0L) }
     val activeTransfers = uiState.transfers.count {
         it.state == FfiTransferState.PENDING_MANUAL ||
             it.state == FfiTransferState.QUEUED ||

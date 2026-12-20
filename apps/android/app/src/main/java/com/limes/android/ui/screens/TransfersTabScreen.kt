@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -23,19 +24,28 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,6 +67,7 @@ import com.limes.android.core.FileUriHelper
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
 import com.limes.android.ffi.FfiTransfer
+import com.limes.android.ffi.FfiTransferCleanupScope
 import com.limes.android.ffi.FfiTransferDirection
 import com.limes.android.ffi.FfiTransferState
 import com.limes.android.ui.components.EmptyStateView
@@ -138,6 +149,11 @@ fun TransfersTabScreen(uiState: ReteUiState) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var filter by remember { mutableStateOf(TransferFilter.All) }
+    var searchQuery by remember { mutableStateOf("") }
+    var showCleanupMenu by remember { mutableStateOf(false) }
+    var confirmClearScope by remember { mutableStateOf<FfiTransferCleanupScope?>(null) }
+    var confirmDeleteTransfer by remember { mutableStateOf<FfiTransfer?>(null) }
+    var clearingBusy by remember { mutableStateOf(false) }
     var busyIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val speedEstimator = remember { TransferSpeedEstimator() }
     var speedById by remember { mutableStateOf<Map<String, Double>>(emptyMap()) }
@@ -163,10 +179,18 @@ fun TransfersTabScreen(uiState: ReteUiState) {
         speedById = nextSpeeds
     }
 
-    val sorted = remember(uiState.transfers, filter) {
+    val endedCount = remember(uiState.transfers) {
+        uiState.transfers.count {
+            it.state == FfiTransferState.DONE ||
+                it.state == FfiTransferState.FAILED ||
+                it.state == FfiTransferState.CANCELED
+        }
+    }
+
+    val sorted = remember(uiState.transfers, filter, searchQuery) {
         uiState.transfers
             .filter { tr ->
-                when (filter) {
+                val matchesTab = when (filter) {
                     TransferFilter.All -> true
                     TransferFilter.Active -> tr.state == FfiTransferState.PENDING_MANUAL ||
                         tr.state == FfiTransferState.QUEUED ||
@@ -175,6 +199,7 @@ fun TransfersTabScreen(uiState: ReteUiState) {
                         tr.state == FfiTransferState.FAILED
                     TransferFilter.Done -> tr.state == FfiTransferState.DONE
                 }
+                matchesTab && matchesTransferSearch(tr.fileName, tr.relPath, searchQuery)
             }
             .sortedByDescending { it.updatedAtMs }
     }
@@ -198,48 +223,153 @@ fun TransfersTabScreen(uiState: ReteUiState) {
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        // Filter chips + auto-accept note (FlowRow prevents clipping on narrow screens & large fonts)
+        // Search bar + filter chips + cleanup menu
         Surface(color = MaterialTheme.colorScheme.surface) {
-            FlowRow(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                TransferFilter.entries.forEach { tab ->
-                    FilterChip(
-                        selected = filter == tab,
-                        onClick = { filter = tab },
-                        label = { Text(tab.label, style = MaterialTheme.typography.labelLarge, maxLines = 1) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                            selectedLabelColor = MaterialTheme.colorScheme.primary,
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = {
+                            Text(
+                                text = "按文件名搜索传输记录",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "清除搜索",
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                            focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                         ),
-                        modifier = Modifier.align(Alignment.CenterVertically),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box {
+                        IconButton(
+                            enabled = endedCount > 0 && !clearingBusy,
+                            onClick = { showCleanupMenu = true },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteSweep,
+                                contentDescription = "清理记录",
+                                tint = if (endedCount > 0) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                                },
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showCleanupMenu,
+                            onDismissRequest = { showCleanupMenu = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("清理已完成记录") },
+                                onClick = {
+                                    showCleanupMenu = false
+                                    confirmClearScope = FfiTransferCleanupScope.DONE
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("清理失败与已取消") },
+                                onClick = {
+                                    showCleanupMenu = false
+                                    confirmClearScope = FfiTransferCleanupScope.FAILED_AND_CANCELED
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "清空全部历史记录",
+                                        color = MaterialTheme.reteColors.statusBusyText,
+                                    )
+                                },
+                                onClick = {
+                                    showCleanupMenu = false
+                                    confirmClearScope = FfiTransferCleanupScope.ALL_ENDED
+                                },
+                            )
+                        }
+                    }
+                }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    TransferFilter.entries.forEach { tab ->
+                        FilterChip(
+                            selected = filter == tab,
+                            onClick = { filter = tab },
+                            label = { Text(tab.label, style = MaterialTheme.typography.labelLarge, maxLines = 1) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.primary,
+                            ),
+                            modifier = Modifier.align(Alignment.CenterVertically),
+                        )
+                    }
+                    Text(
+                        text = "自动接收 ≤${autoLimitMb}MB",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .align(Alignment.CenterVertically)
+                            .padding(start = 4.dp),
                     )
                 }
-                Text(
-                    text = "自动接收 ≤${autoLimitMb}MB",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    modifier = Modifier
-                        .align(Alignment.CenterVertically)
-                        .padding(start = 4.dp),
-                )
             }
         }
+        HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
 
         if (sorted.isEmpty()) {
             EmptyStateView(
-                icon = Icons.Rounded.SwapVert,
-                title = when (filter) {
-                    TransferFilter.All -> "暂无传输记录"
-                    TransferFilter.Active -> "当前没有进行中的传输"
-                    TransferFilter.Done -> "暂无已完成的文件"
+                icon = if (searchQuery.isNotBlank()) Icons.Rounded.Search else Icons.Rounded.SwapVert,
+                title = when {
+                    searchQuery.isNotBlank() -> "未找到匹配的传输记录"
+                    filter == TransferFilter.All -> "暂无传输记录"
+                    filter == TransferFilter.Active -> "当前没有进行中的传输"
+                    else -> "暂无已完成的文件"
                 },
-                subtitle = "超过 ${autoLimitMb} MB 的大文件会先显示下载卡片，点击后再下载，并支持断点续传。",
+                subtitle = if (searchQuery.isNotBlank()) {
+                    "请尝试其他文件名关键词。"
+                } else {
+                    "超过 ${autoLimitMb} MB 的大文件会先显示下载卡片，点击后再下载，并支持断点续传。"
+                },
             )
         } else {
             LazyColumn(
@@ -321,10 +451,95 @@ fun TransfersTabScreen(uiState: ReteUiState) {
                                     ).show()
                                 }
                         },
+                        onDeleteRecord = {
+                            confirmDeleteTransfer = transfer
+                        },
                     )
                 }
             }
         }
+    }
+
+    confirmDeleteTransfer?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteTransfer = null },
+            title = { Text("删除传输记录") },
+            text = {
+                Text("确认移除「${target.fileName}」的传输记录？仅删除记录，不会删除已保存到本地的文件。")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeleteTransfer = null
+                        runGuarded(target.transferId) {
+                            ReteEngineHolder.deleteTransferRecord(target.transferId)
+                                .onSuccess { removed ->
+                                    if (removed) {
+                                        Toast.makeText(context, "已删除记录", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        ErrorHumanizer.humanize(err, "删除失败，请重试"),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                        }
+                    },
+                ) {
+                    Text("删除记录", color = MaterialTheme.reteColors.statusBusyText)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteTransfer = null }) { Text("取消") }
+            },
+        )
+    }
+
+    confirmClearScope?.let { scopeKind ->
+        val label = when (scopeKind) {
+            FfiTransferCleanupScope.DONE -> "已完成的传输记录"
+            FfiTransferCleanupScope.FAILED_AND_CANCELED -> "失败与已取消的记录"
+            FfiTransferCleanupScope.ALL_ENDED -> "全部已结束的历史记录"
+        }
+        AlertDialog(
+            onDismissRequest = { if (!clearingBusy) confirmClearScope = null },
+            title = { Text("清理传输记录") },
+            text = {
+                Text("将清理「$label」。进行中的传输任务会被完整保留，已保存的本地文件不会被删除。")
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !clearingBusy,
+                    onClick = {
+                        clearingBusy = true
+                        scope.launch {
+                            ReteEngineHolder.clearTransferRecords(scopeKind)
+                                .onSuccess { count ->
+                                    Toast.makeText(context, "已清理 $count 条记录", Toast.LENGTH_SHORT).show()
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        ErrorHumanizer.humanize(err, "清理失败，请重试"),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            clearingBusy = false
+                            confirmClearScope = null
+                        }
+                    },
+                ) {
+                    Text("确认清理", color = MaterialTheme.reteColors.statusBusyText)
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !clearingBusy, onClick = { confirmClearScope = null }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 }
 
@@ -338,6 +553,7 @@ private fun TransferRecordCard(
     onResume: () -> Unit,
     onCancel: () -> Unit,
     onOpen: () -> Unit,
+    onDeleteRecord: () -> Unit,
 ) {
     val colors = MaterialTheme.reteColors
     val isSend = transfer.direction == FfiTransferDirection.SEND
@@ -365,15 +581,19 @@ private fun TransferRecordCard(
         else -> false
     }
 
+    val isEnded = transfer.state == FfiTransferState.DONE ||
+        transfer.state == FfiTransferState.FAILED ||
+        transfer.state == FfiTransferState.CANCELED
+
     val hasActions = when (transfer.state) {
         FfiTransferState.PENDING_MANUAL,
         FfiTransferState.QUEUED,
         FfiTransferState.TRANSFERRING,
         FfiTransferState.PAUSED,
         FfiTransferState.FAILED,
+        FfiTransferState.DONE,
+        FfiTransferState.CANCELED,
         -> true
-        FfiTransferState.DONE -> transfer.localPath.isNotBlank()
-        FfiTransferState.CANCELED -> false
     }
 
     val speedLabel = if (transfer.state == FfiTransferState.TRANSFERRING) {
@@ -540,6 +760,20 @@ private fun TransferRecordCard(
                         FfiTransferState.PAUSED,
                         FfiTransferState.FAILED,
                         -> {
+                            if (isEnded) {
+                                IconButton(
+                                    enabled = !isBusy,
+                                    onClick = onDeleteRecord,
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "删除记录",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
                             TextButton(enabled = !isBusy, onClick = onCancel) {
                                 Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
@@ -555,6 +789,18 @@ private fun TransferRecordCard(
                         }
 
                         FfiTransferState.DONE -> {
+                            IconButton(
+                                enabled = !isBusy,
+                                onClick = onDeleteRecord,
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "删除记录",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
                             if (transfer.localPath.isNotBlank()) {
                                 TextButton(onClick = onOpen) {
                                     Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
@@ -564,7 +810,18 @@ private fun TransferRecordCard(
                             }
                         }
 
-                        FfiTransferState.CANCELED -> Unit
+                        FfiTransferState.CANCELED -> {
+                            TextButton(enabled = !isBusy, onClick = onDeleteRecord) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("删除记录", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
                     }
                 }
             }

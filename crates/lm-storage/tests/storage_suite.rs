@@ -238,6 +238,38 @@ async fn wal_pragmas_migrations_and_core_crud() {
             .content,
         "未发送的控规修改意见"
     );
+    storage
+        .save_draft(DraftRecord {
+            conv_id: "dm:u_empty".into(),
+            content: String::new(),
+            reply_to_id: None,
+            updated_at: 1_700_000_011_000,
+        })
+        .await
+        .expect("save empty draft auto-deletes");
+    storage
+        .save_draft(DraftRecord {
+            conv_id: "self".into(),
+            content: String::new(),
+            reply_to_id: Some("01JTESTMSG0000000000000001".into()),
+            updated_at: 1_700_000_012_000,
+        })
+        .await
+        .expect("save reply-only draft");
+    let all_drafts = storage.list_all_drafts().await.expect("list all drafts");
+    assert_eq!(all_drafts.len(), 2);
+    assert_eq!(all_drafts[0].conv_id, "self");
+    assert_eq!(all_drafts[1].conv_id, "dm:u_zhang");
+    storage
+        .delete_draft("self".into())
+        .await
+        .expect("delete self draft");
+    let remaining_drafts = storage
+        .list_all_drafts()
+        .await
+        .expect("list remaining drafts");
+    assert_eq!(remaining_drafts.len(), 1);
+    assert_eq!(remaining_drafts[0].conv_id, "dm:u_zhang");
 
     let m1 = make_text_msg(
         "01JTESTMSG0000000000000001",

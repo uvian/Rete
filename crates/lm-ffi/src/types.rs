@@ -3,9 +3,9 @@
 use lm_net::Route;
 use lm_proto::{DeviceType, PresenceStatus};
 use lm_storage::{
-    ConversationRecord, ConversationType, DeviceKind, DeviceRecord, FileTransferRecord,
-    MessageReactionRecord, MessageRecord, MessageStatus, MessageType, ReadReceiptRecord,
-    TransferDirection, TransferState,
+    ConversationRecord, ConversationType, DeviceKind, DeviceRecord, DraftRecord,
+    FileTransferRecord, MediaKindFilter, MediaTransferRow, MessageReactionRecord, MessageRecord,
+    MessageStatus, MessageType, ReadReceiptRecord, TransferDirection, TransferState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -330,6 +330,79 @@ impl From<MessageRecord> for FfiMessage {
             status: r.status.into(),
             created_at_ms: r.created_at,
             extra_json: r.extra_json,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiDraft {
+    pub conv_id: String,
+    pub content: String,
+    pub reply_to_id: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+impl From<DraftRecord> for FfiDraft {
+    fn from(r: DraftRecord) -> Self {
+        Self {
+            conv_id: r.conv_id,
+            content: r.content,
+            reply_to_id: r.reply_to_id,
+            updated_at_ms: r.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTransferCleanupScope {
+    Done,
+    FailedAndCanceled,
+    AllEnded,
+}
+
+impl From<FfiTransferCleanupScope> for lm_core::TransferCleanupScope {
+    fn from(v: FfiTransferCleanupScope) -> Self {
+        match v {
+            FfiTransferCleanupScope::Done => Self::Done,
+            FfiTransferCleanupScope::FailedAndCanceled => Self::FailedAndCanceled,
+            FfiTransferCleanupScope::AllEnded => Self::AllEnded,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiMediaKindFilter {
+    All,
+    Images,
+    Files,
+}
+
+impl From<FfiMediaKindFilter> for MediaKindFilter {
+    fn from(v: FfiMediaKindFilter) -> Self {
+        match v {
+            FfiMediaKindFilter::All => Self::All,
+            FfiMediaKindFilter::Images => Self::Images,
+            FfiMediaKindFilter::Files => Self::Files,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMediaItem {
+    pub transfer: FfiTransfer,
+    pub conv_id: String,
+    pub created_at_ms: i64,
+    pub sender_uid: String,
+}
+
+impl From<MediaTransferRow> for FfiMediaItem {
+    fn from(row: MediaTransferRow) -> Self {
+        let conv_id = row.conv_id;
+        Self {
+            transfer: FfiTransfer::from_record(row.transfer, Some(conv_id.clone())),
+            conv_id,
+            created_at_ms: row.created_at,
+            sender_uid: row.sender_uid,
         }
     }
 }

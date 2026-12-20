@@ -19,7 +19,10 @@ use lm_core::{
 };
 use lm_net::RawIpv4Interface;
 use lm_proto::{CardActionKind, ClipboardPayload, NudgeAckStatus, PROTO_VERSION, PairingQrPayload};
-use lm_storage::{MessageRecord, MessageStatus, MessageType, cas_object_path};
+use lm_storage::{
+    ConversationRecord, ConversationType, DraftRecord, MediaQuery, MessageRecord, MessageStatus,
+    MessageType, cas_object_path,
+};
 use serde::Deserialize;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::broadcast;
@@ -641,34 +644,299 @@ impl ReteMobileEngine {
         })
     }
 
-    pub fn get_group_detail(&self, group_id: String) -> Result<Option<FfiGroupDetail>, FfiError> {
+    // -----------------------------------------------------------------------
+    // Drafts, Conversation Governance & Groups
+    // -----------------------------------------------------------------------
+
+    pub fn list_drafts(&self) -> Result<Vec<FfiDraft>, FfiError> {
         let core = self.core_handle()?;
         self.block_on(async move {
-            let Some(group) = core.storage().get_group(group_id.clone()).await? else {
-                return Ok(None);
+            let rows = core.storage().list_all_drafts().await?;
+            Ok(rows.into_iter().map(Into::into).collect())
+        })
+    }
+
+    pub fn get_draft(&self, conv_id: String) -> Result<Option<FfiDraft>, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.storage().get_draft(conv_id).await?.map(Into::into)) })
+    }
+
+    pub fn save_draft(
+        &self,
+        conv_id: String,
+        content: String,
+        reply_to_id: Option<String>,
+    ) -> Result<(), FfiError> {
+        let clean_conv = conv_id.trim().to_string();
+        if clean_conv.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "conv_id must not be empty".to_string(),
+            });
+        }
+        let clean_reply = reply_to_id
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            if content.trim().is_empty() && clean_reply.is_none() {
+                let _ = core.storage().delete_draft(clean_conv).await?;
+                return Ok(());
+            }
+            let now_ms = now_unix_ms() as i64;
+            if core
+                .storage()
+                .get_conversation(clean_conv.clone())
+                .await?
+                .is_none()
+            {
+                if clean_conv == SELF_CONV_ID {
+                    core.storage()
+                        .upsert_conversation(ConversationRecord {
+                            conv_id: SELF_CONV_ID.to_string(),
+                            conv_type: ConversationType::SelfChat,
+                            title: "我的设备（文件传输助手）".to_string(),
+                            is_pinned: true,
+                            is_muted: false,
+                            unread_count: 0,
+                            last_msg_id: None,
+                            last_msg_at: 0,
+                        })
+                        .await?;
+                } else if let Some(uid_hex) = clean_conv.strip_prefix("dm:") {
+                    let title = core
+                        .storage()
+                        .get_peer(uid_hex.to_string())
+                        .await?
+                        .map(|p| {
+                            if !p.remark.trim().is_empty() {
+                                p.remark
+                            } else if !p.display_name.trim().is_empty() {
+                                p.display_name
+                            } else {
+                                "同事".to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| "同事".to_string());
+                    core.storage()
+                        .upsert_conversation(ConversationRecord {
+                            conv_id: clean_conv.clone(),
+                            conv_type: ConversationType::Dm,
+                            title,
+                            is_pinned: false,
+                            is_muted: false,
+                            unread_count: 0,
+                            last_msg_id: None,
+                            last_msg_at: now_ms,
+                        })
+                        .await?;
+                } else {
+                    return Err(FfiError::InvalidArgument {
+                        msg: format!("conversation not found: {clean_conv}"),
+                    });
+                }
+            }
+            core.storage()
+                .save_draft(DraftRecord {
+                    conv_id: clean_conv,
+                    content,
+                    reply_to_id: clean_reply,
+                    updated_at: now_ms,
+                })
+                .await?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_draft(&self, conv_id: String) -> Result<bool, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.storage().delete_draft(conv_id).await?) })
+    }
+
+    pub fn set_conversation_pinned(&self, conv_id: String, pinned: bool) -> Result<bool, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            Ok(core
+                .storage()
+                .set_conversation_pinned(conv_id, pinned)
+                .await?)
+        })
+    }
+
+    pub fn set_conversation_muted(&self, conv_id: String, muted: bool) -> Result<bool, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            if conv_id == SELF_CONV_ID
+                && muted
+                && core
+                    .storage()
+                    .get_conversation(SELF_CONV_ID.to_string())
+                    .await?
+                    .is_none()
+            {
+                core.storage()
+                    .upsert_conversation(ConversationRecord {
+                        conv_id: SELF_CONV_ID.to_string(),
+                        conv_type: ConversationType::SelfChat,
+                        title: "我的设备（文件传输助手）".to_string(),
+                        is_pinned: true,
+                        is_muted: true,
+                        unread_count: 0,
+                        last_msg_id: None,
+                        last_msg_at: 0,
+                    })
+                    .await?;
+                return Ok(true);
+            }
+            Ok(core
+                .storage()
+                .set_conversation_muted(conv_id, muted)
+                .await?)
+        })
+    }
+
+    pub fn get_group_detail(&self, group_id: String) -> Result<Option<FfiGroupDetail>, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { load_group_detail(&core, &group_id).await })
+    }
+
+    pub fn create_group(
+        &self,
+        name: String,
+        member_user_ids: Vec<String>,
+    ) -> Result<FfiGroupDetail, FfiError> {
+        let clean_name = name.trim().to_string();
+        if clean_name.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "群名称不能为空".to_string(),
+            });
+        }
+        let mut uids = Vec::with_capacity(member_user_ids.len());
+        for raw in member_user_ids {
+            uids.push(parse_hex_id(&raw, "member_user_ids[]")?);
+        }
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let created = core.create_group(clean_name, uids).await?;
+            load_group_detail(&core, &created.group_id)
+                .await?
+                .ok_or_else(|| FfiError::Internal {
+                    msg: "group created but failed to reload detail".to_string(),
+                })
+        })
+    }
+
+    pub fn update_group_members(
+        &self,
+        group_id: String,
+        add_user_ids: Vec<String>,
+        remove_user_ids: Vec<String>,
+        new_name: Option<String>,
+    ) -> Result<FfiGroupDetail, FfiError> {
+        let clean_gid = group_id.trim().to_string();
+        if clean_gid.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "group_id must not be empty".to_string(),
+            });
+        }
+        let mut to_add = Vec::with_capacity(add_user_ids.len());
+        for raw in add_user_ids {
+            to_add.push(parse_hex_id(&raw, "add_user_ids[]")?);
+        }
+        let mut to_remove = HashSet::with_capacity(remove_user_ids.len());
+        for raw in remove_user_ids {
+            to_remove.insert(parse_hex_id(&raw, "remove_user_ids[]")?);
+        }
+        let trimmed_name = new_name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let Some(existing) = core.storage().get_group(clean_gid.clone()).await? else {
+                return Err(FfiError::InvalidArgument {
+                    msg: "群聊不存在".to_string(),
+                });
             };
-            let title = core
-                .storage()
-                .get_conversation(group.conv_id.clone())
+            let local_uid = core.user_id();
+            if existing.owner_uid != id_to_hex(&local_uid) {
+                return Err(FfiError::InvalidArgument {
+                    msg: "仅群主可修改群名称或群成员".to_string(),
+                });
+            }
+
+            let existing_members = core.storage().list_group_members(clean_gid.clone()).await?;
+            let mut next_members: Vec<[u8; 32]> = Vec::new();
+            let mut seen: HashSet<[u8; 32]> = HashSet::new();
+            for m in existing_members {
+                if let Ok(uid) = hex_to_id(&m.user_id)
+                    && (uid == local_uid || !to_remove.contains(&uid))
+                    && seen.insert(uid)
+                {
+                    next_members.push(uid);
+                }
+            }
+            for uid in to_add {
+                if seen.insert(uid) {
+                    next_members.push(uid);
+                }
+            }
+            if seen.insert(local_uid) {
+                next_members.push(local_uid);
+            }
+
+            let mut original_conv: Option<ConversationRecord> = None;
+            if let Some(ref updated_title) = trimmed_name
+                && let Some(mut conv) = core
+                    .storage()
+                    .get_conversation(existing.conv_id.clone())
+                    .await?
+                && conv.title != *updated_title
+            {
+                original_conv = Some(conv.clone());
+                conv.title = updated_title.clone();
+                core.storage().upsert_conversation(conv).await?;
+            }
+
+            if let Err(err) = core
+                .update_group_members(clean_gid.clone(), next_members)
+                .await
+            {
+                if let Some(prev) = original_conv {
+                    let _ = core.storage().upsert_conversation(prev).await;
+                }
+                return Err(err.into());
+            }
+
+            load_group_detail(&core, &clean_gid)
                 .await?
-                .map(|c| c.title)
-                .unwrap_or_else(|| "群聊".to_string());
-            let members = core
-                .storage()
-                .list_group_members(group_id)
+                .ok_or_else(|| FfiError::Internal {
+                    msg: "group updated but failed to reload detail".to_string(),
+                })
+        })
+    }
+
+    pub fn publish_group_announcement(
+        &self,
+        group_id: String,
+        announcement: String,
+    ) -> Result<FfiGroupDetail, FfiError> {
+        let clean_gid = group_id.trim().to_string();
+        if clean_gid.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "group_id must not be empty".to_string(),
+            });
+        }
+        let clean_announcement = announcement.trim().to_string();
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let _ = core
+                .publish_group_announcement(clean_gid.clone(), clean_announcement)
+                .await?;
+            load_group_detail(&core, &clean_gid)
                 .await?
-                .into_iter()
-                .map(|m| m.user_id)
-                .collect();
-            Ok(Some(FfiGroupDetail {
-                group_id: group.group_id,
-                conv_id: group.conv_id,
-                title,
-                owner_uid: group.owner_uid,
-                member_user_ids: members,
-                announcement: group.announcement,
-                announcement_at_ms: group.announcement_at,
-            }))
+                .ok_or_else(|| FfiError::InvalidArgument {
+                    msg: "群聊不存在".to_string(),
+                })
         })
     }
 
@@ -1153,6 +1421,86 @@ impl ReteMobileEngine {
         self.block_on(async move { Ok(core.cancel_transfer(transfer_id).await?) })
     }
 
+    pub fn delete_transfer_record(&self, transfer_id: String) -> Result<bool, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.delete_transfer_record(transfer_id).await?) })
+    }
+
+    pub fn clear_transfer_records(&self, scope: FfiTransferCleanupScope) -> Result<u32, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let removed = core.clear_transfer_records(scope.into()).await?;
+            Ok(sat_u32(removed))
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Single-Conversation Media Wall & Calendar Jump
+    // -----------------------------------------------------------------------
+
+    pub fn query_conversation_media(
+        &self,
+        conv_id: String,
+        kind_filter: FfiMediaKindFilter,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<FfiMediaItem>, FfiError> {
+        let core = self.core_handle()?;
+        let capped_limit = (limit as usize).clamp(1, 200);
+        let safe_offset = offset as usize;
+        self.block_on(async move {
+            let rows = core
+                .storage()
+                .query_media_transfers(MediaQuery {
+                    conv_id: Some(conv_id),
+                    media_kind: kind_filter.into(),
+                    query: None,
+                    sender_uid: None,
+                    start_ts_ms: None,
+                    end_ts_ms_exclusive: None,
+                    limit: capped_limit,
+                    offset: safe_offset,
+                })
+                .await?;
+            Ok(rows.into_iter().map(Into::into).collect())
+        })
+    }
+
+    pub fn list_active_dates_in_month(
+        &self,
+        conv_id: String,
+        year: i32,
+        month: u32,
+        tz_offset_minutes: i32,
+    ) -> Result<Vec<u32>, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            Ok(core
+                .storage()
+                .list_active_dates_in_month(conv_id, year, month, tz_offset_minutes)
+                .await?)
+        })
+    }
+
+    pub fn get_messages_around(
+        &self,
+        conv_id: String,
+        anchor_ts_ms: i64,
+        before_limit: u32,
+        after_limit: u32,
+    ) -> Result<Vec<FfiMessage>, FfiError> {
+        let core = self.core_handle()?;
+        let before_capped = (before_limit as usize).clamp(0, 200);
+        let after_capped = (after_limit as usize).clamp(0, 200);
+        self.block_on(async move {
+            let rows = core
+                .storage()
+                .list_messages_around(conv_id, anchor_ts_ms, before_capped, after_capped)
+                .await?;
+            Ok(rows.into_iter().map(Into::into).collect())
+        })
+    }
+
     // -----------------------------------------------------------------------
     // Same-Account QR Pairing, Own Devices & Clipboard
     // -----------------------------------------------------------------------
@@ -1585,6 +1933,37 @@ fn spawn_event_bridge(
             }
         }
     })
+}
+
+async fn load_group_detail(
+    core: &Arc<LimesCore>,
+    group_id: &str,
+) -> Result<Option<FfiGroupDetail>, FfiError> {
+    let Some(group) = core.storage().get_group(group_id.to_string()).await? else {
+        return Ok(None);
+    };
+    let title = core
+        .storage()
+        .get_conversation(group.conv_id.clone())
+        .await?
+        .map(|c| c.title)
+        .unwrap_or_else(|| "群聊".to_string());
+    let members = core
+        .storage()
+        .list_group_members(group_id.to_string())
+        .await?
+        .into_iter()
+        .map(|m| m.user_id)
+        .collect();
+    Ok(Some(FfiGroupDetail {
+        group_id: group.group_id,
+        conv_id: group.conv_id,
+        title,
+        owner_uid: group.owner_uid,
+        member_user_ids: members,
+        announcement: group.announcement,
+        announcement_at_ms: group.announcement_at,
+    }))
 }
 
 fn sat_u32(val: usize) -> u32 {
@@ -2747,6 +3126,236 @@ mod tests {
             o.status,
             FfiBroadcastStatus::QueuedOffline { .. } | FfiBroadcastStatus::Delivered { .. }
         )));
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_8e_drafts_governance_groups_transfers_media_calendar() {
+        let dir = temp_data_dir("rete_ffi_session_8e");
+        let engine = start_isolated_test_engine(&dir, "Session8E-Test").expect("start");
+
+        // 1. Draft persistence on a fresh `self` conversation (auto-creates row safely).
+        engine
+            .save_draft(SELF_CONV_ID.to_string(), "下午三点开会".into(), None)
+            .expect("save self draft");
+        let drafts = engine.list_drafts().expect("list drafts");
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].content, "下午三点开会");
+        assert_eq!(
+            engine
+                .get_draft(SELF_CONV_ID.to_string())
+                .expect("get draft")
+                .expect("present")
+                .content,
+            "下午三点开会"
+        );
+        // Blank draft without reply clears the stored row.
+        engine
+            .save_draft(SELF_CONV_ID.to_string(), "   ".into(), None)
+            .expect("clear draft via blank save");
+        assert!(engine.list_drafts().expect("list empty drafts").is_empty());
+
+        // 2. Pin / mute governance.
+        assert!(
+            engine
+                .set_conversation_muted(SELF_CONV_ID.to_string(), true)
+                .expect("mute self")
+        );
+        assert!(
+            engine
+                .set_conversation_pinned(SELF_CONV_ID.to_string(), false)
+                .expect("unpin self")
+        );
+        let conv = engine
+            .list_conversations()
+            .expect("convs")
+            .into_iter()
+            .find(|c| c.conv_id == SELF_CONV_ID)
+            .expect("self conv");
+        assert!(conv.is_muted);
+        assert!(!conv.is_pinned);
+
+        // 3. Group create, rename, add/remove members, publish announcement.
+        let col_a = id_to_hex(&[0x31u8; 32]);
+        let col_b = id_to_hex(&[0x32u8; 32]);
+        let group = engine
+            .create_group("项目讨论组".into(), vec![col_a.clone()])
+            .expect("create group");
+        assert_eq!(group.title, "项目讨论组");
+        assert_eq!(group.member_user_ids.len(), 2);
+
+        let updated = engine
+            .update_group_members(
+                group.group_id.clone(),
+                vec![col_b.clone()],
+                vec![col_a.clone()],
+                Some("核心推进组".into()),
+            )
+            .expect("update group");
+        assert_eq!(updated.title, "核心推进组");
+        assert_eq!(updated.member_user_ids.len(), 2);
+        assert!(updated.member_user_ids.contains(&col_b));
+        assert!(!updated.member_user_ids.contains(&col_a));
+
+        let with_ann = engine
+            .publish_group_announcement(group.group_id.clone(), "周五前提交评审稿".into())
+            .expect("publish announcement");
+        assert_eq!(with_ann.announcement, "周五前提交评审稿");
+
+        // 4. Transfer record delete/clear skips in-progress tasks + media wall + calendar jump.
+        let core = engine.core_handle().expect("core");
+        let uid_hex = id_to_hex(&core.user_id());
+        let did_hex = id_to_hex(&core.device_id());
+        let conv_id = group.conv_id.clone();
+        let day1_ts = lm_storage::day_range_utc_ms(2026, 5, 10, 480)
+            .expect("day1")
+            .0
+            + 3_600_000;
+        let day2_ts = lm_storage::day_range_utc_ms(2026, 5, 12, 480)
+            .expect("day2")
+            .0
+            + 7_200_000;
+
+        engine
+            .block_on(async move {
+                core.storage()
+                    .insert_message(
+                        MessageRecord {
+                            msg_id: "m_img_1".into(),
+                            conv_id: conv_id.clone(),
+                            sender_uid: uid_hex.clone(),
+                            sender_did: did_hex.clone(),
+                            msg_type: MessageType::Image,
+                            content: "photo.png".into(),
+                            reply_to_id: None,
+                            status: MessageStatus::Sent,
+                            created_at: day1_ts,
+                            extra_json: None,
+                        },
+                        None,
+                    )
+                    .await?;
+                core.storage()
+                    .insert_message(
+                        MessageRecord {
+                            msg_id: "m_file_1".into(),
+                            conv_id: conv_id.clone(),
+                            sender_uid: uid_hex.clone(),
+                            sender_did: did_hex.clone(),
+                            msg_type: MessageType::File,
+                            content: "spec.pdf".into(),
+                            reply_to_id: None,
+                            status: MessageStatus::Sent,
+                            created_at: day2_ts,
+                            extra_json: None,
+                        },
+                        None,
+                    )
+                    .await?;
+                core.storage()
+                    .insert_message(
+                        MessageRecord {
+                            msg_id: "m_active_1".into(),
+                            conv_id: conv_id.clone(),
+                            sender_uid: uid_hex,
+                            sender_did: did_hex.clone(),
+                            msg_type: MessageType::File,
+                            content: "uploading.zip".into(),
+                            reply_to_id: None,
+                            status: MessageStatus::Sending,
+                            created_at: day2_ts + 5_000,
+                            extra_json: None,
+                        },
+                        None,
+                    )
+                    .await?;
+                for (tid, mid, fname, state, ts) in [
+                    (
+                        "t_img_done",
+                        "m_img_1",
+                        "photo.png",
+                        TransferState::Done,
+                        day1_ts,
+                    ),
+                    (
+                        "t_file_fail",
+                        "m_file_1",
+                        "spec.pdf",
+                        TransferState::Failed,
+                        day2_ts,
+                    ),
+                    (
+                        "t_active",
+                        "m_active_1",
+                        "uploading.zip",
+                        TransferState::Transferring,
+                        day2_ts + 5_000,
+                    ),
+                ] {
+                    core.storage()
+                        .upsert_file_transfer(lm_storage::FileTransferRecord {
+                            transfer_id: tid.into(),
+                            msg_id: mid.into(),
+                            direction: lm_storage::TransferDirection::Recv,
+                            peer_did: did_hex.clone(),
+                            file_name: fname.into(),
+                            rel_path: String::new(),
+                            total_size: 100,
+                            chunk_size: 1024,
+                            blake3_hash: None,
+                            local_path: String::new(),
+                            chunk_bitmap: Vec::new(),
+                            transferred: 50,
+                            state,
+                            updated_at: ts,
+                        })
+                        .await?;
+                }
+                Ok(())
+            })
+            .expect("seed media & transfers");
+
+        let images = engine
+            .query_conversation_media(group.conv_id.clone(), FfiMediaKindFilter::Images, 20, 0)
+            .expect("query images");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].transfer.file_name, "photo.png");
+
+        let files = engine
+            .query_conversation_media(group.conv_id.clone(), FfiMediaKindFilter::Files, 20, 0)
+            .expect("query files");
+        assert_eq!(files.len(), 2);
+
+        let active_days = engine
+            .list_active_dates_in_month(group.conv_id.clone(), 2026, 5, 480)
+            .expect("active days");
+        assert!(active_days.contains(&10));
+        assert!(active_days.contains(&12));
+
+        let around = engine
+            .get_messages_around(group.conv_id.clone(), day1_ts, 0, 1)
+            .expect("messages around");
+        assert_eq!(around.len(), 1);
+        assert_eq!(around[0].msg_id, "m_file_1");
+
+        // Deleting active transfer must fail cleanly; clearing ended preserves active task.
+        assert!(engine.delete_transfer_record("t_active".into()).is_err());
+        assert_eq!(
+            engine
+                .clear_transfer_records(FfiTransferCleanupScope::FailedAndCanceled)
+                .expect("clear failed"),
+            1
+        );
+        assert!(
+            engine
+                .delete_transfer_record("t_img_done".into())
+                .expect("del done")
+        );
+        let left = engine.list_transfers().expect("remaining transfers");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].transfer_id, "t_active");
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

@@ -875,6 +875,34 @@ internal open class UniffiVTableCallbackInterfaceCoreEventListener(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -915,9 +943,17 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_lm_ffi_fn_method_retemobileengine_clear_event_listener(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_lm_ffi_fn_method_retemobileengine_clear_transfer_records(`ptr`: Pointer,`scope`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Int
     fun uniffi_lm_ffi_fn_method_retemobileengine_confirm_pairing(`ptr`: Pointer,`payload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_create_group(`ptr`: Pointer,`name`: RustBuffer.ByValue,`memberUserIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_delete_draft(`ptr`: Pointer,`convId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_delete_message(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    fun uniffi_lm_ffi_fn_method_retemobileengine_delete_transfer_record(`ptr`: Pointer,`transferId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_disable_app_lock_pin(`ptr`: Pointer,`pin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
@@ -929,6 +965,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_get_app_lock_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_get_draft(`ptr`: Pointer,`convId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_get_group_detail(`ptr`: Pointer,`groupId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_get_group_message_read_status(`ptr`: Pointer,`groupId`: RustBuffer.ByValue,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -936,6 +974,8 @@ internal interface UniffiLib : Library {
     fun uniffi_lm_ffi_fn_method_retemobileengine_get_message_read_receipts(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_get_messages(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`limit`: Int,`beforeSeq`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_get_messages_around(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`anchorTsMs`: Long,`beforeLimit`: Int,`afterLimit`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_get_network_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -945,7 +985,11 @@ internal interface UniffiLib : Library {
     ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_join_signup_raffle(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_list_active_dates_in_month(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`year`: Int,`month`: Int,`tzOffsetMinutes`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_list_conversations(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_list_drafts(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_list_message_reactions(`ptr`: Pointer,`msgIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -969,10 +1013,14 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_pause_transfer(`ptr`: Pointer,`transferId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
+    fun uniffi_lm_ffi_fn_method_retemobileengine_publish_group_announcement(`ptr`: Pointer,`groupId`: RustBuffer.ByValue,`announcement`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_pull_from_remote_share(`ptr`: Pointer,`peerDeviceId`: RustBuffer.ByValue,`shareId`: RustBuffer.ByValue,`relPath`: RustBuffer.ByValue,`passcode`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_push_clipboard_text(`ptr`: Pointer,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
+    fun uniffi_lm_ffi_fn_method_retemobileengine_query_conversation_media(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`kindFilter`: RustBuffer.ByValue,`limit`: Int,`offset`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_recall_message(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_reject_incoming_file(`ptr`: Pointer,`transferId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -989,6 +1037,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_revoke_device(`ptr`: Pointer,`deviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
+    fun uniffi_lm_ffi_fn_method_retemobileengine_save_draft(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,`replyToId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_lm_ffi_fn_method_retemobileengine_search_messages(`ptr`: Pointer,`query`: RustBuffer.ByValue,`convId`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_send_ack_notice(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`body`: RustBuffer.ByValue,`replyToId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1007,6 +1057,10 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_set_app_lock_pin(`ptr`: Pointer,`pin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_set_conversation_muted(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`muted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    fun uniffi_lm_ffi_fn_method_retemobileengine_set_conversation_pinned(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`pinned`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_set_event_listener(`ptr`: Pointer,`listener`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_lm_ffi_fn_method_retemobileengine_set_network_id(`ptr`: Pointer,`networkId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1031,6 +1085,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_lm_ffi_fn_method_retemobileengine_update_avatar(`ptr`: Pointer,`avatarBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_lm_ffi_fn_method_retemobileengine_update_group_members(`ptr`: Pointer,`groupId`: RustBuffer.ByValue,`addUserIds`: RustBuffer.ByValue,`removeUserIds`: RustBuffer.ByValue,`newName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_update_profile(`ptr`: Pointer,`displayName`: RustBuffer.ByValue,`department`: RustBuffer.ByValue,`statusText`: RustBuffer.ByValue,`offlineNotice`: RustBuffer.ByValue,`avatarBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_lm_ffi_fn_method_retemobileengine_verify_app_lock_pin(`ptr`: Pointer,`pin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1173,9 +1229,17 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_clear_event_listener(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_clear_transfer_records(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_confirm_pairing(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_create_group(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_delete_draft(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_delete_message(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_delete_transfer_record(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_disable_app_lock_pin(
     ): Short
@@ -1187,6 +1251,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_get_app_lock_status(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_get_draft(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_get_group_detail(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_get_group_message_read_status(
@@ -1194,6 +1260,8 @@ internal interface UniffiLib : Library {
     fun uniffi_lm_ffi_checksum_method_retemobileengine_get_message_read_receipts(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_get_messages(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_get_messages_around(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_get_network_status(
     ): Short
@@ -1203,7 +1271,11 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_join_signup_raffle(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_list_active_dates_in_month(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_list_conversations(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_list_drafts(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_list_message_reactions(
     ): Short
@@ -1227,9 +1299,13 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_pause_transfer(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_publish_group_announcement(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_pull_from_remote_share(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_push_clipboard_text(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_query_conversation_media(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_recall_message(
     ): Short
@@ -1246,6 +1322,8 @@ internal interface UniffiLib : Library {
     fun uniffi_lm_ffi_checksum_method_retemobileengine_reveal_blind_box_raffle(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_revoke_device(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_save_draft(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_search_messages(
     ): Short
@@ -1264,6 +1342,10 @@ internal interface UniffiLib : Library {
     fun uniffi_lm_ffi_checksum_method_retemobileengine_send_text(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_set_app_lock_pin(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_set_conversation_muted(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_set_conversation_pinned(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_set_event_listener(
     ): Short
@@ -1288,6 +1370,8 @@ internal interface UniffiLib : Library {
     fun uniffi_lm_ffi_checksum_method_retemobileengine_update_android_wifi_hint(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_update_avatar(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_update_group_members(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_update_profile(
     ): Short
@@ -1342,10 +1426,22 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_clear_event_listener() != 25944.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_clear_transfer_records() != 41649.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_confirm_pairing() != 27085.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_create_group() != 50990.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_delete_draft() != 13866.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_delete_message() != 40106.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_delete_transfer_record() != 37002.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_disable_app_lock_pin() != 917.toShort()) {
@@ -1363,6 +1459,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_get_app_lock_status() != 13875.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_get_draft() != 16545.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_get_group_detail() != 24886.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1373,6 +1472,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_get_messages() != 14263.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_get_messages_around() != 52134.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_get_network_status() != 7634.toShort()) {
@@ -1387,7 +1489,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_join_signup_raffle() != 20295.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_list_active_dates_in_month() != 27511.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_list_conversations() != 8559.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_list_drafts() != 33937.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_list_message_reactions() != 54994.toShort()) {
@@ -1423,10 +1531,16 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_pause_transfer() != 51905.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_publish_group_announcement() != 58824.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_pull_from_remote_share() != 18041.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_push_clipboard_text() != 20413.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_query_conversation_media() != 28604.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_recall_message() != 61313.toShort()) {
@@ -1451,6 +1565,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_revoke_device() != 17192.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_save_draft() != 45795.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_search_messages() != 50674.toShort()) {
@@ -1478,6 +1595,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_set_app_lock_pin() != 45689.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_set_conversation_muted() != 7696.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_set_conversation_pinned() != 7255.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_set_event_listener() != 56461.toShort()) {
@@ -1514,6 +1637,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_update_avatar() != 20307.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_update_group_members() != 3421.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_update_profile() != 31479.toShort()) {
@@ -1638,6 +1764,29 @@ public object FfiConverterUInt: FfiConverter<UInt, Int> {
 
     override fun write(value: UInt, buf: ByteBuffer) {
         buf.putInt(value.toInt())
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterInt: FfiConverter<Int, Int> {
+    override fun lift(value: Int): Int {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Int {
+        return buf.getInt()
+    }
+
+    override fun lower(value: Int): Int {
+        return value
+    }
+
+    override fun allocationSize(value: Int) = 4UL
+
+    override fun write(value: Int, buf: ByteBuffer) {
+        buf.putInt(value)
     }
 }
 
@@ -1987,9 +2136,17 @@ public interface ReteMobileEngineInterface {
      */
     fun `clearEventListener`()
     
+    fun `clearTransferRecords`(`scope`: FfiTransferCleanupScope): kotlin.UInt
+    
     fun `confirmPairing`(`payload`: kotlin.String): FfiPairingResult
     
+    fun `createGroup`(`name`: kotlin.String, `memberUserIds`: List<kotlin.String>): FfiGroupDetail
+    
+    fun `deleteDraft`(`convId`: kotlin.String): kotlin.Boolean
+    
     fun `deleteMessage`(`msgId`: kotlin.String): kotlin.Boolean
+    
+    fun `deleteTransferRecord`(`transferId`: kotlin.String): kotlin.Boolean
     
     fun `disableAppLockPin`(`pin`: kotlin.String): kotlin.Boolean
     
@@ -2000,6 +2157,8 @@ public interface ReteMobileEngineInterface {
     fun `finalizeSignupRaffle`(`msgId`: kotlin.String): kotlin.String
     
     fun `getAppLockStatus`(): FfiAppLockStatus
+    
+    fun `getDraft`(`convId`: kotlin.String): FfiDraft?
     
     fun `getGroupDetail`(`groupId`: kotlin.String): FfiGroupDetail?
     
@@ -2012,6 +2171,8 @@ public interface ReteMobileEngineInterface {
      * millisecond timestamp cursor (`created_at_ms`) for pagination.
      */
     fun `getMessages`(`convId`: kotlin.String, `limit`: kotlin.UInt, `beforeSeq`: kotlin.Long?): List<FfiMessage>
+    
+    fun `getMessagesAround`(`convId`: kotlin.String, `anchorTsMs`: kotlin.Long, `beforeLimit`: kotlin.UInt, `afterLimit`: kotlin.UInt): List<FfiMessage>
     
     /**
      * Returns a snapshot of bound ports, physical/injected NICs, relay state, and online counts.
@@ -2027,7 +2188,11 @@ public interface ReteMobileEngineInterface {
     
     fun `joinSignupRaffle`(`msgId`: kotlin.String): kotlin.String
     
+    fun `listActiveDatesInMonth`(`convId`: kotlin.String, `year`: kotlin.Int, `month`: kotlin.UInt, `tzOffsetMinutes`: kotlin.Int): List<kotlin.UInt>
+    
     fun `listConversations`(): List<FfiConversation>
+    
+    fun `listDrafts`(): List<FfiDraft>
     
     fun `listMessageReactions`(`msgIds`: List<kotlin.String>): List<FfiMessageReaction>
     
@@ -2060,9 +2225,13 @@ public interface ReteMobileEngineInterface {
      */
     fun `pauseTransfer`(`transferId`: kotlin.String): kotlin.Boolean
     
+    fun `publishGroupAnnouncement`(`groupId`: kotlin.String, `announcement`: kotlin.String): FfiGroupDetail
+    
     fun `pullFromRemoteShare`(`peerDeviceId`: kotlin.String, `shareId`: kotlin.String, `relPath`: kotlin.String, `passcode`: kotlin.String?): FfiSharePullStart
     
     fun `pushClipboardText`(`text`: kotlin.String): kotlin.UInt
+    
+    fun `queryConversationMedia`(`convId`: kotlin.String, `kindFilter`: FfiMediaKindFilter, `limit`: kotlin.UInt, `offset`: kotlin.UInt): List<FfiMediaItem>
     
     fun `recallMessage`(`msgId`: kotlin.String): kotlin.Boolean
     
@@ -2082,6 +2251,8 @@ public interface ReteMobileEngineInterface {
     fun `revealBlindBoxRaffle`(`msgId`: kotlin.String): kotlin.String
     
     fun `revokeDevice`(`deviceId`: kotlin.String): kotlin.Boolean
+    
+    fun `saveDraft`(`convId`: kotlin.String, `content`: kotlin.String, `replyToId`: kotlin.String?)
     
     fun `searchMessages`(`query`: kotlin.String, `convId`: kotlin.String?, `limit`: kotlin.UInt): List<FfiMessage>
     
@@ -2107,6 +2278,10 @@ public interface ReteMobileEngineInterface {
     fun `sendText`(`convId`: kotlin.String, `text`: kotlin.String, `replyToId`: kotlin.String?): FfiSendResult
     
     fun `setAppLockPin`(`pin`: kotlin.String): kotlin.String
+    
+    fun `setConversationMuted`(`convId`: kotlin.String, `muted`: kotlin.Boolean): kotlin.Boolean
+    
+    fun `setConversationPinned`(`convId`: kotlin.String, `pinned`: kotlin.Boolean): kotlin.Boolean
     
     /**
      * Registers or replaces the real-time event listener pushed from `lm-core`.
@@ -2144,6 +2319,8 @@ public interface ReteMobileEngineInterface {
     fun `updateAndroidWifiHint`(`name`: kotlin.String, `ip`: kotlin.String, `netmask`: kotlin.String)
     
     fun `updateAvatar`(`avatarBytes`: kotlin.ByteArray)
+    
+    fun `updateGroupMembers`(`groupId`: kotlin.String, `addUserIds`: List<kotlin.String>, `removeUserIds`: List<kotlin.String>, `newName`: kotlin.String?): FfiGroupDetail
     
     fun `updateProfile`(`displayName`: kotlin.String?, `department`: kotlin.String?, `statusText`: kotlin.String?, `offlineNotice`: kotlin.String?, `avatarBytes`: kotlin.ByteArray?)
     
@@ -2355,6 +2532,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    @Throws(FfiException::class)override fun `clearTransferRecords`(`scope`: FfiTransferCleanupScope): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_clear_transfer_records(
+        it, FfiConverterTypeFfiTransferCleanupScope.lower(`scope`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `confirmPairing`(`payload`: kotlin.String): FfiPairingResult {
             return FfiConverterTypeFfiPairingResult.lift(
     callWithPointer {
@@ -2368,12 +2558,51 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    @Throws(FfiException::class)override fun `createGroup`(`name`: kotlin.String, `memberUserIds`: List<kotlin.String>): FfiGroupDetail {
+            return FfiConverterTypeFfiGroupDetail.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_create_group(
+        it, FfiConverterString.lower(`name`),FfiConverterSequenceString.lower(`memberUserIds`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `deleteDraft`(`convId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_delete_draft(
+        it, FfiConverterString.lower(`convId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `deleteMessage`(`msgId`: kotlin.String): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_delete_message(
         it, FfiConverterString.lower(`msgId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `deleteTransferRecord`(`transferId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_delete_transfer_record(
+        it, FfiConverterString.lower(`transferId`),_status)
 }
     }
     )
@@ -2446,6 +2675,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    @Throws(FfiException::class)override fun `getDraft`(`convId`: kotlin.String): FfiDraft? {
+            return FfiConverterOptionalTypeFfiDraft.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_get_draft(
+        it, FfiConverterString.lower(`convId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `getGroupDetail`(`groupId`: kotlin.String): FfiGroupDetail? {
             return FfiConverterOptionalTypeFfiGroupDetail.lift(
     callWithPointer {
@@ -2495,6 +2737,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_get_messages(
         it, FfiConverterString.lower(`convId`),FfiConverterUInt.lower(`limit`),FfiConverterOptionalLong.lower(`beforeSeq`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `getMessagesAround`(`convId`: kotlin.String, `anchorTsMs`: kotlin.Long, `beforeLimit`: kotlin.UInt, `afterLimit`: kotlin.UInt): List<FfiMessage> {
+            return FfiConverterSequenceTypeFfiMessage.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_get_messages_around(
+        it, FfiConverterString.lower(`convId`),FfiConverterLong.lower(`anchorTsMs`),FfiConverterUInt.lower(`beforeLimit`),FfiConverterUInt.lower(`afterLimit`),_status)
 }
     }
     )
@@ -2559,11 +2814,37 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    @Throws(FfiException::class)override fun `listActiveDatesInMonth`(`convId`: kotlin.String, `year`: kotlin.Int, `month`: kotlin.UInt, `tzOffsetMinutes`: kotlin.Int): List<kotlin.UInt> {
+            return FfiConverterSequenceUInt.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_list_active_dates_in_month(
+        it, FfiConverterString.lower(`convId`),FfiConverterInt.lower(`year`),FfiConverterUInt.lower(`month`),FfiConverterInt.lower(`tzOffsetMinutes`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `listConversations`(): List<FfiConversation> {
             return FfiConverterSequenceTypeFfiConversation.lift(
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_list_conversations(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `listDrafts`(): List<FfiDraft> {
+            return FfiConverterSequenceTypeFfiDraft.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_list_drafts(
         it, _status)
 }
     }
@@ -2721,6 +3002,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    @Throws(FfiException::class)override fun `publishGroupAnnouncement`(`groupId`: kotlin.String, `announcement`: kotlin.String): FfiGroupDetail {
+            return FfiConverterTypeFfiGroupDetail.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_publish_group_announcement(
+        it, FfiConverterString.lower(`groupId`),FfiConverterString.lower(`announcement`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `pullFromRemoteShare`(`peerDeviceId`: kotlin.String, `shareId`: kotlin.String, `relPath`: kotlin.String, `passcode`: kotlin.String?): FfiSharePullStart {
             return FfiConverterTypeFfiSharePullStart.lift(
     callWithPointer {
@@ -2740,6 +3034,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_push_clipboard_text(
         it, FfiConverterString.lower(`text`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `queryConversationMedia`(`convId`: kotlin.String, `kindFilter`: FfiMediaKindFilter, `limit`: kotlin.UInt, `offset`: kotlin.UInt): List<FfiMediaItem> {
+            return FfiConverterSequenceTypeFfiMediaItem.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_query_conversation_media(
+        it, FfiConverterString.lower(`convId`),FfiConverterTypeFfiMediaKindFilter.lower(`kindFilter`),FfiConverterUInt.lower(`limit`),FfiConverterUInt.lower(`offset`),_status)
 }
     }
     )
@@ -2850,6 +3157,18 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     }
     )
     }
+    
+
+    
+    @Throws(FfiException::class)override fun `saveDraft`(`convId`: kotlin.String, `content`: kotlin.String, `replyToId`: kotlin.String?)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_save_draft(
+        it, FfiConverterString.lower(`convId`),FfiConverterString.lower(`content`),FfiConverterOptionalString.lower(`replyToId`),_status)
+}
+    }
+    
     
 
     
@@ -2970,6 +3289,32 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_set_app_lock_pin(
         it, FfiConverterString.lower(`pin`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `setConversationMuted`(`convId`: kotlin.String, `muted`: kotlin.Boolean): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_set_conversation_muted(
+        it, FfiConverterString.lower(`convId`),FfiConverterBoolean.lower(`muted`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `setConversationPinned`(`convId`: kotlin.String, `pinned`: kotlin.Boolean): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_set_conversation_pinned(
+        it, FfiConverterString.lower(`convId`),FfiConverterBoolean.lower(`pinned`),_status)
 }
     }
     )
@@ -3134,6 +3479,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
 }
     }
     
+    
+
+    
+    @Throws(FfiException::class)override fun `updateGroupMembers`(`groupId`: kotlin.String, `addUserIds`: List<kotlin.String>, `removeUserIds`: List<kotlin.String>, `newName`: kotlin.String?): FfiGroupDetail {
+            return FfiConverterTypeFfiGroupDetail.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_update_group_members(
+        it, FfiConverterString.lower(`groupId`),FfiConverterSequenceString.lower(`addUserIds`),FfiConverterSequenceString.lower(`removeUserIds`),FfiConverterOptionalString.lower(`newName`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -3387,6 +3745,46 @@ public object FfiConverterTypeFfiConversation: FfiConverterRustBuffer<FfiConvers
 
 
 
+data class FfiDraft (
+    var `convId`: kotlin.String, 
+    var `content`: kotlin.String, 
+    var `replyToId`: kotlin.String?, 
+    var `updatedAtMs`: kotlin.Long
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiDraft: FfiConverterRustBuffer<FfiDraft> {
+    override fun read(buf: ByteBuffer): FfiDraft {
+        return FfiDraft(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiDraft) = (
+            FfiConverterString.allocationSize(value.`convId`) +
+            FfiConverterString.allocationSize(value.`content`) +
+            FfiConverterOptionalString.allocationSize(value.`replyToId`) +
+            FfiConverterLong.allocationSize(value.`updatedAtMs`)
+    )
+
+    override fun write(value: FfiDraft, buf: ByteBuffer) {
+            FfiConverterString.write(value.`convId`, buf)
+            FfiConverterString.write(value.`content`, buf)
+            FfiConverterOptionalString.write(value.`replyToId`, buf)
+            FfiConverterLong.write(value.`updatedAtMs`, buf)
+    }
+}
+
+
+
 data class FfiGroupDetail (
     var `groupId`: kotlin.String, 
     var `convId`: kotlin.String, 
@@ -3518,6 +3916,46 @@ public object FfiConverterTypeFfiGroupReadStatus: FfiConverterRustBuffer<FfiGrou
             FfiConverterUInt.write(value.`readCount`, buf)
             FfiConverterUInt.write(value.`unreadCount`, buf)
             FfiConverterUInt.write(value.`totalTargetCount`, buf)
+    }
+}
+
+
+
+data class FfiMediaItem (
+    var `transfer`: FfiTransfer, 
+    var `convId`: kotlin.String, 
+    var `createdAtMs`: kotlin.Long, 
+    var `senderUid`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMediaItem: FfiConverterRustBuffer<FfiMediaItem> {
+    override fun read(buf: ByteBuffer): FfiMediaItem {
+        return FfiMediaItem(
+            FfiConverterTypeFfiTransfer.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiMediaItem) = (
+            FfiConverterTypeFfiTransfer.allocationSize(value.`transfer`) +
+            FfiConverterString.allocationSize(value.`convId`) +
+            FfiConverterLong.allocationSize(value.`createdAtMs`) +
+            FfiConverterString.allocationSize(value.`senderUid`)
+    )
+
+    override fun write(value: FfiMediaItem, buf: ByteBuffer) {
+            FfiConverterTypeFfiTransfer.write(value.`transfer`, buf)
+            FfiConverterString.write(value.`convId`, buf)
+            FfiConverterLong.write(value.`createdAtMs`, buf)
+            FfiConverterString.write(value.`senderUid`, buf)
     }
 }
 
@@ -5661,6 +6099,37 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
 
 
 
+enum class FfiMediaKindFilter {
+    
+    ALL,
+    IMAGES,
+    FILES;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMediaKindFilter: FfiConverterRustBuffer<FfiMediaKindFilter> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiMediaKindFilter.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiMediaKindFilter) = 4UL
+
+    override fun write(value: FfiMediaKindFilter, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 enum class FfiMessageStatus {
     
     SENDING,
@@ -5845,6 +6314,37 @@ public object FfiConverterTypeFfiRouteKind: FfiConverterRustBuffer<FfiRouteKind>
     override fun allocationSize(value: FfiRouteKind) = 4UL
 
     override fun write(value: FfiRouteKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiTransferCleanupScope {
+    
+    DONE,
+    FAILED_AND_CANCELED,
+    ALL_ENDED;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiTransferCleanupScope: FfiConverterRustBuffer<FfiTransferCleanupScope> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiTransferCleanupScope.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiTransferCleanupScope) = 4UL
+
+    override fun write(value: FfiTransferCleanupScope, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -6134,6 +6634,38 @@ public object FfiConverterOptionalByteArray: FfiConverterRustBuffer<kotlin.ByteA
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiDraft: FfiConverterRustBuffer<FfiDraft?> {
+    override fun read(buf: ByteBuffer): FfiDraft? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiDraft.read(buf)
+    }
+
+    override fun allocationSize(value: FfiDraft?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiDraft.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiDraft?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiDraft.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiGroupDetail: FfiConverterRustBuffer<FfiGroupDetail?> {
     override fun read(buf: ByteBuffer): FfiGroupDetail? {
         if (buf.get().toInt() == 0) {
@@ -6156,6 +6688,34 @@ public object FfiConverterOptionalTypeFfiGroupDetail: FfiConverterRustBuffer<Ffi
         } else {
             buf.put(1)
             FfiConverterTypeFfiGroupDetail.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceUInt: FfiConverterRustBuffer<List<kotlin.UInt>> {
+    override fun read(buf: ByteBuffer): List<kotlin.UInt> {
+        val len = buf.getInt()
+        return List<kotlin.UInt>(len) {
+            FfiConverterUInt.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.UInt>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterUInt.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.UInt>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterUInt.write(it, buf)
         }
     }
 }
@@ -6250,6 +6810,34 @@ public object FfiConverterSequenceTypeFfiConversation: FfiConverterRustBuffer<Li
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiDraft: FfiConverterRustBuffer<List<FfiDraft>> {
+    override fun read(buf: ByteBuffer): List<FfiDraft> {
+        val len = buf.getInt()
+        return List<FfiDraft>(len) {
+            FfiConverterTypeFfiDraft.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiDraft>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiDraft.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiDraft>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiDraft.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiGroupReadMember: FfiConverterRustBuffer<List<FfiGroupReadMember>> {
     override fun read(buf: ByteBuffer): List<FfiGroupReadMember> {
         val len = buf.getInt()
@@ -6268,6 +6856,34 @@ public object FfiConverterSequenceTypeFfiGroupReadMember: FfiConverterRustBuffer
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiGroupReadMember.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiMediaItem: FfiConverterRustBuffer<List<FfiMediaItem>> {
+    override fun read(buf: ByteBuffer): List<FfiMediaItem> {
+        val len = buf.getInt()
+        return List<FfiMediaItem>(len) {
+            FfiConverterTypeFfiMediaItem.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiMediaItem>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiMediaItem.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiMediaItem>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiMediaItem.write(it, buf)
         }
     }
 }

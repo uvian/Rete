@@ -52,7 +52,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Forward
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.ManageSearch
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.Undo
@@ -69,6 +71,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.HowToVote
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -100,6 +103,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -107,6 +111,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -154,6 +159,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 private val QUICK_REACTIONS = listOf("👍", "❤️", "👌", "🎉", "😄")
 
@@ -190,16 +196,23 @@ fun ChatScreen(
     var inputText by remember(convId) { mutableStateOf("") }
     var sendingText by remember(convId) { mutableStateOf(false) }
     var replyTarget by remember(convId) { mutableStateOf<FfiMessage?>(null) }
+    var pendingReplyId by remember(convId) { mutableStateOf<String?>(null) }
+    var draftHydrated by remember(convId) { mutableStateOf(false) }
+    var userEditedDraft by remember(convId) { mutableStateOf(false) }
     var actionTarget by remember(convId) { mutableStateOf<FfiMessage?>(null) }
     var deleteConfirmTarget by remember(convId) { mutableStateOf<FfiMessage?>(null) }
+    var forwardPayload by remember(convId) { mutableStateOf<ForwardPayload?>(null) }
     var showAttachmentSheet by remember(convId) { mutableStateOf(false) }
     var showAckNoticeSheet by remember(convId) { mutableStateOf(false) }
     var showPollCreateSheet by remember(convId) { mutableStateOf(false) }
     var showRaffleCreateSheet by remember(convId) { mutableStateOf(false) }
     var showNudgeDialog by remember(convId) { mutableStateOf(false) }
+    var showGroupInfoSheet by remember(convId) { mutableStateOf(false) }
+    var showMediaCalendarSheet by remember(convId) { mutableStateOf(false) }
     var viewerImage by remember(convId) { mutableStateOf<Pair<String, String>?>(null) }
     var groupReadSheet by remember(convId) { mutableStateOf<FfiGroupReadStatus?>(null) }
     var announcementExpanded by remember(convId) { mutableStateOf(false) }
+    var historyBrowseLabel by remember(convId) { mutableStateOf<String?>(null) }
 
     var initialScrollDone by remember(convId) { mutableStateOf(false) }
     var lastObservedMsgId by remember(convId) { mutableStateOf<String?>(null) }
@@ -212,6 +225,56 @@ fun ChatScreen(
     val messagesById = remember(messages) { messages.associateBy { it.msgId } }
     val messageIndexById = remember(messages) {
         messages.withIndex().associate { (i, m) -> m.msgId to i }
+    }
+    val isViewingHistory = historyBrowseLabel != null
+
+    // Restore saved draft (text + reply target) when entering conversation.
+    LaunchedEffect(convId) {
+        val loaded = ReteEngineHolder.loadDraft(convId) ?: uiState.draftsByConv[convId]
+        if (loaded != null && !userEditedDraft) {
+            if (inputText.isEmpty() && loaded.content.isNotEmpty()) {
+                inputText = loaded.content
+            }
+            if (replyTarget == null && pendingReplyId == null && !loaded.replyToId.isNullOrBlank()) {
+                pendingReplyId = loaded.replyToId
+            }
+        }
+        draftHydrated = true
+    }
+
+    // Bind deferred draft reply_to_id once messages finish loading.
+    LaunchedEffect(messages, pendingReplyId) {
+        val targetId = pendingReplyId ?: return@LaunchedEffect
+        if (replyTarget != null) {
+            pendingReplyId = null
+            return@LaunchedEffect
+        }
+        val found = messages.firstOrNull { it.msgId == targetId }
+        if (found != null) {
+            replyTarget = found
+            pendingReplyId = null
+        }
+    }
+
+    // Debounced auto-save (~300ms) while editing draft or changing reply target.
+    val effectiveReplyId = replyTarget?.msgId ?: pendingReplyId
+    LaunchedEffect(convId, inputText, effectiveReplyId, draftHydrated, userEditedDraft, sendingText) {
+        if (!draftHydrated || !userEditedDraft || sendingText) return@LaunchedEffect
+        delay(300L)
+        ReteEngineHolder.saveDraft(convId, inputText, effectiveReplyId)
+    }
+
+    // Flush unsent draft immediately when leaving the chat screen (non-blocking IO commit + sync map update).
+    val latestInputText by rememberUpdatedState(inputText)
+    val latestReplyId by rememberUpdatedState(effectiveReplyId)
+    val latestUserEdited by rememberUpdatedState(userEditedDraft)
+    val latestSendingText by rememberUpdatedState(sendingText)
+    DisposableEffect(convId) {
+        onDispose {
+            if (latestUserEdited && !latestSendingText) {
+                ReteEngineHolder.saveDraftFireAndForget(convId, latestInputText, latestReplyId)
+            }
+        }
     }
 
     val isNearBottom by remember {
@@ -231,9 +294,7 @@ fun ChatScreen(
         reloadSignal.trySend(markRead)
     }
 
-    suspend fun performReload(markRead: Boolean) {
-        val loaded = ReteEngineHolder.loadMessages(convId, 200u)
-        messages = loaded
+    suspend fun hydrateReactionsAndReads(loaded: List<FfiMessage>) {
         val ids = loaded.map { it.msgId }
         val rxns = ReteEngineHolder.loadReactions(ids)
         reactionsByMsgId = rxns.filter { !it.removed }.groupBy { it.msgId }
@@ -256,8 +317,74 @@ fun ChatScreen(
             }
             groupReadCountByMsgId = counts
         }
+    }
+
+    suspend fun performReload(markRead: Boolean) {
+        if (isViewingHistory) {
+            // Keep jumped calendar window intact while refreshing group meta if needed.
+            if (groupId != null) {
+                groupDetail = ReteEngineHolder.loadGroupDetail(groupId)
+            }
+            if (markRead) {
+                unreadWhileScrolledUp += 1
+            }
+            return
+        }
+        val loaded = ReteEngineHolder.loadMessages(convId, 200u)
+        messages = loaded
+        hydrateReactionsAndReads(loaded)
         if (markRead) {
             ReteEngineHolder.markConversationRead(convId)
+        }
+    }
+
+    fun returnToLatestMessages() {
+        historyBrowseLabel = null
+        scope.launch {
+            val loaded = ReteEngineHolder.loadMessages(convId, 200u)
+            messages = loaded
+            hydrateReactionsAndReads(loaded)
+            if (loaded.isNotEmpty()) {
+                lastObservedMsgId = loaded.last().msgId
+                listState.scrollToItem(loaded.lastIndex)
+            }
+            unreadWhileScrolledUp = 0
+            ReteEngineHolder.markConversationRead(convId)
+        }
+    }
+
+    fun jumpToCalendarDate(year: Int, month: Int, day: Int) {
+        scope.launch {
+            val (dayStartMs, dayEndMs) = dayRangeEpochMs(year, month, day)
+            val firstHits = ReteEngineHolder.getMessagesAround(
+                convId = convId,
+                anchorTsMs = dayStartMs - 1L,
+                beforeLimit = 0u,
+                afterLimit = 1u,
+            ).getOrDefault(emptyList())
+            val firstMsg = firstHits.firstOrNull { it.createdAtMs in dayStartMs until dayEndMs }
+            if (firstMsg == null) {
+                Toast.makeText(context, "该日期暂无消息记录", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val around = ReteEngineHolder.getMessagesAround(
+                convId = convId,
+                anchorTsMs = firstMsg.createdAtMs,
+                beforeLimit = 30u,
+                afterLimit = 80u,
+            ).getOrDefault(emptyList())
+            if (around.isEmpty()) {
+                Toast.makeText(context, "加载历史上下文失败", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            messages = around
+            hydrateReactionsAndReads(around)
+            historyBrowseLabel = "${year}年${month}月${day}日"
+            unreadWhileScrolledUp = 0
+            val targetIdx = around.indexOfFirst { it.msgId == firstMsg.msgId }.coerceAtLeast(0)
+            lastObservedMsgId = around.last().msgId
+            listState.scrollToItem(targetIdx)
+            highlightedMsgId = firstMsg.msgId
         }
     }
 
@@ -296,7 +423,7 @@ fun ChatScreen(
     }
 
     // Smart auto-scroll: snap on initial load, smooth scroll on own send or when already near bottom,
-    // and never yank users reading history!
+    // and never yank users reading history or browsing a jumped calendar date!
     LaunchedEffect(messages.lastOrNull()?.msgId, messages.size) {
         if (messages.isEmpty()) return@LaunchedEffect
         val lastMsg = messages.last()
@@ -308,7 +435,7 @@ fun ChatScreen(
             unreadWhileScrolledUp = 0
             return@LaunchedEffect
         }
-        if (lastMsg.msgId == prevId) return@LaunchedEffect
+        if (isViewingHistory || lastMsg.msgId == prevId) return@LaunchedEffect
         lastObservedMsgId = lastMsg.msgId
         if (lastMsg.senderUid == selfUid || isNearBottom) {
             listState.animateScrollToItem(messages.lastIndex)
@@ -484,6 +611,25 @@ fun ChatScreen(
                                 )
                             }
                         }
+                        IconButton(onClick = { showMediaCalendarSheet = true }) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ManageSearch,
+                                contentDescription = "文件与记录",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (isGroup) {
+                            IconButton(
+                                enabled = groupDetail != null,
+                                onClick = { showGroupInfoSheet = true },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Groups,
+                                    contentDescription = "群信息",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.surface,
@@ -540,6 +686,43 @@ fun ChatScreen(
                     HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
                 }
 
+                if (historyBrowseLabel != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "正在查看 ${historyBrowseLabel.orEmpty()} 的历史消息",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.reteColors.brandText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = ::returnToLatestMessages,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp),
+                            ) {
+                                Text(
+                                    text = "返回最新消息",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.reteColors.brandText,
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
+                }
+
                 if (pickingFile) {
                     LinearProgressIndicator(
                         modifier = Modifier
@@ -555,26 +738,41 @@ fun ChatScreen(
             ChatComposerBar(
                 text = inputText,
                 sending = sendingText,
-                onTextChange = { inputText = it },
+                onTextChange = {
+                    userEditedDraft = true
+                    inputText = it
+                },
                 replyTarget = replyTarget,
                 replySenderName = replyTarget?.let { r ->
                     if (r.senderUid == selfUid) "我" else peersById[r.senderUid]?.let { it.remark.ifBlank { it.displayName } } ?: "同事"
                 },
-                onClearReply = { replyTarget = null },
+                onClearReply = {
+                    userEditedDraft = true
+                    replyTarget = null
+                    pendingReplyId = null
+                },
                 onOpenAttachments = { if (!pickingFile) showAttachmentSheet = true },
                 onSend = {
                     val trimmed = inputText.trim()
                     if (trimmed.isEmpty() || sendingText) return@ChatComposerBar
                     val draftBackup = inputText
                     val replyBackup = replyTarget
-                    val replyId = replyBackup?.msgId
+                    val pendingReplyBackup = pendingReplyId
+                    val replyId = replyBackup?.msgId ?: pendingReplyBackup
+                    userEditedDraft = true
                     inputText = ""
                     replyTarget = null
+                    pendingReplyId = null
                     sendingText = true
                     scope.launch {
                         ReteEngineHolder.sendText(convId, trimmed, replyId)
                             .onSuccess { res ->
-                                requestReload(markRead = false)
+                                ReteEngineHolder.deleteDraft(convId)
+                                if (isViewingHistory) {
+                                    returnToLatestMessages()
+                                } else {
+                                    requestReload(markRead = false)
+                                }
                                 if (res.queuedOffline) {
                                     Toast.makeText(context, "对方离线，消息已暂存待送达", Toast.LENGTH_SHORT).show()
                                 }
@@ -583,6 +781,7 @@ fun ChatScreen(
                                 // Restore draft on failure so user never loses typed text.
                                 if (inputText.isEmpty()) inputText = draftBackup
                                 if (replyTarget == null) replyTarget = replyBackup
+                                if (pendingReplyId == null) pendingReplyId = pendingReplyBackup
                                 Toast.makeText(
                                     context,
                                     ErrorHumanizer.humanize(err, "发送失败，内容已保留在输入框"),
@@ -689,6 +888,7 @@ fun ChatScreen(
                             onTapQuote = { msg.replyToId?.let(::jumpToMessage) },
                             onTapFailedRetry = {
                                 if (msg.msgType == FfiMessageType.TEXT && msg.content.isNotBlank()) {
+                                    userEditedDraft = true
                                     inputText = msg.content
                                     Toast.makeText(context, "已填入输入框，可重新发送", Toast.LENGTH_SHORT).show()
                                 }
@@ -837,7 +1037,7 @@ fun ChatScreen(
 
             // Floating pill to return to bottom (and show new message count when scrolled up)
             AnimatedVisibility(
-                visible = !isNearBottom && messages.isNotEmpty(),
+                visible = (!isNearBottom || isViewingHistory) && messages.isNotEmpty(),
                 enter = fadeIn() + slideInVertically { it / 2 },
                 exit = fadeOut() + slideOutVertically { it / 2 },
                 modifier = Modifier
@@ -854,9 +1054,13 @@ fun ChatScreen(
                     shadowElevation = 3.dp,
                     border = if (unreadWhileScrolledUp > 0) null else BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.clickable {
-                        scope.launch {
-                            listState.animateScrollToItem(messages.lastIndex)
-                            unreadWhileScrolledUp = 0
+                        if (isViewingHistory) {
+                            returnToLatestMessages()
+                        } else {
+                            scope.launch {
+                                listState.animateScrollToItem(messages.lastIndex)
+                                unreadWhileScrolledUp = 0
+                            }
                         }
                     },
                 ) {
@@ -877,10 +1081,10 @@ fun ChatScreen(
                             modifier = Modifier.size(16.dp),
                         )
                         Text(
-                            text = if (unreadWhileScrolledUp > 0) {
-                                "$unreadWhileScrolledUp 条新消息"
-                            } else {
-                                "回到底部"
+                            text = when {
+                                unreadWhileScrolledUp > 0 -> "$unreadWhileScrolledUp 条新消息"
+                                isViewingHistory -> "返回最新"
+                                else -> "回到底部"
                             },
                             style = MaterialTheme.typography.labelMedium,
                             color = fg,
@@ -949,13 +1153,67 @@ fun ChatScreen(
 
                     if (isMine && isFailed && target.msgType == FfiMessageType.TEXT && target.content.isNotBlank()) {
                         SheetActionRow(Icons.Rounded.Edit, "重新编辑并发送") {
+                            userEditedDraft = true
                             inputText = target.content
                             actionTarget = null
                         }
                     }
                     SheetActionRow(Icons.AutoMirrored.Rounded.Reply, "引用回复") {
+                        userEditedDraft = true
                         replyTarget = target
+                        pendingReplyId = null
                         actionTarget = null
+                    }
+                    SheetActionRow(Icons.AutoMirrored.Rounded.Forward, "转发") {
+                        actionTarget = null
+                        val parsed = CardParser.parse(target.extraJson, selfUid)
+                        when {
+                            parsed is CollabCard.Sticker -> {
+                                scope.launch {
+                                    val casPath = ReteEngineHolder.resolveCasFilePath(parsed.hash)
+                                    val exists = casPath != null && withContext(Dispatchers.IO) { File(casPath).isFile }
+                                    if (casPath != null && exists) {
+                                        forwardPayload = ForwardPayload(
+                                            msg = target,
+                                            localFilePath = casPath,
+                                            displayLabel = "[表情]",
+                                        )
+                                    } else {
+                                        Toast.makeText(context, "表情文件不可用，无法转发", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                            target.msgType == FfiMessageType.IMAGE ||
+                                target.msgType == FfiMessageType.FILE ||
+                                target.msgType == FfiMessageType.FOLDER -> {
+                                val tr = transfersByMsgId[target.msgId]
+                                val path = tr?.localPath?.takeIf { tr.state == FfiTransferState.DONE && it.isNotBlank() }
+                                val displayName = tr?.fileName.orEmpty().ifBlank { target.content }
+                                scope.launch {
+                                    val exists = path != null && withContext(Dispatchers.IO) { File(path).isFile }
+                                    if (path != null && exists) {
+                                        val tag = if (target.msgType == FfiMessageType.IMAGE) "[图片]" else "[文件]"
+                                        forwardPayload = ForwardPayload(
+                                            msg = target,
+                                            localFilePath = path,
+                                            displayLabel = "$tag $displayName",
+                                        )
+                                    } else {
+                                        Toast.makeText(context, "请先下载该文件或图片后再转发", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                            target.content.isNotBlank() -> {
+                                forwardPayload = ForwardPayload(
+                                    msg = target,
+                                    localFilePath = null,
+                                    displayLabel = target.content,
+                                )
+                            }
+                            else -> {
+                                Toast.makeText(context, "该消息暂不支持转发", Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     }
                     if (target.content.isNotBlank()) {
                         SheetActionRow(Icons.Rounded.ContentCopy, "复制") {
@@ -1240,6 +1498,47 @@ fun ChatScreen(
             filePath = path,
             title = title,
             onDismiss = { viewerImage = null },
+        )
+    }
+
+    forwardPayload?.let { payload ->
+        ForwardMessageSheet(
+            payload = payload,
+            uiState = uiState,
+            onDismiss = { forwardPayload = null },
+            onForwarded = { targetTitle ->
+                forwardPayload = null
+                Toast.makeText(context, "已转发至 $targetTitle", Toast.LENGTH_SHORT).show()
+            },
+        )
+    }
+
+    if (showGroupInfoSheet && groupDetail != null) {
+        groupDetail?.let { detail ->
+            GroupInfoSheet(
+                groupDetail = detail,
+                selfUid = selfUid,
+                uiState = uiState,
+                onDismiss = { showGroupInfoSheet = false },
+                onGroupUpdated = { updated ->
+                    groupDetail = updated
+                    requestReload(markRead = false)
+                },
+            )
+        }
+    }
+
+    if (showMediaCalendarSheet) {
+        ConversationMediaCalendarSheet(
+            convId = convId,
+            onDismiss = { showMediaCalendarSheet = false },
+            onOpenImage = { path, title ->
+                viewerImage = path to title
+            },
+            onJumpToDate = { year, month, day ->
+                showMediaCalendarSheet = false
+                jumpToCalendarDate(year, month, day)
+            },
         )
     }
 }

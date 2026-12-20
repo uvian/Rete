@@ -83,33 +83,36 @@ class ReteForegroundService : Service() {
                         if (!ev.isAutoReply) {
                             val state = ReteEngineHolder.uiState.value
                             val convId = ev.message.convId
-                            val redact = shouldRedactNotification(
-                                isAppLocked = state.isAppLocked,
-                                appLockEnabled = state.appLockEnabled,
-                                isDeviceLocked = isDeviceKeyguardLocked(),
-                            )
-                            if (redact) {
-                                postMessageNotification(
-                                    title = "Rete",
-                                    content = "收到一条新消息",
-                                    convId = convId,
-                                    convTitle = "",
+                            val isMutedConv = state.conversations.firstOrNull { it.convId == convId }?.isMuted == true
+                            if (!isMutedConv) {
+                                val redact = shouldRedactNotification(
+                                    isAppLocked = state.isAppLocked,
+                                    appLockEnabled = state.appLockEnabled,
+                                    isDeviceLocked = isDeviceKeyguardLocked(),
                                 )
-                            } else {
-                                val convTitle = resolveConversationTitle(convId)
-                                val senderName = resolveSenderName(ev.message.senderUid, convId)
-                                val preview = when (ev.message.msgType) {
-                                    FfiMessageType.IMAGE -> "[图片]"
-                                    FfiMessageType.FILE -> "[文件] ${ev.message.content.ifBlank { "附件" }}"
-                                    FfiMessageType.FOLDER -> "[文件夹] ${ev.message.content.ifBlank { "文件夹" }}"
-                                    else -> ev.message.content.ifBlank { "[媒体/文件消息]" }
+                                if (redact) {
+                                    postMessageNotification(
+                                        title = "Rete",
+                                        content = "收到一条新消息",
+                                        convId = convId,
+                                        convTitle = "",
+                                    )
+                                } else {
+                                    val convTitle = resolveConversationTitle(convId)
+                                    val senderName = resolveSenderName(ev.message.senderUid, convId)
+                                    val preview = when (ev.message.msgType) {
+                                        FfiMessageType.IMAGE -> "[图片]"
+                                        FfiMessageType.FILE -> "[文件] ${ev.message.content.ifBlank { "附件" }}"
+                                        FfiMessageType.FOLDER -> "[文件夹] ${ev.message.content.ifBlank { "文件夹" }}"
+                                        else -> ev.message.content.ifBlank { "[媒体/文件消息]" }
+                                    }
+                                    postMessageNotification(
+                                        title = senderName,
+                                        content = preview,
+                                        convId = convId,
+                                        convTitle = convTitle,
+                                    )
                                 }
-                                postMessageNotification(
-                                    title = senderName,
-                                    content = preview,
-                                    convId = convId,
-                                    convTitle = convTitle,
-                                )
                             }
                         }
                     }

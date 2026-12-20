@@ -1,7 +1,10 @@
 package com.limes.android.ui.screens
 
+import android.widget.Toast
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,7 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -20,27 +23,37 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
@@ -52,23 +65,31 @@ import com.limes.android.ffi.FfiPresenceStatus
 import com.limes.android.ffi.FfiRouteKind
 import com.limes.android.ui.components.AvatarBadge
 import com.limes.android.ui.components.EmptyStateView
+import com.limes.android.ui.components.ErrorHumanizer
 import com.limes.android.ui.components.RouteChip
 import com.limes.android.ui.components.UnreadBadge
 import com.limes.android.ui.components.formatShortTime
 import com.limes.android.ui.theme.reteColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 const val SELF_CONV_ID = "self"
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MessagesTabScreen(
     uiState: ReteUiState,
     onOpenChat: (convId: String, title: String) -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var searchQuery by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<FfiMessage>>(emptyList()) }
     var isSearching by remember { mutableStateOf(false) }
     var completedQuery by remember { mutableStateOf("") }
+    var menuConv by remember { mutableStateOf<FfiConversation?>(null) }
+    var actionBusy by remember { mutableStateOf(false) }
     val peersById = remember(uiState.peers) { uiState.peers.associateBy { it.userId } }
 
     LaunchedEffect(searchQuery) {
@@ -115,8 +136,7 @@ fun MessagesTabScreen(
         buildMap {
             put(SELF_CONV_ID, "我的设备（文件传输助手）")
             uiState.conversations.forEach { c ->
-                val resolved = resolveConvTitle(c, peersById)
-                put(c.convId, resolved)
+                put(c.convId, resolveConvTitle(c, peersById))
             }
         }
     }
@@ -126,7 +146,6 @@ fun MessagesTabScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        // Local full-text search bar
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -194,12 +213,17 @@ fun MessagesTabScreen(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 16.dp),
             ) {
-                // Always pinned "My Devices (File Transfer Assistant)"
                 item(key = SELF_CONV_ID, contentType = "conversation_row") {
+                    val selfDraft = uiState.draftsByConv[SELF_CONV_ID]
+                    val selfDraftPreview = formatDraftPreviewText(
+                        selfDraft?.content.orEmpty(),
+                        selfDraft?.replyToId,
+                    )
                     ConversationRow(
                         title = "我的设备（文件传输助手）",
                         preview = selfConv.lastMsgPreview?.takeIf { it.isNotBlank() }
                             ?: "在自己的电脑与手机间互传文字和文件",
+                        draftPreview = selfDraftPreview,
                         timestampMs = selfConv.lastMsgAtMs,
                         unreadCount = selfConv.unreadCount,
                         seed = SELF_CONV_ID,
@@ -207,10 +231,12 @@ fun MessagesTabScreen(
                         isSelfDeviceChat = true,
                         isGroup = false,
                         isPinned = true,
+                        isMuted = selfConv.isMuted,
                         isOnline = true,
                         presence = FfiPresenceStatus.ONLINE,
                         routeKind = FfiRouteKind.OFFLINE,
                         onClick = { onOpenChat(SELF_CONV_ID, "我的设备（文件传输助手）") },
+                        onLongClick = { menuConv = selfConv },
                     )
                     HorizontalDivider(
                         color = MaterialTheme.reteColors.subtleDivider,
@@ -225,12 +251,16 @@ fun MessagesTabScreen(
                     contentType = { "conversation_row" },
                 ) { conv ->
                     val peer = if (conv.convType == FfiConversationType.DM) {
-                        val uid = conv.convId.removePrefix("dm:")
-                        peersById[uid]
+                        peersById[conv.convId.removePrefix("dm:")]
                     } else {
                         null
                     }
                     val displayTitle = resolveConvTitle(conv, peersById)
+                    val draft = uiState.draftsByConv[conv.convId]
+                    val draftPreview = formatDraftPreviewText(
+                        draft?.content.orEmpty(),
+                        draft?.replyToId,
+                    )
                     ConversationRow(
                         title = displayTitle,
                         preview = conv.lastMsgPreview?.takeIf { it.isNotBlank() }
@@ -239,6 +269,7 @@ fun MessagesTabScreen(
                             } else {
                                 "点击发送消息"
                             },
+                        draftPreview = draftPreview,
                         timestampMs = conv.lastMsgAtMs,
                         unreadCount = conv.unreadCount,
                         seed = conv.convId,
@@ -246,10 +277,12 @@ fun MessagesTabScreen(
                         isSelfDeviceChat = false,
                         isGroup = conv.convType == FfiConversationType.GROUP,
                         isPinned = conv.isPinned,
+                        isMuted = conv.isMuted,
                         isOnline = peer?.isOnline == true,
                         presence = peer?.presence ?: FfiPresenceStatus.AWAY,
                         routeKind = peer?.routeKind ?: FfiRouteKind.OFFLINE,
                         onClick = { onOpenChat(conv.convId, displayTitle) },
+                        onLongClick = { menuConv = conv },
                     )
                     HorizontalDivider(
                         color = MaterialTheme.reteColors.subtleDivider,
@@ -269,6 +302,126 @@ fun MessagesTabScreen(
                 }
             }
         }
+    }
+
+    // Conversation governance BottomSheet (pin / mute)
+    menuConv?.let { staleConv ->
+        val current = uiState.conversations.firstOrNull { it.convId == staleConv.convId } ?: staleConv
+        val isSelf = current.convId == SELF_CONV_ID
+        val title = resolveConvTitle(current, peersById)
+
+        ModalBottomSheet(
+            onDismissRequest = { if (!actionBusy) menuConv = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(bottom = 6.dp),
+                )
+                HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
+
+                if (!isSelf) {
+                    val nextPinned = !current.isPinned
+                    ConversationMenuRow(
+                        icon = Icons.Rounded.PushPin,
+                        label = if (nextPinned) "置顶会话" else "取消置顶",
+                        enabled = !actionBusy,
+                        onClick = {
+                            actionBusy = true
+                            scope.launch {
+                                ReteEngineHolder.setConversationPinned(current.convId, nextPinned)
+                                    .onSuccess {
+                                        Toast.makeText(
+                                            context,
+                                            if (nextPinned) "已置顶会话" else "已取消置顶",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                    .onFailure { err ->
+                                        Toast.makeText(
+                                            context,
+                                            ErrorHumanizer.humanize(err, "操作失败，请重试"),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                actionBusy = false
+                                menuConv = null
+                            }
+                        },
+                    )
+                }
+
+                val nextMuted = !current.isMuted
+                ConversationMenuRow(
+                    icon = if (nextMuted) Icons.Rounded.NotificationsOff else Icons.Rounded.Notifications,
+                    label = if (nextMuted) "开启免打扰" else "取消免打扰",
+                    enabled = !actionBusy,
+                    onClick = {
+                        actionBusy = true
+                        scope.launch {
+                            ReteEngineHolder.setConversationMuted(current.convId, nextMuted)
+                                .onSuccess {
+                                    Toast.makeText(
+                                        context,
+                                        if (nextMuted) "已开启消息免打扰" else "已恢复消息提醒",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        ErrorHumanizer.humanize(err, "操作失败，请重试"),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            actionBusy = false
+                            menuConv = null
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConversationMenuRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.size(21.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 
@@ -359,10 +512,12 @@ private fun SearchResultsList(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ConversationRow(
     title: String,
     preview: String,
+    draftPreview: String?,
     timestampMs: Long,
     unreadCount: Long,
     seed: String,
@@ -370,21 +525,29 @@ private fun ConversationRow(
     isSelfDeviceChat: Boolean,
     isGroup: Boolean,
     isPinned: Boolean,
+    isMuted: Boolean,
     isOnline: Boolean,
     presence: FfiPresenceStatus,
     routeKind: FfiRouteKind,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
     val rowBg = if (isPinned) {
         MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
     } else {
         MaterialTheme.colorScheme.surface
     }
+    val brandTextColor = MaterialTheme.reteColors.brandText
+    val draftBodyColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f)
+
     Surface(
         color = rowBg,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            ),
     ) {
         Row(
             modifier = Modifier
@@ -420,7 +583,7 @@ private fun ConversationRow(
                         Text(
                             text = title,
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = if (unreadCount > 0L) FontWeight.Bold else FontWeight.Medium,
+                            fontWeight = if (unreadCount > 0L && !isMuted) FontWeight.Bold else FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
@@ -451,17 +614,51 @@ private fun ConversationRow(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = preview,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
+                    if (draftPreview != null) {
+                        val draftText = remember(draftPreview, brandTextColor, draftBodyColor) {
+                            buildAnnotatedString {
+                                withStyle(
+                                    SpanStyle(
+                                        color = brandTextColor,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                ) {
+                                    append("草稿：")
+                                }
+                                withStyle(SpanStyle(color = draftBodyColor)) {
+                                    append(draftPreview)
+                                }
+                            }
+                        }
+                        Text(
+                            text = draftText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        Text(
+                            text = preview,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (isMuted) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.NotificationsOff,
+                            contentDescription = "已免打扰",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
                     if (unreadCount > 0L) {
-                        Spacer(modifier = Modifier.width(8.dp))
-                        UnreadBadge(count = unreadCount)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        UnreadBadge(count = unreadCount, isMuted = isMuted)
                     }
                 }
             }
