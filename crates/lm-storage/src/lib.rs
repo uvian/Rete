@@ -418,6 +418,19 @@ impl Storage {
             .await
     }
 
+    pub async fn heal_placeholder_file_message(
+        &self,
+        msg_id: String,
+        target_conv_id: String,
+        sender_uid: String,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::heal_placeholder_file_message(conn, &msg_id, &target_conv_id, &sender_uid)
+            })
+            .await
+    }
+
     pub async fn insert_messages_batch(
         &self,
         messages: Vec<MessageRecord>,

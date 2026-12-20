@@ -1130,36 +1130,79 @@ async fn handle_incoming_file_transfer_meta_sync(
                 continue;
             }
         };
-        if existing_msg.is_none() {
-            let msg_type = if item.rel_path.is_empty() {
-                MessageType::File
-            } else {
-                MessageType::Folder
-            };
-            if let Err(err) = state
-                .storage
-                .insert_message(
-                    MessageRecord {
-                        msg_id: item.msg_id.clone(),
-                        conv_id: item.conv_id.clone(),
-                        sender_uid: id_to_hex(&item.sender_uid),
-                        sender_did: id_to_hex(&item.sender_did),
-                        msg_type,
-                        content: item.file_name.clone(),
-                        reply_to_id: None,
-                        status: MessageStatus::Delivered,
-                        created_at,
-                        extra_json: None,
-                    },
-                    Some(item.file_name.clone()),
-                )
-                .await
-            {
-                warn!(%err, msg_id = %item.msg_id, "failed inserting message for FileTransferMetaSync");
-                continue;
+        let mut newly_inserted_msg: Option<MessageRecord> = None;
+        let mut healed_msg: Option<MessageRecord> = None;
+        let sender_uid_hex = id_to_hex(&item.sender_uid);
+        match existing_msg {
+            None => {
+                let msg_type = if item.rel_path.is_empty() {
+                    MessageType::File
+                } else {
+                    MessageType::Folder
+                };
+                let msg_record = MessageRecord {
+                    msg_id: item.msg_id.clone(),
+                    conv_id: item.conv_id.clone(),
+                    sender_uid: sender_uid_hex.clone(),
+                    sender_did: id_to_hex(&item.sender_did),
+                    msg_type,
+                    content: item.file_name.clone(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at,
+                    extra_json: None,
+                };
+                match state
+                    .storage
+                    .insert_message(msg_record.clone(), Some(item.file_name.clone()))
+                    .await
+                {
+                    Ok(true) => {
+                        newly_inserted_msg = Some(msg_record);
+                    }
+                    Ok(false) => {
+                        if let Ok(true) = state
+                            .storage
+                            .heal_placeholder_file_message(
+                                item.msg_id.clone(),
+                                item.conv_id.clone(),
+                                sender_uid_hex,
+                            )
+                            .await
+                        {
+                            healed_msg = Some(msg_record);
+                        }
+                    }
+                    Err(err) => {
+                        warn!(%err, msg_id = %item.msg_id, "failed inserting message for FileTransferMetaSync");
+                        continue;
+                    }
+                }
+            }
+            Some(mut msg) => {
+                match state
+                    .storage
+                    .heal_placeholder_file_message(
+                        item.msg_id.clone(),
+                        item.conv_id.clone(),
+                        sender_uid_hex.clone(),
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        msg.conv_id = item.conv_id.clone();
+                        msg.sender_uid = sender_uid_hex;
+                        healed_msg = Some(msg);
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        warn!(%err, msg_id = %item.msg_id, "failed healing placeholder message for FileTransferMetaSync");
+                    }
+                }
             }
         }
 
+        let mut emitted_file_offer_pending = false;
         match state
             .storage
             .get_file_transfer(item.transfer_id.clone())
@@ -1167,26 +1210,26 @@ async fn handle_incoming_file_transfer_meta_sync(
         {
             Ok(Some(mut existing)) => {
                 // Never disturb Done/Transferring/Queued/Paused/Send state or local_path.
-                // Skip active Transferring/Queued rows to avoid racing chunk progress writes.
-                if matches!(
+                // Skip updating active Transferring/Queued rows to avoid racing chunk progress writes.
+                if !matches!(
                     existing.state,
                     TransferState::Transferring | TransferState::Queued
                 ) {
-                    continue;
-                }
-                let mut changed = false;
-                if existing.blake3_hash.is_none()
-                    && let Some(hash) = item.blake3_hash
-                {
-                    existing.blake3_hash = Some(id_to_hex(&hash));
-                    changed = true;
-                }
-                if existing.total_size == 0 && item.total_size > 0 {
-                    existing.total_size = item.total_size;
-                    changed = true;
-                }
-                if changed && let Err(err) = state.storage.upsert_file_transfer(existing).await {
-                    warn!(%err, transfer_id = %item.transfer_id, "failed updating metadata on existing file transfer");
+                    let mut changed = false;
+                    if existing.blake3_hash.is_none()
+                        && let Some(hash) = item.blake3_hash
+                    {
+                        existing.blake3_hash = Some(id_to_hex(&hash));
+                        changed = true;
+                    }
+                    if existing.total_size == 0 && item.total_size > 0 {
+                        existing.total_size = item.total_size;
+                        changed = true;
+                    }
+                    if changed && let Err(err) = state.storage.upsert_file_transfer(existing).await
+                    {
+                        warn!(%err, transfer_id = %item.transfer_id, "failed updating metadata on existing file transfer");
+                    }
                 }
             }
             Ok(None) => {
@@ -1209,22 +1252,33 @@ async fn handle_incoming_file_transfer_meta_sync(
                 };
                 if let Err(err) = state.storage.upsert_file_transfer(rec).await {
                     warn!(%err, transfer_id = %item.transfer_id, "failed inserting pending_manual card from FileTransferMetaSync");
-                    continue;
+                } else {
+                    state.emit(CoreEvent::FileOfferPending {
+                        transfer_id: item.transfer_id,
+                        msg_id: item.msg_id,
+                        peer_user_id: Some(item.sender_uid),
+                        peer_device_id: item.origin_peer_did,
+                        file_name: item.file_name,
+                        rel_path: item.rel_path,
+                        total_size: item.total_size,
+                        blake3_hash: blake3_hex.unwrap_or_default(),
+                    });
+                    emitted_file_offer_pending = true;
                 }
-                state.emit(CoreEvent::FileOfferPending {
-                    transfer_id: item.transfer_id,
-                    msg_id: item.msg_id,
-                    peer_user_id: Some(item.sender_uid),
-                    peer_device_id: item.origin_peer_did,
-                    file_name: item.file_name,
-                    rel_path: item.rel_path,
-                    total_size: item.total_size,
-                    blake3_hash: blake3_hex.unwrap_or_default(),
-                });
             }
             Err(err) => {
                 warn!(%err, transfer_id = %item.transfer_id, "failed querying file transfer for FileTransferMetaSync");
             }
+        }
+
+        // Avoid emitting both FileOfferPending and MessageReceived for the same item, since
+        // desktop treats both as separate OS notifications for colleague files and both desktop
+        // and Android already refresh conversations/messages on FileOfferPending.
+        if !emitted_file_offer_pending && let Some(message) = newly_inserted_msg.or(healed_msg) {
+            state.emit(CoreEvent::MessageReceived {
+                message,
+                is_auto_reply: false,
+            });
         }
     }
 }
@@ -2671,15 +2725,29 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
             // Exceeds desktop/Android auto-accept threshold: persist `pending_manual` metadata card
             // and notify UI/CLI.
             let now_ms = now_unix_ms() as i64;
-            let peer_uid = state.user_for_device(&peer_device_id);
+            let peer_uid = match state.user_for_device(&peer_device_id) {
+                Some(uid) => Some(uid),
+                None => state
+                    .storage
+                    .get_device(id_to_hex(&peer_device_id))
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|d| hex_to_id(&d.user_id).ok()),
+            };
             let peer_did_hex = id_to_hex(&peer_device_id);
             let blake3_hex = id_to_hex(&offer.blake3_file_hash);
 
+            let local_uid = state.local_user_id();
             let conv_id = match peer_uid {
+                Some(uid) if uid == local_uid => SELF_CONV_ID.to_string(),
                 Some(uid) => dm_conv_id(&uid),
                 None => format!("dm:{peer_did_hex}"),
             };
             let _ = state.ensure_conversation_for_id(&conv_id, now_ms).await;
+            let sender_uid_hex = peer_uid
+                .map(|u| id_to_hex(&u))
+                .unwrap_or_else(|| peer_did_hex.clone());
             if state
                 .storage
                 .get_message(offer.msg_id.clone())
@@ -2694,9 +2762,7 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                         MessageRecord {
                             msg_id: offer.msg_id.clone(),
                             conv_id,
-                            sender_uid: peer_uid
-                                .map(|u| id_to_hex(&u))
-                                .unwrap_or_else(|| peer_did_hex.clone()),
+                            sender_uid: sender_uid_hex,
                             sender_did: peer_did_hex.clone(),
                             msg_type: if offer.rel_path.is_empty() {
                                 MessageType::File
@@ -2711,6 +2777,11 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                         },
                         Some(offer.file_name.clone()),
                     )
+                    .await;
+            } else if peer_uid.is_some() {
+                let _ = state
+                    .storage
+                    .heal_placeholder_file_message(offer.msg_id.clone(), conv_id, sender_uid_hex)
                     .await;
             }
 
@@ -3463,5 +3534,366 @@ mod review1_tests {
         assert!(len <= crate::state::MAX_AUTHORIZED_PULLS);
         state_a.clear_transient_transfer_state();
         assert_eq!(state_a.authorized_pulls.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn same_account_oversized_offer_and_meta_sync_heal_placeholder_into_self_conv() {
+        use lm_proto::FileTransferMetaItem;
+        use std::time::Duration;
+
+        let dir_a = TestDir::new("self-offer-and-heal");
+        let storage = lm_storage::Storage::open(&dir_a.0).expect("open storage");
+        let alice = CoreIdentity::load_or_create(
+            &storage.layout().identity_key_path(),
+            "Alice",
+            "Dept",
+            "PC",
+            DeviceType::Desktop,
+        )
+        .expect("create alice");
+        let mut cfg = CoreConfig::desktop(&dir_a.0, "Alice", "PC");
+        cfg.file_policy.auto_accept_max_bytes_override = Some(64);
+        cfg.file_policy.manual_confirm_wait_timeout = Duration::ZERO;
+        let (events_tx, mut events_rx) = broadcast::channel(64);
+        let (outbox_wake_tx, _) = mpsc::channel(8);
+        let (send_queue_tx, _) = mpsc::channel(8);
+        let alice_uid = alice.user_id();
+        let alice_did = alice.device_id();
+        let alice_uid_hex = id_to_hex(&alice_uid);
+        let own_phone_did: DeviceId = [0x42u8; 32];
+        let own_phone_did_hex = id_to_hex(&own_phone_did);
+
+        let state = Arc::new(SharedCoreState {
+            auto_reply_cfg: RwLock::new(cfg.auto_reply.clone()),
+            file_policy: RwLock::new(cfg.file_policy.clone()),
+            allow_nudge: AtomicBool::new(cfg.allow_nudge),
+            send_read_receipts: AtomicBool::new(cfg.send_read_receipts),
+            config: cfg.clone(),
+            storage,
+            identity: RwLock::new(
+                CoreIdentity::load_or_create(
+                    &dir_a.0.join("identity.key"),
+                    "Alice",
+                    "Dept",
+                    "PC",
+                    DeviceType::Desktop,
+                )
+                .expect("reload alice"),
+            ),
+            profile: RwLock::new(LocalProfileState {
+                display_name: "Alice".to_string(),
+                department: "Dept".to_string(),
+                avatar_hash: None,
+                presence: PresenceStatus::Online,
+                status_text: String::new(),
+                offline_notice: String::new(),
+                profile_version: 1,
+                updated_at_ms: 1000,
+            }),
+            network_id: RwLock::new(String::new()),
+            network_hash: RwLock::new(lm_crypto::derive_network_hash("")),
+            blocked_users: RwLock::new(HashSet::new()),
+            revoked_devices: RwLock::new(HashSet::new()),
+            pending_revocations: RwLock::new(HashSet::new()),
+            device_to_user: RwLock::new(HashMap::new()),
+            verified_device_to_user: RwLock::new(HashMap::new()),
+            peer_user_pks: RwLock::new(HashMap::new()),
+            group_meta_cache: RwLock::new(HashMap::new()),
+            active_pairing: Mutex::new(None),
+            nudge_sent_cooldown: Mutex::new(HashMap::new()),
+            nudge_recv_cooldown: Mutex::new(HashMap::new()),
+            auto_reply_cooldown: Mutex::new(HashMap::new()),
+            pending_transfers: Mutex::new(HashMap::new()),
+            authorized_pulls: Mutex::new(HashMap::new()),
+            active_transfer_stops: Mutex::new(HashMap::new()),
+            canceled_transfers: Mutex::new(HashSet::new()),
+            raffle_lock: tokio::sync::Mutex::new(()),
+            update_manager: Mutex::new(UpdateManagerState::new(cfg.app_version.clone(), None, &[])),
+            share_manager: Mutex::new(ShareManagerState::default()),
+            clock_authority: RwLock::new(crate::clock::LocalClockAuthority::new_for_device(
+                DeviceType::Desktop,
+            )),
+            app_locked: AtomicBool::new(false),
+            events_tx,
+            outbox_wake_tx,
+            send_queue_tx,
+            net: RwLock::new(None),
+        });
+        state.register_device_user(alice_did, alice_uid);
+        state.register_device_user(own_phone_did, alice_uid);
+
+        // 1. CoreFileOfferPolicy oversized offer from own other device must land in SELF_CONV_ID.
+        let policy = CoreFileOfferPolicy::new(Arc::clone(&state));
+        let offer = FileOffer {
+            transfer_id: "tf_self_big".to_string(),
+            msg_id: "msg_self_big".to_string(),
+            file_id: "tf_self_big".to_string(),
+            file_name: "big_video.mp4".to_string(),
+            rel_path: String::new(),
+            size: 1024,
+            blake3_file_hash: [0xAB; 32],
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            is_cas_media: false,
+            mime_type: "video/mp4".to_string(),
+        };
+        let decision = policy
+            .decide_offer(own_phone_did, &offer, &dir_a.0.join("big_video.mp4"), false)
+            .await;
+        assert!(matches!(
+            decision,
+            FileOfferDecision::Reject {
+                reason: FileRejectReason::TooLargeForAutoAccept,
+                ..
+            }
+        ));
+        let big_msg = state
+            .storage
+            .get_message("msg_self_big".to_string())
+            .await
+            .expect("query big msg")
+            .expect("big msg persisted");
+        assert_eq!(big_msg.conv_id, SELF_CONV_ID);
+        assert_eq!(big_msg.sender_uid, alice_uid_hex);
+        assert!(
+            state
+                .storage
+                .get_conversation(dm_conv_id(&alice_uid))
+                .await
+                .expect("query dm:<local_uid>")
+                .is_none(),
+            "must NOT create dm:<local_uid> for same-account oversized offer"
+        );
+        let big_ft = state
+            .storage
+            .get_file_transfer("tf_self_big".to_string())
+            .await
+            .expect("query big ft")
+            .expect("big ft persisted");
+        assert_eq!(big_ft.state, TransferState::PendingManual);
+
+        // 2. Placeholder created by Stream 0x02 before FileTransferMetaSync heals into SELF_CONV_ID.
+        let ghost_conv = format!("dm:{own_phone_did_hex}");
+        state
+            .storage
+            .upsert_conversation(ConversationRecord {
+                conv_id: ghost_conv.clone(),
+                conv_type: ConversationType::Dm,
+                title: own_phone_did_hex[..12].to_string(),
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: 2_000,
+            })
+            .await
+            .expect("upsert ghost conv");
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "msg_race".to_string(),
+                    conv_id: ghost_conv.clone(),
+                    sender_uid: own_phone_did_hex.clone(),
+                    sender_did: own_phone_did_hex.clone(),
+                    msg_type: MessageType::File,
+                    content: "notes.txt".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: 2_000,
+                    extra_json: None,
+                },
+                Some("notes.txt".to_string()),
+            )
+            .await
+            .expect("insert placeholder");
+        state
+            .storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: "tf_race".to_string(),
+                msg_id: "msg_race".to_string(),
+                direction: TransferDirection::Recv,
+                peer_did: own_phone_did_hex.clone(),
+                file_name: "notes.txt".to_string(),
+                rel_path: String::new(),
+                total_size: 42,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                blake3_hash: Some(id_to_hex(&[0xCD; 32])),
+                local_path: dir_a.0.join("notes.txt").to_string_lossy().into_owned(),
+                chunk_bitmap: Vec::new(),
+                transferred: 42,
+                state: TransferState::Done,
+                updated_at: 2_000,
+            })
+            .await
+            .expect("upsert race ft");
+
+        // Drain earlier events before invoking meta sync.
+        while events_rx.try_recv().is_ok() {}
+
+        let own_peer_info = ControlHandshakeInfo {
+            peer_user_id: alice_uid,
+            peer_device_id: own_phone_did,
+            peer_cert: alice.device_cert(),
+            app_version: "0.1.0".to_string(),
+            capability_flags: lm_proto::CAP_MULTI_DEVICE_FILE_PULL,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+        handle_incoming_file_transfer_meta_sync(
+            &state,
+            &own_peer_info,
+            FileTransferMetaSync {
+                items: vec![
+                    FileTransferMetaItem {
+                        transfer_id: "tf_race".to_string(),
+                        msg_id: "msg_race".to_string(),
+                        conv_id: SELF_CONV_ID.to_string(),
+                        sender_uid: alice_uid,
+                        sender_did: own_phone_did,
+                        origin_peer_did: own_phone_did,
+                        file_name: "notes.txt".to_string(),
+                        rel_path: String::new(),
+                        total_size: 42,
+                        chunk_size: DEFAULT_CHUNK_SIZE,
+                        blake3_hash: Some([0xCD; 32]),
+                        created_at_ms: 2_000,
+                    },
+                    FileTransferMetaItem {
+                        transfer_id: "tf_meta_new".to_string(),
+                        msg_id: "msg_meta_new".to_string(),
+                        conv_id: SELF_CONV_ID.to_string(),
+                        sender_uid: alice_uid,
+                        sender_did: own_phone_did,
+                        origin_peer_did: own_phone_did,
+                        file_name: "deck.pptx".to_string(),
+                        rel_path: String::new(),
+                        total_size: 8192,
+                        chunk_size: DEFAULT_CHUNK_SIZE,
+                        blake3_hash: Some([0xEF; 32]),
+                        created_at_ms: 3_000,
+                    },
+                ],
+            },
+        )
+        .await;
+
+        let healed = state
+            .storage
+            .get_message("msg_race".to_string())
+            .await
+            .expect("query healed")
+            .expect("healed msg exists");
+        assert_eq!(healed.conv_id, SELF_CONV_ID);
+        assert_eq!(healed.sender_uid, alice_uid_hex);
+        assert!(
+            state
+                .storage
+                .get_conversation(ghost_conv)
+                .await
+                .expect("query ghost")
+                .is_none(),
+            "ghost dm:<peer_did> conversation must be removed after healing"
+        );
+
+        let mut saw_msg_race = false;
+        let mut saw_msg_new = false;
+        let mut saw_pending_new = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            match ev {
+                CoreEvent::MessageReceived { message, .. } if message.msg_id == "msg_race" => {
+                    assert_eq!(message.conv_id, SELF_CONV_ID);
+                    saw_msg_race = true;
+                }
+                CoreEvent::MessageReceived { message, .. } if message.msg_id == "msg_meta_new" => {
+                    saw_msg_new = true;
+                }
+                CoreEvent::FileOfferPending { transfer_id, .. } if transfer_id == "tf_meta_new" => {
+                    saw_pending_new = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_msg_race, "expected MessageReceived for healed msg_race");
+        assert!(
+            !saw_msg_new,
+            "must NOT emit duplicate MessageReceived when FileOfferPending is already emitted"
+        );
+        assert!(
+            saw_pending_new,
+            "expected FileOfferPending for newly inserted tf_meta_new"
+        );
+
+        // 3. Also verify CoreFileOfferPolicy::decide_offer heals a pre-existing placeholder message.
+        let ghost_conv_2 = format!("dm:{own_phone_did_hex}");
+        state
+            .storage
+            .upsert_conversation(ConversationRecord {
+                conv_id: ghost_conv_2.clone(),
+                conv_type: ConversationType::Dm,
+                title: own_phone_did_hex[..12].to_string(),
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: 4_000,
+            })
+            .await
+            .expect("upsert ghost conv 2");
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "msg_policy_heal".to_string(),
+                    conv_id: ghost_conv_2.clone(),
+                    sender_uid: own_phone_did_hex.clone(),
+                    sender_did: own_phone_did_hex.clone(),
+                    msg_type: MessageType::File,
+                    content: "archive.zip".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: 4_000,
+                    extra_json: None,
+                },
+                Some("archive.zip".to_string()),
+            )
+            .await
+            .expect("insert policy placeholder");
+        let policy_offer = FileOffer {
+            transfer_id: "tf_policy_heal".to_string(),
+            msg_id: "msg_policy_heal".to_string(),
+            file_id: "tf_policy_heal".to_string(),
+            file_name: "archive.zip".to_string(),
+            rel_path: String::new(),
+            size: 2048,
+            blake3_file_hash: [0x12; 32],
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            is_cas_media: false,
+            mime_type: "application/zip".to_string(),
+        };
+        let _ = policy
+            .decide_offer(
+                own_phone_did,
+                &policy_offer,
+                &dir_a.0.join("archive.zip"),
+                false,
+            )
+            .await;
+        let healed_by_policy = state
+            .storage
+            .get_message("msg_policy_heal".to_string())
+            .await
+            .expect("query policy healed")
+            .expect("policy healed msg exists");
+        assert_eq!(healed_by_policy.conv_id, SELF_CONV_ID);
+        assert_eq!(healed_by_policy.sender_uid, alice_uid_hex);
+        assert!(
+            state
+                .storage
+                .get_conversation(ghost_conv_2)
+                .await
+                .expect("query ghost 2")
+                .is_none(),
+            "ghost dm:<peer_did> must be removed after decide_offer heals placeholder"
+        );
     }
 }

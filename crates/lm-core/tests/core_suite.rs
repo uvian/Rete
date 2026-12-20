@@ -6037,3 +6037,237 @@ async fn multi_device_offline_catchup_file_meta_sync_and_pull() {
     pc_a.shutdown().await;
     pc_b2.shutdown().await;
 }
+
+#[tokio::test]
+async fn same_account_custom_path_pull_and_stream02_first_self_conv_healing() {
+    use lm_net::SendFileRequest;
+    use lm_proto::{
+        CAP_MULTI_DEVICE_FILE_PULL, DEFAULT_CHUNK_SIZE, FileTransferMetaItem, FileTransferMetaSync,
+    };
+    use lm_storage::TransferDirection;
+
+    let dir_a = TempDir::new("self-fix-pc-a");
+    let dir_b = TempDir::new("self-fix-pc-b");
+    let dir_src = TempDir::new("self-fix-src");
+    let dir_save_as = TempDir::new("self-fix-save-as");
+
+    let bind_ip = test_bind_ip();
+    let ports = reserve_free_udp_ports(2);
+    let addr_a = SocketAddr::new(IpAddr::V4(bind_ip), ports[0]);
+    let addr_b = SocketAddr::new(IpAddr::V4(bind_ip), ports[1]);
+
+    let cfg_a = fast_loopback_config(
+        dir_a.path(),
+        "Alice",
+        "Alice-PC-A",
+        DeviceType::Desktop,
+        SimulatedSubnet::with_port(
+            "selffix",
+            Ipv4Addr::new(192, 168, 82, 0),
+            Ipv4Addr::new(255, 255, 255, 0),
+            ports[0],
+        )
+        .with_targets(vec![addr_b]),
+    );
+    let cfg_b = fast_loopback_config(
+        dir_b.path(),
+        "AliceInit",
+        "Alice-PC-B",
+        DeviceType::Desktop,
+        SimulatedSubnet::with_port(
+            "selffix",
+            Ipv4Addr::new(192, 168, 82, 0),
+            Ipv4Addr::new(255, 255, 255, 0),
+            ports[1],
+        )
+        .with_targets(vec![addr_a]),
+    );
+
+    let pc_a = LimesCore::start(cfg_a).await.expect("start pc_a");
+    let pc_b = LimesCore::start(cfg_b).await.expect("start pc_b");
+
+    wait_for_peer(&pc_a, pc_b.device_id(), Duration::from_secs(5)).await;
+    wait_for_peer(&pc_b, pc_a.device_id(), Duration::from_secs(5)).await;
+    let qr = pc_a.create_pairing_qr().await.expect("create qr");
+    pc_b.pair_with_qr(&qr).await.expect("pair pc_b");
+    assert_eq!(pc_a.user_id(), pc_b.user_id());
+    wait_for_peer(&pc_a, pc_b.device_id(), Duration::from_secs(5)).await;
+    wait_for_peer(&pc_b, pc_a.device_id(), Duration::from_secs(5)).await;
+
+    // 1. Stream 0x02 arrives directly on pc_b BEFORE any ChatMessage or FileTransferMetaSync.
+    let direct_bytes = b"direct stream 0x02 payload before meta sync".repeat(128);
+    let direct_hash = blake3_hash(&direct_bytes);
+    let direct_src = dir_src.path().join("early_stream.bin");
+    std::fs::write(&direct_src, &direct_bytes).expect("write direct src");
+    let direct_req = SendFileRequest::from_path(&direct_src).expect("build direct req");
+    let direct_msg_id = direct_req.msg_id.clone();
+    let direct_tid = direct_req.transfer_id.clone();
+
+    pc_a.net()
+        .unwrap()
+        .send_file_to_peer(pc_b.device_id(), direct_req, |_| {})
+        .await
+        .expect("send raw stream 0x02");
+
+    let ghost_conv = format!("dm:{}", id_to_hex(&pc_a.device_id()));
+    let own_uid_hex = id_to_hex(&pc_b.user_id());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let msg = pc_b
+            .storage()
+            .get_message(direct_msg_id.clone())
+            .await
+            .ok()
+            .flatten();
+        let ghost_row = pc_b
+            .storage()
+            .get_conversation(ghost_conv.clone())
+            .await
+            .ok()
+            .flatten();
+        if msg.is_some_and(|m| m.conv_id == SELF_CONV_ID && m.sender_uid == own_uid_hex)
+            && ghost_row.is_none()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Stream 0x02 arriving before meta sync must heal message into SELF_CONV_ID without leaving dm:<peer_did>"
+        );
+        sleep(Duration::from_millis(30)).await;
+    }
+    let healed_ft = pc_b
+        .storage()
+        .get_file_transfer(direct_tid)
+        .await
+        .expect("get healed ft")
+        .expect("healed ft exists");
+    assert_eq!(healed_ft.state, TransferState::Done);
+    assert_eq!(
+        blake3_hash(&std::fs::read(&healed_ft.local_path).unwrap()),
+        direct_hash
+    );
+
+    // 2. FileTransferMetaSync PendingManual card accepted via accept_or_pull_incoming_file with exact Save-As path.
+    let synced_bytes = b"synced pending_manual payload for desktop save-as".repeat(64);
+    let synced_hash = blake3_hash(&synced_bytes);
+    let synced_src = dir_src.path().join("budget.xlsx");
+    std::fs::write(&synced_src, &synced_bytes).expect("write synced src");
+    let synced_msg_id = ulid::Ulid::new().to_string();
+    let synced_tid = ulid::Ulid::new().to_string();
+
+    pc_a.storage()
+        .upsert_conversation(lm_storage::ConversationRecord {
+            conv_id: SELF_CONV_ID.to_string(),
+            conv_type: lm_storage::ConversationType::SelfChat,
+            title: "文件传输助手".to_string(),
+            is_pinned: true,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 10_000,
+        })
+        .await
+        .expect("upsert pc_a self conv");
+    pc_a.storage()
+        .insert_message(
+            lm_storage::MessageRecord {
+                msg_id: synced_msg_id.clone(),
+                conv_id: SELF_CONV_ID.to_string(),
+                sender_uid: id_to_hex(&pc_a.user_id()),
+                sender_did: id_to_hex(&pc_a.device_id()),
+                msg_type: lm_storage::MessageType::File,
+                content: "budget.xlsx".to_string(),
+                reply_to_id: None,
+                status: lm_storage::MessageStatus::Sent,
+                created_at: 10_000,
+                extra_json: None,
+            },
+            Some("budget.xlsx".to_string()),
+        )
+        .await
+        .expect("insert pc_a send msg");
+    pc_a.storage()
+        .upsert_file_transfer(lm_storage::FileTransferRecord {
+            transfer_id: synced_tid.clone(),
+            msg_id: synced_msg_id.clone(),
+            direction: TransferDirection::Send,
+            peer_did: id_to_hex(&pc_b.device_id()),
+            file_name: "budget.xlsx".to_string(),
+            rel_path: String::new(),
+            total_size: synced_bytes.len() as u64,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            blake3_hash: Some(id_to_hex(&synced_hash)),
+            local_path: synced_src.to_string_lossy().into_owned(),
+            chunk_bitmap: Vec::new(),
+            transferred: synced_bytes.len() as u64,
+            state: TransferState::Done,
+            updated_at: 10_000,
+        })
+        .await
+        .expect("upsert pc_a send ft");
+
+    pc_a.net()
+        .unwrap()
+        .send_control_frame_to_peer_if_capable(
+            pc_b.device_id(),
+            CAP_MULTI_DEVICE_FILE_PULL,
+            lm_proto::ControlFrame::FileTransferMetaSync(FileTransferMetaSync {
+                items: vec![FileTransferMetaItem {
+                    transfer_id: synced_tid.clone(),
+                    msg_id: synced_msg_id.clone(),
+                    conv_id: SELF_CONV_ID.to_string(),
+                    sender_uid: pc_a.user_id(),
+                    sender_did: pc_a.device_id(),
+                    origin_peer_did: pc_a.device_id(),
+                    file_name: "budget.xlsx".to_string(),
+                    rel_path: String::new(),
+                    total_size: synced_bytes.len() as u64,
+                    chunk_size: DEFAULT_CHUNK_SIZE,
+                    blake3_hash: Some(synced_hash),
+                    created_at_ms: 10_000,
+                }],
+            }),
+            false,
+        )
+        .await
+        .expect("send meta sync");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Some(ft)) = pc_b.storage().get_file_transfer(synced_tid.clone()).await
+            && ft.state == TransferState::PendingManual
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pc_b did not receive PendingManual card"
+        );
+        sleep(Duration::from_millis(30)).await;
+    }
+
+    let custom_save_path = dir_save_as.path().join("renamed_budget_final.xlsx");
+    pc_b.accept_or_pull_incoming_file(synced_tid.clone(), Some(custom_save_path.clone()))
+        .await
+        .expect("accept_or_pull_incoming_file must handle DB-only PendingManual card with exact Save-As path");
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let saved_ft = loop {
+        if let Ok(Some(ft)) = pc_b.storage().get_file_transfer(synced_tid.clone()).await
+            && ft.state == TransferState::Done
+        {
+            break ft;
+        }
+        assert!(Instant::now() < deadline, "pc_b pull did not complete");
+        sleep(Duration::from_millis(30)).await;
+    };
+    assert_eq!(PathBuf::from(&saved_ft.local_path), custom_save_path);
+    assert_eq!(
+        blake3_hash(&std::fs::read(&custom_save_path).unwrap()),
+        synced_hash
+    );
+
+    pc_a.shutdown().await;
+    pc_b.shutdown().await;
+}

@@ -1859,20 +1859,48 @@ pub async fn send_pasted_image(
     Ok(target.to_string_lossy().into_owned())
 }
 
-#[tauri::command]
-pub async fn accept_pending_transfer(
-    state: State<'_, DesktopAppState>,
+pub(crate) async fn accept_pending_transfer_inner(
+    core: &LimesCore,
     transfer_id: String,
     custom_save_path: Option<String>,
 ) -> Result<(), String> {
     let custom = custom_save_path
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
-    state
-        .core
-        .accept_pending_transfer(transfer_id, custom)
+    core.accept_or_pull_incoming_file(transfer_id, custom)
         .await
         .map_err(err_str)
+}
+
+pub(crate) async fn reject_pending_transfer_inner(
+    core: &LimesCore,
+    transfer_id: String,
+) -> Result<(), String> {
+    match core.reject_pending_transfer(transfer_id.clone()).await {
+        Ok(()) => Ok(()),
+        Err(lm_core::CoreError::TransferNotFound(_)) => {
+            if let Some(rec) = core
+                .storage()
+                .get_file_transfer(transfer_id.clone())
+                .await
+                .map_err(err_str)?
+                && !rec.state.is_ended()
+            {
+                let _ = core.cancel_transfer(transfer_id).await.map_err(err_str)?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(err_str(err)),
+    }
+}
+
+#[tauri::command]
+pub async fn accept_pending_transfer(
+    state: State<'_, DesktopAppState>,
+    transfer_id: String,
+    custom_save_path: Option<String>,
+) -> Result<(), String> {
+    accept_pending_transfer_inner(&state.core, transfer_id, custom_save_path).await
 }
 
 #[tauri::command]
@@ -1880,11 +1908,7 @@ pub async fn reject_pending_transfer(
     state: State<'_, DesktopAppState>,
     transfer_id: String,
 ) -> Result<(), String> {
-    state
-        .core
-        .reject_pending_transfer(transfer_id)
-        .await
-        .map_err(err_str)
+    reject_pending_transfer_inner(&state.core, transfer_id).await
 }
 
 #[tauri::command]
@@ -3210,5 +3234,119 @@ mod tests {
                 .as_deref()
                 .is_some_and(|p| p.starts_with(r"\\?\UNC\server\share\"))
         );
+    }
+
+    #[tokio::test]
+    async fn pending_transfer_commands_handle_db_only_synced_cards_without_not_found() {
+        let base = if Path::new("D:\\").exists() {
+            PathBuf::from("D:\\Cache\\limes\\test-tmp")
+        } else {
+            std::env::temp_dir().join("limes-test-tmp")
+        };
+        let test_dir = base.join(format!("desktop-pending-cmd-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&test_dir).expect("create test dir");
+
+        let mut cfg = lm_core::CoreConfig::desktop(&test_dir, "Alice", "Alice-PC");
+        cfg.bind_ip = std::net::Ipv4Addr::LOCALHOST;
+        cfg.quic_port = 0;
+        cfg.discovery_port = 0;
+        let core = LimesCore::start(cfg).await.expect("start desktop core");
+
+        core.storage()
+            .upsert_conversation(ConversationRecord {
+                conv_id: SELF_CONV_ID.to_string(),
+                conv_type: ConversationType::SelfChat,
+                title: "我的设备（文件传输助手）".to_string(),
+                is_pinned: true,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: 1000,
+            })
+            .await
+            .expect("upsert self conv");
+        core.storage()
+            .insert_message(
+                MessageRecord {
+                    msg_id: "msg_sync_cmd".to_string(),
+                    conv_id: SELF_CONV_ID.to_string(),
+                    sender_uid: id_to_hex(&core.user_id()),
+                    sender_did: "aa".repeat(32),
+                    msg_type: MessageType::File,
+                    content: "spec.pdf".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: 1000,
+                    extra_json: None,
+                },
+                Some("spec.pdf".to_string()),
+            )
+            .await
+            .expect("insert msg");
+        core.storage()
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: "tf_sync_cmd".to_string(),
+                msg_id: "msg_sync_cmd".to_string(),
+                direction: TransferDirection::Recv,
+                peer_did: "aa".repeat(32),
+                file_name: "spec.pdf".to_string(),
+                rel_path: String::new(),
+                total_size: 4096,
+                chunk_size: 65536,
+                blake3_hash: Some("bb".repeat(32)),
+                local_path: String::new(),
+                chunk_bitmap: Vec::new(),
+                transferred: 0,
+                state: TransferState::PendingManual,
+                updated_at: 1000,
+            })
+            .await
+            .expect("upsert synced card");
+
+        // Accepting a DB-only synced card with Save-As path must route to pull logic rather than
+        // failing with TransferNotFound when no in-memory stream is parked.
+        let accept_err = accept_pending_transfer_inner(
+            &core,
+            "tf_sync_cmd".to_string(),
+            Some(
+                test_dir
+                    .join("custom_spec.pdf")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        )
+        .await
+        .expect_err("offline source should fail with source-offline message");
+        assert!(
+            !accept_err.contains("不存在"),
+            "unexpected TransferNotFound error: {accept_err}"
+        );
+        assert!(
+            accept_err.contains("不在线"),
+            "expected offline source error, got: {accept_err}"
+        );
+
+        // Declining a DB-only synced card must cancel the DB row cleanly with no TransferNotFound.
+        reject_pending_transfer_inner(&core, "tf_sync_cmd".to_string())
+            .await
+            .expect("reject DB-only synced card");
+        let after = core
+            .storage()
+            .get_file_transfer("tf_sync_cmd".to_string())
+            .await
+            .expect("get ft")
+            .expect("ft present");
+        assert_eq!(after.state, TransferState::Canceled);
+
+        // Repeating reject on already-canceled or missing IDs stays idempotent.
+        reject_pending_transfer_inner(&core, "tf_sync_cmd".to_string())
+            .await
+            .expect("re-reject canceled card");
+        reject_pending_transfer_inner(&core, "tf_missing".to_string())
+            .await
+            .expect("reject missing card");
+
+        core.shutdown().await;
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

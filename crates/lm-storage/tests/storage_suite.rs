@@ -2422,3 +2422,235 @@ async fn upsert_device_cannot_unrevoke_revoked_device() {
         .expect("device present");
     assert!(loaded.is_revoked, "revoked flag must be sticky via MAX()");
 }
+
+#[tokio::test]
+async fn heal_placeholder_file_message_moves_fts_updates_last_msg_and_cleans_ghost_conv() {
+    let tmp = TestDir::new("heal-placeholder-msg");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    let own_uid = "11".repeat(32);
+    let other_did = "22".repeat(32);
+    let colleague_uid = "33".repeat(32);
+    let ghost_conv = format!("dm:{other_did}");
+    let colleague_conv = format!("dm:{colleague_uid}");
+
+    // Seed self (empty with newer timestamp than placeholder) + colleague + ghost conversations.
+    storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: "self".to_string(),
+            conv_type: ConversationType::SelfChat,
+            title: "文件传输助手".to_string(),
+            is_pinned: true,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 9_000,
+        })
+        .await
+        .expect("upsert self");
+    storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: colleague_conv.clone(),
+            conv_type: ConversationType::Dm,
+            title: "Bob".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 0,
+        })
+        .await
+        .expect("upsert colleague conv");
+    storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: ghost_conv.clone(),
+            conv_type: ConversationType::Dm,
+            title: other_did[..12].to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 0,
+        })
+        .await
+        .expect("upsert ghost conv");
+
+    // Two placeholder messages inside `dm:<other_did>` plus one normal colleague message.
+    let msg1 = MessageRecord {
+        msg_id: "msg_heal_1".to_string(),
+        conv_id: ghost_conv.clone(),
+        sender_uid: other_did.clone(),
+        sender_did: other_did.clone(),
+        msg_type: MessageType::File,
+        content: "年度预算终版.xlsx".to_string(),
+        reply_to_id: None,
+        status: MessageStatus::Delivered,
+        created_at: 2_000,
+        extra_json: None,
+    };
+    let msg2 = MessageRecord {
+        msg_id: "msg_heal_2".to_string(),
+        conv_id: ghost_conv.clone(),
+        sender_uid: other_did.clone(),
+        sender_did: other_did.clone(),
+        msg_type: MessageType::File,
+        content: "设计评审纪要.pdf".to_string(),
+        reply_to_id: None,
+        status: MessageStatus::Delivered,
+        created_at: 1_500,
+        extra_json: None,
+    };
+    let msg_normal = MessageRecord {
+        msg_id: "msg_normal".to_string(),
+        conv_id: colleague_conv.clone(),
+        sender_uid: colleague_uid.clone(),
+        sender_did: "44".repeat(32),
+        msg_type: MessageType::File,
+        content: "合同.pdf".to_string(),
+        reply_to_id: None,
+        status: MessageStatus::Delivered,
+        created_at: 3_000,
+        extra_json: None,
+    };
+    storage
+        .insert_message(msg1, Some("年度预算终版.xlsx".to_string()))
+        .await
+        .expect("insert msg1");
+    storage
+        .insert_message(msg2, Some("设计评审纪要.pdf".to_string()))
+        .await
+        .expect("insert msg2");
+    storage
+        .insert_message(msg_normal, Some("合同.pdf".to_string()))
+        .await
+        .expect("insert msg_normal");
+
+    storage
+        .upsert_file_transfer(FileTransferRecord {
+            transfer_id: "tf_heal_1".to_string(),
+            msg_id: "msg_heal_1".to_string(),
+            direction: TransferDirection::Recv,
+            peer_did: other_did.clone(),
+            file_name: "年度预算终版.xlsx".to_string(),
+            rel_path: String::new(),
+            total_size: 1024,
+            chunk_size: 65536,
+            blake3_hash: Some("55".repeat(32)),
+            local_path: "D:/Recv/年度预算终版.xlsx".to_string(),
+            chunk_bitmap: Vec::new(),
+            transferred: 1024,
+            state: TransferState::Done,
+            updated_at: 2_000,
+        })
+        .await
+        .expect("upsert tf1");
+
+    // 1. Heal msg1 first: ghost conv still has msg2, so ghost conv stays and updates last_msg_id.
+    assert!(
+        storage
+            .heal_placeholder_file_message(
+                "msg_heal_1".to_string(),
+                "self".to_string(),
+                own_uid.clone(),
+            )
+            .await
+            .expect("heal msg1")
+    );
+    let healed1 = storage
+        .get_message("msg_heal_1".to_string())
+        .await
+        .expect("get msg1")
+        .expect("msg1 exists");
+    assert_eq!(healed1.conv_id, "self");
+    assert_eq!(healed1.sender_uid, own_uid);
+
+    let self_conv = storage
+        .get_conversation("self".to_string())
+        .await
+        .expect("get self")
+        .expect("self exists");
+    assert_eq!(self_conv.last_msg_id.as_deref(), Some("msg_heal_1"));
+    assert_eq!(self_conv.last_msg_at, 2_000);
+
+    let ghost_after_first = storage
+        .get_conversation(ghost_conv.clone())
+        .await
+        .expect("get ghost")
+        .expect("ghost still has msg2");
+    assert_eq!(ghost_after_first.last_msg_id.as_deref(), Some("msg_heal_2"));
+    assert_eq!(ghost_after_first.last_msg_at, 1_500);
+
+    // FTS index moved to `self` and no longer matches `ghost_conv`.
+    let hits_self = storage
+        .search_messages("年度预算".to_string(), Some("self".to_string()), 10, 0)
+        .await
+        .expect("search self");
+    assert_eq!(hits_self.len(), 1);
+    assert_eq!(hits_self[0].message.msg_id, "msg_heal_1");
+    let hits_ghost = storage
+        .search_messages("年度预算".to_string(), Some(ghost_conv.clone()), 10, 0)
+        .await
+        .expect("search ghost");
+    assert!(hits_ghost.is_empty());
+
+    // Linked file_transfers row stays intact.
+    assert!(
+        storage
+            .get_file_transfer("tf_heal_1".to_string())
+            .await
+            .expect("get tf1")
+            .is_some()
+    );
+
+    // 2. Heal msg2: ghost conv becomes empty and MUST be deleted; self keeps newer msg_heal_1.
+    assert!(
+        storage
+            .heal_placeholder_file_message(
+                "msg_heal_2".to_string(),
+                "self".to_string(),
+                own_uid.clone(),
+            )
+            .await
+            .expect("heal msg2")
+    );
+    assert!(
+        storage
+            .get_conversation(ghost_conv)
+            .await
+            .expect("query ghost")
+            .is_none(),
+        "empty placeholder dm:<peer_did> conversation must be deleted"
+    );
+    let self_conv_after = storage
+        .get_conversation("self".to_string())
+        .await
+        .expect("get self after")
+        .expect("self exists");
+    assert_eq!(self_conv_after.last_msg_id.as_deref(), Some("msg_heal_1"));
+    assert_eq!(self_conv_after.last_msg_at, 2_000);
+
+    // 3. Idempotent on already-healed message and no-op on normal colleague DM message.
+    assert!(
+        !storage
+            .heal_placeholder_file_message(
+                "msg_heal_1".to_string(),
+                "self".to_string(),
+                own_uid.clone(),
+            )
+            .await
+            .expect("re-heal msg1")
+    );
+    assert!(
+        !storage
+            .heal_placeholder_file_message("msg_normal".to_string(), "self".to_string(), own_uid,)
+            .await
+            .expect("non-placeholder msg")
+    );
+    let still_colleague = storage
+        .get_message("msg_normal".to_string())
+        .await
+        .expect("get msg_normal")
+        .expect("msg_normal exists");
+    assert_eq!(still_colleague.conv_id, colleague_conv);
+    assert_eq!(still_colleague.sender_uid, colleague_uid);
+}

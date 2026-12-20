@@ -2462,6 +2462,33 @@ impl LimesCore {
         transfer_id: String,
         custom_save_dir: Option<PathBuf>,
     ) -> Result<(), CoreError> {
+        let target = match custom_save_dir {
+            Some(dir) => IncomingSaveTarget::Dir(dir),
+            None => IncomingSaveTarget::Default,
+        };
+        self.request_incoming_file_inner(transfer_id, target).await
+    }
+
+    /// Approves an incoming large file (`pending_manual`), accepting an in-memory pending stream
+    /// inline when available or falling back to multi-source `ControlFrame::FilePullRequest` with
+    /// an exact destination file path (e.g., Desktop "Save As...").
+    pub async fn accept_or_pull_incoming_file(
+        &self,
+        transfer_id: String,
+        custom_save_path: Option<PathBuf>,
+    ) -> Result<(), CoreError> {
+        let target = match custom_save_path {
+            Some(path) => IncomingSaveTarget::FilePath(path),
+            None => IncomingSaveTarget::Default,
+        };
+        self.request_incoming_file_inner(transfer_id, target).await
+    }
+
+    async fn request_incoming_file_inner(
+        &self,
+        transfer_id: String,
+        custom_save_target: IncomingSaveTarget,
+    ) -> Result<(), CoreError> {
         // 1. Fast path: initial Stream 0x02 is still open awaiting manual confirmation.
         let pending_entry = {
             let mut guard = match self.state.pending_transfers.lock() {
@@ -2471,8 +2498,7 @@ impl LimesCore {
             guard.remove(&transfer_id)
         };
         if let Some(entry) = pending_entry {
-            let custom_path = custom_save_dir
-                .map(|dir| dir.join(lm_storage::sanitize_sender_name(&entry.file_name)));
+            let custom_path = resolve_incoming_save_path(&custom_save_target, &entry.file_name);
             let _ = entry.decision_tx.send(FileOfferDecision::Accept {
                 custom_final_path: custom_path,
             });
@@ -2554,9 +2580,7 @@ impl LimesCore {
 
         let has_partial_progress = !rec.chunk_bitmap.is_empty() || rec.transferred > 0;
         let custom_save_path = if !has_partial_progress {
-            custom_save_dir
-                .filter(|d| !d.as_os_str().is_empty())
-                .map(|dir| dir.join(lm_storage::sanitize_sender_name(&rec.file_name)))
+            resolve_incoming_save_path(&custom_save_target, &rec.file_name)
         } else {
             None
         };
@@ -6464,33 +6488,91 @@ async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent) {
                 if let Ok(mut mgr) = state.share_manager.lock() {
                     mgr.remove_requested_download(&result.transfer_id);
                 }
-                let st_meta = Arc::clone(state);
-                let tid_meta = result.transfer_id.clone();
-                let hash_meta = result.blake3_file_hash;
-                let size_meta = result.total_size;
-                tokio::spawn(async move {
-                    let Ok(Some(mut ft)) = st_meta.storage.get_file_transfer(tid_meta).await else {
-                        return;
-                    };
-                    if is_system_transfer_msg_id(&ft.msg_id) {
-                        return;
-                    }
+                // Heal any Stream 0x02 placeholder message BEFORE emitting FileTransferCompleted
+                // so UI refreshes immediately observe the real conversation (e.g. SELF_CONV_ID or
+                // dm:<peer_uid>) with no lingering dm:<peer_did> ghost conversation.
+                if let Ok(Some(mut ft)) = state
+                    .storage
+                    .get_file_transfer(result.transfer_id.clone())
+                    .await
+                    && !is_system_transfer_msg_id(&ft.msg_id)
+                {
                     if ft.blake3_hash.is_none() {
-                        ft.blake3_hash = Some(id_to_hex(&hash_meta));
+                        ft.blake3_hash = Some(id_to_hex(&result.blake3_file_hash));
                     }
-                    if ft.total_size == 0 && size_meta > 0 {
-                        ft.total_size = size_meta;
+                    if ft.total_size == 0 && result.total_size > 0 {
+                        ft.total_size = result.total_size;
                     }
-                    let Ok(Some(msg)) = st_meta.storage.get_message(ft.msg_id.clone()).await else {
-                        return;
-                    };
-                    if let Some(item) =
-                        build_file_transfer_meta_item(&st_meta, &msg, &ft, Some(peer_device_id))
+                    if let Ok(Some(mut msg)) = state.storage.get_message(ft.msg_id.clone()).await {
+                        let msg_sender_did =
+                            hex_to_id(&msg.sender_did).ok().unwrap_or(peer_device_id);
+                        let resolved_uid = match state.user_for_device(&msg_sender_did) {
+                            Some(uid) => Some(uid),
+                            None => state
+                                .storage
+                                .get_device(id_to_hex(&msg_sender_did))
+                                .await
+                                .ok()
+                                .flatten()
+                                .and_then(|d| hex_to_id(&d.user_id).ok()),
+                        };
+                        if let Some(uid) = resolved_uid {
+                            let target_conv_id = if uid == state.local_user_id() {
+                                SELF_CONV_ID.to_string()
+                            } else {
+                                dm_conv_id(&uid)
+                            };
+                            let sender_uid_hex = id_to_hex(&uid);
+                            if let Err(err) = state
+                                .ensure_conversation_for_id(&target_conv_id, msg.created_at)
+                                .await
+                            {
+                                warn!(
+                                    %err,
+                                    conv_id = %target_conv_id,
+                                    "failed ensuring target conversation while healing file message"
+                                );
+                            } else {
+                                match state
+                                    .storage
+                                    .heal_placeholder_file_message(
+                                        msg.msg_id.clone(),
+                                        target_conv_id.clone(),
+                                        sender_uid_hex.clone(),
+                                    )
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        msg.conv_id = target_conv_id;
+                                        msg.sender_uid = sender_uid_hex;
+                                    }
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        warn!(
+                                            %err,
+                                            msg_id = %msg.msg_id,
+                                            "failed healing placeholder file message on FileReceived"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        let st_meta = Arc::clone(state);
+                        tokio::spawn(async move {
+                            if let Some(item) = build_file_transfer_meta_item(
+                                &st_meta,
+                                &msg,
+                                &ft,
+                                Some(peer_device_id),
+                            )
                             .await
-                    {
-                        push_file_transfer_meta_to_own_devices(st_meta, vec![item]).await;
+                            {
+                                push_file_transfer_meta_to_own_devices(st_meta, vec![item]).await;
+                            }
+                        });
                     }
-                });
+                }
                 state.emit(CoreEvent::FileTransferCompleted {
                     transfer_id: result.transfer_id,
                     direction: TransferDirection::Recv,
@@ -7087,6 +7169,21 @@ pub(crate) async fn run_outbound_send_job_with_token(
                 reason: err.to_string(),
             });
         }
+    }
+}
+
+enum IncomingSaveTarget {
+    Default,
+    Dir(PathBuf),
+    FilePath(PathBuf),
+}
+
+fn resolve_incoming_save_path(target: &IncomingSaveTarget, file_name: &str) -> Option<PathBuf> {
+    match target {
+        IncomingSaveTarget::Default => None,
+        IncomingSaveTarget::Dir(dir) => (!dir.as_os_str().is_empty())
+            .then(|| dir.join(lm_storage::sanitize_sender_name(file_name))),
+        IncomingSaveTarget::FilePath(path) => (!path.as_os_str().is_empty()).then(|| path.clone()),
     }
 }
 

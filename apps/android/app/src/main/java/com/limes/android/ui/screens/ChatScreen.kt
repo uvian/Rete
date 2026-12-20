@@ -416,7 +416,12 @@ fun ChatScreen(
                 is FfiCoreEvent.FileOfferPending,
                 is FfiCoreEvent.FileTransferCompleted,
                 is FfiCoreEvent.FileTransferFailed,
-                -> ReteEngineHolder.refreshTransfersAsync()
+                -> {
+                    ReteEngineHolder.refreshTransfersAsync()
+                    if (ev is FfiCoreEvent.FileOfferPending || ev is FfiCoreEvent.FileTransferCompleted) {
+                        requestReload(markRead = false)
+                    }
+                }
                 else -> Unit
             }
         }

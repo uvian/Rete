@@ -1123,6 +1123,149 @@ pub fn delete_message(conn: &mut Connection, msg_id: &str) -> Result<bool, Stora
     Ok(changed > 0)
 }
 
+/// Repairs a Stream `0x02` placeholder file message that was originally anchored under
+/// `dm:<sender_did>` (or with `sender_uid == sender_did`) once the real conversation ID and
+/// sender `user_id` are known.
+///
+/// Inside a single transaction:
+/// - Updates `messages.conv_id` and `messages.sender_uid`.
+/// - Moves the `messages_fts` entry to `target_conv_id` (preserving any existing tokenized text).
+/// - Updates `target_conv_id.last_msg_id` / `last_msg_at` when empty or older than this message.
+/// - Deletes the old `dm:<sender_did>` placeholder conversation when it becomes empty (and is not
+///   referenced by `groups`), or recomputes its `last_msg_id` / `last_msg_at` if messages remain.
+///
+/// Returns `Ok(true)` if the message was healed, or `Ok(false)` if missing or not a placeholder.
+pub fn heal_placeholder_file_message(
+    conn: &mut Connection,
+    msg_id: &str,
+    target_conv_id: &str,
+    sender_uid: &str,
+) -> Result<bool, StorageError> {
+    let tx = conn.transaction()?;
+    let existing: Option<(String, String, String, String, String, String, i64)> = tx
+        .query_row(
+            "SELECT conv_id, sender_uid, sender_did, msg_type, content, status, created_at
+             FROM messages WHERE msg_id = ?1",
+            params![msg_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        current_conv_id,
+        current_sender_uid,
+        current_sender_did,
+        msg_type,
+        content,
+        status,
+        created_at,
+    )) = existing
+    else {
+        return Ok(false);
+    };
+
+    let placeholder_conv = format!("dm:{current_sender_did}");
+    let in_placeholder_conv =
+        !current_sender_did.is_empty() && current_conv_id.eq_ignore_ascii_case(&placeholder_conv);
+    let has_placeholder_sender = !current_sender_did.is_empty()
+        && current_sender_uid.eq_ignore_ascii_case(&current_sender_did);
+    if !in_placeholder_conv && !has_placeholder_sender {
+        return Ok(false);
+    }
+    if current_conv_id == target_conv_id && current_sender_uid == sender_uid {
+        return Ok(false);
+    }
+
+    tx.execute(
+        "UPDATE messages SET conv_id = ?1, sender_uid = ?2 WHERE msg_id = ?3",
+        params![target_conv_id, sender_uid, msg_id],
+    )?;
+
+    if current_conv_id != target_conv_id {
+        let existing_fts: Option<String> = tx
+            .query_row(
+                "SELECT searchable_text FROM messages_fts WHERE msg_id = ?1",
+                params![msg_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "DELETE FROM messages_fts WHERE msg_id = ?1",
+            params![msg_id],
+        )?;
+        if status != MessageStatus::Recalled.as_str() && target_conv_id != SHARE_CABINET_CONV_ID {
+            let indexed = match existing_fts {
+                Some(text) if !text.is_empty() => text,
+                _ => {
+                    let source = extract_searchable_source(&msg_type, &content);
+                    prepare_fts_text(&source)
+                }
+            };
+            if !indexed.is_empty() {
+                tx.execute(
+                    "INSERT INTO messages_fts (msg_id, conv_id, searchable_text)
+                     VALUES (?1, ?2, ?3)",
+                    params![msg_id, target_conv_id, indexed],
+                )?;
+            }
+        }
+    }
+
+    tx.execute(
+        "UPDATE conversations
+         SET last_msg_id = ?1, last_msg_at = ?2
+         WHERE conv_id = ?3 AND (last_msg_id IS NULL OR last_msg_at <= ?2)",
+        params![msg_id, created_at, target_conv_id],
+    )?;
+
+    if current_conv_id != target_conv_id {
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM messages WHERE conv_id = ?1",
+            params![current_conv_id],
+            |row| row.get(0),
+        )?;
+        if remaining == 0 && in_placeholder_conv && current_conv_id != "self" {
+            tx.execute(
+                "DELETE FROM conversations
+                 WHERE conv_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM groups WHERE conv_id = ?1)",
+                params![current_conv_id],
+            )?;
+        } else if remaining > 0 {
+            let latest: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT msg_id, created_at FROM messages
+                     WHERE conv_id = ?1
+                     ORDER BY created_at DESC, msg_id DESC
+                     LIMIT 1",
+                    params![current_conv_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((latest_id, latest_at)) = latest {
+                tx.execute(
+                    "UPDATE conversations
+                     SET last_msg_id = ?1, last_msg_at = ?2
+                     WHERE conv_id = ?3 AND last_msg_id = ?4",
+                    params![latest_id, latest_at, current_conv_id, msg_id],
+                )?;
+            }
+        }
+    }
+
+    tx.commit()?;
+    Ok(true)
+}
+
 pub fn clear_conversation_messages(
     conn: &mut Connection,
     conv_id: &str,

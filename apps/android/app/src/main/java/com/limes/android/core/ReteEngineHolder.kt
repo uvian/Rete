@@ -414,6 +414,9 @@ object ReteEngineHolder {
                     } else {
                         // Terminal & offer-pending transfer events bypass debounce for immediate UI feedback.
                         refreshCoordinator.requestTransfers(immediate = true)
+                        if (event is FfiCoreEvent.FileOfferPending || event is FfiCoreEvent.FileTransferCompleted) {
+                            refreshCoordinator.requestConversations(immediate = true)
+                        }
                     }
                     if (event is FfiCoreEvent.FileTransferRejected) {
                         _userNotices.tryEmit("文件传输被拒：${event.fileName}")
