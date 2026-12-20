@@ -1244,3 +1244,75 @@ export interface ShareBatchPullItemResultDto {
   file_size: number;
   error: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// LAN Clock Drift Monitoring & Controlled Calibration DTOs
+// ---------------------------------------------------------------------------
+
+export type ClockSourceKind =
+  | "ManualReference"
+  | "MobileNetwork"
+  | "ExternalNtp"
+  | "LanCalibrated"
+  | "LocalCmos";
+
+export type ClockConsensusStatus =
+  | "synced"
+  | "drift_detected"
+  | "conflict"
+  | "no_higher_trusted_source";
+
+export interface LocalClockAuthorityDto {
+  stratum: number;
+  source_kind: ClockSourceKind;
+  manual_reference: boolean;
+  os_source_kind: ClockSourceKind;
+  is_domain_joined: boolean;
+  last_calibrated_at_ms: number | null;
+}
+
+export interface ClockConsensusReportDto {
+  status: ClockConsensusStatus;
+  recommended_offset_ms: number | null;
+  measured_offset_ms: number | null;
+  reference_stratum: number | null;
+  reference_device_ids: string[];
+  source_count: number;
+  spread_ms: number | null;
+  requires_extra_confirm: boolean;
+  in_cooldown: boolean;
+}
+
+export interface PeerClockMeasurementDto {
+  user_id: string;
+  device_id: string;
+  display_name: string;
+  device_name: string;
+  device_type: UiDeviceType;
+  is_own_device: boolean;
+  is_trusted: boolean;
+  supported: boolean;
+  stratum: number | null;
+  source_kind: ClockSourceKind | null;
+  offset_ms: number | null;
+  rtt_ms: number | null;
+  sample_count: number;
+  rejected_sample_count: number;
+  eligible_as_reference: boolean;
+}
+
+export interface WindowsClockStatusDto {
+  os_source_kind: ClockSourceKind;
+  is_domain_joined: boolean;
+  source_label: string;
+  raw_summary: string;
+  checked_at_ms: number;
+}
+
+export interface ClockProbeResponseDto {
+  checked_at_ms: number;
+  local_authority: LocalClockAuthorityDto;
+  consensus: ClockConsensusReportDto;
+  peers: PeerClockMeasurementDto[];
+  os_status: WindowsClockStatusDto;
+}

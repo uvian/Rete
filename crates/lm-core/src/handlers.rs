@@ -2175,6 +2175,23 @@ impl EphemeralStreamHandler for CoreEphemeralHandler {
                     timestamp_ms: now_unix_ms(),
                 }),
                 EphemeralFrame::Pong { .. } => None,
+                EphemeralFrame::ClockProbeRequest {
+                    nonce,
+                    client_send_ms,
+                } => {
+                    let server_recv_ms = now_unix_ms();
+                    let authority = state.local_clock_authority();
+                    let server_send_ms = now_unix_ms();
+                    Some(EphemeralFrame::ClockProbeResponse {
+                        nonce,
+                        client_send_ms,
+                        server_recv_ms,
+                        server_send_ms,
+                        stratum: authority.stratum,
+                        source_kind: authority.source_kind,
+                    })
+                }
+                EphemeralFrame::ClockProbeResponse { .. } => None,
             }
         })
     }
@@ -2646,6 +2663,9 @@ mod review1_tests {
             raffle_lock: tokio::sync::Mutex::new(()),
             update_manager: Mutex::new(UpdateManagerState::new(cfg.app_version.clone(), None, &[])),
             share_manager: Mutex::new(ShareManagerState::default()),
+            clock_authority: RwLock::new(crate::clock::LocalClockAuthority::new_for_device(
+                DeviceType::Desktop,
+            )),
             app_locked: AtomicBool::new(false),
             events_tx,
             outbox_wake_tx,

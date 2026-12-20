@@ -2,6 +2,7 @@
 //! Orchestrates `lm-crypto`, `lm-storage`, and `lm-net` into a single unified async API +
 //! `CoreEvent` broadcast bus for Desktop UI, Android FFI, and `cli-node`.
 
+pub mod clock;
 pub mod config;
 pub mod engine;
 pub mod error;
@@ -14,6 +15,15 @@ pub mod state;
 pub mod update;
 pub mod web_share;
 
+pub use clock::{
+    CALIBRATION_COOLDOWN_MS, CLOCK_PROBE_SAMPLES, CLOCK_PROBE_TIMEOUT_MS,
+    CONFLICT_SPREAD_THRESHOLD_MS, ClockConsensusReport, ClockConsensusStatus, ClockPeerInput,
+    ClockProbeReport, ClockSample, EXTRA_CONFIRM_OFFSET_MS, LAN_CALIBRATED_TTL_MS,
+    LocalClockAuthority, MAX_ACCEPTABLE_RTT_MS, PeerClockMeasurement, STRATUM_EXTERNAL_NTP,
+    STRATUM_LAN_CALIBRATED, STRATUM_LOCAL_CMOS, STRATUM_MANUAL_REFERENCE, STRATUM_MOBILE_NETWORK,
+    SYNCED_DEADZONE_MS, aggregate_peer_samples, compute_ntp_sample, evaluate_clock_consensus,
+    stratum_for_source,
+};
 pub use config::{AutoReplyConfig, CoreConfig, FileTransferPolicyConfig};
 pub use engine::{LimesCore, TransferCleanupScope};
 pub use error::CoreError;

@@ -43,6 +43,7 @@ import type {
   AppSettingsDto,
   ClipboardEntryDto,
   ClipboardMonitorStatusDto,
+  ClockProbeResponseDto,
   CustomStickerDto,
   DraftDto,
   GroupReadStatusDto,
@@ -63,7 +64,138 @@ import type {
 
 const THEME_STORAGE_KEY = "limes.desktop.theme";
 const SEND_MODE_STORAGE_KEY = "limes.desktop.send_mode";
+const CLOCK_MANUAL_REF_KEY = "limes.desktop.clock_manual_ref";
+const CLOCK_TRUSTED_DEVICES_KEY = "limes.desktop.clock_trusted_devices";
+const CLOCK_DRIFT_BADGE_THRESHOLD_MS = 30_000;
+const CLOCK_INITIAL_DELAY_MS = 15_000;
+const CLOCK_POLL_INTERVAL_MS = 15 * 60_000;
 const COMPACT_MEDIA_QUERY = "(max-width: 759px)";
+
+function getInitialClockManualRef(): boolean {
+  try {
+    return localStorage.getItem(CLOCK_MANUAL_REF_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function getInitialClockTrustedDevices(): string[] {
+  try {
+    const raw = localStorage.getItem(CLOCK_TRUSTED_DEVICES_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((v): v is string => typeof v === "string");
+    }
+  } catch {
+    // Ignore storage restriction or malformed entry
+  }
+  return [];
+}
+
+function buildPreviewClockReport(
+  manualRef: boolean,
+  trustedIds: string[],
+): ClockProbeResponseDto {
+  const now = Date.now();
+  const trustedSet = new Set(trustedIds);
+  const localStratum = manualRef ? 1 : 4;
+  const peers: ClockProbeResponseDto["peers"] = [
+    {
+      user_id: "0000000000000000000000000000000000000000000000000000000000000001",
+      device_id: "preview-own-phone",
+      display_name: "林工",
+      device_name: "Pixel-Android",
+      device_type: "android",
+      is_own_device: true,
+      is_trusted: true,
+      supported: true,
+      stratum: 2,
+      source_kind: "MobileNetwork",
+      offset_ms: 42_300,
+      rtt_ms: 4,
+      sample_count: 3,
+      rejected_sample_count: 0,
+      eligible_as_reference: localStratum > 2,
+    },
+    {
+      user_id: "0000000000000000000000000000000000000000000000000000000000000002",
+      device_id: "preview-peer-pc",
+      display_name: "张建国",
+      device_name: "CAD-WIN11-04",
+      device_type: "desktop",
+      is_own_device: false,
+      is_trusted: trustedSet.has("preview-peer-pc"),
+      supported: true,
+      stratum: 2,
+      source_kind: "ExternalNtp",
+      offset_ms: 41_800,
+      rtt_ms: 2,
+      sample_count: 3,
+      rejected_sample_count: 0,
+      eligible_as_reference: trustedSet.has("preview-peer-pc") && localStratum > 2,
+    },
+    {
+      user_id: "0000000000000000000000000000000000000000000000000000000000000003",
+      device_id: "preview-legacy-pc",
+      display_name: "陈思雨",
+      device_name: "SITE-LAPTOP",
+      device_type: "desktop",
+      is_own_device: false,
+      is_trusted: trustedSet.has("preview-legacy-pc"),
+      supported: false,
+      stratum: null,
+      source_kind: null,
+      offset_ms: null,
+      rtt_ms: null,
+      sample_count: 0,
+      rejected_sample_count: 0,
+      eligible_as_reference: false,
+    },
+  ];
+  return {
+    checked_at_ms: now,
+    local_authority: {
+      stratum: localStratum,
+      source_kind: manualRef ? "ManualReference" : "LocalCmos",
+      manual_reference: manualRef,
+      os_source_kind: "LocalCmos",
+      is_domain_joined: false,
+      last_calibrated_at_ms: null,
+    },
+    consensus: manualRef
+      ? {
+          status: "no_higher_trusted_source",
+          recommended_offset_ms: null,
+          measured_offset_ms: null,
+          reference_stratum: null,
+          reference_device_ids: [],
+          source_count: 0,
+          spread_ms: null,
+          requires_extra_confirm: false,
+          in_cooldown: false,
+        }
+      : {
+          status: "drift_detected",
+          recommended_offset_ms: 42_300,
+          measured_offset_ms: 42_300,
+          reference_stratum: 2,
+          reference_device_ids: ["preview-own-phone"],
+          source_count: 1,
+          spread_ms: 0,
+          requires_extra_confirm: false,
+          in_cooldown: false,
+        },
+    peers,
+    os_status: {
+      os_source_kind: "LocalCmos",
+      is_domain_joined: false,
+      source_label: "本地 CMOS 时钟",
+      raw_summary: "Windows 时间服务未运行，按本地 CMOS 时钟处理",
+      checked_at_ms: now,
+    },
+  };
+}
 
 interface ToastNotice {
   id: number;
@@ -889,6 +1021,33 @@ export function App() {
       total_count: 0,
     });
   const [quickPhrases, setQuickPhrases] = useState<QuickPhraseDto[]>([]);
+  const [clockManualReference, setClockManualReference] = useState<boolean>(
+    getInitialClockManualRef,
+  );
+  const [clockTrustedDeviceIds, setClockTrustedDeviceIds] = useState<string[]>(
+    getInitialClockTrustedDevices,
+  );
+  const [clockReport, setClockReport] =
+    useState<ClockProbeResponseDto | null>(null);
+  const [clockProbing, setClockProbing] = useState(false);
+  const [clockCalibrating, setClockCalibrating] = useState(false);
+  const clockManualRefRef = useRef<boolean>(clockManualReference);
+  clockManualRefRef.current = clockManualReference;
+  const clockTrustedIdsRef = useRef<string[]>(clockTrustedDeviceIds);
+  clockTrustedIdsRef.current = clockTrustedDeviceIds;
+  const clockDriftOffsetMs = useMemo(() => {
+    if (
+      !clockReport ||
+      clockReport.consensus.status !== "drift_detected" ||
+      clockReport.consensus.recommended_offset_ms === null
+    ) {
+      return null;
+    }
+    return Math.abs(clockReport.consensus.recommended_offset_ms) >=
+      CLOCK_DRIFT_BADGE_THRESHOLD_MS
+      ? clockReport.consensus.recommended_offset_ms
+      : null;
+  }, [clockReport]);
   const [pendingInsertText, setPendingInsertText] = useState<{
     id: number;
     text: string;
@@ -1706,6 +1865,150 @@ export function App() {
     }, 3000);
     return () => window.clearInterval(timer);
   }, []);
+
+  const refreshClockProbe = useCallback(
+    async (options?: {
+      silent?: boolean;
+      trustedOverride?: string[];
+      manualOverride?: boolean;
+    }) => {
+      const silent = options?.silent ?? false;
+      const trustedIds = options?.trustedOverride ?? clockTrustedIdsRef.current;
+      const manualRef = options?.manualOverride ?? clockManualRefRef.current;
+      if (!silent) setClockProbing(true);
+      try {
+        if (!isTauriRuntime()) {
+          setClockReport(buildPreviewClockReport(manualRef, trustedIds));
+          return;
+        }
+        const next = await limesApi.probeLanClocks(trustedIds);
+        setClockReport(next);
+      } catch (err) {
+        if (!silent) {
+          notify(`局域网时钟检测失败：${String(err)}`, "error");
+        }
+      } finally {
+        if (!silent) setClockProbing(false);
+      }
+    },
+    [notify],
+  );
+
+  // Read-only background LAN clock drift monitor:
+  // runs 15s after startup and every 15 minutes thereafter; never triggers UAC.
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      setClockReport(
+        buildPreviewClockReport(
+          clockManualRefRef.current,
+          clockTrustedIdsRef.current,
+        ),
+      );
+      return;
+    }
+    if (clockManualRefRef.current) {
+      void limesApi.setClockManualReference(true).catch(() => {});
+    }
+    const initialTimer = window.setTimeout(() => {
+      void refreshClockProbe({ silent: true });
+    }, CLOCK_INITIAL_DELAY_MS);
+    const intervalTimer = window.setInterval(() => {
+      void refreshClockProbe({ silent: true });
+    }, CLOCK_POLL_INTERVAL_MS);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalTimer);
+    };
+  }, [refreshClockProbe]);
+
+  useEffect(() => {
+    if (activeTab === "tools" && workbenchSection === "clock" && !clockReport) {
+      void refreshClockProbe({ silent: false });
+    }
+  }, [activeTab, workbenchSection, clockReport, refreshClockProbe]);
+
+  const handleToggleClockManualRef = useCallback(
+    async (enabled: boolean) => {
+      setClockManualReference(enabled);
+      clockManualRefRef.current = enabled;
+      try {
+        localStorage.setItem(CLOCK_MANUAL_REF_KEY, enabled ? "true" : "false");
+      } catch {
+        // Ignore storage restriction
+      }
+      if (!isTauriRuntime()) {
+        setClockReport(
+          buildPreviewClockReport(enabled, clockTrustedIdsRef.current),
+        );
+        notify(
+          enabled
+            ? "已将本机设为内网基准时间源（L1）"
+            : "已取消内网基准时间源设置",
+        );
+        return;
+      }
+      try {
+        await limesApi.setClockManualReference(enabled);
+        await refreshClockProbe({ silent: false, manualOverride: enabled });
+        notify(
+          enabled
+            ? "已将本机设为内网基准时间源（L1）"
+            : "已取消内网基准时间源设置",
+        );
+      } catch (err) {
+        notify(`更新基准时间源设置失败：${String(err)}`, "error");
+      }
+    },
+    [notify, refreshClockProbe],
+  );
+
+  const handleToggleClockTrustDevice = useCallback(
+    async (deviceId: string, trusted: boolean) => {
+      const prev = clockTrustedIdsRef.current;
+      const nextSet = new Set(prev);
+      if (trusted) {
+        nextSet.add(deviceId);
+      } else {
+        nextSet.delete(deviceId);
+      }
+      const next = Array.from(nextSet);
+      setClockTrustedDeviceIds(next);
+      clockTrustedIdsRef.current = next;
+      try {
+        localStorage.setItem(CLOCK_TRUSTED_DEVICES_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage restriction
+      }
+      await refreshClockProbe({ silent: true, trustedOverride: next });
+    },
+    [refreshClockProbe],
+  );
+
+  const handleApplyClockOffset = useCallback(
+    async (offsetMs: number, sourceLabel: string) => {
+      setClockCalibrating(true);
+      try {
+        if (!isTauriRuntime()) {
+          notify(`预览模式下未实际修改系统时间（参考源：${sourceLabel}）`);
+          return;
+        }
+        const res = await limesApi.applyWindowsClockOffset(offsetMs);
+        if (res.ok) {
+          notify(`系统时间已校准（参考源：${sourceLabel}），正在复测...`);
+          await refreshClockProbe({ silent: false });
+        } else if (res.code === "cancelled") {
+          notify("已取消管理员授权，系统时间未改动");
+        } else {
+          notify(res.message || "校准系统时间失败", "error");
+        }
+      } catch (err) {
+        notify(`校准系统时间失败：${String(err)}`, "error");
+      } finally {
+        setClockCalibrating(false);
+      }
+    },
+    [notify, refreshClockProbe],
+  );
 
   const coreHandlersRef = useRef({
     loadConversationMessages,
@@ -4634,6 +4937,16 @@ export function App() {
               });
           }}
           onNotify={notify}
+          clockReport={clockReport}
+          clockDriftOffsetMs={clockDriftOffsetMs}
+          clockProbing={clockProbing}
+          clockCalibrating={clockCalibrating}
+          clockManualReference={clockManualReference}
+          clockTrustedDeviceIds={clockTrustedDeviceIds}
+          onRefreshClockProbe={() => refreshClockProbe({ silent: false })}
+          onToggleClockManualRef={handleToggleClockManualRef}
+          onToggleClockTrustDevice={handleToggleClockTrustDevice}
+          onApplyClockOffset={handleApplyClockOffset}
         />
       ) : (
         <SettingsPane

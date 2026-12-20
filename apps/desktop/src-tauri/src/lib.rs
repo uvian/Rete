@@ -290,6 +290,9 @@ pub fn run() {
             commands_6b::diagnose_windows_network_cmd,
             commands_6b::configure_windows_firewall_cmd,
             commands_6b::set_windows_network_profile_category_cmd,
+            commands_6b::probe_lan_clocks_cmd,
+            commands_6b::set_clock_manual_reference_cmd,
+            commands_6b::apply_windows_clock_offset_cmd,
             commands_6b::export_diagnostic_logs,
             // Fix-5 commands (Workbench Clipboard, Quick Phrases, Collaborative Cards)
             commands_fix5::get_clipboard_monitor_status,

@@ -13,6 +13,7 @@ import type {
   CleanupResultDto,
   ClipboardEntryDto,
   ClipboardMonitorStatusDto,
+  ClockProbeResponseDto,
   ConversationMediaItemDto,
   CustomStickerDto,
   DataDirMigrationDto,
@@ -25,6 +26,7 @@ import type {
   GroupDto,
   GroupReadStatusDto,
   LocalShareCabinetDto,
+  LocalClockAuthorityDto,
   MediaKindFilter,
   MediaWallResultDto,
   MessageDto,
@@ -1325,5 +1327,27 @@ export const limesApi = {
         passcode: payload.passcode ?? null,
       },
     );
+  },
+
+  // -------------------------------------------------------------------------
+  // LAN Clock Drift Monitoring & Controlled OS Time Calibration
+  // -------------------------------------------------------------------------
+
+  probeLanClocks(trustedDeviceIds: string[]): Promise<ClockProbeResponseDto> {
+    return invoke<ClockProbeResponseDto>("probe_lan_clocks_cmd", {
+      trustedDeviceIds,
+    });
+  },
+
+  setClockManualReference(enabled: boolean): Promise<LocalClockAuthorityDto> {
+    return invoke<LocalClockAuthorityDto>("set_clock_manual_reference_cmd", {
+      enabled,
+    });
+  },
+
+  applyWindowsClockOffset(offsetMs: number): Promise<ElevatedActionResultDto> {
+    return invoke<ElevatedActionResultDto>("apply_windows_clock_offset_cmd", {
+      offsetMs,
+    });
   },
 };

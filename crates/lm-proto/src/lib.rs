@@ -25,7 +25,9 @@ pub use control::{
     SyncBatch, SyncRequest, SyncScope,
 };
 pub use discovery::{BridgeGossip, DiscoveryBeacon, RemotePeerSummary, UdpDatagram, UdpPacketType};
-pub use ephemeral::{ClipboardPayload, ClipboardSync, EphemeralFrame, TypingIndicator};
+pub use ephemeral::{
+    ClipboardPayload, ClipboardSync, ClockSourceKind, EphemeralFrame, TypingIndicator,
+};
 pub use error::ProtoError;
 pub use file::{
     FileAccept, FileChunk, FileComplete, FileOffer, FileReject, FileRejectReason,

@@ -1,8 +1,10 @@
+import { useEffect, useRef } from "react";
 import {
   Activity,
   ArrowRight,
   BookMarked,
   ClipboardList,
+  Clock,
   Dices,
   HardDrive,
   LayoutGrid,
@@ -16,6 +18,7 @@ import {
 import type {
   ClipboardEntryDto,
   ClipboardMonitorStatusDto,
+  ClockProbeResponseDto,
   ConversationDto,
   GroupDto,
   LiveTransferProgress,
@@ -27,6 +30,10 @@ import type {
 import { NetworkCapsule } from "./NetworkCapsule";
 import type { CreateRaffleSubmitPayload } from "./CollabCards";
 import { ClipboardHistoryPanel } from "./workbench/ClipboardHistoryPanel";
+import {
+  ClockSyncPanel,
+  formatClockDriftCompact,
+} from "./workbench/ClockSyncPanel";
 import { QuickPhrasesPanel } from "./workbench/QuickPhrasesPanel";
 import { RaffleToolPanel } from "./workbench/RaffleToolPanel";
 import { ShareCabinetPanel } from "./workbench/ShareCabinetPanel";
@@ -38,7 +45,8 @@ export type WorkbenchSection =
   | "clipboard"
   | "phrases"
   | "raffle"
-  | "webshare";
+  | "webshare"
+  | "clock";
 
 interface ToolsPaneProps {
   isCompact: boolean;
@@ -94,6 +102,16 @@ interface ToolsPaneProps {
   onStartScreenshot: (hideMain: boolean) => void;
   onPinLocalImage: () => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
+  clockReport: ClockProbeResponseDto | null;
+  clockDriftOffsetMs: number | null;
+  clockProbing: boolean;
+  clockCalibrating: boolean;
+  clockManualReference: boolean;
+  clockTrustedDeviceIds: string[];
+  onRefreshClockProbe: () => Promise<void>;
+  onToggleClockManualRef: (enabled: boolean) => Promise<void>;
+  onToggleClockTrustDevice: (deviceId: string, trusted: boolean) => Promise<void>;
+  onApplyClockOffset: (offsetMs: number, sourceLabel: string) => Promise<void>;
 }
 
 export function ToolsPane({
@@ -139,12 +157,33 @@ export function ToolsPane({
   onStartScreenshot,
   onPinLocalImage,
   onNotify,
+  clockReport,
+  clockDriftOffsetMs,
+  clockProbing,
+  clockCalibrating,
+  clockManualReference,
+  clockTrustedDeviceIds,
+  onRefreshClockProbe,
+  onToggleClockManualRef,
+  onToggleClockTrustDevice,
+  onApplyClockOffset,
 }: ToolsPaneProps) {
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    mainScrollRef.current?.scrollTo({ top: 0 });
+  }, [activeSection]);
+
+  const clockDriftLabel =
+    clockDriftOffsetMs !== null
+      ? formatClockDriftCompact(clockDriftOffsetMs)
+      : null;
+
   const navItems: Array<{
     id: WorkbenchSection;
     label: string;
     icon: typeof LayoutGrid;
     badge?: number;
+    amberBadge?: string | null;
   }> = [
     { id: "overview", label: "全部工具", icon: LayoutGrid },
     { id: "share", label: "文件共享柜", icon: HardDrive },
@@ -162,6 +201,12 @@ export function ToolsPane({
     },
     { id: "raffle", label: "抓阄抽签", icon: Dices },
     { id: "webshare", label: "扫码传文件", icon: QrCode },
+    {
+      id: "clock",
+      label: "局域网校时",
+      icon: Clock,
+      amberBadge: clockDriftLabel,
+    },
   ];
 
   const overviewContent = (
@@ -269,6 +314,20 @@ export function ToolsPane({
           }
           onClick={onOpenNetworkDiagnostic}
         />
+        <ToolCard
+          icon={Clock}
+          title="局域网校时"
+          desc="只读监测本机与局域网设备时钟偏差，支持受控一键校准与设为 L1 基准源。"
+          meta={
+            clockDriftLabel
+              ? `检测到显著偏差 ${clockDriftLabel}`
+              : clockReport
+                ? `本机 L${clockReport.local_authority.stratum} · ${clockReport.peers.length} 台在线`
+                : "默认只读监测 · 按需授权校准"
+          }
+          amberBadge={clockDriftLabel}
+          onClick={() => onChangeSection("clock")}
+        />
       </div>
     </div>
   );
@@ -323,8 +382,20 @@ export function ToolsPane({
         onCreateGroupRaffle={onCreateGroupRaffle}
         onNotify={onNotify}
       />
-    ) : (
+    ) : activeSection === "webshare" ? (
       <WebSharePanel networkStatus={networkStatus} onNotify={onNotify} />
+    ) : (
+      <ClockSyncPanel
+        report={clockReport}
+        probing={clockProbing}
+        calibrating={clockCalibrating}
+        manualReference={clockManualReference}
+        trustedDeviceIds={clockTrustedDeviceIds}
+        onRefresh={onRefreshClockProbe}
+        onToggleManualReference={onToggleClockManualRef}
+        onToggleTrustDevice={onToggleClockTrustDevice}
+        onApplyOffset={onApplyClockOffset}
+      />
     );
 
   if (isCompact) {
@@ -332,15 +403,19 @@ export function ToolsPane({
       <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--lm-canvas-subtle)]">
         <header className="shrink-0 border-b border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)] px-3 py-2">
           <div className="grid grid-cols-2 gap-1.5">
-            {navItems.map((item) => {
+            {navItems.map((item, idx) => {
               const Icon = item.icon;
               const active = activeSection === item.id;
+              const isOddTail =
+                navItems.length % 2 === 1 && idx === navItems.length - 1;
               return (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => onChangeSection(item.id)}
                   className={`inline-flex h-8 min-w-0 items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-medium transition ${
+                    isOddTail ? "col-span-2 " : ""
+                  }${
                     active
                       ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
                       : "bg-[var(--lm-surface)]/70 text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
@@ -348,7 +423,14 @@ export function ToolsPane({
                 >
                   <Icon size={14} strokeWidth={1.75} className="shrink-0" />
                   <span className="truncate">{item.label}</span>
-                  {item.badge !== undefined && item.badge > 0 ? (
+                  {item.amberBadge ? (
+                    <span
+                      className="shrink-0 rounded-full border border-amber-300/80 bg-amber-50 px-1.5 text-[10px] font-medium text-amber-700 tabular-nums dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-300"
+                      title={`检测到可信源时钟偏差 ${item.amberBadge}`}
+                    >
+                      {item.amberBadge}
+                    </span>
+                  ) : item.badge !== undefined && item.badge > 0 ? (
                     <span className="shrink-0 rounded-full bg-[var(--lm-surface-elevated)] px-1.5 text-[10px] tabular-nums">
                       {item.badge}
                     </span>
@@ -359,7 +441,10 @@ export function ToolsPane({
           </div>
         </header>
 
-        <main className="min-w-0 flex-1 overflow-y-auto p-4">
+        <main
+          ref={mainScrollRef}
+          className="min-w-0 flex-1 overflow-y-auto p-4"
+        >
           {activeWorkspace}
         </main>
 
@@ -400,7 +485,14 @@ export function ToolsPane({
                   <Icon size={16} strokeWidth={1.75} className="shrink-0" />
                   <span className="truncate">{item.label}</span>
                 </span>
-                {item.badge !== undefined && item.badge > 0 ? (
+                {item.amberBadge ? (
+                  <span
+                    className="shrink-0 rounded-full border border-amber-300/80 bg-amber-50 px-1.5 py-0.5 text-[10px] leading-none font-medium text-amber-700 tabular-nums dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-300"
+                    title={`检测到可信源时钟偏差 ${item.amberBadge}`}
+                  >
+                    {item.amberBadge}
+                  </span>
+                ) : item.badge !== undefined && item.badge > 0 ? (
                   <span
                     className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px] leading-none tabular-nums ${
                       active
@@ -423,7 +515,10 @@ export function ToolsPane({
         />
       </aside>
 
-      <main className="min-w-0 flex-1 overflow-y-auto bg-[var(--lm-canvas-subtle)] p-6 lg:p-8">
+      <main
+        ref={mainScrollRef}
+        className="min-w-0 flex-1 overflow-y-auto bg-[var(--lm-canvas-subtle)] p-6 lg:p-8"
+      >
         {activeWorkspace}
       </main>
     </div>
@@ -435,12 +530,14 @@ function ToolCard({
   title,
   desc,
   meta,
+  amberBadge,
   onClick,
 }: {
   icon: typeof LayoutGrid;
   title: string;
   desc: string;
   meta: string;
+  amberBadge?: string | null;
   onClick: () => void;
 }) {
   return (
@@ -454,11 +551,18 @@ function ToolCard({
           <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)] transition group-hover:bg-[var(--lm-brand)] group-hover:text-[var(--lm-brand-fg)]">
             <Icon size={18} strokeWidth={1.75} />
           </span>
-          <ArrowRight
-            size={14}
-            strokeWidth={1.75}
-            className="text-[var(--lm-text-muted)] transition group-hover:translate-x-0.5 group-hover:text-[var(--lm-brand-text)]"
-          />
+          <div className="flex items-center gap-1.5">
+            {amberBadge ? (
+              <span className="inline-flex items-center rounded-full border border-amber-300/80 bg-amber-50 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 tabular-nums dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-300">
+                偏差 {amberBadge}
+              </span>
+            ) : null}
+            <ArrowRight
+              size={14}
+              strokeWidth={1.75}
+              className="text-[var(--lm-text-muted)] transition group-hover:translate-x-0.5 group-hover:text-[var(--lm-brand-text)]"
+            />
+          </div>
         </div>
         <h3 className="mt-3 text-[13.5px] font-semibold text-[var(--lm-text-primary)]">
           {title}

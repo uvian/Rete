@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -19,17 +19,17 @@ use lm_proto::{
     CAP_ALLOW_RELAY, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP,
     CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_ON_DEMAND_FILE_PULL, CAP_REACTIONS, CAP_SHARE_ACTIVE,
     CAP_SHARE_CABINET, CAP_SIGNED_UPDATE, CAP_UPDATE_SEEDER, CardAction, CardActionKind,
-    ChatMessage, ClipboardPayload, ClipboardSync, ControlFrame, DEFAULT_CHUNK_SIZE, DeliveryAck,
-    DeviceCert, DeviceId, DeviceRevocation, DeviceType, EphemeralFrame, FilePullRequest,
-    FilePullResponse, FileRejectReason, GroupAnnouncement, GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS,
-    MAX_POLL_OPTIONS, MAX_RAFFLE_PARTICIPANTS, MAX_REACTION_EMOJI_BYTES,
-    MAX_SHARE_CABINETS_PER_NODE, MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeFrame,
-    PROTO_VERSION, PairingQrPayload, PairingRequest, PairingResponse, PresenceStatus,
-    ProfileRequest, ProfileSync, PublicKeyBytes, RaffleAction, RaffleActionKind, ReadReceipt,
-    ReleaseManifest, SYNC_OVERLAP_WINDOW_MS, ShareListRequest, ShareListResponse, ShareMetaRequest,
-    ShareMetaResponse, SharePullRequest, ShareSearchRequest, ShareSearchResponse, SyncRequest,
-    SyncScope, TypingIndicator, UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId,
-    has_capability,
+    ChatMessage, ClipboardPayload, ClipboardSync, ClockSourceKind, ControlFrame,
+    DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceCert, DeviceId, DeviceRevocation, DeviceType,
+    EphemeralFrame, FilePullRequest, FilePullResponse, FileRejectReason, GroupAnnouncement,
+    GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS, MAX_RAFFLE_PARTICIPANTS,
+    MAX_REACTION_EMOJI_BYTES, MAX_SHARE_CABINETS_PER_NODE, MessageKind, MessageReaction,
+    MessageRecall, NudgeAck, NudgeFrame, PROTO_VERSION, PairingQrPayload, PairingRequest,
+    PairingResponse, PresenceStatus, ProfileRequest, ProfileSync, PublicKeyBytes, RaffleAction,
+    RaffleActionKind, ReadReceipt, ReleaseManifest, SYNC_OVERLAP_WINDOW_MS, ShareListRequest,
+    ShareListResponse, ShareMetaRequest, ShareMetaResponse, SharePullRequest, ShareSearchRequest,
+    ShareSearchResponse, SyncRequest, SyncScope, TypingIndicator, UpdateAnnounce,
+    UpdatePackageRequest, UpdateQuery, UserId, has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceRecord, FileTransferRecord,
@@ -45,6 +45,11 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info};
 use zeroize::Zeroizing;
 
+use crate::clock::{
+    CLOCK_PROBE_SAMPLES, CLOCK_PROBE_TIMEOUT_MS, ClockPeerInput, ClockProbeReport, ClockSample,
+    LocalClockAuthority, MAX_ACCEPTABLE_RTT_MS, PeerClockMeasurement, aggregate_peer_samples,
+    compute_ntp_sample, evaluate_clock_consensus,
+};
 use crate::config::{AutoReplyConfig, CoreConfig};
 use crate::error::CoreError;
 use crate::events::{
@@ -296,6 +301,7 @@ impl LimesCore {
             raffle_lock: tokio::sync::Mutex::new(()),
             update_manager: Mutex::new(update_mgr),
             share_manager: Mutex::new(share_mgr),
+            clock_authority: RwLock::new(LocalClockAuthority::new_for_device(initial_device_type)),
             app_locked: AtomicBool::new(app_lock_enabled && config.lock_on_startup),
             events_tx,
             outbox_wake_tx,
@@ -5728,6 +5734,206 @@ impl LimesCore {
             }
         }
         Ok(results)
+    }
+
+    // -----------------------------------------------------------------------
+    // LAN Clock Monitoring & Controlled Calibration (Stream 0x04)
+    // -----------------------------------------------------------------------
+
+    /// Returns the effective local clock authority snapshot evaluated at the current epoch time.
+    pub fn local_clock_authority(&self) -> LocalClockAuthority {
+        self.state.local_clock_authority()
+    }
+
+    /// Updates local OS clock provenance (e.g., `w32tm` inspection) and optional L1 manual
+    /// reference toggle without modifying system time.
+    pub fn set_local_clock_authority(
+        &self,
+        os_source_kind: ClockSourceKind,
+        is_domain_joined: bool,
+        manual_reference: Option<bool>,
+    ) -> LocalClockAuthority {
+        self.state
+            .set_local_clock_authority(os_source_kind, is_domain_joined, manual_reference)
+    }
+
+    /// Records a successful user-confirmed local clock calibration timestamp, temporarily
+    /// upgrading an `LocalCmos` L4 desktop to `LanCalibrated` L3 for 24 hours.
+    pub fn mark_clock_calibrated(&self, calibrated_at_ms: u64) -> LocalClockAuthority {
+        self.state.mark_clock_calibrated(calibrated_at_ms)
+    }
+
+    /// Probes all reachable online LAN peers over Stream `0x04` using four-timestamp SNTP-style
+    /// frames (`3` samples per peer, `1500ms` timeout per sample), silently skipping unsupported
+    /// older peers, and evaluates anti-drift consensus strictly over trusted higher-stratum peers.
+    pub async fn probe_lan_clocks(
+        &self,
+        trusted_device_ids: Vec<DeviceId>,
+    ) -> Result<ClockProbeReport, CoreError> {
+        static PROBE_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let net = self.state.net()?;
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+        let local_authority = self.state.local_clock_authority();
+        let trusted_set: HashSet<DeviceId> = trusted_device_ids.into_iter().collect();
+
+        let mut seen = HashSet::new();
+        let mut target_routes = Vec::new();
+        for route in net.routes() {
+            if route.device_id == local_did
+                || !seen.insert(route.device_id)
+                || self.state.is_device_revoked(&route.device_id)
+                || self.state.is_user_blocked(&route.user_id)
+            {
+                continue;
+            }
+            target_routes.push(route);
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for route in target_routes {
+            let state = Arc::clone(&self.state);
+            let net = Arc::clone(&net);
+            let is_explicitly_trusted = trusted_set.contains(&route.device_id);
+            join_set.spawn(async move {
+                let is_own_device = state
+                    .is_verified_same_account_device(&route.device_id, &local_uid)
+                    .await;
+                let is_trusted = is_own_device || is_explicitly_trusted;
+                let mut samples: Vec<ClockSample> = Vec::with_capacity(CLOCK_PROBE_SAMPLES);
+                let mut observed_stratum: Option<u8> = None;
+                let mut observed_source: Option<ClockSourceKind> = None;
+
+                for _ in 0..CLOCK_PROBE_SAMPLES {
+                    let t1 = now_unix_ms();
+                    let nonce = PROBE_NONCE_SEQ
+                        .fetch_add(1, Ordering::Relaxed)
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ t1;
+                    let req = EphemeralFrame::ClockProbeRequest {
+                        nonce,
+                        client_send_ms: t1,
+                    };
+                    let res = tokio::time::timeout(
+                        Duration::from_millis(CLOCK_PROBE_TIMEOUT_MS),
+                        net.send_ephemeral_to_peer(route.device_id, req, true),
+                    )
+                    .await;
+                    let t4 = now_unix_ms();
+
+                    match res {
+                        Ok(Ok(Some(EphemeralFrame::ClockProbeResponse {
+                            nonce: r_nonce,
+                            client_send_ms: r_t1,
+                            server_recv_ms: t2,
+                            server_send_ms: t3,
+                            stratum,
+                            source_kind,
+                        }))) if r_nonce == nonce && r_t1 == t1 && stratum > 0 => {
+                            observed_stratum = Some(stratum);
+                            observed_source = Some(source_kind);
+                            if let Some(sample) = compute_ntp_sample(t1, t2, t3, t4) {
+                                samples.push(sample);
+                            }
+                        }
+                        // Unsupported older peers, closed streams, decode failures, or timeouts
+                        // are silently skipped without blocking the rest of the scan.
+                        Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+                            if samples.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let rejected_sample_count = samples
+                    .iter()
+                    .filter(|s| s.rtt_ms > MAX_ACCEPTABLE_RTT_MS)
+                    .count();
+                let aggregated = aggregate_peer_samples(&samples);
+                let supported = observed_stratum.is_some();
+                let eligible_as_reference = is_trusted
+                    && aggregated.is_some()
+                    && observed_stratum.is_some_and(|s| s > 0 && s < local_authority.stratum);
+
+                let device_type = match route.device_type {
+                    DeviceType::Desktop => "desktop",
+                    DeviceType::Android => "android",
+                }
+                .to_string();
+
+                let measurement = PeerClockMeasurement {
+                    user_id: id_to_hex(&route.user_id),
+                    device_id: id_to_hex(&route.device_id),
+                    display_name: route.display_name,
+                    device_name: route.device_name,
+                    device_type,
+                    is_own_device,
+                    is_trusted,
+                    supported,
+                    stratum: observed_stratum,
+                    source_kind: observed_source,
+                    offset_ms: aggregated.map(|s| s.offset_ms),
+                    rtt_ms: aggregated.map(|s| s.rtt_ms),
+                    sample_count: samples.len(),
+                    rejected_sample_count,
+                    eligible_as_reference,
+                };
+
+                let consensus_input = match (aggregated, observed_stratum, observed_source) {
+                    (Some(agg), Some(stratum), Some(source_kind)) => Some(ClockPeerInput {
+                        device_id: measurement.device_id.clone(),
+                        stratum,
+                        source_kind,
+                        offset_ms: agg.offset_ms,
+                        rtt_ms: agg.rtt_ms,
+                        is_own_device,
+                        is_explicitly_trusted,
+                    }),
+                    _ => None,
+                };
+
+                (measurement, consensus_input)
+            });
+        }
+
+        let mut peers = Vec::new();
+        let mut inputs = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((measurement, maybe_input)) = joined {
+                peers.push(measurement);
+                if let Some(input) = maybe_input {
+                    inputs.push(input);
+                }
+            }
+        }
+
+        peers.sort_by(|a, b| {
+            b.eligible_as_reference
+                .cmp(&a.eligible_as_reference)
+                .then_with(|| {
+                    a.stratum
+                        .unwrap_or(u8::MAX)
+                        .cmp(&b.stratum.unwrap_or(u8::MAX))
+                })
+                .then_with(|| {
+                    a.rtt_ms
+                        .unwrap_or(u64::MAX)
+                        .cmp(&b.rtt_ms.unwrap_or(u64::MAX))
+                })
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+
+        let checked_at_ms = now_unix_ms();
+        let consensus = evaluate_clock_consensus(&local_authority, &inputs, checked_at_ms);
+
+        Ok(ClockProbeReport {
+            checked_at_ms,
+            local_authority: local_authority.effective_at(checked_at_ms),
+            consensus,
+            peers,
+        })
     }
 
     // -----------------------------------------------------------------------

@@ -72,6 +72,327 @@ pub struct ElevatedActionResultDto {
     pub method: Option<String>,
 }
 
+/// Hard safety bound for user-confirmed OS clock adjustments (±10 years in milliseconds).
+pub const MAX_CLOCK_OFFSET_ABS_MS: i64 = 10 * 365 * 86_400_000i64;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowsClockStatusDto {
+    pub os_source_kind: lm_proto::ClockSourceKind,
+    pub is_domain_joined: bool,
+    pub source_label: String,
+    pub raw_summary: String,
+    pub checked_at_ms: i64,
+}
+
+/// Cross-platform UTC calendar parts matching Win32 `SYSTEMTIME` field layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UtcSystemTimeParts {
+    pub year: u16,
+    pub month: u16,
+    pub day_of_week: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+    pub milliseconds: u16,
+}
+
+/// Converts a Unix epoch timestamp in milliseconds to UTC calendar fields compatible with Win32
+/// `SetSystemTime`, strictly restricting years to `2020..=2100`.
+pub fn unix_ms_to_systemtime(unix_ms: i64) -> Result<UtcSystemTimeParts, String> {
+    if unix_ms < 0 {
+        return Err("目标时间早于 Unix 纪元，已拒绝校时。".to_string());
+    }
+    let ms_i128 = i128::from(unix_ms);
+    let days = ms_i128.div_euclid(86_400_000);
+    let ms_of_day = ms_i128.rem_euclid(86_400_000);
+
+    let hour = (ms_of_day / 3_600_000) as u16;
+    let minute = ((ms_of_day % 3_600_000) / 60_000) as u16;
+    let second = ((ms_of_day % 60_000) / 1_000) as u16;
+    let milliseconds = (ms_of_day % 1_000) as u16;
+    // 1970-01-01 was Thursday (4), matching Win32 wDayOfWeek (Sunday=0 .. Saturday=6).
+    let day_of_week = (days + 4).rem_euclid(7) as u16;
+
+    // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i128 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u16;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u16;
+    let year = if month <= 2 { y + 1 } else { y };
+
+    if !(2020..=2100).contains(&year) {
+        return Err(format!(
+            "计算出的目标年份 {year} 超出安全范围（2020–2100），已拒绝修改系统时间。"
+        ));
+    }
+
+    Ok(UtcSystemTimeParts {
+        year: year as u16,
+        month,
+        day_of_week,
+        day,
+        hour,
+        minute,
+        second,
+        milliseconds,
+    })
+}
+
+/// Parses localized English or Simplified Chinese `w32tm /query /status` output into
+/// `(os_source_kind, is_domain_joined, summary)`. Pure offline parsing with no network access.
+pub fn parse_w32tm_status_output(output: &str) -> (lm_proto::ClockSourceKind, bool, String) {
+    let mut source_value: Option<String> = None;
+    let mut leap_unsynced = false;
+    let mut stratum_zero = false;
+    let mut is_domain_joined = false;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{FEFF}');
+        if line.is_empty() {
+            continue;
+        }
+        let lower_line = line.to_ascii_lowercase();
+        if lower_line.contains("nt5ds")
+            || lower_line.contains("domain hierarchy")
+            || line.contains("域层次结构")
+            || line.contains("域层级")
+        {
+            is_domain_joined = true;
+        }
+
+        let Some((key_raw, val_raw)) = line.split_once(':').or_else(|| line.split_once('：'))
+        else {
+            continue;
+        };
+        let key = key_raw.trim();
+        let key_lower = key.to_ascii_lowercase();
+        let val = val_raw.trim();
+        let val_lower = val.to_ascii_lowercase();
+
+        if matches!(key_lower.as_str(), "source" | "源" | "来源" | "时间源") {
+            source_value = Some(val.to_string());
+        } else if key_lower.contains("leap")
+            || key.contains("跃点指示")
+            || key.contains("闰指示")
+            || key.contains("跳跃指示")
+        {
+            if val_lower.starts_with('3')
+                || val_lower.contains("not synchronized")
+                || val_lower.contains("unsynchronized")
+                || val.contains("未同步")
+            {
+                leap_unsynced = true;
+            }
+        } else if key_lower == "stratum" || key == "层次" || key == "层级" || key == "层" {
+            let first_token = val
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap_or("");
+            if first_token == "0" || val_lower.contains("unspecified") || val.contains("未指定")
+            {
+                stratum_zero = true;
+            }
+        }
+    }
+
+    let Some(src) = source_value else {
+        let fallback = if output.trim().is_empty() {
+            "未获取到 w32tm 状态输出，按本地 CMOS 时钟处理".to_string()
+        } else {
+            "未识别到时间源字段，按本地 CMOS 时钟处理".to_string()
+        };
+        return (
+            lm_proto::ClockSourceKind::LocalCmos,
+            is_domain_joined,
+            fallback,
+        );
+    };
+
+    let src_lower = src.to_ascii_lowercase();
+    if src_lower.contains("nt5ds") || src_lower.contains("domain") || src.contains("域控") {
+        is_domain_joined = true;
+    }
+
+    let is_local_cmos_name = src.trim().is_empty()
+        || src_lower.contains("local cmos")
+        || src_lower.contains("cmos clock")
+        || src_lower.contains("free-running")
+        || src_lower.contains("free running")
+        || src.contains("本地 CMOS")
+        || src.contains("本地 cmos")
+        || src.contains("自由运行");
+
+    if is_local_cmos_name {
+        return (
+            lm_proto::ClockSourceKind::LocalCmos,
+            is_domain_joined,
+            format!("时间源：{src}"),
+        );
+    }
+
+    if leap_unsynced || stratum_zero {
+        return (
+            lm_proto::ClockSourceKind::LocalCmos,
+            is_domain_joined,
+            format!("时间源：{src}（当前未同步）"),
+        );
+    }
+
+    let kind = lm_proto::ClockSourceKind::ExternalNtp;
+    let summary = if is_domain_joined {
+        format!("时间源：{src}（AD 域 NT5DS 同步）")
+    } else {
+        format!("时间源：{src}")
+    };
+    (kind, is_domain_joined, summary)
+}
+
+#[cfg(target_os = "windows")]
+fn system_w32tm_exe() -> std::path::PathBuf {
+    let root =
+        std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let full = std::path::PathBuf::from(root)
+        .join("System32")
+        .join("w32tm.exe");
+    if full.is_file() {
+        full
+    } else {
+        std::path::PathBuf::from("w32tm.exe")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_env_domain_joined() -> bool {
+    std::env::var("USERDNSDOMAIN")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Non-admin, strictly offline local Windows time service inspection via `w32tm /query /status`.
+#[cfg(target_os = "windows")]
+pub fn inspect_windows_clock_status() -> WindowsClockStatusDto {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let checked_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let env_domain = is_env_domain_joined();
+
+    let raw_out = std::process::Command::new(system_w32tm_exe())
+        .args(["/query", "/status"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let (ok, text) = match raw_out {
+        Ok(out) => {
+            let stdout_utf8 = std::str::from_utf8(&out.stdout).ok();
+            let stderr_utf8 = std::str::from_utf8(&out.stderr).ok();
+            if let (Some(so), Some(se)) = (stdout_utf8, stderr_utf8) {
+                (out.status.success(), format!("{so}\n{se}"))
+            } else {
+                // Non-UTF-8 console output (e.g. Simplified Chinese CP936): re-query via UTF-8
+                // PowerShell pipe without spawning any visible window or external request.
+                let ps_out = std::process::Command::new(system_powershell_exe())
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & (Join-Path $env:SystemRoot 'System32\\w32tm.exe') /query /status",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                match ps_out {
+                    Ok(p) => (
+                        p.status.success(),
+                        format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&p.stdout),
+                            String::from_utf8_lossy(&p.stderr)
+                        ),
+                    ),
+                    Err(_) => (
+                        out.status.success(),
+                        format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        ),
+                    ),
+                }
+            }
+        }
+        Err(_) => {
+            return WindowsClockStatusDto {
+                os_source_kind: lm_proto::ClockSourceKind::LocalCmos,
+                is_domain_joined: env_domain,
+                source_label: "本地 CMOS 时钟".to_string(),
+                raw_summary: "无法调用系统 w32tm.exe，按本地 CMOS 时钟处理".to_string(),
+                checked_at_ms,
+            };
+        }
+    };
+
+    if !ok {
+        let lower = text.to_ascii_lowercase();
+        let summary = if lower.contains("0x80070426")
+            || lower.contains("has not been started")
+            || text.contains("尚未启动")
+        {
+            "Windows 时间服务（W32Time）未运行，当前按本地 CMOS 时钟处理".to_string()
+        } else {
+            "Windows 时间服务暂不可用，当前按本地 CMOS 时钟处理".to_string()
+        };
+        return WindowsClockStatusDto {
+            os_source_kind: lm_proto::ClockSourceKind::LocalCmos,
+            is_domain_joined: env_domain,
+            source_label: "本地 CMOS 时钟".to_string(),
+            raw_summary: summary,
+            checked_at_ms,
+        };
+    }
+
+    let (os_source_kind, w32tm_domain, raw_summary) = parse_w32tm_status_output(&text);
+    let is_domain_joined = w32tm_domain || env_domain;
+    let source_label = match os_source_kind {
+        lm_proto::ClockSourceKind::ExternalNtp if is_domain_joined => {
+            "AD 域控 / NTP 同步".to_string()
+        }
+        lm_proto::ClockSourceKind::ExternalNtp => "系统 NTP 同步".to_string(),
+        _ => "本地 CMOS 时钟".to_string(),
+    };
+
+    WindowsClockStatusDto {
+        os_source_kind,
+        is_domain_joined,
+        source_label,
+        raw_summary,
+        checked_at_ms,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn inspect_windows_clock_status() -> WindowsClockStatusDto {
+    let checked_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    WindowsClockStatusDto {
+        os_source_kind: lm_proto::ClockSourceKind::LocalCmos,
+        is_domain_joined: false,
+        source_label: "本地 CMOS 时钟".to_string(),
+        raw_summary: "当前非 Windows 系统，默认按本地时钟处理".to_string(),
+        checked_at_ms,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shortcut Parser (cross-platform testable)
 // ---------------------------------------------------------------------------
@@ -2937,6 +3258,116 @@ fn execute_elevated_set_profile_helper(
     }
 }
 
+#[cfg(target_os = "windows")]
+fn execute_elevated_set_time_helper(raw_offset_ms: &str) -> ElevatedActionResultDto {
+    use windows_sys::Win32::Foundation::{GetLastError, SYSTEMTIME};
+    use windows_sys::Win32::System::SystemInformation::SetSystemTime;
+
+    let offset_ms = match raw_offset_ms.trim().parse::<i64>() {
+        Ok(v) => v,
+        Err(_) => {
+            return ElevatedActionResultDto {
+                ok: false,
+                code: "error".to_string(),
+                message: "无效的时间偏差参数。".to_string(),
+                method: None,
+            };
+        }
+    };
+
+    if offset_ms.unsigned_abs() > MAX_CLOCK_OFFSET_ABS_MS as u64 {
+        return ElevatedActionResultDto {
+            ok: false,
+            code: "error".to_string(),
+            message: "时间偏差超出 ±10 年安全限制，已拒绝修改系统时间。".to_string(),
+            method: None,
+        };
+    }
+
+    // Re-read current UTC epoch immediately inside the elevated helper to eliminate UAC prompt delay.
+    let now_ms = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => match i64::try_from(d.as_millis()) {
+            Ok(v) => v,
+            Err(_) => {
+                return ElevatedActionResultDto {
+                    ok: false,
+                    code: "error".to_string(),
+                    message: "当前系统时间超出可表示范围，无法校准。".to_string(),
+                    method: None,
+                };
+            }
+        },
+        Err(_) => {
+            return ElevatedActionResultDto {
+                ok: false,
+                code: "error".to_string(),
+                message: "当前系统时间早于 Unix 纪元，无法计算相对偏移。".to_string(),
+                method: None,
+            };
+        }
+    };
+
+    let Some(target_ms) = now_ms.checked_add(offset_ms) else {
+        return ElevatedActionResultDto {
+            ok: false,
+            code: "error".to_string(),
+            message: "计算目标时间时发生溢出，已拒绝校时。".to_string(),
+            method: None,
+        };
+    };
+
+    let parts = match unix_ms_to_systemtime(target_ms) {
+        Ok(p) => p,
+        Err(msg) => {
+            return ElevatedActionResultDto {
+                ok: false,
+                code: "error".to_string(),
+                message: msg,
+                method: None,
+            };
+        }
+    };
+
+    let st = SYSTEMTIME {
+        wYear: parts.year,
+        wMonth: parts.month,
+        wDayOfWeek: parts.day_of_week,
+        wDay: parts.day,
+        wHour: parts.hour,
+        wMinute: parts.minute,
+        wSecond: parts.second,
+        wMilliseconds: parts.milliseconds,
+    };
+
+    // SAFETY: `st` is a fully initialized UTC `SYSTEMTIME` struct with validated year 2020..=2100.
+    let ok = unsafe { SetSystemTime(&st) };
+    if ok == 0 {
+        // SAFETY: Read thread-local Win32 error immediately after SetSystemTime returned FALSE.
+        let code = unsafe { GetLastError() };
+        let (err_code, message) = if code == 5 || code == 1314 {
+            (
+                "gpo_blocked",
+                format!("系统策略或权限限制阻止修改系统时间（错误码 {code}）。"),
+            )
+        } else {
+            ("error", format!("修改系统时间失败（错误码 {code}）。"))
+        };
+        return ElevatedActionResultDto {
+            ok: false,
+            code: err_code.to_string(),
+            message,
+            method: Some("SetSystemTime".to_string()),
+        };
+    }
+
+    ElevatedActionResultDto {
+        ok: true,
+        code: "ok".to_string(),
+        message: "已完成系统时间校准。".to_string(),
+        method: Some("SetSystemTime".to_string()),
+    }
+}
+
 /// Entry point for the short-lived elevated child process spawned via `ShellExecuteExW("runas")`.
 /// Runs before tracing/Tokio/SQLite/single-instance initialization and returns `Some(exit_code)`
 /// strictly when invoked with `--limes-admin-helper`.
@@ -2966,6 +3397,11 @@ pub fn maybe_run_elevated_helper(args: &[String]) -> Option<i32> {
                 execute_elevated_set_profile_helper(if_index, category),
                 path,
             )
+        }
+        "set-time" => {
+            let raw_offset = args.get(3).map(String::as_str).unwrap_or("");
+            let path = args.get(4).map(std::path::PathBuf::from);
+            (execute_elevated_set_time_helper(raw_offset), path)
         }
         _ => (
             ElevatedActionResultDto {
@@ -3192,6 +3628,35 @@ pub fn set_windows_network_profile_category(
         ok: false,
         code: "unsupported".to_string(),
         message: "当前系统非 Windows，不支持切换 Windows 网络级别。".to_string(),
+        method: None,
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub fn apply_windows_clock_offset(offset_ms: i64) -> Result<ElevatedActionResultDto, String> {
+    if offset_ms.unsigned_abs() > MAX_CLOCK_OFFSET_ABS_MS as u64 {
+        return Err("时间偏差超出 ±10 年安全限制，已拒绝校准".to_string());
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "当前系统时间早于 Unix 纪元，无法计算目标时间".to_string())?
+        .as_millis();
+    let now_i64 = i64::try_from(now_ms).map_err(|_| "当前系统时间超出范围".to_string())?;
+    let target_ms = now_i64
+        .checked_add(offset_ms)
+        .ok_or_else(|| "计算目标时间溢出".to_string())?;
+    let _ = unix_ms_to_systemtime(target_ms)?;
+
+    let args = vec!["set-time".to_string(), offset_ms.to_string()];
+    run_elevated_self_helper(&args)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn apply_windows_clock_offset(_offset_ms: i64) -> Result<ElevatedActionResultDto, String> {
+    Ok(ElevatedActionResultDto {
+        ok: false,
+        code: "unsupported".to_string(),
+        message: "当前系统非 Windows，不支持自动校准系统时间。".to_string(),
         method: None,
     })
 }
@@ -3628,5 +4093,120 @@ mod tests {
         assert_eq!(code_gpo, "gpo_blocked");
         let (code_pol, _) = classify_network_error_message("无法修改，受组策略管理", Some(1));
         assert_eq!(code_pol, "gpo_blocked");
+    }
+
+    #[test]
+    fn unix_ms_to_systemtime_handles_leap_years_and_bounds() {
+        // Lower bound: 2020-01-01T00:00:00.000Z (Wednesday = 3)
+        let d2020 = unix_ms_to_systemtime(1_577_836_800_000).expect("2020-01-01");
+        assert_eq!(
+            d2020,
+            UtcSystemTimeParts {
+                year: 2020,
+                month: 1,
+                day_of_week: 3,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                milliseconds: 0,
+            }
+        );
+
+        // Leap day: 2024-02-29T23:59:59.987Z (Thursday = 4)
+        let leap = unix_ms_to_systemtime(1_709_251_199_987).expect("2024-02-29");
+        assert_eq!(leap.year, 2024);
+        assert_eq!(leap.month, 2);
+        assert_eq!(leap.day, 29);
+        assert_eq!(leap.day_of_week, 4);
+        assert_eq!(leap.hour, 23);
+        assert_eq!(leap.minute, 59);
+        assert_eq!(leap.second, 59);
+        assert_eq!(leap.milliseconds, 987);
+
+        // Day after leap day: 2024-03-01T00:00:00.000Z (Friday = 5)
+        let mar1 = unix_ms_to_systemtime(1_709_251_200_000).expect("2024-03-01");
+        assert_eq!(
+            (mar1.year, mar1.month, mar1.day, mar1.day_of_week),
+            (2024, 3, 1, 5)
+        );
+
+        // 2100 is NOT a leap year: 2100-02-28T00:00:00Z + 1 day -> 2100-03-01.
+        let feb28_2100 = unix_ms_to_systemtime(4_107_456_000_000).expect("2100-02-28");
+        assert_eq!(
+            (feb28_2100.year, feb28_2100.month, feb28_2100.day),
+            (2100, 2, 28)
+        );
+        let mar1_2100 = unix_ms_to_systemtime(4_107_456_000_000 + 86_400_000).expect("2100-03-01");
+        assert_eq!(
+            (mar1_2100.year, mar1_2100.month, mar1_2100.day),
+            (2100, 3, 1)
+        );
+
+        // Upper bound: 2100-12-31T23:59:59.999Z
+        let max_ok = unix_ms_to_systemtime(4_133_980_799_999).expect("2100-12-31");
+        assert_eq!(
+            (max_ok.year, max_ok.month, max_ok.day, max_ok.milliseconds),
+            (2100, 12, 31, 999)
+        );
+
+        // Out of range rejected.
+        assert!(unix_ms_to_systemtime(-1).is_err());
+        assert!(unix_ms_to_systemtime(1_577_836_799_999).is_err()); // 2019-12-31
+        assert!(unix_ms_to_systemtime(4_133_980_800_000).is_err()); // 2101-01-01
+    }
+
+    #[test]
+    fn parse_w32tm_status_supports_english_chinese_and_domain() {
+        let en_ntp = "\
+Leap Indicator: 0(no warning)\n\
+Stratum: 4 (secondary reference - syncd by (S)NTP)\n\
+Source: time.windows.com,0x9\n";
+        let (k, d, _) = parse_w32tm_status_output(en_ntp);
+        assert_eq!(k, lm_proto::ClockSourceKind::ExternalNtp);
+        assert!(!d);
+
+        let en_cmos = "\
+Leap Indicator: 3(not synchronized)\n\
+Stratum: 0 (unspecified)\n\
+Source: Local CMOS Clock\n";
+        let (k2, d2, _) = parse_w32tm_status_output(en_cmos);
+        assert_eq!(k2, lm_proto::ClockSourceKind::LocalCmos);
+        assert!(!d2);
+
+        let en_unsync_ntp = "\
+Leap Indicator: 3(not synchronized)\n\
+Stratum: 3 (secondary reference)\n\
+Source: ntp.aliyun.com,0x8\n";
+        let (k3, _, _) = parse_w32tm_status_output(en_unsync_ntp);
+        assert_eq!(k3, lm_proto::ClockSourceKind::LocalCmos);
+
+        let zh_ntp = "\
+跃点指示符: 0(无警告)\n\
+层次: 4 (次引用 - 与(S)NTP 同步)\n\
+源: time.windows.com,0x9\n";
+        let (k4, d4, _) = parse_w32tm_status_output(zh_ntp);
+        assert_eq!(k4, lm_proto::ClockSourceKind::ExternalNtp);
+        assert!(!d4);
+
+        let zh_cmos = "\
+跃点指示符：3(未同步)\n\
+层次：0 (未指定)\n\
+源：本地 CMOS 时钟\n";
+        let (k5, d5, _) = parse_w32tm_status_output(zh_cmos);
+        assert_eq!(k5, lm_proto::ClockSourceKind::LocalCmos);
+        assert!(!d5);
+
+        let domain = "\
+Leap Indicator: 0(no warning)\n\
+Stratum: 2 (secondary reference)\n\
+Type: NT5DS\n\
+Source: dc01.corp.local\n";
+        let (k6, d6, _) = parse_w32tm_status_output(domain);
+        assert_eq!(k6, lm_proto::ClockSourceKind::ExternalNtp);
+        assert!(d6);
+
+        let (k7, _, _) = parse_w32tm_status_output("");
+        assert_eq!(k7, lm_proto::ClockSourceKind::LocalCmos);
     }
 }

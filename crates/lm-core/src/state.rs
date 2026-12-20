@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use lm_crypto::verify_device_cert;
 use lm_net::{DirectNetNode, FileOfferDecision, TransferStopToken};
 use lm_proto::{
-    CardAction, CardActionKind, ChatMessage, DeviceCert, DeviceId, DeviceType, GroupMetaSync,
-    HashBytes, MAX_CARD_TEXT_CHARS, MAX_POLL_OPTIONS, MessageKind, MessageReaction, PresenceStatus,
-    ProfileSync, PublicKeyBytes, ReadReceipt, SyncBatch, SyncScope, UserId,
+    CardAction, CardActionKind, ChatMessage, ClockSourceKind, DeviceCert, DeviceId, DeviceType,
+    GroupMetaSync, HashBytes, MAX_CARD_TEXT_CHARS, MAX_POLL_OPTIONS, MessageKind, MessageReaction,
+    PresenceStatus, ProfileSync, PublicKeyBytes, ReadReceipt, SyncBatch, SyncScope, UserId,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeviceKind, DeviceRecord, MessageReactionRecord,
@@ -22,6 +22,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::debug;
 use zeroize::Zeroizing;
 
+use crate::clock::LocalClockAuthority;
 use crate::config::{AutoReplyConfig, CoreConfig, FileTransferPolicyConfig};
 use crate::error::CoreError;
 use crate::events::CoreEvent;
@@ -146,6 +147,7 @@ pub struct SharedCoreState {
     pub raffle_lock: tokio::sync::Mutex<()>,
     pub update_manager: Mutex<UpdateManagerState>,
     pub share_manager: Mutex<ShareManagerState>,
+    pub clock_authority: RwLock<LocalClockAuthority>,
     pub app_locked: AtomicBool,
     pub events_tx: broadcast::Sender<CoreEvent>,
     pub outbox_wake_tx: mpsc::Sender<Option<UserId>>,
@@ -437,6 +439,38 @@ impl SharedCoreState {
             .read()
             .map(|p| p.presence)
             .unwrap_or(PresenceStatus::Online)
+    }
+
+    pub fn local_clock_authority(&self) -> LocalClockAuthority {
+        let now_ms = now_unix_ms();
+        match self.clock_authority.read() {
+            Ok(g) => g.effective_at(now_ms),
+            Err(p) => p.into_inner().effective_at(now_ms),
+        }
+    }
+
+    pub fn set_local_clock_authority(
+        &self,
+        os_source_kind: ClockSourceKind,
+        is_domain_joined: bool,
+        manual_reference: Option<bool>,
+    ) -> LocalClockAuthority {
+        let now_ms = now_unix_ms();
+        let mut guard = match self.clock_authority.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.update_authority(os_source_kind, is_domain_joined, manual_reference, now_ms);
+        guard.clone()
+    }
+
+    pub fn mark_clock_calibrated(&self, calibrated_at_ms: u64) -> LocalClockAuthority {
+        let mut guard = match self.clock_authority.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.mark_calibrated(calibrated_at_ms);
+        guard.clone()
     }
 
     pub fn local_profile_snapshot(&self) -> LocalProfileState {

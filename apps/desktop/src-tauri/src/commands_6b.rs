@@ -14,7 +14,10 @@ use std::sync::atomic::Ordering;
 
 use base64::Engine as _;
 
-use lm_core::{AutoReplyConfig, LimesCore, SELF_CONV_ID, hex_to_id, id_to_hex};
+use lm_core::{
+    AutoReplyConfig, ClockConsensusReport, LimesCore, LocalClockAuthority, PeerClockMeasurement,
+    SELF_CONV_ID, hex_to_id, id_to_hex,
+};
 use lm_net::Route;
 use lm_proto::PresenceStatus;
 use lm_storage::{
@@ -48,9 +51,10 @@ use crate::nudge::{
 use crate::qr::encode_qr_svg;
 use crate::state::DesktopAppState;
 use crate::system_win::{
-    ElevatedActionResultDto, NetworkDiagnosticReportDto, ShortcutStatusDto,
-    configure_windows_firewall, diagnose_windows_network, is_windows_autostart_enabled,
-    set_windows_autostart, set_windows_network_profile_category,
+    ElevatedActionResultDto, NetworkDiagnosticReportDto, ShortcutStatusDto, WindowsClockStatusDto,
+    apply_windows_clock_offset, configure_windows_firewall, diagnose_windows_network,
+    inspect_windows_clock_status, is_windows_autostart_enabled, set_windows_autostart,
+    set_windows_network_profile_category,
 };
 
 fn err_str(err: impl std::fmt::Display) -> String {
@@ -1827,6 +1831,87 @@ pub async fn set_windows_network_profile_category_cmd(
     })
     .await
     .map_err(err_str)?
+}
+
+// ---------------------------------------------------------------------------
+// 8. LAN Clock Monitoring & Controlled OS Time Calibration
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClockProbeResponseDto {
+    pub checked_at_ms: u64,
+    pub local_authority: LocalClockAuthority,
+    pub consensus: ClockConsensusReport,
+    pub peers: Vec<PeerClockMeasurement>,
+    pub os_status: WindowsClockStatusDto,
+}
+
+#[tauri::command]
+pub async fn probe_lan_clocks_cmd(
+    state: State<'_, DesktopAppState>,
+    trusted_device_ids: Vec<String>,
+) -> Result<ClockProbeResponseDto, String> {
+    let os_status = tokio::task::spawn_blocking(inspect_windows_clock_status)
+        .await
+        .map_err(err_str)?;
+    state.core.set_local_clock_authority(
+        os_status.os_source_kind,
+        os_status.is_domain_joined,
+        None,
+    );
+
+    let trusted_ids = trusted_device_ids
+        .into_iter()
+        .filter_map(|hex| hex_to_id(&hex).ok())
+        .collect();
+    let report = state
+        .core
+        .probe_lan_clocks(trusted_ids)
+        .await
+        .map_err(err_str)?;
+
+    Ok(ClockProbeResponseDto {
+        checked_at_ms: report.checked_at_ms,
+        local_authority: report.local_authority,
+        consensus: report.consensus,
+        peers: report.peers,
+        os_status,
+    })
+}
+
+#[tauri::command]
+pub async fn set_clock_manual_reference_cmd(
+    state: State<'_, DesktopAppState>,
+    enabled: bool,
+) -> Result<LocalClockAuthority, String> {
+    let os_status = tokio::task::spawn_blocking(inspect_windows_clock_status)
+        .await
+        .map_err(err_str)?;
+    Ok(state.core.set_local_clock_authority(
+        os_status.os_source_kind,
+        os_status.is_domain_joined,
+        Some(enabled),
+    ))
+}
+
+#[tauri::command]
+pub async fn apply_windows_clock_offset_cmd(
+    state: State<'_, DesktopAppState>,
+    offset_ms: i64,
+) -> Result<ElevatedActionResultDto, String> {
+    let result = tokio::task::spawn_blocking(move || apply_windows_clock_offset(offset_ms))
+        .await
+        .map_err(err_str)??;
+
+    if result.ok {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        state.core.mark_clock_calibrated(now_ms);
+    }
+
+    Ok(result)
 }
 
 pub(crate) fn redact_sensitive_text(raw: &str, network_id: &str) -> String {
