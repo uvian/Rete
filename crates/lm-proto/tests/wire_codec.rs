@@ -1003,3 +1003,151 @@ fn file_pull_control_frames_append_at_end_with_capability_bit() {
         .is_ok()
     );
 }
+
+#[test]
+fn file_transfer_meta_sync_roundtrip_validation_and_compat() {
+    use lm_proto::{
+        CAP_MULTI_DEVICE_FILE_PULL, FileTransferMetaItem, FileTransferMetaSync, MAX_CHUNK_SIZE,
+        MAX_FILE_TRANSFER_META_ITEMS,
+    };
+
+    assert_eq!(CAP_MULTI_DEVICE_FILE_PULL, 1 << 12);
+    assert!(has_capability(
+        CAP_DEFAULT_DESKTOP,
+        CAP_MULTI_DEVICE_FILE_PULL
+    ));
+    assert!(has_capability(
+        CAP_DEFAULT_ANDROID,
+        CAP_MULTI_DEVICE_FILE_PULL
+    ));
+    // Existing capability bits stay intact.
+    assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_ON_DEMAND_FILE_PULL));
+    assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_ON_DEMAND_FILE_PULL));
+
+    // Confirm preceding variant discriminants stay frozen (29 = FilePullRequest, 30 = FilePullResponse).
+    assert_eq!(
+        encode_postcard(&ControlFrame::FilePullRequest(FilePullRequest {
+            transfer_id: "t1".to_string(),
+        }))
+        .unwrap()[0],
+        29
+    );
+    assert_eq!(
+        encode_postcard(&ControlFrame::FilePullResponse(
+            FilePullResponse::Accepted {
+                transfer_id: "t1".to_string(),
+                file_name: "a.bin".to_string(),
+                total_size: 1,
+            }
+        ))
+        .unwrap()[0],
+        30
+    );
+
+    let item = FileTransferMetaItem {
+        transfer_id: "01JTR0001".to_string(),
+        msg_id: "01JMSG0001".to_string(),
+        conv_id: "dm:0123456789abcdef".to_string(),
+        sender_uid: [0x11; 32],
+        sender_did: [0x22; 32],
+        origin_peer_did: [0x33; 32],
+        file_name: "控规总图_v4.dwg".to_string(),
+        rel_path: "2026总图/a..b/控规总图_v4.dwg".to_string(),
+        total_size: 42 * 1024 * 1024,
+        chunk_size: DEFAULT_CHUNK_SIZE,
+        blake3_hash: Some([0xAB; 32]),
+        created_at_ms: 1_766_000_123_456,
+    };
+    item.validate().unwrap();
+
+    let sync_frame = ControlFrame::FileTransferMetaSync(FileTransferMetaSync {
+        items: vec![item.clone()],
+    });
+    let encoded_raw = encode_postcard(&sync_frame).unwrap();
+    assert_eq!(encoded_raw[0], 31);
+
+    let wire = encode_length_prefixed(&sync_frame, MAX_CONTROL_FRAME_BYTES).unwrap();
+    let (decoded, consumed): (ControlFrame, usize) =
+        decode_length_prefixed(&wire, MAX_CONTROL_FRAME_BYTES).unwrap();
+    assert_eq!(consumed, wire.len());
+    assert_eq!(decoded, sync_frame);
+
+    // Boundary rejections.
+    let too_many = FileTransferMetaSync {
+        items: vec![item.clone(); MAX_FILE_TRANSFER_META_ITEMS + 1],
+    };
+    assert!(matches!(
+        too_many.validate(),
+        Err(ProtoError::FieldTooLong {
+            field: "items",
+            max: 500,
+            ..
+        })
+    ));
+
+    let mut bad = item.clone();
+    bad.transfer_id = "  ".to_string();
+    assert!(bad.validate().is_err());
+
+    let mut bad = item.clone();
+    bad.transfer_id = "t".repeat(129);
+    assert!(bad.validate().is_err());
+
+    let mut bad = item.clone();
+    bad.msg_id = String::new();
+    assert!(bad.validate().is_err());
+
+    let mut bad = item.clone();
+    bad.msg_id = "m".repeat(129);
+    assert!(bad.validate().is_err());
+
+    let mut bad = item.clone();
+    bad.conv_id = String::new();
+    assert!(bad.validate().is_err());
+
+    let mut bad = item.clone();
+    bad.conv_id = "c".repeat(129);
+    assert!(bad.validate().is_err());
+
+    for bad_name in ["", "   ", "a/b.txt", "a\\b.txt", "a\0b.txt"] {
+        let mut bad = item.clone();
+        bad.file_name = bad_name.to_string();
+        assert!(
+            bad.validate().is_err(),
+            "expected error for file_name={bad_name:?}"
+        );
+    }
+    let mut bad = item.clone();
+    bad.file_name = "f".repeat(256);
+    assert!(bad.validate().is_err());
+
+    let mut bad = item.clone();
+    bad.chunk_size = 0;
+    assert!(bad.validate().is_err());
+
+    let mut bad = item.clone();
+    bad.chunk_size = MAX_CHUNK_SIZE + 1;
+    assert!(bad.validate().is_err());
+
+    let mut bad = item.clone();
+    bad.rel_path = "r".repeat(513);
+    assert!(bad.validate().is_err());
+
+    for bad_rel in [
+        "../secret.txt",
+        "dir/../secret.txt",
+        "dir\\..\\secret.txt",
+        "/etc/passwd",
+        "\\Windows\\win.ini",
+        "C:\\Windows\\win.ini",
+        "d:/data/file.txt",
+        "a\0b/file.txt",
+    ] {
+        let mut bad = item.clone();
+        bad.rel_path = bad_rel.to_string();
+        assert!(
+            bad.validate().is_err(),
+            "expected error for rel_path={bad_rel:?}"
+        );
+    }
+}

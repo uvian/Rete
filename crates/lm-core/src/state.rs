@@ -9,13 +9,16 @@ use std::time::{Duration, Instant};
 use lm_crypto::verify_device_cert;
 use lm_net::{DirectNetNode, FileOfferDecision, TransferStopToken};
 use lm_proto::{
-    CardAction, CardActionKind, ChatMessage, ClockSourceKind, DeviceCert, DeviceId, DeviceType,
-    GroupMetaSync, HashBytes, MAX_CARD_TEXT_CHARS, MAX_POLL_OPTIONS, MessageKind, MessageReaction,
-    PresenceStatus, ProfileSync, PublicKeyBytes, ReadReceipt, SyncBatch, SyncScope, UserId,
+    CAP_MULTI_DEVICE_FILE_PULL, CardAction, CardActionKind, ChatMessage, ClockSourceKind,
+    ControlFrame, DeviceCert, DeviceId, DeviceType, FileTransferMetaItem, FileTransferMetaSync,
+    GroupMetaSync, HashBytes, MAX_CARD_TEXT_CHARS, MAX_CHUNK_SIZE, MAX_FILE_TRANSFER_META_ITEMS,
+    MAX_POLL_OPTIONS, MessageKind, MessageReaction, PresenceStatus, ProfileSync, PublicKeyBytes,
+    ReadReceipt, SyncBatch, SyncScope, UserId,
 };
 use lm_storage::{
-    ConversationRecord, ConversationType, DeviceKind, DeviceRecord, MessageReactionRecord,
-    MessageRecord, MessageStatus, MessageType, PeerRecord, Storage, SyncCursorRecord,
+    ConversationRecord, ConversationType, DeviceKind, DeviceRecord, FileTransferRecord,
+    MessageReactionRecord, MessageRecord, MessageStatus, MessageType, PeerRecord, Storage,
+    SyncCursorRecord, TransferDirection,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -577,22 +580,36 @@ impl SharedCoreState {
     }
 
     /// Returns all currently reachable, non-revoked online `DeviceId`s belonging to `user_id`
-    /// (excluding our own local device).
+    /// (excluding our own local device), deterministically ordered by:
+    /// 1. `DeviceType::Desktop` before `DeviceType::Android`
+    /// 2. `Route::Direct(_)` before `Route::Relayed { .. }`
+    /// 3. `device_id` lexicographic order
     pub fn online_devices_for_user(&self, user_id: &UserId) -> Vec<DeviceId> {
         let Ok(net) = self.net() else {
             return Vec::new();
         };
         let local_did = self.local_device_id();
-        let mut out = Vec::new();
-        for route in net.routes() {
-            if route.user_id == *user_id
-                && route.device_id != local_did
-                && !self.is_device_revoked(&route.device_id)
-            {
-                out.push(route.device_id);
-            }
-        }
-        out
+        let mut matched: Vec<_> = net
+            .routes()
+            .into_iter()
+            .filter(|route| {
+                route.user_id == *user_id
+                    && route.device_id != local_did
+                    && !self.is_device_revoked_for_user(user_id, &route.device_id)
+            })
+            .collect();
+        matched.sort_by_key(|route| {
+            let type_rank = match route.device_type {
+                DeviceType::Desktop => 0u8,
+                DeviceType::Android => 1u8,
+            };
+            let route_rank = match route.route {
+                lm_net::Route::Direct(_) => 0u8,
+                lm_net::Route::Relayed { .. } => 1u8,
+            };
+            (type_rank, route_rank, route.device_id)
+        });
+        matched.into_iter().map(|route| route.device_id).collect()
     }
 
     /// Returns all currently reachable, non-revoked online own devices (same `UserID`, different `DeviceID`).
@@ -2270,5 +2287,189 @@ pub fn detect_avatar_mime(bytes: &[u8]) -> &'static str {
         "image/gif"
     } else {
         "image/png"
+    }
+}
+
+/// Returns `true` for empty or internal reserved transfer message IDs that must never be
+/// synchronized across same-account devices as user file cards.
+pub(crate) fn is_system_transfer_msg_id(msg_id: &str) -> bool {
+    let trimmed = msg_id.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with("__limes_update__:")
+        || trimmed.starts_with("__limes_share__:")
+}
+
+/// Builds a validated [`FileTransferMetaItem`] from a persisted message + transfer pair,
+/// healing `lm-net`'s `sender_uid == sender_did` placeholder when the sender's `UserId` can be
+/// resolved from runtime routing state or the local `devices` table.
+pub(crate) async fn build_file_transfer_meta_item(
+    state: &Arc<SharedCoreState>,
+    msg: &MessageRecord,
+    ft: &FileTransferRecord,
+    fallback_peer_did: Option<DeviceId>,
+) -> Option<FileTransferMetaItem> {
+    if is_system_transfer_msg_id(&ft.msg_id) || ft.transfer_id.trim().is_empty() {
+        return None;
+    }
+
+    let local_uid = state.local_user_id();
+    let local_did = state.local_device_id();
+    let raw_sender_did = hex_to_id(&msg.sender_did).ok().or(fallback_peer_did);
+
+    let (conv_id, sender_uid, sender_did) = if msg.sender_uid.eq_ignore_ascii_case(&msg.sender_did)
+    {
+        let resolved_uid = if let Some(did) = raw_sender_did {
+            match state.user_for_device(&did) {
+                Some(uid) => Some(uid),
+                None => state
+                    .storage
+                    .get_device(id_to_hex(&did))
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|d| hex_to_id(&d.user_id).ok()),
+            }
+        } else {
+            None
+        };
+        if let (Some(uid), Some(did)) = (resolved_uid, raw_sender_did) {
+            let placeholder_conv = format!("dm:{}", msg.sender_did);
+            let conv = if msg.conv_id.eq_ignore_ascii_case(&placeholder_conv) {
+                if uid == local_uid {
+                    SELF_CONV_ID.to_string()
+                } else {
+                    dm_conv_id(&uid)
+                }
+            } else {
+                msg.conv_id.clone()
+            };
+            (conv, uid, did)
+        } else {
+            let uid = hex_to_id(&msg.sender_uid).ok()?;
+            (
+                msg.conv_id.clone(),
+                uid,
+                raw_sender_did.unwrap_or(local_did),
+            )
+        }
+    } else {
+        let uid = hex_to_id(&msg.sender_uid).ok()?;
+        (
+            msg.conv_id.clone(),
+            uid,
+            raw_sender_did.unwrap_or(local_did),
+        )
+    };
+
+    let origin_peer_did = match ft.direction {
+        TransferDirection::Send => local_did,
+        TransferDirection::Recv => hex_to_id(&ft.peer_did)
+            .ok()
+            .or(fallback_peer_did)
+            .unwrap_or(sender_did),
+    };
+
+    let blake3_hash = ft.blake3_hash.as_deref().and_then(|h| hex_to_id(h).ok());
+    let chunk_size = ft.chunk_size.clamp(1, MAX_CHUNK_SIZE);
+    let created_at_ms = msg.created_at.max(0) as u64;
+
+    let item = FileTransferMetaItem {
+        transfer_id: ft.transfer_id.clone(),
+        msg_id: ft.msg_id.clone(),
+        conv_id,
+        sender_uid,
+        sender_did,
+        origin_peer_did,
+        file_name: ft.file_name.clone(),
+        rel_path: ft.rel_path.clone(),
+        total_size: ft.total_size,
+        chunk_size,
+        blake3_hash,
+        created_at_ms,
+    };
+    item.validate().ok()?;
+    Some(item)
+}
+
+/// Pushes chunked `FileTransferMetaSync` batches to a single own device gated by
+/// `CAP_MULTI_DEVICE_FILE_PULL`.
+pub(crate) async fn push_file_transfer_meta_to_device(
+    state: Arc<SharedCoreState>,
+    target_did: DeviceId,
+    items: Vec<FileTransferMetaItem>,
+) {
+    if items.is_empty() || target_did == state.local_device_id() {
+        return;
+    }
+    let Ok(net) = state.net() else {
+        return;
+    };
+    for chunk in items.chunks(MAX_FILE_TRANSFER_META_ITEMS) {
+        let sync = FileTransferMetaSync {
+            items: chunk.to_vec(),
+        };
+        if let Err(err) = sync.validate() {
+            tracing::warn!(%err, "skipping invalid outbound FileTransferMetaSync batch");
+            continue;
+        }
+        if let Err(err) = net
+            .send_control_frame_to_peer_if_capable(
+                target_did,
+                CAP_MULTI_DEVICE_FILE_PULL,
+                ControlFrame::FileTransferMetaSync(sync),
+                false,
+            )
+            .await
+        {
+            debug!(
+                target_did = %id_to_hex(&target_did),
+                %err,
+                "failed pushing FileTransferMetaSync to own device"
+            );
+        }
+    }
+}
+
+/// Broadcasts chunked `FileTransferMetaSync` batches to all other online devices belonging to
+/// our own `UserId` that advertise `CAP_MULTI_DEVICE_FILE_PULL`.
+pub(crate) async fn push_file_transfer_meta_to_own_devices(
+    state: Arc<SharedCoreState>,
+    items: Vec<FileTransferMetaItem>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let targets = state.own_other_online_devices();
+    if targets.is_empty() {
+        return;
+    }
+    let Ok(net) = state.net() else {
+        return;
+    };
+    for chunk in items.chunks(MAX_FILE_TRANSFER_META_ITEMS) {
+        let sync = FileTransferMetaSync {
+            items: chunk.to_vec(),
+        };
+        if let Err(err) = sync.validate() {
+            tracing::warn!(%err, "skipping invalid outbound FileTransferMetaSync batch");
+            continue;
+        }
+        for target_did in &targets {
+            if let Err(err) = net
+                .send_control_frame_to_peer_if_capable(
+                    *target_did,
+                    CAP_MULTI_DEVICE_FILE_PULL,
+                    ControlFrame::FileTransferMetaSync(sync.clone()),
+                    false,
+                )
+                .await
+            {
+                debug!(
+                    target_did = %id_to_hex(target_did),
+                    %err,
+                    "failed broadcasting FileTransferMetaSync to own device"
+                );
+            }
+        }
     }
 }

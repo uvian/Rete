@@ -4,13 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     DOMAIN_GROUP_MEMBERS_V1, DeviceCert, DeviceId, DeviceRevocation, HashBytes,
-    MAX_ANNOUNCEMENT_BYTES, MAX_APP_VERSION_BYTES, MAX_CARD_TEXT_CHARS, MAX_DEPARTMENT_BYTES,
-    MAX_DISPLAY_NAME_BYTES, MAX_NUDGE_MESSAGE_CHARS, MAX_OFFLINE_NOTICE_BYTES, MAX_POLL_OPTIONS,
-    MAX_RAFFLE_ITEM_CHARS, MAX_RAFFLE_PARTICIPANTS, MAX_RAFFLE_POOL_ITEMS,
-    MAX_REACTION_EMOJI_BYTES, MAX_STATUS_TEXT_BYTES, PresenceStatus, ProtoError, ShareListRequest,
-    ShareListResponse, ShareMetaRequest, ShareMetaResponse, SharePullRequest, SharePullResponse,
-    ShareSearchRequest, ShareSearchResponse, SignatureBytes, UpdateAnnounce, UpdatePackageRequest,
-    UpdateQuery, UserId,
+    MAX_ANNOUNCEMENT_BYTES, MAX_APP_VERSION_BYTES, MAX_CARD_TEXT_CHARS, MAX_CHUNK_SIZE,
+    MAX_DEPARTMENT_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_FILE_TRANSFER_META_ITEMS,
+    MAX_NUDGE_MESSAGE_CHARS, MAX_OFFLINE_NOTICE_BYTES, MAX_POLL_OPTIONS, MAX_RAFFLE_ITEM_CHARS,
+    MAX_RAFFLE_PARTICIPANTS, MAX_RAFFLE_POOL_ITEMS, MAX_REACTION_EMOJI_BYTES,
+    MAX_STATUS_TEXT_BYTES, PresenceStatus, ProtoError, ShareListRequest, ShareListResponse,
+    ShareMetaRequest, ShareMetaResponse, SharePullRequest, SharePullResponse, ShareSearchRequest,
+    ShareSearchResponse, SignatureBytes, UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId,
 };
 
 /// Top-level enum for all frames exchanged over Stream `0x01` (Control & Chat).
@@ -63,6 +63,126 @@ pub enum ControlFrame {
     FilePullRequest(FilePullRequest),
     /// Appended at end for backward compatibility (gated by `CAP_ON_DEMAND_FILE_PULL`).
     FilePullResponse(FilePullResponse),
+    /// Appended at end for backward compatibility (gated by `CAP_MULTI_DEVICE_FILE_PULL`).
+    FileTransferMetaSync(FileTransferMetaSync),
+}
+
+/// Single file or folder-entry metadata card synchronized across devices belonging to the same `UserId`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTransferMetaItem {
+    pub transfer_id: String,
+    pub msg_id: String,
+    pub conv_id: String,
+    pub sender_uid: UserId,
+    pub sender_did: DeviceId,
+    pub origin_peer_did: DeviceId,
+    pub file_name: String,
+    pub rel_path: String,
+    pub total_size: u64,
+    pub chunk_size: u32,
+    pub blake3_hash: Option<HashBytes>,
+    pub created_at_ms: u64,
+}
+
+impl FileTransferMetaItem {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.transfer_id.trim().is_empty() || self.transfer_id.len() > 128 {
+            return Err(ProtoError::InvalidField {
+                field: "transfer_id",
+                reason: "must be non-empty and <= 128 bytes",
+            });
+        }
+        if self.msg_id.trim().is_empty() || self.msg_id.len() > 128 {
+            return Err(ProtoError::InvalidField {
+                field: "msg_id",
+                reason: "must be non-empty and <= 128 bytes",
+            });
+        }
+        if self.conv_id.trim().is_empty() || self.conv_id.len() > 128 {
+            return Err(ProtoError::InvalidField {
+                field: "conv_id",
+                reason: "must be non-empty and <= 128 bytes",
+            });
+        }
+        if self.file_name.trim().is_empty() || self.file_name.len() > 255 {
+            return Err(ProtoError::InvalidField {
+                field: "file_name",
+                reason: "must be non-empty and <= 255 bytes",
+            });
+        }
+        if self.file_name.contains('\0')
+            || self.file_name.contains('/')
+            || self.file_name.contains('\\')
+        {
+            return Err(ProtoError::InvalidField {
+                field: "file_name",
+                reason: "must not contain path separators or NUL",
+            });
+        }
+        if !(1..=MAX_CHUNK_SIZE).contains(&self.chunk_size) {
+            return Err(ProtoError::InvalidField {
+                field: "chunk_size",
+                reason: "must be within 1..=MAX_CHUNK_SIZE",
+            });
+        }
+        if self.rel_path.len() > 512 {
+            return Err(ProtoError::FieldTooLong {
+                field: "rel_path",
+                actual: self.rel_path.len(),
+                max: 512,
+            });
+        }
+        if !self.rel_path.is_empty() {
+            if self.rel_path.contains('\0') {
+                return Err(ProtoError::InvalidField {
+                    field: "rel_path",
+                    reason: "must not contain NUL",
+                });
+            }
+            if self.rel_path.starts_with('/') || self.rel_path.starts_with('\\') {
+                return Err(ProtoError::InvalidField {
+                    field: "rel_path",
+                    reason: "must not start with an absolute path separator",
+                });
+            }
+            let bytes = self.rel_path.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return Err(ProtoError::InvalidField {
+                    field: "rel_path",
+                    reason: "must not start with a drive letter prefix",
+                });
+            }
+            if self.rel_path.split(['/', '\\']).any(|seg| seg == "..") {
+                return Err(ProtoError::InvalidField {
+                    field: "rel_path",
+                    reason: "must not contain parent directory traversal '..'",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Batch of same-account file transfer metadata items (gated by `CAP_MULTI_DEVICE_FILE_PULL`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTransferMetaSync {
+    pub items: Vec<FileTransferMetaItem>,
+}
+
+impl FileTransferMetaSync {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.items.len() > MAX_FILE_TRANSFER_META_ITEMS {
+            return Err(ProtoError::FieldTooLong {
+                field: "items",
+                actual: self.items.len(),
+                max: MAX_FILE_TRANSFER_META_ITEMS,
+            });
+        }
+        for item in &self.items {
+            item.validate()?;
+        }
+        Ok(())
+    }
 }
 
 /// Request asking the original sender to re-stream a previously offered (`pending_manual`)

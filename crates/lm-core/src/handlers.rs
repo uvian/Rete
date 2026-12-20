@@ -17,14 +17,15 @@ use lm_net::{
     PairingFuture, PairingHandler, PeerCertIdentity, SendFileRequest, TransferStopToken,
 };
 use lm_proto::{
-    CAP_COLLAB_CARDS, CAP_INTERACTIVE_RAFFLE, CAP_REACTIONS, CardAction, ChatMessage, ControlFrame,
-    DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceId, EphemeralFrame, FileOffer, FilePullRequest,
-    FilePullResponse, FileRejectReason, HandshakeRejectReason, MAX_CHUNK_SIZE, MessageKind,
-    MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus, PairingClientHello, PairingRequest,
-    PairingResponse, PairingServerHello, PresenceStatus, RaffleAction, RaffleActionKind,
-    ShareErrorCode, ShareListRequest, ShareListResponse, ShareMetaRequest, ShareMetaResponse,
-    SharePullRequest, SharePullResponse, ShareSearchRequest, ShareSearchResponse, SyncBatch,
-    SyncScope, UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId, has_capability,
+    CAP_COLLAB_CARDS, CAP_INTERACTIVE_RAFFLE, CAP_MULTI_DEVICE_FILE_PULL, CAP_REACTIONS,
+    CardAction, ChatMessage, ControlFrame, DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceId,
+    EphemeralFrame, FileOffer, FilePullRequest, FilePullResponse, FileRejectReason,
+    FileTransferMetaSync, HandshakeRejectReason, MAX_CHUNK_SIZE, MessageKind, MessageReaction,
+    MessageRecall, NudgeAck, NudgeAckStatus, PairingClientHello, PairingRequest, PairingResponse,
+    PairingServerHello, PresenceStatus, RaffleAction, RaffleActionKind, ShareErrorCode,
+    ShareListRequest, ShareListResponse, ShareMetaRequest, ShareMetaResponse, SharePullRequest,
+    SharePullResponse, ShareSearchRequest, ShareSearchResponse, SyncBatch, SyncScope,
+    UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId, has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeviceRecord, FileTransferRecord, GroupMemberRecord,
@@ -45,8 +46,10 @@ use crate::share::{
     verify_share_passcode,
 };
 use crate::state::{
-    AuthorizedPullMatch, PendingTransferEntry, SharedCoreState, device_type_to_kind,
-    extract_card_actions_since, merge_card_action_into_extra,
+    AuthorizedPullMatch, PendingTransferEntry, SharedCoreState, build_file_transfer_meta_item,
+    device_type_to_kind, extract_card_actions_since, is_system_transfer_msg_id,
+    merge_card_action_into_extra, push_file_transfer_meta_to_device,
+    push_file_transfer_meta_to_own_devices,
 };
 
 // ---------------------------------------------------------------------------
@@ -200,6 +203,10 @@ async fn handle_control_frame(
         ControlFrame::FilePullRequest(req) => Some(ControlFrame::FilePullResponse(
             handle_incoming_file_pull_request(state, peer, req).await,
         )),
+        ControlFrame::FileTransferMetaSync(sync) => {
+            handle_incoming_file_transfer_meta_sync(state, peer, sync).await;
+            None
+        }
         ControlFrame::Hello(_)
         | ControlFrame::HelloAck(_)
         | ControlFrame::DeliveryAck(_)
@@ -1074,16 +1081,165 @@ async fn handle_incoming_share_pull_request(
     }
 }
 
+/// Handles an incoming `ControlFrame::FileTransferMetaSync` (gated by `CAP_MULTI_DEVICE_FILE_PULL`).
+///
+/// Enforces strict same-account authentication (`peer_user_id == local_user_id` and
+/// `peer_device_id != local_device_id`), validates every metadata item, ensures conversation and
+/// parent message existence without overwriting local history, and inserts `PendingManual` receive
+/// cards idempotently without disturbing active or completed transfers.
+async fn handle_incoming_file_transfer_meta_sync(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    sync: FileTransferMetaSync,
+) {
+    if peer.peer_user_id != state.local_user_id() || peer.peer_device_id == state.local_device_id()
+    {
+        warn!(
+            peer_uid = %id_to_hex(&peer.peer_user_id),
+            "rejected FileTransferMetaSync from cross-account or self device"
+        );
+        return;
+    }
+
+    if let Err(err) = sync.validate() {
+        warn!(%err, "dropped invalid FileTransferMetaSync frame");
+        return;
+    }
+
+    for item in sync.items {
+        if is_system_transfer_msg_id(&item.msg_id) {
+            continue;
+        }
+        let created_at = if item.created_at_ms > 0 {
+            i64::try_from(item.created_at_ms).unwrap_or(i64::MAX)
+        } else {
+            now_unix_ms() as i64
+        };
+        if let Err(err) = state
+            .ensure_conversation_for_id(&item.conv_id, created_at)
+            .await
+        {
+            warn!(%err, conv_id = %item.conv_id, "failed ensuring conversation for FileTransferMetaSync");
+            continue;
+        }
+
+        let existing_msg = match state.storage.get_message(item.msg_id.clone()).await {
+            Ok(m) => m,
+            Err(err) => {
+                warn!(%err, msg_id = %item.msg_id, "failed querying message for FileTransferMetaSync");
+                continue;
+            }
+        };
+        if existing_msg.is_none() {
+            let msg_type = if item.rel_path.is_empty() {
+                MessageType::File
+            } else {
+                MessageType::Folder
+            };
+            if let Err(err) = state
+                .storage
+                .insert_message(
+                    MessageRecord {
+                        msg_id: item.msg_id.clone(),
+                        conv_id: item.conv_id.clone(),
+                        sender_uid: id_to_hex(&item.sender_uid),
+                        sender_did: id_to_hex(&item.sender_did),
+                        msg_type,
+                        content: item.file_name.clone(),
+                        reply_to_id: None,
+                        status: MessageStatus::Delivered,
+                        created_at,
+                        extra_json: None,
+                    },
+                    Some(item.file_name.clone()),
+                )
+                .await
+            {
+                warn!(%err, msg_id = %item.msg_id, "failed inserting message for FileTransferMetaSync");
+                continue;
+            }
+        }
+
+        match state
+            .storage
+            .get_file_transfer(item.transfer_id.clone())
+            .await
+        {
+            Ok(Some(mut existing)) => {
+                // Never disturb Done/Transferring/Queued/Paused/Send state or local_path.
+                // Skip active Transferring/Queued rows to avoid racing chunk progress writes.
+                if matches!(
+                    existing.state,
+                    TransferState::Transferring | TransferState::Queued
+                ) {
+                    continue;
+                }
+                let mut changed = false;
+                if existing.blake3_hash.is_none()
+                    && let Some(hash) = item.blake3_hash
+                {
+                    existing.blake3_hash = Some(id_to_hex(&hash));
+                    changed = true;
+                }
+                if existing.total_size == 0 && item.total_size > 0 {
+                    existing.total_size = item.total_size;
+                    changed = true;
+                }
+                if changed && let Err(err) = state.storage.upsert_file_transfer(existing).await {
+                    warn!(%err, transfer_id = %item.transfer_id, "failed updating metadata on existing file transfer");
+                }
+            }
+            Ok(None) => {
+                let blake3_hex = item.blake3_hash.map(|h| id_to_hex(&h));
+                let rec = FileTransferRecord {
+                    transfer_id: item.transfer_id.clone(),
+                    msg_id: item.msg_id.clone(),
+                    direction: TransferDirection::Recv,
+                    peer_did: id_to_hex(&item.origin_peer_did),
+                    file_name: item.file_name.clone(),
+                    rel_path: item.rel_path.clone(),
+                    total_size: item.total_size,
+                    chunk_size: item.chunk_size,
+                    blake3_hash: blake3_hex.clone(),
+                    local_path: String::new(),
+                    chunk_bitmap: Vec::new(),
+                    transferred: 0,
+                    state: TransferState::PendingManual,
+                    updated_at: created_at,
+                };
+                if let Err(err) = state.storage.upsert_file_transfer(rec).await {
+                    warn!(%err, transfer_id = %item.transfer_id, "failed inserting pending_manual card from FileTransferMetaSync");
+                    continue;
+                }
+                state.emit(CoreEvent::FileOfferPending {
+                    transfer_id: item.transfer_id,
+                    msg_id: item.msg_id,
+                    peer_user_id: Some(item.sender_uid),
+                    peer_device_id: item.origin_peer_did,
+                    file_name: item.file_name,
+                    rel_path: item.rel_path,
+                    total_size: item.total_size,
+                    blake3_hash: blake3_hex.unwrap_or_default(),
+                });
+            }
+            Err(err) => {
+                warn!(%err, transfer_id = %item.transfer_id, "failed querying file transfer for FileTransferMetaSync");
+            }
+        }
+    }
+}
+
 /// Handles an incoming `ControlFrame::FilePullRequest` (gated by `CAP_ON_DEMAND_FILE_PULL`).
 ///
-/// Verifies:
-/// 1. Valid `transfer_id` referencing a local outbound (`Send`) `file_transfers` record.
-/// 2. Requester is strictly authorized (exact target device, target DM/self user, or member of
-///    the target group).
-/// 3. Local source file still exists as a regular file on disk.
+/// Allows two categories of non-system local records:
+/// 1. Outbound `Send` records (non-canceled, strictly authorized requester).
+/// 2. Same-account completed inbound `Recv` + `Done` records (`peer_user_id == local_user_id`
+///    and `peer_device_id != local_device_id`), enabling own-device seeding even when the
+///    original sender is offline.
 ///
-/// On success, replies [`FilePullResponse::Accepted`] and immediately spawns Stream `0x02`
-/// reusing the original `transfer_id` and `msg_id` so the receiver resumes any `.part` chunks.
+/// Any `Recv` or already-`Done` record is served strictly read-only via
+/// `net.send_file_to_peer_with_stop` under a per-`(transfer_id, target_did)` stop key so puller
+/// disconnects, pauses, or cancellations never mutate this node's local transfer state machine.
 async fn handle_incoming_file_pull_request(
     state: &Arc<SharedCoreState>,
     peer: &ControlHandshakeInfo,
@@ -1118,71 +1274,106 @@ async fn handle_incoming_file_pull_request(
         };
     };
 
-    if rec.direction != TransferDirection::Send {
-        return FilePullResponse::Rejected {
-            transfer_id: req.transfer_id,
-            reason: "该传输记录不支持拉取".to_string(),
-        };
-    }
-
-    if rec.state == TransferState::Canceled {
-        return FilePullResponse::Rejected {
-            transfer_id: req.transfer_id,
-            reason: "发送端已取消该文件传输".to_string(),
-        };
-    }
-
-    if rec.msg_id.trim().is_empty()
-        || rec.msg_id.starts_with("__limes_update__:")
-        || rec.msg_id.starts_with("__limes_share__:")
-    {
+    if is_system_transfer_msg_id(&rec.msg_id) {
         return FilePullResponse::Rejected {
             transfer_id: req.transfer_id,
             reason: "该传输记录不支持按需拉取".to_string(),
         };
     }
 
-    if !is_requester_authorized_for_transfer(state, peer, &rec).await {
-        warn!(
-            transfer_id = %req.transfer_id,
-            peer_uid = %id_to_hex(&peer.peer_user_id),
-            "rejected unauthorized FilePullRequest"
-        );
-        return FilePullResponse::Rejected {
-            transfer_id: req.transfer_id,
-            reason: "无权拉取该文件".to_string(),
-        };
+    match rec.direction {
+        TransferDirection::Send => {
+            if rec.state == TransferState::Canceled {
+                return FilePullResponse::Rejected {
+                    transfer_id: req.transfer_id,
+                    reason: "发送端已取消该文件传输".to_string(),
+                };
+            }
+            if !is_requester_authorized_for_transfer(state, peer, &rec).await {
+                warn!(
+                    transfer_id = %req.transfer_id,
+                    peer_uid = %id_to_hex(&peer.peer_user_id),
+                    "rejected unauthorized FilePullRequest"
+                );
+                return FilePullResponse::Rejected {
+                    transfer_id: req.transfer_id,
+                    reason: "无权拉取该文件".to_string(),
+                };
+            }
+        }
+        TransferDirection::Recv => {
+            if rec.state != TransferState::Done {
+                return FilePullResponse::Rejected {
+                    transfer_id: req.transfer_id,
+                    reason: "该设备尚未接收完成该文件".to_string(),
+                };
+            }
+            if peer.peer_user_id != state.local_user_id()
+                || peer.peer_device_id == state.local_device_id()
+            {
+                warn!(
+                    transfer_id = %req.transfer_id,
+                    peer_uid = %id_to_hex(&peer.peer_user_id),
+                    "rejected unauthorized cross-account or self FilePullRequest for Recv record"
+                );
+                return FilePullResponse::Rejected {
+                    transfer_id: req.transfer_id,
+                    reason: "无权拉取该文件".to_string(),
+                };
+            }
+        }
     }
 
     let source_path = PathBuf::from(&rec.local_path);
-    let file_len = match tokio::fs::metadata(&source_path).await {
+    let file_len = match if rec.local_path.trim().is_empty() {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "empty local_path",
+        ))
+    } else {
+        tokio::fs::metadata(&source_path).await
+    } {
         Ok(meta) if meta.is_file() => meta.len(),
         _ => {
+            let reason = if rec.direction == TransferDirection::Recv {
+                "该设备上的本地文件已移动或删除"
+            } else {
+                "发送端原文件已移动或删除"
+            };
             return FilePullResponse::Rejected {
                 transfer_id: req.transfer_id,
-                reason: "发送端原文件已移动或删除".to_string(),
+                reason: reason.to_string(),
             };
         }
     };
 
-    let Some(stop_token) = state.try_register_transfer_stop(rec.transfer_id.clone()) else {
+    let read_only_serve =
+        rec.direction == TransferDirection::Recv || rec.state == TransferState::Done;
+    let stop_key = if read_only_serve {
+        format!(
+            "serve:{}:{}",
+            rec.transfer_id,
+            id_to_hex(&peer.peer_device_id)
+        )
+    } else {
+        rec.transfer_id.clone()
+    };
+
+    let Some(stop_token) = state.try_register_transfer_stop(stop_key.clone()) else {
         return FilePullResponse::Rejected {
             transfer_id: req.transfer_id,
             reason: "该文件正在传输中，请稍候".to_string(),
         };
     };
-    let stop_guard = crate::engine::SendStopGuard::new(
-        Arc::clone(state),
-        rec.transfer_id.clone(),
-        stop_token.clone(),
-    );
+    let stop_guard =
+        crate::engine::SendStopGuard::new(Arc::clone(state), stop_key, stop_token.clone());
 
-    if state.net().is_err() {
+    let Ok(net) = state.net() else {
         return FilePullResponse::Rejected {
             transfer_id: req.transfer_id,
             reason: "发送端网络引擎未就绪".to_string(),
         };
-    }
+    };
 
     let transfer_id = rec.transfer_id.clone();
     let file_name = rec.file_name.clone();
@@ -1190,25 +1381,58 @@ async fn handle_incoming_file_pull_request(
     let msg_id = rec.msg_id.clone();
     let rel_path = rec.rel_path.clone();
     let target_did = peer.peer_device_id;
-    let state_bg = Arc::clone(state);
 
-    tokio::spawn(async move {
-        let _guard = stop_guard;
-        let job = crate::state::QueuedSendJob {
-            transfer_id,
-            msg_id,
-            target_device_id: target_did,
-            source_path,
-            file_name,
-            rel_path,
-            total_size: file_len,
-            chunk_size,
-            mime_type: "application/octet-stream".to_string(),
-            is_cas_media: false,
-        };
-        crate::engine::run_outbound_send_job_with_token(&state_bg, job, false, Some(stop_token))
+    if read_only_serve {
+        tokio::spawn(async move {
+            let _guard = stop_guard;
+            let send_req = SendFileRequest {
+                source_path,
+                transfer_id: transfer_id.clone(),
+                msg_id,
+                file_id: transfer_id.clone(),
+                file_name,
+                rel_path,
+                chunk_size,
+                is_cas_media: false,
+                mime_type: "application/octet-stream".to_string(),
+            };
+            if let Err(err) = net
+                .send_file_to_peer_with_stop(target_did, send_req, Some(stop_token), |_| {})
+                .await
+            {
+                debug!(
+                    transfer_id = %transfer_id,
+                    target_did = %id_to_hex(&target_did),
+                    %err,
+                    "read-only FilePullRequest serving ended with error"
+                );
+            }
+        });
+    } else {
+        let state_bg = Arc::clone(state);
+        tokio::spawn(async move {
+            let _guard = stop_guard;
+            let job = crate::state::QueuedSendJob {
+                transfer_id,
+                msg_id,
+                target_device_id: target_did,
+                source_path,
+                file_name,
+                rel_path,
+                total_size: file_len,
+                chunk_size,
+                mime_type: "application/octet-stream".to_string(),
+                is_cas_media: false,
+            };
+            crate::engine::run_outbound_send_job_with_token(
+                &state_bg,
+                job,
+                false,
+                Some(stop_token),
+            )
             .await;
-    });
+        });
+    }
 
     FilePullResponse::Accepted {
         transfer_id: rec.transfer_id,
@@ -1543,6 +1767,46 @@ async fn handle_incoming_sync_request(
             } else {
                 Vec::new()
             };
+
+            if has_capability(peer.capability_flags, CAP_MULTI_DEVICE_FILE_PULL)
+                && peer.peer_device_id != state.local_device_id()
+            {
+                let mut file_meta_items = Vec::new();
+                for rec in &page {
+                    if !matches!(
+                        rec.msg_type,
+                        MessageType::File | MessageType::Image | MessageType::Folder
+                    ) || is_system_transfer_msg_id(&rec.msg_id)
+                    {
+                        continue;
+                    }
+                    if let Ok(transfers) = state
+                        .storage
+                        .list_file_transfers_for_message(rec.msg_id.clone())
+                        .await
+                    {
+                        for ft in transfers {
+                            if ft.state == TransferState::Canceled
+                                || is_system_transfer_msg_id(&ft.msg_id)
+                            {
+                                continue;
+                            }
+                            if let Some(item) =
+                                build_file_transfer_meta_item(state, rec, &ft, None).await
+                            {
+                                file_meta_items.push(item);
+                            }
+                        }
+                    }
+                }
+                if !file_meta_items.is_empty() {
+                    let st_bg = Arc::clone(state);
+                    let peer_did = peer.peer_device_id;
+                    tokio::spawn(async move {
+                        push_file_transfer_meta_to_device(st_bg, peer_did, file_meta_items).await;
+                    });
+                }
+            }
 
             Some(SyncBatch {
                 scope: req.scope,
@@ -2450,25 +2714,43 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                     .await;
             }
 
-            let _ = state
-                .storage
-                .upsert_file_transfer(FileTransferRecord {
-                    transfer_id: offer.transfer_id.clone(),
-                    msg_id: offer.msg_id.clone(),
-                    direction: TransferDirection::Recv,
-                    peer_did: peer_did_hex,
-                    file_name: offer.file_name.clone(),
-                    rel_path: offer.rel_path.clone(),
-                    total_size: offer.size,
-                    chunk_size: offer.chunk_size,
-                    blake3_hash: Some(blake3_hex.clone()),
-                    local_path: default_path.to_string_lossy().into_owned(),
-                    chunk_bitmap: Vec::new(),
-                    transferred: 0,
-                    state: TransferState::PendingManual,
-                    updated_at: now_ms,
-                })
-                .await;
+            let pending_ft = FileTransferRecord {
+                transfer_id: offer.transfer_id.clone(),
+                msg_id: offer.msg_id.clone(),
+                direction: TransferDirection::Recv,
+                peer_did: peer_did_hex,
+                file_name: offer.file_name.clone(),
+                rel_path: offer.rel_path.clone(),
+                total_size: offer.size,
+                chunk_size: offer.chunk_size,
+                blake3_hash: Some(blake3_hex.clone()),
+                local_path: default_path.to_string_lossy().into_owned(),
+                chunk_bitmap: Vec::new(),
+                transferred: 0,
+                state: TransferState::PendingManual,
+                updated_at: now_ms,
+            };
+            let _ = state.storage.upsert_file_transfer(pending_ft.clone()).await;
+            if !is_system_transfer_msg_id(&offer.msg_id) {
+                let st_meta = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let Ok(Some(msg)) =
+                        st_meta.storage.get_message(pending_ft.msg_id.clone()).await
+                    else {
+                        return;
+                    };
+                    if let Some(item) = build_file_transfer_meta_item(
+                        &st_meta,
+                        &msg,
+                        &pending_ft,
+                        Some(peer_device_id),
+                    )
+                    .await
+                    {
+                        push_file_transfer_meta_to_own_devices(st_meta, vec![item]).await;
+                    }
+                });
+            }
 
             let wait_timeout = state.config.file_policy.manual_confirm_wait_timeout;
             if wait_timeout.is_zero() {

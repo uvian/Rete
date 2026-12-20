@@ -4741,13 +4741,26 @@ async fn same_account_dual_device_realtime_collab_read_presence_and_profile() {
         .send_direct_message(bob.user_id(), "hi bob from pc".to_string(), None)
         .await
         .expect("pc send dm");
-    let phone_mirrored = wait_event(&mut phone_ev, Duration::from_secs(6), |ev| match ev {
-        CoreEvent::MessageReceived { message, .. } if message.msg_id == sent.msg_id => {
-            Some(message)
+    // Note: right after pairing, phone's background post-pairing SyncRequest may occasionally
+    // persist this DM via INSERT OR IGNORE before the live mirror stream arrives (suppressing
+    // MessageReceived), so accept either the live event or persisted row while still asserting
+    // exact metadata and unread_count == 0 below (and Step 2 asserts live MessageReceived).
+    let phone_mirrored = {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            if let Ok(Some(msg)) = phone.storage().get_message(sent.msg_id.clone()).await {
+                break msg;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for phone to mirror DM");
+            if let Ok(Ok(CoreEvent::MessageReceived { message, .. })) =
+                tokio::time::timeout(rem.min(Duration::from_millis(50)), phone_ev.recv()).await
+                && message.msg_id == sent.msg_id
+            {
+                break message;
+            }
         }
-        _ => None,
-    })
-    .await;
+    };
     assert_eq!(phone_mirrored.conv_id, dm_bob);
     assert_eq!(phone_mirrored.content, "hi bob from pc");
     assert_eq!(
@@ -5170,4 +5183,857 @@ async fn desktop_to_desktop_pairing_cleans_stale_self_peer_and_enforces_safeguar
     desktop_a.shutdown().await;
     desktop_b.shutdown().await;
     desktop_c.shutdown().await;
+}
+
+// ===========================================================================
+// Multi-Device File Metadata Sync, Desktop-First Routing & Own-Device Pull
+// ===========================================================================
+
+#[tokio::test]
+async fn online_devices_for_user_prefers_desktop_over_android_and_direct_over_relayed() {
+    let dir_alice_pc = TempDir::new("prio-alice-pc");
+    let dir_bridge = TempDir::new("prio-bridge");
+    let dir_alice_phone = TempDir::new("prio-alice-phone");
+    let dir_bob = TempDir::new("prio-bob");
+
+    let bind_ip = test_bind_ip();
+    let ports = reserve_free_udp_ports(5);
+    let (p_pc, p_b1, p_b2, p_phone, p_bob) = (ports[0], ports[1], ports[2], ports[3], ports[4]);
+    let addr = |p: u16| SocketAddr::new(IpAddr::V4(bind_ip), p);
+
+    // Subnet 1 (wired): Alice PC <-> Bridge NIC1
+    let sub_pc = SimulatedSubnet::with_port(
+        "wired",
+        Ipv4Addr::new(192, 168, 70, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_pc,
+    )
+    .with_targets(vec![addr(p_b1)]);
+    let sub_b1 = SimulatedSubnet::with_port(
+        "wired",
+        Ipv4Addr::new(192, 168, 70, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_b1,
+    )
+    .with_targets(vec![addr(p_pc)]);
+
+    // Subnet 2 (wifi): Bridge NIC2 <-> Alice Phone <-> Bob
+    let sub_b2 = SimulatedSubnet::with_port(
+        "wifi",
+        Ipv4Addr::new(10, 70, 0, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_b2,
+    )
+    .with_targets(vec![addr(p_phone), addr(p_bob)]);
+    let sub_phone = SimulatedSubnet::with_port(
+        "wifi",
+        Ipv4Addr::new(10, 70, 0, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_phone,
+    )
+    .with_targets(vec![addr(p_b2), addr(p_bob)]);
+    let sub_bob = SimulatedSubnet::with_port(
+        "wifi",
+        Ipv4Addr::new(10, 70, 0, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        p_bob,
+    )
+    .with_targets(vec![addr(p_b2), addr(p_phone)]);
+
+    let cfg_pc = fast_loopback_config(
+        dir_alice_pc.path(),
+        "Alice",
+        "Alice-Workstation",
+        DeviceType::Desktop,
+        sub_pc,
+    );
+    let mut cfg_bridge = fast_loopback_config(
+        dir_bridge.path(),
+        "Bridge",
+        "Bridge-PC",
+        DeviceType::Desktop,
+        sub_b1,
+    );
+    cfg_bridge.simulated_subnets.push(sub_b2);
+    let cfg_phone = fast_loopback_config(
+        dir_alice_phone.path(),
+        "AlicePhoneInit",
+        "Alice-Phone",
+        DeviceType::Android,
+        sub_phone,
+    );
+    let cfg_bob = fast_loopback_config(
+        dir_bob.path(),
+        "Bob",
+        "Bob-PC",
+        DeviceType::Desktop,
+        sub_bob,
+    );
+
+    let alice_pc = LimesCore::start(cfg_pc).await.expect("start alice_pc");
+    let bridge = LimesCore::start(cfg_bridge).await.expect("start bridge");
+    let alice_phone = LimesCore::start(cfg_phone)
+        .await
+        .expect("start alice_phone");
+    let bob = LimesCore::start(cfg_bob).await.expect("start bob");
+
+    // Wait until Alice's phone learns a relayed route to Alice's PC via Bridge, then pair them.
+    let phone_sees_pc = wait_until(Duration::from_secs(6), || {
+        alice_phone
+            .routes()
+            .iter()
+            .any(|r| r.device_id == alice_pc.device_id() && r.route.is_relayed())
+    })
+    .await;
+    assert!(phone_sees_pc, "phone should see relayed route to alice_pc");
+
+    let mut qr = alice_pc.create_pairing_qr().await.expect("create qr");
+    qr.direct_addrs.clear();
+    let mut paired = false;
+    let mut last_pair_err = None;
+    for _ in 0..3 {
+        if alice_phone.user_id() == alice_pc.user_id() {
+            paired = true;
+            break;
+        }
+        match alice_phone.pair_with_qr(&qr).await {
+            Ok(_) => {
+                paired = true;
+                break;
+            }
+            Err(err) => {
+                last_pair_err = Some(err);
+                qr = alice_pc.create_pairing_qr().await.expect("recreate qr");
+                qr.direct_addrs.clear();
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    assert!(
+        paired,
+        "pair phone via bridge failed after retries: {last_pair_err:?}"
+    );
+    assert_eq!(alice_phone.user_id(), alice_pc.user_id());
+
+    // Wait for Bob to see BOTH Alice's relayed Desktop AND Alice's direct Android.
+    let bob_sees_both = wait_until(Duration::from_secs(6), || {
+        let routes = bob.routes();
+        let has_relayed_pc = routes.iter().any(|r| {
+            r.user_id == alice_pc.user_id()
+                && r.device_id == alice_pc.device_id()
+                && r.route.is_relayed()
+        });
+        let has_direct_phone = routes.iter().any(|r| {
+            r.user_id == alice_pc.user_id()
+                && r.device_id == alice_phone.device_id()
+                && r.route.is_direct()
+        });
+        has_relayed_pc && has_direct_phone
+    })
+    .await;
+    assert!(
+        bob_sees_both,
+        "bob must see both relayed PC and direct Phone"
+    );
+
+    let ranked = bob.online_devices_for_user(alice_pc.user_id());
+    assert_eq!(
+        ranked,
+        vec![alice_pc.device_id(), alice_phone.device_id()],
+        "Desktop (even relayed) must outrank direct Android"
+    );
+
+    alice_pc.shutdown().await;
+    alice_phone.shutdown().await;
+    bridge.shutdown().await;
+    bob.shutdown().await;
+}
+
+#[tokio::test]
+async fn multi_device_desktop_first_own_seed_fallback_and_isolation() {
+    use lm_proto::{
+        CAP_MULTI_DEVICE_FILE_PULL, FilePullRequest, FilePullResponse, FileTransferMetaItem,
+        FileTransferMetaSync,
+    };
+    use lm_storage::TransferDirection;
+
+    let dir_pc_a = TempDir::new("md-pc-a");
+    let dir_pc_b = TempDir::new("md-pc-b");
+    let dir_phone_c = TempDir::new("md-phone-c");
+    let dir_bob = TempDir::new("md-bob");
+    let dir_eve = TempDir::new("md-eve");
+    let dir_src = TempDir::new("md-src");
+
+    let bind_ip = test_bind_ip();
+    let ports = reserve_free_udp_ports(5);
+    let addrs: Vec<SocketAddr> = ports
+        .iter()
+        .map(|&p| SocketAddr::new(IpAddr::V4(bind_ip), p))
+        .collect();
+
+    let make_cfg = |idx: usize, dir: &Path, name: &str, dev_name: &str, dt: DeviceType| {
+        let targets: Vec<SocketAddr> = addrs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != idx)
+            .map(|(_, &a)| a)
+            .collect();
+        let sub = SimulatedSubnet::with_port(
+            "mdlan",
+            Ipv4Addr::new(192, 168, 80, 0),
+            Ipv4Addr::new(255, 255, 255, 0),
+            ports[idx],
+        )
+        .with_targets(targets);
+        let mut cfg = fast_loopback_config(dir, name, dev_name, dt, sub);
+        cfg.peer_offline_timeout = Duration::from_millis(700);
+        cfg.gossip_peer_timeout = Duration::from_millis(800);
+        cfg
+    };
+
+    let pc_a = LimesCore::start(make_cfg(
+        0,
+        dir_pc_a.path(),
+        "Alice",
+        "Alice-Main-PC",
+        DeviceType::Desktop,
+    ))
+    .await
+    .expect("start pc_a");
+    let pc_b = LimesCore::start(make_cfg(
+        1,
+        dir_pc_b.path(),
+        "AliceSubInit",
+        "Alice-Sub-PC",
+        DeviceType::Desktop,
+    ))
+    .await
+    .expect("start pc_b");
+    let phone_c = LimesCore::start(make_cfg(
+        2,
+        dir_phone_c.path(),
+        "AlicePhoneInit",
+        "Alice-Phone",
+        DeviceType::Android,
+    ))
+    .await
+    .expect("start phone_c");
+    let bob = LimesCore::start(make_cfg(
+        3,
+        dir_bob.path(),
+        "Bob",
+        "Bob-PC",
+        DeviceType::Desktop,
+    ))
+    .await
+    .expect("start bob");
+    let eve = LimesCore::start(make_cfg(
+        4,
+        dir_eve.path(),
+        "Eve",
+        "Eve-PC",
+        DeviceType::Desktop,
+    ))
+    .await
+    .expect("start eve");
+
+    wait_for_peer(&pc_a, phone_c.device_id(), Duration::from_secs(5)).await;
+    wait_for_peer(&pc_a, pc_b.device_id(), Duration::from_secs(5)).await;
+    wait_for_peer(&pc_a, bob.device_id(), Duration::from_secs(5)).await;
+    wait_for_peer(&pc_a, eve.device_id(), Duration::from_secs(5)).await;
+    wait_for_peer(&phone_c, pc_a.device_id(), Duration::from_secs(5)).await;
+    wait_for_peer(&pc_b, pc_a.device_id(), Duration::from_secs(5)).await;
+
+    // Pair Phone C and Secondary PC B onto Alice's account (retry transient 4s handshake timeouts
+    // caused by heavy parallel multi-node test bursts).
+    for joiner in [&phone_c, &pc_b] {
+        let mut paired = false;
+        let mut last_err = None;
+        for _ in 0..3 {
+            if joiner.user_id() == pc_a.user_id() {
+                paired = true;
+                break;
+            }
+            let qr = pc_a.create_pairing_qr().await.expect("create pairing qr");
+            match joiner.pair_with_qr(&qr).await {
+                Ok(_) => {
+                    paired = true;
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        assert!(paired, "pair joiner failed after retries: {last_err:?}");
+    }
+    let alice_uid = pc_a.user_id();
+    assert_eq!(phone_c.user_id(), alice_uid);
+    assert_eq!(pc_b.user_id(), alice_uid);
+
+    // Wait for full mesh route convergence.
+    let ready = wait_until(Duration::from_secs(6), || {
+        let bob_devs = bob.online_devices_for_user(alice_uid);
+        bob_devs.len() == 3
+            && pc_a.online_devices_for_user(alice_uid).len() == 2
+            && pc_b.online_devices_for_user(alice_uid).len() == 2
+            && phone_c.online_devices_for_user(alice_uid).len() == 2
+            && bob.online_devices_for_user(bob.user_id()).is_empty()
+            && eve.routes().iter().any(|r| r.device_id == pc_a.device_id())
+    })
+    .await;
+    assert!(ready, "cluster routes did not converge in time");
+
+    // -----------------------------------------------------------------------
+    // Scenario 1: Desktop-first delivery (PC A + Phone C both online)
+    // -----------------------------------------------------------------------
+    // Confirm desktop devices strictly outrank Android phone in Bob's route list.
+    let ranked_alice = bob.online_devices_for_user(alice_uid);
+    assert_eq!(ranked_alice.last().copied(), Some(phone_c.device_id()));
+    let top_desktop_did = ranked_alice[0];
+    let top_desktop = if top_desktop_did == pc_a.device_id() {
+        &pc_a
+    } else {
+        &pc_b
+    };
+    let other_desktop = if top_desktop_did == pc_a.device_id() {
+        &pc_b
+    } else {
+        &pc_a
+    };
+
+    let payload1: Vec<u8> = (0..(180 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+    let hash1 = blake3_hash(&payload1);
+    let file1_path = dir_src.path().join("控规总图_v1.bin");
+    std::fs::write(&file1_path, &payload1).expect("write file1");
+
+    let send1 = bob
+        .enqueue_file_send(alice_uid, file1_path.clone())
+        .await
+        .expect("bob send file1");
+    let bob_ft1 = bob
+        .storage()
+        .get_file_transfer(send1.transfer_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        bob_ft1.peer_did,
+        id_to_hex(&top_desktop_did),
+        "Bob must deliver directly to a desktop, never to Android phone when desktop is online"
+    );
+    assert_ne!(bob_ft1.peer_did, id_to_hex(&phone_c.device_id()));
+
+    // Wait for top_desktop to receive file1 completely (Done).
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let primary_ft1 = loop {
+        if let Ok(Some(ft)) = top_desktop
+            .storage()
+            .get_file_transfer(send1.transfer_id.clone())
+            .await
+            && ft.state == TransferState::Done
+        {
+            break ft;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "primary desktop did not finish receiving file1"
+        );
+        sleep(Duration::from_millis(30)).await;
+    };
+    let primary_ft1_path = primary_ft1.local_path.clone();
+    assert_eq!(primary_ft1.direction, TransferDirection::Recv);
+    assert_eq!(primary_ft1.peer_did, id_to_hex(&bob.device_id()));
+    assert_eq!(
+        std::fs::read(&primary_ft1_path).expect("read primary file1"),
+        payload1
+    );
+
+    // Wait for other_desktop AND phone_c to automatically receive PendingManual metadata cards.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let sub_card = other_desktop
+            .storage()
+            .get_file_transfer(send1.transfer_id.clone())
+            .await
+            .ok()
+            .flatten();
+        let phone_card = phone_c
+            .storage()
+            .get_file_transfer(send1.transfer_id.clone())
+            .await
+            .ok()
+            .flatten();
+        if let (Some(sc), Some(pc)) = (sub_card, phone_card)
+            && sc.state == TransferState::PendingManual
+            && sc.local_path.is_empty()
+            && sc.blake3_hash.as_deref() == Some(id_to_hex(&hash1).as_str())
+            && pc.state == TransferState::PendingManual
+            && pc.local_path.is_empty()
+            && pc.blake3_hash.as_deref() == Some(id_to_hex(&hash1).as_str())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "other desktop and phone should automatically receive PendingManual cards with hash"
+        );
+        sleep(Duration::from_millis(30)).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 5: Cross-account security isolation (Eve)
+    // -----------------------------------------------------------------------
+    let eve_forged_tid = "forged-transfer-eve-001".to_string();
+    let eve_forged_mid = "forged-msg-eve-001".to_string();
+    let forged_sync = ControlFrame::FileTransferMetaSync(FileTransferMetaSync {
+        items: vec![FileTransferMetaItem {
+            transfer_id: eve_forged_tid.clone(),
+            msg_id: eve_forged_mid.clone(),
+            conv_id: dm_conv_id(&eve.user_id()),
+            sender_uid: eve.user_id(),
+            sender_did: eve.device_id(),
+            origin_peer_did: eve.device_id(),
+            file_name: "evil.exe".to_string(),
+            rel_path: String::new(),
+            total_size: 1024,
+            chunk_size: 64 * 1024,
+            blake3_hash: Some([0xEE; 32]),
+            created_at_ms: 1_766_000_000_000,
+        }],
+    });
+    let _ = eve
+        .net()
+        .unwrap()
+        .send_control_frame_to_peer_if_capable(
+            top_desktop_did,
+            CAP_MULTI_DEVICE_FILE_PULL,
+            forged_sync,
+            false,
+        )
+        .await;
+    sleep(Duration::from_millis(250)).await;
+    assert!(
+        top_desktop
+            .storage()
+            .get_file_transfer(eve_forged_tid)
+            .await
+            .unwrap()
+            .is_none(),
+        "forged FileTransferMetaSync from Eve MUST be rejected"
+    );
+    assert!(
+        top_desktop
+            .storage()
+            .get_message(eve_forged_mid)
+            .await
+            .unwrap()
+            .is_none(),
+        "forged message from Eve's FileTransferMetaSync MUST NOT be persisted"
+    );
+
+    let eve_pull_reply = eve
+        .net()
+        .unwrap()
+        .send_control_frame_to_peer_if_capable(
+            top_desktop_did,
+            lm_proto::CAP_ON_DEMAND_FILE_PULL,
+            ControlFrame::FilePullRequest(FilePullRequest {
+                transfer_id: send1.transfer_id.clone(),
+            }),
+            true,
+        )
+        .await
+        .expect("eve pull roundtrip");
+    match eve_pull_reply {
+        Some(ControlFrame::FilePullResponse(FilePullResponse::Rejected { reason, .. })) => {
+            assert!(
+                reason.contains("无权"),
+                "expected unauthorized rejection reason, got: {reason}"
+            );
+        }
+        other => panic!("expected Eve FilePullRequest on Recv/Done to be Rejected, got {other:?}"),
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 2: Original sender Bob shuts down -> pull from own desktop A
+    // with ZERO state pollution on desktop A
+    // -----------------------------------------------------------------------
+    let bob_uid = bob.user_id();
+    let bob_did = bob.device_id();
+    bob.shutdown().await;
+    let bob_gone = wait_until(Duration::from_secs(4), || {
+        other_desktop.online_devices_for_user(bob_uid).is_empty()
+            && phone_c.online_devices_for_user(bob_uid).is_empty()
+    })
+    .await;
+    assert!(bob_gone, "devices should observe Bob going offline");
+
+    // Both other_desktop AND phone_c pull file1 from top_desktop concurrently while Bob is offline!
+    other_desktop
+        .request_incoming_file(send1.transfer_id.clone(), None)
+        .await
+        .expect("other_desktop pull from own desktop while Bob offline");
+    phone_c
+        .request_incoming_file(send1.transfer_id.clone(), None)
+        .await
+        .expect("phone_c pull from own desktop while Bob offline");
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let (sub_done, phone_done) = loop {
+        let s = other_desktop
+            .storage()
+            .get_file_transfer(send1.transfer_id.clone())
+            .await
+            .ok()
+            .flatten();
+        let p = phone_c
+            .storage()
+            .get_file_transfer(send1.transfer_id.clone())
+            .await
+            .ok()
+            .flatten();
+        if let (Some(sf), Some(pf)) = (s, p)
+            && sf.state == TransferState::Done
+            && pf.state == TransferState::Done
+        {
+            break (sf, pf);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pulling from own desktop timed out"
+        );
+        sleep(Duration::from_millis(30)).await;
+    };
+    assert_eq!(
+        blake3_hash(&std::fs::read(&sub_done.local_path).unwrap()),
+        hash1
+    );
+    assert_eq!(
+        blake3_hash(&std::fs::read(&phone_done.local_path).unwrap()),
+        hash1
+    );
+
+    // Zero state-machine pollution assertion on top_desktop!
+    let primary_ft1_after = top_desktop
+        .storage()
+        .get_file_transfer(send1.transfer_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(primary_ft1_after.direction, TransferDirection::Recv);
+    assert_eq!(primary_ft1_after.state, TransferState::Done);
+    assert_eq!(primary_ft1_after.local_path, primary_ft1_path);
+    assert_eq!(primary_ft1_after.peer_did, id_to_hex(&bob_did));
+
+    // -----------------------------------------------------------------------
+    // Scenario 3: Both Bob and primary desktop online; delete primary desktop's
+    // local copy -> secondary desktop auto-falls back to Bob (even with Tier 3
+    // sender_did backup when file_transfers.peer_did was overwritten)
+    // -----------------------------------------------------------------------
+    let bob2 = LimesCore::start(make_cfg(
+        3,
+        dir_bob.path(),
+        "Bob",
+        "Bob-PC",
+        DeviceType::Desktop,
+    ))
+    .await
+    .expect("restart bob");
+    assert_eq!(bob2.device_id(), bob_did);
+    let bob_back = wait_until(Duration::from_secs(6), || {
+        bob2.online_devices_for_user(alice_uid).len() == 3
+            && top_desktop
+                .online_devices_for_user(bob_uid)
+                .contains(&bob_did)
+            && other_desktop
+                .online_devices_for_user(bob_uid)
+                .contains(&bob_did)
+    })
+    .await;
+    assert!(bob_back, "restarted bob should reconnect with cluster");
+
+    // Shut down phone_c so other_desktop probes ONLY top_desktop (missing file) then Bob.
+    phone_c.shutdown().await;
+    let phone_gone = wait_until(Duration::from_secs(4), || {
+        other_desktop.online_devices_for_user(alice_uid).len() == 1
+    })
+    .await;
+    assert!(phone_gone);
+
+    let payload2: Vec<u8> = (0..(150 * 1024))
+        .map(|i| ((i * 17 + 7) % 253) as u8)
+        .collect();
+    let hash2 = blake3_hash(&payload2);
+    let file2_path = dir_src.path().join("施工图_回退测试.bin");
+    std::fs::write(&file2_path, &payload2).expect("write file2");
+
+    // Send directly to top_desktop so only top_desktop (Recv) and Bob (Send) have it initially.
+    let send2 = bob2
+        .enqueue_file_send_to_device(top_desktop_did, file2_path, Some(dm_conv_id(&alice_uid)))
+        .await
+        .expect("bob send file2 to top_desktop");
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let primary_ft2 = loop {
+        if let Ok(Some(ft)) = top_desktop
+            .storage()
+            .get_file_transfer(send2.transfer_id.clone())
+            .await
+            && ft.state == TransferState::Done
+        {
+            break ft;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "top_desktop did not finish receiving file2"
+        );
+        sleep(Duration::from_millis(30)).await;
+    };
+
+    // Wait for other_desktop to receive the PendingManual card for file2.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut sub_card2 = loop {
+        if let Ok(Some(ft)) = other_desktop
+            .storage()
+            .get_file_transfer(send2.transfer_id.clone())
+            .await
+            && ft.state == TransferState::PendingManual
+            && ft.blake3_hash.as_deref() == Some(id_to_hex(&hash2).as_str())
+        {
+            break ft;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "other_desktop did not get PendingManual card for file2"
+        );
+        sleep(Duration::from_millis(30)).await;
+    };
+
+    // Delete top_desktop's local file copy!
+    std::fs::remove_file(&primary_ft2.local_path).expect("delete primary file2 copy");
+
+    // Also rewrite other_desktop's `peer_did` to a non-existent offline device to prove Tier 3
+    // (`messages.sender_did` = Bob) fallback still succeeds after probing top_desktop.
+    sub_card2.peer_did = id_to_hex(&[0xFA; 32]);
+    other_desktop
+        .storage()
+        .upsert_file_transfer(sub_card2)
+        .await
+        .expect("rewrite peer_did for tier3 fallback test");
+
+    other_desktop
+        .request_incoming_file(send2.transfer_id.clone(), None)
+        .await
+        .expect("other_desktop should reject on deleted PC A and auto-fallback to Bob");
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let sub_done2 = loop {
+        if let Ok(Some(ft)) = other_desktop
+            .storage()
+            .get_file_transfer(send2.transfer_id.clone())
+            .await
+            && ft.state == TransferState::Done
+        {
+            break ft;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fallback pull from Bob did not complete"
+        );
+        sleep(Duration::from_millis(30)).await;
+    };
+    assert_eq!(
+        blake3_hash(&std::fs::read(&sub_done2.local_path).unwrap()),
+        hash2
+    );
+
+    // Bob's Send/Done record must stay untouched after read-only serving.
+    let bob_ft2_after = bob2
+        .storage()
+        .get_file_transfer(send2.transfer_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bob_ft2_after.direction, TransferDirection::Send);
+    assert_eq!(bob_ft2_after.state, TransferState::Done);
+
+    pc_a.shutdown().await;
+    pc_b.shutdown().await;
+    bob2.shutdown().await;
+    eve.shutdown().await;
+}
+
+#[tokio::test]
+async fn multi_device_offline_catchup_file_meta_sync_and_pull() {
+    use lm_storage::TransferDirection;
+
+    let dir_pc_a = TempDir::new("md-off-a");
+    let dir_pc_b = TempDir::new("md-off-b");
+    let dir_bob = TempDir::new("md-off-bob");
+    let dir_src = TempDir::new("md-off-src");
+
+    let bind_ip = test_bind_ip();
+    let ports = reserve_free_udp_ports(3);
+    let addrs: Vec<SocketAddr> = ports
+        .iter()
+        .map(|&p| SocketAddr::new(IpAddr::V4(bind_ip), p))
+        .collect();
+
+    let make_cfg = |idx: usize, dir: &Path, name: &str, dev_name: &str| {
+        let targets: Vec<SocketAddr> = addrs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != idx)
+            .map(|(_, &a)| a)
+            .collect();
+        let sub = SimulatedSubnet::with_port(
+            "mdoff",
+            Ipv4Addr::new(192, 168, 82, 0),
+            Ipv4Addr::new(255, 255, 255, 0),
+            ports[idx],
+        )
+        .with_targets(targets);
+        let mut cfg = fast_loopback_config(dir, name, dev_name, DeviceType::Desktop, sub);
+        cfg.peer_offline_timeout = Duration::from_millis(700);
+        cfg.gossip_peer_timeout = Duration::from_millis(800);
+        cfg
+    };
+
+    let pc_a = LimesCore::start(make_cfg(0, dir_pc_a.path(), "Alice", "Alice-Main-PC"))
+        .await
+        .expect("start pc_a");
+    let pc_b = LimesCore::start(make_cfg(1, dir_pc_b.path(), "AliceSubInit", "Alice-Sub-PC"))
+        .await
+        .expect("start pc_b");
+    let bob = LimesCore::start(make_cfg(2, dir_bob.path(), "Bob", "Bob-PC"))
+        .await
+        .expect("start bob");
+
+    wait_for_peer(&pc_a, pc_b.device_id(), Duration::from_secs(5)).await;
+    wait_for_peer(&pc_a, bob.device_id(), Duration::from_secs(5)).await;
+
+    let qr = pc_a.create_pairing_qr().await.expect("create qr");
+    pc_b.pair_with_qr(&qr).await.expect("pair pc_b");
+    let alice_uid = pc_a.user_id();
+    let pc_a_did = pc_a.device_id();
+    let pc_b_did = pc_b.device_id();
+
+    let synced = wait_until(Duration::from_secs(5), || {
+        pc_a.online_devices_for_user(alice_uid).contains(&pc_b_did)
+            && pc_b.online_devices_for_user(alice_uid).contains(&pc_a_did)
+    })
+    .await;
+    assert!(synced);
+
+    // 1. Secondary PC B goes offline completely; wait for both PC A and Bob to observe it.
+    pc_b.shutdown().await;
+    let b_offline = wait_until(Duration::from_secs(4), || {
+        pc_a.online_devices_for_user(alice_uid).is_empty()
+            && bob.online_devices_for_user(alice_uid) == vec![pc_a_did]
+    })
+    .await;
+    assert!(b_offline, "pc_a and bob should detect pc_b offline");
+
+    // 2. While PC B is offline, Bob sends a file to PC A and PC A finishes receiving it.
+    let payload: Vec<u8> = (0..(160 * 1024))
+        .map(|i| ((i * 13 + 3) % 241) as u8)
+        .collect();
+    let expected_hash = blake3_hash(&payload);
+    let src_path = dir_src.path().join("离线补拉图纸.bin");
+    std::fs::write(&src_path, &payload).expect("write src");
+
+    let send_info = bob
+        .enqueue_file_send(alice_uid, src_path)
+        .await
+        .expect("bob send while pc_b offline");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let primary_ft = loop {
+        if let Ok(Some(ft)) = pc_a
+            .storage()
+            .get_file_transfer(send_info.transfer_id.clone())
+            .await
+            && ft.state == TransferState::Done
+        {
+            break ft;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pc_a did not receive file while pc_b offline"
+        );
+        sleep(Duration::from_millis(30)).await;
+    };
+
+    // Shut down Bob too so PC B MUST catch up metadata via Trigger C AND pull bytes from PC A!
+    bob.shutdown().await;
+
+    // 3. Restart PC B from the same data_dir -> automatic Trigger C sync delivers PendingManual card!
+    let pc_b2 = LimesCore::start(make_cfg(1, dir_pc_b.path(), "AliceSubInit", "Alice-Sub-PC"))
+        .await
+        .expect("restart pc_b");
+    assert_eq!(pc_b2.user_id(), alice_uid);
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let card = loop {
+        if let Ok(Some(ft)) = pc_b2
+            .storage()
+            .get_file_transfer(send_info.transfer_id.clone())
+            .await
+        {
+            break ft;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restarted pc_b should auto-sync PendingManual card via SelfAccount SyncRequest"
+        );
+        sleep(Duration::from_millis(40)).await;
+    };
+    assert_eq!(card.direction, TransferDirection::Recv);
+    assert_eq!(card.state, TransferState::PendingManual);
+    assert!(card.local_path.is_empty());
+    assert_eq!(
+        card.blake3_hash.as_deref(),
+        Some(id_to_hex(&expected_hash).as_str())
+    );
+
+    // 4. PC B pulls the file from PC A (Bob is offline) and verifies full integrity + zero pollution.
+    pc_b2
+        .request_incoming_file(send_info.transfer_id.clone(), None)
+        .await
+        .expect("pc_b2 pull from pc_a");
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let b_done = loop {
+        if let Ok(Some(ft)) = pc_b2
+            .storage()
+            .get_file_transfer(send_info.transfer_id.clone())
+            .await
+            && ft.state == TransferState::Done
+        {
+            break ft;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pc_b2 did not finish pulling from pc_a"
+        );
+        sleep(Duration::from_millis(30)).await;
+    };
+    assert_eq!(
+        blake3_hash(&std::fs::read(&b_done.local_path).unwrap()),
+        expected_hash
+    );
+
+    let primary_ft_after = pc_a
+        .storage()
+        .get_file_transfer(send_info.transfer_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(primary_ft_after.direction, TransferDirection::Recv);
+    assert_eq!(primary_ft_after.state, TransferState::Done);
+    assert_eq!(primary_ft_after.local_path, primary_ft.local_path);
+
+    pc_a.shutdown().await;
+    pc_b2.shutdown().await;
 }
