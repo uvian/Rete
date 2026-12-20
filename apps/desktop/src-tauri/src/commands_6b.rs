@@ -38,10 +38,11 @@ use crate::dto::{
     AppLockResetDto, AppLockStatusDto, AppSettingsDto, BackupExportDto, BackupMergeDto,
     CleanupResultDto, ConversationMediaItemDto, DataDirMigrationDto, DateJumpResultDto,
     DiagnosticExportDto, GlobalSearchResultDto, MediaSenderOptionDto, MediaWallItemDto,
-    MediaWallResultDto, MyDeviceDto, PairingJoinResultDto, PairingPayloadPreviewDto, PairingQrDto,
-    RecvDirMigrationDto, SearchFileHitDto, SearchGroupHitDto, SearchMessageHitDto,
-    SearchPeerHitDto, StorageStatsDto, UiConnectionKind, UiDeviceType, UiPresence,
-    is_image_file_name, mime_for_image_name,
+    MediaWallResultDto, MultiDeviceFilePolicyDto, MyDeviceDto, PairingJoinResultDto,
+    PairingPayloadPreviewDto, PairingQrDto, RecvDirMigrationDto, SearchFileHitDto,
+    SearchGroupHitDto, SearchMessageHitDto, SearchPeerHitDto, StorageStatsDto, UiConnectionKind,
+    UiDeviceType, UiPresence, UpdateMultiDeviceFilePolicyRequest, is_image_file_name,
+    mime_for_image_name,
 };
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::notify::{
@@ -1094,6 +1095,55 @@ pub async fn revoke_device(
     Ok(())
 }
 
+#[tauri::command]
+pub async fn get_multi_device_file_policy(
+    state: State<'_, DesktopAppState>,
+) -> Result<MultiDeviceFilePolicyDto, String> {
+    let policy = state.core.get_multi_device_file_policy();
+    let effective_primary = state.core.effective_primary_device_id().await;
+    Ok(MultiDeviceFilePolicyDto {
+        mode: policy.mode,
+        primary_device_id: policy.primary_device_id,
+        effective_primary_device_id: effective_primary.map(|d| id_to_hex(&d)),
+        per_device_auto_receive: policy.per_device_auto_receive,
+        updated_at_ms: policy.updated_at_ms,
+    })
+}
+
+#[tauri::command]
+pub async fn update_multi_device_file_policy(
+    state: State<'_, DesktopAppState>,
+    request: UpdateMultiDeviceFilePolicyRequest,
+) -> Result<MultiDeviceFilePolicyDto, String> {
+    let primary_did = match request.primary_device_id {
+        Some(ref raw) if !raw.trim().is_empty() => {
+            Some(hex_to_id(raw.trim()).map_err(|_| "无效的主设备标识".to_string())?)
+        }
+        _ => None,
+    };
+    let mut overrides = BTreeMap::new();
+    for (raw_did, enabled) in request.per_device_auto_receive {
+        let did = hex_to_id(raw_did.trim()).map_err(|_| format!("无效的设备标识：{raw_did}"))?;
+        overrides.insert(did, enabled);
+    }
+    let updated = state
+        .core
+        .update_multi_device_file_policy(request.mode, primary_did, overrides)
+        .await
+        .map_err(err_str)?;
+    let mut next_cfg = state.config_snapshot();
+    next_cfg.multi_device_file = updated.clone();
+    state.replace_config(next_cfg);
+    let effective_primary = state.core.effective_primary_device_id().await;
+    Ok(MultiDeviceFilePolicyDto {
+        mode: updated.mode,
+        primary_device_id: updated.primary_device_id,
+        effective_primary_device_id: effective_primary.map(|d| id_to_hex(&d)),
+        per_device_auto_receive: updated.per_device_auto_receive,
+        updated_at_ms: updated.updated_at_ms,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // 5. Real Backend Settings Persistence (`limes.toml` + Live Core Sync)
 // ---------------------------------------------------------------------------
@@ -1402,6 +1452,9 @@ pub fn update_app_settings(
     if autostart_changed {
         set_windows_autostart(cfg.general.auto_start, cfg.general.silent_start_to_tray)?;
     }
+
+    // Preserve latest synced multi-device file policy so saving unrelated settings never clobbers it.
+    cfg.multi_device_file = state.core.get_multi_device_file_policy();
 
     // Persist atomically to `<DataDir>/limes.toml`
     if let Err(err) = state.core.storage().save_config(&cfg) {

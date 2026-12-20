@@ -1,7 +1,7 @@
 //! UniFFI records, enums, and callback interfaces exported to Kotlin.
 
 use lm_net::Route;
-use lm_proto::{DeviceType, PresenceStatus};
+use lm_proto::{DeviceType, MultiDeviceFileMode, PresenceStatus};
 use lm_storage::{
     ConversationRecord, ConversationType, DeviceKind, DeviceRecord, DraftRecord,
     FileTransferRecord, MediaKindFilter, MediaTransferRow, MessageReactionRecord, MessageRecord,
@@ -540,6 +540,45 @@ pub struct FfiQueuedTransfer {
     pub total_size: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiMultiDeviceFileMode {
+    PrimaryDevice,
+    AskAll,
+}
+
+impl From<MultiDeviceFileMode> for FfiMultiDeviceFileMode {
+    fn from(v: MultiDeviceFileMode) -> Self {
+        match v {
+            MultiDeviceFileMode::PrimaryDevice => Self::PrimaryDevice,
+            MultiDeviceFileMode::AskAll => Self::AskAll,
+        }
+    }
+}
+
+impl From<FfiMultiDeviceFileMode> for MultiDeviceFileMode {
+    fn from(v: FfiMultiDeviceFileMode) -> Self {
+        match v {
+            FfiMultiDeviceFileMode::PrimaryDevice => Self::PrimaryDevice,
+            FfiMultiDeviceFileMode::AskAll => Self::AskAll,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiDeviceAutoReceiveRule {
+    pub device_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMultiDeviceFilePolicy {
+    pub mode: FfiMultiDeviceFileMode,
+    pub primary_device_id: Option<String>,
+    pub effective_primary_device_id: Option<String>,
+    pub per_device_auto_receive: Vec<FfiDeviceAutoReceiveRule>,
+    pub updated_at_ms: u64,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiTransfer {
     pub transfer_id: String,
@@ -554,6 +593,7 @@ pub struct FfiTransfer {
     pub state: FfiTransferState,
     pub local_path: String,
     pub blake3_hash: Option<String>,
+    pub has_remote_copy: bool,
     pub updated_at_ms: i64,
 }
 
@@ -572,6 +612,7 @@ impl FfiTransfer {
             state: r.state.into(),
             local_path: r.local_path,
             blake3_hash: r.blake3_hash,
+            has_remote_copy: r.has_remote_copy,
             updated_at_ms: r.updated_at,
         }
     }
@@ -768,6 +809,14 @@ pub enum FfiCoreEvent {
         rel_path: String,
         total_size: u64,
         blake3_hash: String,
+        should_prompt: bool,
+    },
+    FileOfferDismissed {
+        transfer_id: String,
+        claimed_by_device_id: String,
+    },
+    MultiDeviceFilePolicyUpdated {
+        policy: FfiMultiDeviceFilePolicy,
     },
     FileTransferProgress {
         transfer_id: String,

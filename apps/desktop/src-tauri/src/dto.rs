@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use lm_core::id_to_hex;
 use lm_net::{NicSnapshot, PeerRoute, RelayStats, Route};
-use lm_proto::{DeviceType, PresenceStatus};
+use lm_proto::{DeviceType, MultiDeviceFileMode, PresenceStatus};
 use lm_storage::{
     ConversationRecord, ConversationType, FileTransferRecord, GroupMemberRecord, GroupReadStatus,
     GroupRecord, GroupRole, MessageRecord, MessageStatus, MessageType, PeerRecord,
@@ -333,6 +333,7 @@ pub struct TransferDto {
     pub state: TransferState,
     pub connection_kind: UiConnectionKind,
     pub is_image: bool,
+    pub has_remote_copy: bool,
     pub updated_at: i64,
 }
 
@@ -363,9 +364,28 @@ impl TransferDto {
             state: rec.state,
             connection_kind,
             is_image,
+            has_remote_copy: rec.has_remote_copy,
             updated_at: rec.updated_at,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiDeviceFilePolicyDto {
+    pub mode: MultiDeviceFileMode,
+    pub primary_device_id: Option<String>,
+    pub effective_primary_device_id: Option<String>,
+    pub per_device_auto_receive: BTreeMap<String, bool>,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateMultiDeviceFilePolicyRequest {
+    pub mode: MultiDeviceFileMode,
+    #[serde(default)]
+    pub primary_device_id: Option<String>,
+    #[serde(default)]
+    pub per_device_auto_receive: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1735,20 +1735,20 @@ pub(crate) async fn send_single_path_to_conv(
 
     if conv_id == SELF_CONV_ID {
         let own_uid = core.user_id();
-        let online_own = core.online_devices_for_user(own_uid);
-        if online_own.is_empty() {
-            return record_local_self_file(core, &path).await;
-        }
-        if is_dir {
-            core.enqueue_folder_send(own_uid, path)
+        let res = if is_dir {
+            core.enqueue_folder_send(own_uid, path.clone())
                 .await
-                .map_err(err_str)?;
+                .map(|_| ())
         } else {
-            core.enqueue_file_send(own_uid, path)
+            core.enqueue_file_send(own_uid, path.clone())
                 .await
-                .map_err(err_str)?;
-        }
-        return Ok(());
+                .map(|_| ())
+        };
+        return match res {
+            Ok(()) => Ok(()),
+            Err(lm_core::CoreError::PeerOffline) => record_local_self_file(core, &path).await,
+            Err(err) => Err(err_str(err)),
+        };
     }
 
     if let Some(uid_hex) = conv_id.strip_prefix("dm:") {

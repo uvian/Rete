@@ -593,6 +593,26 @@ fn print_core_event(ev: CoreEvent, last_pct: &AtomicU64, started: Instant) {
         CoreEvent::UpdateDownloadFailed { version, reason } => {
             println!("[UPDATE] failed v{version}: {reason}");
         }
+        CoreEvent::FileOfferDismissed {
+            transfer_id,
+            claimed_by_device_id,
+        } => {
+            println!(
+                "[FILE] offer dismissed id={transfer_id} claimed_by={}",
+                id_to_hex(&claimed_by_device_id)
+            );
+        }
+        CoreEvent::MultiDeviceFilePolicyUpdated {
+            policy,
+            effective_primary_device_id,
+        } => {
+            println!(
+                "[POLICY] multi-device file mode={:?} primary={:?} updated_at={}",
+                policy.mode,
+                effective_primary_device_id.map(|d| id_to_hex(&d)),
+                policy.updated_at_ms
+            );
+        }
         CoreEvent::UpdateStatusChanged
         | CoreEvent::ShareCabinetsChanged
         | CoreEvent::RemoteShareCabinetsUpdated => {}

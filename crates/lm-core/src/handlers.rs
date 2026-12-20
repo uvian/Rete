@@ -17,15 +17,17 @@ use lm_net::{
     PairingFuture, PairingHandler, PeerCertIdentity, SendFileRequest, TransferStopToken,
 };
 use lm_proto::{
-    CAP_COLLAB_CARDS, CAP_INTERACTIVE_RAFFLE, CAP_MULTI_DEVICE_FILE_PULL, CAP_REACTIONS,
-    CardAction, ChatMessage, ControlFrame, DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceId,
-    EphemeralFrame, FileOffer, FilePullRequest, FilePullResponse, FileRejectReason,
-    FileTransferMetaSync, HandshakeRejectReason, MAX_CHUNK_SIZE, MessageKind, MessageReaction,
-    MessageRecall, NudgeAck, NudgeAckStatus, PairingClientHello, PairingRequest, PairingResponse,
-    PairingServerHello, PresenceStatus, RaffleAction, RaffleActionKind, ShareErrorCode,
-    ShareListRequest, ShareListResponse, ShareMetaRequest, ShareMetaResponse, SharePullRequest,
-    SharePullResponse, ShareSearchRequest, ShareSearchResponse, SyncBatch, SyncScope,
-    UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId, has_capability,
+    CAP_COLLAB_CARDS, CAP_INTERACTIVE_RAFFLE, CAP_MULTI_DEVICE_FILE_POLICY,
+    CAP_MULTI_DEVICE_FILE_PULL, CAP_REACTIONS, CardAction, ChatMessage, ControlFrame,
+    DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceId, EphemeralFrame, FileOffer, FilePullRequest,
+    FilePullResponse, FileRejectReason, FileTransferClaimSync, FileTransferMetaSync,
+    HandshakeRejectReason, MAX_CHUNK_SIZE, MessageKind, MessageReaction, MessageRecall,
+    MultiDeviceFileMode, MultiDeviceFilePolicySync, NudgeAck, NudgeAckStatus, PairingClientHello,
+    PairingRequest, PairingResponse, PairingServerHello, PresenceStatus, RaffleAction,
+    RaffleActionKind, ShareErrorCode, ShareListRequest, ShareListResponse, ShareMetaRequest,
+    ShareMetaResponse, SharePullRequest, SharePullResponse, ShareSearchRequest,
+    ShareSearchResponse, SyncBatch, SyncScope, UpdateAnnounce, UpdatePackageRequest, UpdateQuery,
+    UserId, has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeviceRecord, FileTransferRecord, GroupMemberRecord,
@@ -47,9 +49,10 @@ use crate::share::{
 };
 use crate::state::{
     AuthorizedPullMatch, PendingTransferEntry, SharedCoreState, build_file_transfer_meta_item,
-    device_type_to_kind, extract_card_actions_since, is_system_transfer_msg_id,
-    merge_card_action_into_extra, push_file_transfer_meta_to_device,
-    push_file_transfer_meta_to_own_devices,
+    device_type_to_kind, extract_card_actions_since, is_device_auto_receive_enabled,
+    is_system_transfer_msg_id, merge_card_action_into_extra, policy_tie_key, policy_wire_to_config,
+    push_file_transfer_meta_to_device, push_file_transfer_meta_to_own_devices,
+    push_multi_device_file_policy_to_device,
 };
 
 // ---------------------------------------------------------------------------
@@ -207,6 +210,14 @@ async fn handle_control_frame(
             handle_incoming_file_transfer_meta_sync(state, peer, sync).await;
             None
         }
+        ControlFrame::MultiDeviceFilePolicySync(sync) => {
+            handle_incoming_multi_device_file_policy_sync(state, peer, sync).await;
+            None
+        }
+        ControlFrame::FileTransferClaimSync(claim) => {
+            handle_incoming_file_transfer_claim_sync(state, peer, claim).await;
+            None
+        }
         ControlFrame::Hello(_)
         | ControlFrame::HelloAck(_)
         | ControlFrame::DeliveryAck(_)
@@ -215,9 +226,7 @@ async fn handle_control_frame(
         | ControlFrame::ShareListResponse(_)
         | ControlFrame::ShareSearchResponse(_)
         | ControlFrame::SharePullResponse(_)
-        | ControlFrame::FilePullResponse(_)
-        | ControlFrame::MultiDeviceFilePolicySync(_)
-        | ControlFrame::FileTransferClaimSync(_) => None,
+        | ControlFrame::FilePullResponse(_) => None,
     }
 }
 
@@ -1213,24 +1222,60 @@ async fn handle_incoming_file_transfer_meta_sync(
             Ok(Some(mut existing)) => {
                 // Never disturb Done/Transferring/Queued/Paused/Send state or local_path.
                 // Skip updating active Transferring/Queued rows to avoid racing chunk progress writes.
+                let mut metadata_updated = false;
+                let is_pending_manual = existing.direction == TransferDirection::Recv
+                    && existing.state == TransferState::PendingManual;
                 if !matches!(
                     existing.state,
                     TransferState::Transferring | TransferState::Queued
                 ) {
-                    let mut changed = false;
                     if existing.blake3_hash.is_none()
                         && let Some(hash) = item.blake3_hash
                     {
                         existing.blake3_hash = Some(id_to_hex(&hash));
-                        changed = true;
+                        metadata_updated = true;
                     }
                     if existing.total_size == 0 && item.total_size > 0 {
                         existing.total_size = item.total_size;
-                        changed = true;
+                        metadata_updated = true;
                     }
-                    if changed && let Err(err) = state.storage.upsert_file_transfer(existing).await
+                    if metadata_updated
+                        && let Err(err) = state.storage.upsert_file_transfer(existing.clone()).await
                     {
                         warn!(%err, transfer_id = %item.transfer_id, "failed updating metadata on existing file transfer");
+                    }
+                }
+                if is_pending_manual
+                    && (metadata_updated || !state.is_transfer_active(&item.transfer_id))
+                    && state.own_non_revoked_device_count().await >= 3
+                {
+                    let policy = state.get_multi_device_file_policy();
+                    if policy.mode == MultiDeviceFileMode::PrimaryDevice {
+                        let effective_primary = state.resolve_effective_primary_device().await;
+                        let is_local_primary = effective_primary == Some(state.local_device_id());
+                        let allow_auto_receive = is_device_auto_receive_enabled(
+                            &policy,
+                            &state.local_device_id(),
+                            is_local_primary,
+                        );
+                        if allow_auto_receive
+                            && existing.total_size <= state.auto_accept_threshold_bytes()
+                        {
+                            let st_pull = Arc::clone(state);
+                            let tid = item.transfer_id.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) =
+                                    crate::engine::request_incoming_file_auto(&st_pull, tid.clone())
+                                        .await
+                                {
+                                    debug!(
+                                        transfer_id = %tid,
+                                        %err,
+                                        "fallback auto-pull from existing PendingManual FileTransferMetaSync failed"
+                                    );
+                                }
+                            });
+                        }
                     }
                 }
             }
@@ -1256,17 +1301,81 @@ async fn handle_incoming_file_transfer_meta_sync(
                 if let Err(err) = state.storage.upsert_file_transfer(rec).await {
                     warn!(%err, transfer_id = %item.transfer_id, "failed inserting pending_manual card from FileTransferMetaSync");
                 } else {
-                    state.emit(CoreEvent::FileOfferPending {
-                        transfer_id: item.transfer_id,
-                        msg_id: item.msg_id,
-                        peer_user_id: Some(item.sender_uid),
-                        peer_device_id: item.origin_peer_did,
-                        file_name: item.file_name,
-                        rel_path: item.rel_path,
-                        total_size: item.total_size,
-                        blake3_hash: blake3_hex.unwrap_or_default(),
-                    });
-                    emitted_file_offer_pending = true;
+                    let device_count = state.own_non_revoked_device_count().await;
+                    let emit_offer = |should_prompt: bool| {
+                        state.emit(CoreEvent::FileOfferPending {
+                            transfer_id: item.transfer_id.clone(),
+                            msg_id: item.msg_id.clone(),
+                            peer_user_id: Some(item.sender_uid),
+                            peer_device_id: item.origin_peer_did,
+                            file_name: item.file_name.clone(),
+                            rel_path: item.rel_path.clone(),
+                            total_size: item.total_size,
+                            blake3_hash: blake3_hex.clone().unwrap_or_default(),
+                            should_prompt,
+                        });
+                    };
+                    if device_count >= 3 {
+                        let policy = state.get_multi_device_file_policy();
+                        let is_claimed = state.is_transfer_claimed(&item.transfer_id);
+                        match policy.mode {
+                            MultiDeviceFileMode::AskAll => {
+                                if !is_claimed {
+                                    emit_offer(true);
+                                    emitted_file_offer_pending = true;
+                                } else if newly_inserted_msg.is_none() && healed_msg.is_none() {
+                                    emit_offer(false);
+                                    emitted_file_offer_pending = true;
+                                }
+                            }
+                            MultiDeviceFileMode::PrimaryDevice => {
+                                let effective_primary =
+                                    state.resolve_effective_primary_device().await;
+                                let is_local_primary =
+                                    effective_primary == Some(state.local_device_id());
+                                let allow_auto_receive = is_device_auto_receive_enabled(
+                                    &policy,
+                                    &state.local_device_id(),
+                                    is_local_primary,
+                                );
+                                if allow_auto_receive {
+                                    if item.total_size <= state.auto_accept_threshold_bytes() {
+                                        let st_pull = Arc::clone(state);
+                                        let tid = item.transfer_id.clone();
+                                        tokio::spawn(async move {
+                                            if let Err(err) =
+                                                crate::engine::request_incoming_file_auto(
+                                                    &st_pull,
+                                                    tid.clone(),
+                                                )
+                                                .await
+                                            {
+                                                debug!(
+                                                    transfer_id = %tid,
+                                                    %err,
+                                                    "auto-pull from FileTransferMetaSync failed"
+                                                );
+                                            }
+                                        });
+                                        if newly_inserted_msg.is_none() && healed_msg.is_none() {
+                                            emit_offer(false);
+                                            emitted_file_offer_pending = true;
+                                        }
+                                    } else {
+                                        emit_offer(true);
+                                        emitted_file_offer_pending = true;
+                                    }
+                                } else if newly_inserted_msg.is_none() && healed_msg.is_none() {
+                                    emit_offer(false);
+                                    emitted_file_offer_pending = true;
+                                }
+                            }
+                        }
+                    } else {
+                        // <= 2 devices: keep Step 1 silent card sync event without forcing popup.
+                        emit_offer(false);
+                        emitted_file_offer_pending = true;
+                    }
                 }
             }
             Err(err) => {
@@ -1283,6 +1392,132 @@ async fn handle_incoming_file_transfer_meta_sync(
                 is_auto_reply: false,
             });
         }
+    }
+}
+
+/// Handles an incoming `ControlFrame::MultiDeviceFilePolicySync` (gated by
+/// `CAP_MULTI_DEVICE_FILE_POLICY`) with strict same-account authentication and deterministic LWW
+/// convergence.
+async fn handle_incoming_multi_device_file_policy_sync(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    sync: MultiDeviceFilePolicySync,
+) {
+    let local_uid = state.local_user_id();
+    if peer.peer_user_id != local_uid || peer.peer_device_id == state.local_device_id() {
+        warn!(
+            peer_uid = %id_to_hex(&peer.peer_user_id),
+            "rejected MultiDeviceFilePolicySync from cross-account or self device"
+        );
+        return;
+    }
+    if let Err(err) = sync.validate() {
+        warn!(%err, "dropped invalid MultiDeviceFilePolicySync frame");
+        return;
+    }
+
+    let incoming = policy_wire_to_config(&sync, &local_uid, |u, d| {
+        state.is_device_revoked_for_user(u, d)
+    });
+
+    enum PolicySyncAction {
+        Apply,
+        PushBack,
+        Equal,
+    }
+
+    let (action, applied_policy) = {
+        let mut guard = match state.multi_device_file_policy.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let local_key = (guard.updated_at_ms, policy_tie_key(&guard));
+        let incoming_key = (incoming.updated_at_ms, policy_tie_key(&incoming));
+        if incoming_key > local_key {
+            *guard = incoming.clone();
+            (PolicySyncAction::Apply, Some(incoming))
+        } else if incoming_key < local_key {
+            (PolicySyncAction::PushBack, None)
+        } else {
+            (PolicySyncAction::Equal, None)
+        }
+    };
+
+    if let Some(policy) = applied_policy {
+        if let Ok(mut cfg) = state.storage.load_config() {
+            cfg.multi_device_file = policy.clone();
+            if let Err(err) = state.storage.save_config(&cfg) {
+                warn!(%err, "failed persisting synced multi_device_file policy");
+            }
+        }
+        let effective_primary_device_id = state.refresh_primary_device_flag().await;
+        state.emit(CoreEvent::MultiDeviceFilePolicyUpdated {
+            policy,
+            effective_primary_device_id,
+        });
+    } else {
+        // Refresh even on equal/older timestamps because handle_control_frame just persisted the
+        // peer's verified DeviceCert (which may affect earliest-desktop primary election).
+        let _ = state.refresh_primary_device_flag().await;
+        if matches!(action, PolicySyncAction::PushBack) {
+            let st_bg = Arc::clone(state);
+            let peer_did = peer.peer_device_id;
+            tokio::spawn(async move {
+                push_multi_device_file_policy_to_device(st_bg, peer_did).await;
+            });
+        }
+    }
+    let _ = action;
+}
+
+/// Handles an incoming `ControlFrame::FileTransferClaimSync` (gated by
+/// `CAP_MULTI_DEVICE_FILE_POLICY`) with strict same-account authentication.
+async fn handle_incoming_file_transfer_claim_sync(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    claim: FileTransferClaimSync,
+) {
+    let local_uid = state.local_user_id();
+    if peer.peer_user_id != local_uid || peer.peer_device_id == state.local_device_id() {
+        warn!(
+            peer_uid = %id_to_hex(&peer.peer_user_id),
+            "rejected FileTransferClaimSync from cross-account or self device"
+        );
+        return;
+    }
+    if let Err(err) = claim.validate() {
+        warn!(%err, "dropped invalid FileTransferClaimSync frame");
+        return;
+    }
+    if claim.claimed_by_device_id != peer.peer_device_id
+        || state.is_device_revoked_for_user(&local_uid, &claim.claimed_by_device_id)
+    {
+        warn!(
+            transfer_id = %claim.transfer_id,
+            "rejected FileTransferClaimSync with mismatched or revoked claimed_by_device_id"
+        );
+        return;
+    }
+
+    let newly_claimed = state.record_transfer_claimed(
+        &claim.transfer_id,
+        claim.claimed_by_device_id,
+        claim.completed,
+        claim.updated_at_ms,
+    );
+    if claim.completed
+        && let Err(err) = state
+            .storage
+            .mark_transfer_has_remote_copy(claim.transfer_id.clone(), now_unix_ms() as i64)
+            .await
+    {
+        warn!(%err, transfer_id = %claim.transfer_id, "failed marking has_remote_copy from claim sync");
+    }
+    if newly_claimed {
+        state.emit(CoreEvent::FileOfferDismissed {
+            transfer_id: claim.transfer_id,
+            claimed_by_device_id: claim.claimed_by_device_id,
+        });
     }
 }
 
@@ -1404,8 +1639,11 @@ async fn handle_incoming_file_pull_request(
         }
     };
 
-    let read_only_serve =
-        rec.direction == TransferDirection::Recv || rec.state == TransferState::Done;
+    let peer_did_hex = id_to_hex(&peer.peer_device_id);
+    let read_only_serve = rec.direction == TransferDirection::Recv
+        || rec.state == TransferState::Done
+        || (rec.direction == TransferDirection::Send
+            && !rec.peer_did.eq_ignore_ascii_case(&peer_did_hex));
     let stop_key = if read_only_serve {
         format!(
             "serve:{}:{}",
@@ -1440,6 +1678,8 @@ async fn handle_incoming_file_pull_request(
     let target_did = peer.peer_device_id;
 
     if read_only_serve {
+        let is_send_record = rec.direction == TransferDirection::Send;
+        let state_bg = Arc::clone(state);
         tokio::spawn(async move {
             let _guard = stop_guard;
             let send_req = SendFileRequest {
@@ -1453,16 +1693,26 @@ async fn handle_incoming_file_pull_request(
                 is_cas_media: false,
                 mime_type: "application/octet-stream".to_string(),
             };
-            if let Err(err) = net
+            match net
                 .send_file_to_peer_with_stop(target_did, send_req, Some(stop_token), |_| {})
                 .await
             {
-                debug!(
-                    transfer_id = %transfer_id,
-                    target_did = %id_to_hex(&target_did),
-                    %err,
-                    "read-only FilePullRequest serving ended with error"
-                );
+                Ok(_) => {
+                    if is_send_record {
+                        let _ = state_bg
+                            .storage
+                            .mark_transfer_has_remote_copy(transfer_id, now_unix_ms() as i64)
+                            .await;
+                    }
+                }
+                Err(err) => {
+                    debug!(
+                        transfer_id = %transfer_id,
+                        target_did = %id_to_hex(&target_did),
+                        %err,
+                        "read-only FilePullRequest serving ended with error"
+                    );
+                }
             }
         });
     } else {
@@ -1865,6 +2115,16 @@ async fn handle_incoming_sync_request(
                 }
             }
 
+            if has_capability(peer.capability_flags, CAP_MULTI_DEVICE_FILE_POLICY)
+                && peer.peer_device_id != state.local_device_id()
+            {
+                let st_pol = Arc::clone(state);
+                let peer_did = peer.peer_device_id;
+                tokio::spawn(async move {
+                    push_multi_device_file_policy_to_device(st_pol, peer_did).await;
+                });
+            }
+
             Some(SyncBatch {
                 scope: req.scope,
                 messages,
@@ -2037,6 +2297,9 @@ async fn handle_incoming_device_revocation(
         set.insert(rev.revoked_device_id);
     }
     let _ = state.storage.revoke_device(revoked_did_hex).await;
+    if rev_uid == state.local_user_id() {
+        let _ = state.refresh_primary_device_flag().await;
+    }
     state.emit(CoreEvent::DeviceRevoked {
         user_id: rev_uid,
         device_id: rev.revoked_device_id,
@@ -2606,6 +2869,7 @@ impl PairingHandler for CorePairingHandler {
                     last_seen_at: now_ms as i64,
                 })
                 .await;
+            let _ = state.refresh_primary_device_flag().await;
 
             let profile = state.local_profile_snapshot();
             info!(
@@ -2838,6 +3102,7 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                     rel_path: offer.rel_path.clone(),
                     total_size: offer.size,
                     blake3_hash: blake3_hex,
+                    should_prompt: true,
                 });
                 return FileOfferDecision::Reject {
                     reason: FileRejectReason::TooLargeForAutoAccept,
@@ -2876,6 +3141,7 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                 rel_path: offer.rel_path.clone(),
                 total_size: offer.size,
                 blake3_hash: blake3_hex,
+                should_prompt: true,
             });
 
             match tokio::time::timeout(wait_timeout, rx).await {
@@ -2985,6 +3251,11 @@ mod review1_tests {
         let state = Arc::new(SharedCoreState {
             auto_reply_cfg: RwLock::new(cfg.auto_reply.clone()),
             file_policy: RwLock::new(cfg.file_policy.clone()),
+            multi_device_file_policy: RwLock::new(
+                lm_storage::MultiDeviceFileSettingsConfig::default(),
+            ),
+            effective_primary_device: RwLock::new(None),
+            claimed_transfers: Mutex::new(HashMap::new()),
             allow_nudge: AtomicBool::new(cfg.allow_nudge),
             send_read_receipts: AtomicBool::new(cfg.send_read_receipts),
             config: cfg.clone(),
@@ -3573,6 +3844,11 @@ mod review1_tests {
         let state = Arc::new(SharedCoreState {
             auto_reply_cfg: RwLock::new(cfg.auto_reply.clone()),
             file_policy: RwLock::new(cfg.file_policy.clone()),
+            multi_device_file_policy: RwLock::new(
+                lm_storage::MultiDeviceFileSettingsConfig::default(),
+            ),
+            effective_primary_device: RwLock::new(None),
+            claimed_transfers: Mutex::new(HashMap::new()),
             allow_nudge: AtomicBool::new(cfg.allow_nudge),
             send_read_receipts: AtomicBool::new(cfg.send_read_receipts),
             config: cfg.clone(),
@@ -3903,5 +4179,248 @@ mod review1_tests {
                 .is_none(),
             "ghost dm:<peer_did> must be removed after decide_offer heals placeholder"
         );
+    }
+
+    #[tokio::test]
+    async fn step3_cancel_during_local_only_hash_does_not_overwrite_done() {
+        let dir = TestDir::new("step3-cancel-hash");
+        let (state, alice) = make_state(&dir.0, "Alice");
+        let alice_uid_hex = id_to_hex(&alice.user_id());
+        let alice_did_hex = id_to_hex(&alice.device_id());
+
+        state
+            .ensure_conversation_for_id(SELF_CONV_ID, 1_000)
+            .await
+            .expect("ensure self conv");
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_cancel_db".to_string(),
+                    conv_id: SELF_CONV_ID.to_string(),
+                    sender_uid: alice_uid_hex.clone(),
+                    sender_did: alice_did_hex.clone(),
+                    msg_type: MessageType::File,
+                    content: "a.bin".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: 1_000,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert m_cancel_db");
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_cancel_mem".to_string(),
+                    conv_id: SELF_CONV_ID.to_string(),
+                    sender_uid: alice_uid_hex,
+                    sender_did: alice_did_hex.clone(),
+                    msg_type: MessageType::File,
+                    content: "b.bin".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: 1_001,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert m_cancel_mem");
+
+        // Case 1: DB row was already transitioned to Canceled before hash finished.
+        let ft_db = FileTransferRecord {
+            transfer_id: "tf_cancel_db".to_string(),
+            msg_id: "m_cancel_db".to_string(),
+            direction: TransferDirection::Send,
+            peer_did: alice_did_hex.clone(),
+            file_name: "a.bin".to_string(),
+            rel_path: String::new(),
+            total_size: 128,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            blake3_hash: None,
+            local_path: dir.0.join("a.bin").to_string_lossy().into_owned(),
+            chunk_bitmap: Vec::new(),
+            transferred: 128,
+            state: TransferState::Canceled,
+            updated_at: 1_000,
+            has_remote_copy: false,
+        };
+        state
+            .storage
+            .upsert_file_transfer(ft_db.clone())
+            .await
+            .expect("upsert ft_db");
+        assert!(
+            crate::engine::finalize_local_only_self_transfer(&state, ft_db, 128, [0xAA; 32], 2_000)
+                .await
+                .is_none(),
+            "canceled DB record must not be finalized to Done"
+        );
+        let after_db = state
+            .storage
+            .get_file_transfer("tf_cancel_db".to_string())
+            .await
+            .expect("query after_db")
+            .expect("after_db exists");
+        assert_eq!(after_db.state, TransferState::Canceled);
+        assert!(after_db.blake3_hash.is_none());
+
+        // Case 2: Cancel recorded in-memory (`canceled_transfers`) before DB update landed.
+        let ft_mem = FileTransferRecord {
+            transfer_id: "tf_cancel_mem".to_string(),
+            msg_id: "m_cancel_mem".to_string(),
+            direction: TransferDirection::Send,
+            peer_did: alice_did_hex,
+            file_name: "b.bin".to_string(),
+            rel_path: String::new(),
+            total_size: 64,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            blake3_hash: None,
+            local_path: dir.0.join("b.bin").to_string_lossy().into_owned(),
+            chunk_bitmap: Vec::new(),
+            transferred: 64,
+            state: TransferState::Queued,
+            updated_at: 1_001,
+            has_remote_copy: false,
+        };
+        state
+            .storage
+            .upsert_file_transfer(ft_mem.clone())
+            .await
+            .expect("upsert ft_mem");
+        state
+            .canceled_transfers
+            .lock()
+            .expect("lock canceled")
+            .insert("tf_cancel_mem".to_string());
+        assert!(
+            crate::engine::finalize_local_only_self_transfer(&state, ft_mem, 64, [0xBB; 32], 2_001)
+                .await
+                .is_none(),
+            "in-memory canceled record must not be finalized to Done"
+        );
+        let after_mem = state
+            .storage
+            .get_file_transfer("tf_cancel_mem".to_string())
+            .await
+            .expect("query after_mem")
+            .expect("after_mem exists");
+        assert_ne!(after_mem.state, TransferState::Done);
+    }
+
+    #[tokio::test]
+    async fn step3_concurrent_sibling_pull_bypasses_primary_stop_key() {
+        let dir = TestDir::new("step3-sibling-pull");
+        let (state, alice) = make_state(&dir.0, "Alice");
+        let alice_uid = alice.user_id();
+        let primary_a_did: DeviceId = [0x11u8; 32];
+        let secondary_b_did: DeviceId = [0x22u8; 32];
+
+        let src_file = dir.0.join("concurrent.bin");
+        std::fs::write(&src_file, b"concurrent read-only serve").expect("write src");
+
+        state
+            .ensure_conversation_for_id(SELF_CONV_ID, 1_000)
+            .await
+            .expect("ensure self conv");
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_conc".to_string(),
+                    conv_id: SELF_CONV_ID.to_string(),
+                    sender_uid: id_to_hex(&alice_uid),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::File,
+                    content: "concurrent.bin".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sending,
+                    created_at: 1_000,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert m_conc");
+        state
+            .storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: "tf_conc".to_string(),
+                msg_id: "m_conc".to_string(),
+                direction: TransferDirection::Send,
+                peer_did: id_to_hex(&primary_a_did),
+                file_name: "concurrent.bin".to_string(),
+                rel_path: String::new(),
+                total_size: 26,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                blake3_hash: None,
+                local_path: src_file.to_string_lossy().into_owned(),
+                chunk_bitmap: Vec::new(),
+                transferred: 0,
+                state: TransferState::Transferring,
+                updated_at: 1_000,
+                has_remote_copy: false,
+            })
+            .await
+            .expect("upsert tf_conc");
+
+        // Primary A's active Stream 0x02 holds the main stop_key `tf_conc`.
+        let main_tok = state.register_transfer_stop("tf_conc".to_string());
+
+        // Original target A retrying while active still hits the main stop_key guard.
+        let target_a_peer = ControlHandshakeInfo {
+            peer_user_id: alice_uid,
+            peer_device_id: primary_a_did,
+            peer_cert: alice.device_cert(),
+            app_version: "0.1.0".to_string(),
+            capability_flags: lm_proto::CAP_DEFAULT_DESKTOP,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+        let a_resp = handle_incoming_file_pull_request(
+            &state,
+            &target_a_peer,
+            FilePullRequest {
+                transfer_id: "tf_conc".to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(a_resp, FilePullResponse::Rejected { ref reason, .. } if reason.contains("正在传输")),
+            "same target_did must remain blocked by main stop_key, got {a_resp:?}"
+        );
+
+        // Sibling own device B uses `serve:tf_conc:<b_did>` instead of conflicting with `tf_conc`.
+        // Because `make_state` has no `net`, reaching `网络引擎未就绪` proves it passed the stop_key guard!
+        let sibling_b_peer = ControlHandshakeInfo {
+            peer_user_id: alice_uid,
+            peer_device_id: secondary_b_did,
+            peer_cert: alice.device_cert(),
+            app_version: "0.1.0".to_string(),
+            capability_flags: lm_proto::CAP_DEFAULT_DESKTOP,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+        let b_resp = handle_incoming_file_pull_request(
+            &state,
+            &sibling_b_peer,
+            FilePullRequest {
+                transfer_id: "tf_conc".to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(b_resp, FilePullResponse::Rejected { ref reason, .. } if reason.contains("网络引擎未就绪")),
+            "sibling device must use independent serve stop_key and not hit 正在传输, got {b_resp:?}"
+        );
+        assert!(
+            state.is_transfer_active("tf_conc"),
+            "primary stop_key must remain intact"
+        );
+        state.unregister_transfer_stop("tf_conc", &main_tok);
     }
 }

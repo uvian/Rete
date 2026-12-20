@@ -7,7 +7,9 @@ use lm_proto::{
     ClipboardPayload, DeviceId, DeviceType, FileRejectReason, NudgeAckStatus, PresenceStatus,
     ReleaseManifest, SyncScope, UserId,
 };
-use lm_storage::{GroupRecord, MessageRecord, MessageStatus, TransferDirection};
+use lm_storage::{
+    GroupRecord, MessageRecord, MessageStatus, MultiDeviceFileSettingsConfig, TransferDirection,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -155,7 +157,10 @@ pub enum CoreEvent {
         sender_uid: UserId,
         is_typing: bool,
     },
-    /// Emitted when an incoming file exceeds the desktop/Android auto-accept threshold and enters `pending_manual`.
+    /// Emitted when an incoming file requires manual confirmation (`pending_manual`).
+    /// `should_prompt` is `true` when the UI should surface an ask/notification prompt (e.g.
+    /// oversized Stream `0x02` offer, `AskAll` unclaimed offer, or auto-receive-enabled oversized
+    /// metadata sync), and `false` for silent metadata-card refreshes.
     FileOfferPending {
         transfer_id: String,
         msg_id: String,
@@ -165,6 +170,18 @@ pub enum CoreEvent {
         rel_path: String,
         total_size: u64,
         blake3_hash: String,
+        should_prompt: bool,
+    },
+    /// Emitted when another own device claims or completes receiving a transfer so the UI can
+    /// dismiss its prompt popup while keeping the card's `[Download]` action available.
+    FileOfferDismissed {
+        transfer_id: String,
+        claimed_by_device_id: DeviceId,
+    },
+    /// Emitted when the same-account multi-device file policy changes locally or via LWW sync.
+    MultiDeviceFilePolicyUpdated {
+        policy: MultiDeviceFileSettingsConfig,
+        effective_primary_device_id: Option<DeviceId>,
     },
     FileTransferProgress(TransferProgress),
     FileTransferCompleted {

@@ -6277,3 +6277,1032 @@ async fn same_account_custom_path_pull_and_stream02_first_self_conv_healing() {
     pc_a.shutdown().await;
     pc_b.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Step 3: 3-Device Multi-Device File Routing Policy Integration Tests
+// ---------------------------------------------------------------------------
+
+async fn start_three_device_cluster(
+    label: &str,
+    with_colleague: bool,
+) -> (
+    Vec<TempDir>,
+    LimesCore,
+    LimesCore,
+    LimesCore,
+    Option<LimesCore>,
+) {
+    let count = if with_colleague { 4 } else { 3 };
+    let bind_ip = test_bind_ip();
+    let ports = reserve_free_udp_ports(count);
+    let addrs: Vec<SocketAddr> = ports
+        .iter()
+        .map(|&p| SocketAddr::new(IpAddr::V4(bind_ip), p))
+        .collect();
+
+    let make_cfg = |idx: usize, dir: &Path, name: &str, dev_name: &str, dt: DeviceType| {
+        let targets: Vec<SocketAddr> = addrs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != idx)
+            .map(|(_, &a)| a)
+            .collect();
+        let sub = SimulatedSubnet::with_port(
+            "step3lan",
+            Ipv4Addr::new(192, 168, 92, 0),
+            Ipv4Addr::new(255, 255, 255, 0),
+            ports[idx],
+        )
+        .with_targets(targets);
+        let mut cfg = fast_loopback_config(dir, name, dev_name, dt, sub);
+        cfg.peer_offline_timeout = Duration::from_millis(900);
+        cfg.gossip_peer_timeout = Duration::from_millis(1000);
+        cfg
+    };
+
+    let mut dirs = Vec::new();
+    dirs.push(TempDir::new(&format!("{label}-a")));
+    // Slight spacing ensures strictly ordered `issued_at` timestamps (A < B < C).
+    let pc_a = LimesCore::start(make_cfg(
+        0,
+        dirs[0].path(),
+        "Alice",
+        "Alice-Desktop-A",
+        DeviceType::Desktop,
+    ))
+    .await
+    .expect("start pc_a");
+
+    sleep(Duration::from_millis(15)).await;
+    dirs.push(TempDir::new(&format!("{label}-b")));
+    let pc_b = LimesCore::start(make_cfg(
+        1,
+        dirs[1].path(),
+        "AliceBInit",
+        "Alice-Desktop-B",
+        DeviceType::Desktop,
+    ))
+    .await
+    .expect("start pc_b");
+
+    sleep(Duration::from_millis(15)).await;
+    dirs.push(TempDir::new(&format!("{label}-c")));
+    let phone_c = LimesCore::start(make_cfg(
+        2,
+        dirs[2].path(),
+        "AliceCInit",
+        "Alice-Android-C",
+        DeviceType::Android,
+    ))
+    .await
+    .expect("start phone_c");
+
+    let colleague = if with_colleague {
+        dirs.push(TempDir::new(&format!("{label}-bob")));
+        Some(
+            LimesCore::start(make_cfg(
+                3,
+                dirs[3].path(),
+                "Bob",
+                "Bob-PC",
+                DeviceType::Desktop,
+            ))
+            .await
+            .expect("start bob"),
+        )
+    } else {
+        None
+    };
+
+    wait_for_peer(&pc_a, pc_b.device_id(), Duration::from_secs(6)).await;
+    wait_for_peer(&pc_a, phone_c.device_id(), Duration::from_secs(6)).await;
+    wait_for_peer(&pc_b, pc_a.device_id(), Duration::from_secs(6)).await;
+    wait_for_peer(&phone_c, pc_a.device_id(), Duration::from_secs(6)).await;
+
+    // Pair Desktop B first, then Android C, so issued_at(A) < issued_at(B) < issued_at(C).
+    for joiner in [&pc_b, &phone_c] {
+        sleep(Duration::from_millis(20)).await;
+        let mut paired = false;
+        let mut last_err = None;
+        for _ in 0..3 {
+            if joiner.user_id() == pc_a.user_id() {
+                paired = true;
+                break;
+            }
+            let qr = pc_a.create_pairing_qr().await.expect("create qr");
+            match joiner.pair_with_qr(&qr).await {
+                Ok(_) => {
+                    paired = true;
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    sleep(Duration::from_millis(120)).await;
+                }
+            }
+        }
+        assert!(paired, "pairing failed: {last_err:?}");
+    }
+
+    let uid = pc_a.user_id();
+    let synced = wait_until(Duration::from_secs(8), || {
+        pc_a.own_other_online_devices_count() == 2
+            && pc_b.own_other_online_devices_count() == 2
+            && phone_c.own_other_online_devices_count() == 2
+    })
+    .await;
+    assert!(
+        synced,
+        "all three same-account devices must discover each other"
+    );
+
+    // Ensure all three devices persisted each other's verified DeviceCerts & elected A as primary.
+    let mut certs_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let a_n = pc_a
+            .storage()
+            .list_devices_for_user(id_to_hex(&uid))
+            .await
+            .unwrap_or_default()
+            .len();
+        let b_n = pc_b
+            .storage()
+            .list_devices_for_user(id_to_hex(&uid))
+            .await
+            .unwrap_or_default()
+            .len();
+        let c_n = phone_c
+            .storage()
+            .list_devices_for_user(id_to_hex(&uid))
+            .await
+            .unwrap_or_default()
+            .len();
+        if a_n >= 3 && b_n >= 3 && c_n >= 3 {
+            certs_ok = true;
+            break;
+        }
+        sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        certs_ok,
+        "all three devices must persist sibling DeviceCerts"
+    );
+
+    if let Some(ref bob) = colleague {
+        let bob_ready = wait_until(Duration::from_secs(6), || {
+            let ranked = bob.online_devices_for_user(uid);
+            ranked.contains(&pc_a.device_id())
+                && ranked.contains(&pc_b.device_id())
+                && ranked.contains(&phone_c.device_id())
+        })
+        .await;
+        assert!(bob_ready, "colleague bob must discover all 3 Alice devices");
+    }
+
+    (dirs, pc_a, pc_b, phone_c, colleague)
+}
+
+#[tokio::test]
+async fn step3_default_primary_election_and_colleague_routing_priority() {
+    use lm_proto::{CAP_PRIMARY_DEVICE, MultiDeviceFileMode, has_capability};
+    use std::collections::BTreeMap;
+
+    let (dirs, pc_a, pc_b, phone_c, bob_opt) = start_three_device_cluster("s3-prio", true).await;
+    let bob = bob_opt.expect("bob node");
+    let uid = pc_a.user_id();
+
+    // 1. Default earliest desktop (pc_a) is elected primary on all three devices.
+    assert_eq!(
+        pc_a.effective_primary_device_id().await,
+        Some(pc_a.device_id())
+    );
+    assert_eq!(
+        pc_b.effective_primary_device_id().await,
+        Some(pc_a.device_id())
+    );
+    assert_eq!(
+        phone_c.effective_primary_device_id().await,
+        Some(pc_a.device_id())
+    );
+
+    let a_primary_flag = wait_until(Duration::from_secs(5), || {
+        let peers = bob.net().unwrap().peers();
+        let a_ok = peers.iter().any(|p| {
+            p.device_id == pc_a.device_id()
+                && has_capability(p.capability_flags, CAP_PRIMARY_DEVICE)
+        });
+        let b_ok = peers.iter().any(|p| {
+            p.device_id == pc_b.device_id()
+                && !has_capability(p.capability_flags, CAP_PRIMARY_DEVICE)
+        });
+        a_ok && b_ok
+    })
+    .await;
+    assert!(
+        a_primary_flag,
+        "bob must see CAP_PRIMARY_DEVICE on pc_a only"
+    );
+    assert_eq!(
+        bob.online_devices_for_user(uid).first().copied(),
+        Some(pc_a.device_id()),
+        "colleague must rank default primary pc_a first"
+    );
+
+    // 2. Designate pc_b as explicit primary -> flag swaps and colleague routes file to pc_b.
+    pc_a.update_multi_device_file_policy(
+        MultiDeviceFileMode::PrimaryDevice,
+        Some(pc_b.device_id()),
+        BTreeMap::new(),
+    )
+    .await
+    .expect("set pc_b as primary");
+
+    let swapped = wait_until(Duration::from_secs(6), || {
+        let peers = bob.net().unwrap().peers();
+        let b_on = peers.iter().any(|p| {
+            p.device_id == pc_b.device_id()
+                && has_capability(p.capability_flags, CAP_PRIMARY_DEVICE)
+        });
+        let a_off = peers.iter().any(|p| {
+            p.device_id == pc_a.device_id()
+                && !has_capability(p.capability_flags, CAP_PRIMARY_DEVICE)
+        });
+        b_on && a_off
+    })
+    .await;
+    assert!(swapped, "CAP_PRIMARY_DEVICE must swap from pc_a to pc_b");
+    assert_eq!(
+        bob.online_devices_for_user(uid).first().copied(),
+        Some(pc_b.device_id()),
+        "colleague must now rank designated primary pc_b first"
+    );
+
+    let payload = b"routed-to-designated-primary-b".repeat(64);
+    let expected_hash = blake3_hash(&payload);
+    let src_file = dirs[0].path().join("to_alice_primary.bin");
+    std::fs::write(&src_file, &payload).expect("write src");
+
+    let mut b_ev = pc_b.subscribe();
+    let info = bob
+        .enqueue_file_send(uid, src_file)
+        .await
+        .expect("bob send to alice");
+    let b_local_path = wait_event(&mut b_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            local_path,
+            ..
+        } if transfer_id == info.transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        blake3_hash(&std::fs::read(&b_local_path).unwrap()),
+        expected_hash
+    );
+
+    pc_a.shutdown().await;
+    pc_b.shutdown().await;
+    phone_c.shutdown().await;
+    bob.shutdown().await;
+}
+
+#[tokio::test]
+async fn step3_primary_device_mode_android_to_self_pushes_primary_and_b_pulls_after_c_offline() {
+    let (dirs, pc_a, pc_b, phone_c, _) = start_three_device_cluster("s3-pd-c", false).await;
+    let uid = pc_a.user_id();
+    assert_eq!(
+        pc_a.effective_primary_device_id().await,
+        Some(pc_a.device_id())
+    );
+    assert_eq!(
+        phone_c.effective_primary_device_id().await,
+        Some(pc_a.device_id())
+    );
+
+    let bytes: Vec<u8> = (0..12_000).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+    let expected_hash = blake3_hash(&bytes);
+    let src = dirs[2].path().join("phone_capture.dat");
+    std::fs::write(&src, &bytes).expect("write capture");
+
+    let mut a_ev = pc_a.subscribe();
+    let mut b_ev = pc_b.subscribe();
+
+    let queued = phone_c
+        .enqueue_file_send(uid, src)
+        .await
+        .expect("phone_c send to self");
+
+    // Primary A automatically receives the file via Stream 0x02.
+    let a_path = wait_event(&mut a_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            local_path,
+            ..
+        } if transfer_id == queued.transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert_eq!(blake3_hash(&std::fs::read(&a_path).unwrap()), expected_hash);
+
+    // Secondary B silently stores PendingManual card without prompting.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Ok(Some(ft)) = pc_b
+            .storage()
+            .get_file_transfer(queued.transfer_id.clone())
+            .await
+            && ft.state == TransferState::PendingManual
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pc_b must receive PendingManual card"
+        );
+        sleep(Duration::from_millis(30)).await;
+    }
+    let mut b_saw_prompt = false;
+    while let Ok(ev) = b_ev.try_recv() {
+        if let CoreEvent::FileOfferPending {
+            transfer_id,
+            should_prompt,
+            ..
+        } = ev
+            && transfer_id == queued.transfer_id
+            && should_prompt
+        {
+            b_saw_prompt = true;
+        }
+    }
+    assert!(
+        !b_saw_prompt,
+        "secondary pc_b must NOT pop up prompt in PrimaryDevice mode"
+    );
+
+    // Take sender phone_c offline.
+    let c_did = phone_c.device_id();
+    phone_c.shutdown().await;
+    let c_offline = wait_until(Duration::from_secs(5), || {
+        !pc_b.routes().iter().any(|r| r.device_id == c_did)
+    })
+    .await;
+    assert!(c_offline, "phone_c must appear offline to pc_b");
+
+    // B clicks download -> pulls seamlessly from primary A!
+    pc_b.request_incoming_file(queued.transfer_id.clone(), None)
+        .await
+        .expect("pc_b pull from pc_a");
+    let b_path = wait_event(&mut b_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            local_path,
+            ..
+        } if transfer_id == queued.transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert_eq!(blake3_hash(&std::fs::read(&b_path).unwrap()), expected_hash);
+
+    // Bonus check (Requirement 7.3): delete local file on B and re-download from A!
+    std::fs::remove_file(&b_path).expect("delete b local copy");
+    let alt_dir = TempDir::new("s3-redl");
+    pc_b.request_incoming_file(
+        queued.transfer_id.clone(),
+        Some(alt_dir.path().to_path_buf()),
+    )
+    .await
+    .expect("re-download deleted Done file from pc_a");
+    let b_redl_path = wait_event(&mut b_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            local_path,
+            ..
+        } if transfer_id == queued.transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert_eq!(b_redl_path, alt_dir.path().join("phone_capture.dat"));
+    assert_eq!(
+        blake3_hash(&std::fs::read(&b_redl_path).unwrap()),
+        expected_hash
+    );
+
+    pc_a.shutdown().await;
+    pc_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn step3_primary_device_mode_primary_self_send_and_per_device_auto_receive() {
+    use lm_proto::MultiDeviceFileMode;
+    use std::collections::BTreeMap;
+
+    let (dirs, pc_a, pc_b, phone_c, _) = start_three_device_cluster("s3-pd-a", false).await;
+    let uid = pc_a.user_id();
+
+    // Limit pc_b auto-accept threshold to 64 KiB for deterministic small vs large check.
+    let small_bytes_1 = b"primary-self-small-1".repeat(256);
+    let small_path_1 = dirs[0].path().join("small_1.bin");
+    std::fs::write(&small_path_1, &small_bytes_1).expect("write small_1");
+
+    let mut b_ev = pc_b.subscribe();
+    let mut c_ev = phone_c.subscribe();
+
+    // 1. Primary A sends to Transfer Assistant with default policy (B/C auto-receive off).
+    let q1 = pc_a
+        .enqueue_file_send(uid, small_path_1)
+        .await
+        .expect("pc_a self send 1");
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Ok(Some(ft)) = pc_a
+            .storage()
+            .get_file_transfer(q1.transfer_id.clone())
+            .await
+            && ft.state == TransferState::Done
+            && ft.blake3_hash.is_some()
+        {
+            assert!(
+                !ft.has_remote_copy,
+                "local-only self send must keep has_remote_copy == false until pulled"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "pc_a must hash & mark q1 Done");
+        sleep(Duration::from_millis(25)).await;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let b_ok = pc_b
+            .storage()
+            .get_file_transfer(q1.transfer_id.clone())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|ft| ft.state == TransferState::PendingManual);
+        let c_ok = phone_c
+            .storage()
+            .get_file_transfer(q1.transfer_id.clone())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|ft| ft.state == TransferState::PendingManual);
+        if b_ok && c_ok {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both B and C must store silent card"
+        );
+        sleep(Duration::from_millis(30)).await;
+    }
+    while let Ok(ev) = b_ev.try_recv() {
+        assert!(
+            !matches!(ev, CoreEvent::FileOfferPending { ref transfer_id, should_prompt: true, .. } if transfer_id == &q1.transfer_id),
+            "B must not prompt for q1"
+        );
+    }
+    while let Ok(ev) = c_ev.try_recv() {
+        assert!(
+            !matches!(ev, CoreEvent::FileOfferPending { ref transfer_id, should_prompt: true, .. } if transfer_id == &q1.transfer_id),
+            "C must not prompt for q1"
+        );
+    }
+
+    // 2. Restart-free threshold override on B? Wait: B's CoreConfig was copied at start, so
+    // use a real 3rd test node or check desktop default (200 MiB) vs Android (20 MiB)?
+    // Even simpler: test small file auto-pull on B directly, and on C (or restart B with 64KiB
+    // override) test large file prompt!
+    let mut overrides = BTreeMap::new();
+    overrides.insert(pc_b.device_id(), true);
+    let updated = pc_a
+        .update_multi_device_file_policy(MultiDeviceFileMode::PrimaryDevice, None, overrides)
+        .await
+        .expect("enable auto-receive on B");
+    let converged = wait_until(Duration::from_secs(6), || {
+        pc_b.get_multi_device_file_policy().updated_at_ms == updated.updated_at_ms
+            && phone_c.get_multi_device_file_policy().updated_at_ms == updated.updated_at_ms
+    })
+    .await;
+    assert!(converged, "policy override must converge to B and C");
+
+    let small_bytes_2 = b"primary-self-auto-pull-b".repeat(256);
+    let small_hash_2 = blake3_hash(&small_bytes_2);
+    let small_path_2 = dirs[0].path().join("small_2.bin");
+    std::fs::write(&small_path_2, &small_bytes_2).expect("write small_2");
+
+    let q2 = pc_a
+        .enqueue_file_send(uid, small_path_2)
+        .await
+        .expect("pc_a self send 2");
+
+    let b_q2_path = wait_event(&mut b_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            local_path,
+            ..
+        } if transfer_id == q2.transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        blake3_hash(&std::fs::read(&b_q2_path).unwrap()),
+        small_hash_2
+    );
+    let c_q2_ft = phone_c
+        .storage()
+        .get_file_transfer(q2.transfer_id.clone())
+        .await
+        .unwrap();
+    if let Some(ft) = c_q2_ft {
+        assert_eq!(ft.state, TransferState::PendingManual);
+    }
+
+    // 3. Configure B with 1 MiB desktop_auto_accept_max_mb (live via set_desktop_file_policy)
+    // and send a 1.5 MiB file -> B must prompt (should_prompt: true) instead of auto-pulling!
+    pc_b.set_desktop_file_policy(1, false);
+    let large_bytes = vec![0x5Au8; 1_572_864]; // 1.5 MiB > 1 MiB threshold
+    let large_path = dirs[0].path().join("large_1500k.bin");
+    std::fs::write(&large_path, &large_bytes).expect("write large file");
+
+    let q3 = pc_a
+        .enqueue_file_send(uid, large_path)
+        .await
+        .expect("pc_a self send large");
+
+    let prompted_q3 = wait_event(&mut b_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileOfferPending {
+            transfer_id,
+            should_prompt,
+            ..
+        } if transfer_id == q3.transfer_id && should_prompt => Some(transfer_id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(prompted_q3, q3.transfer_id);
+
+    let b_q3_ft = pc_b
+        .storage()
+        .get_file_transfer(q3.transfer_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        b_q3_ft.state,
+        TransferState::PendingManual,
+        "oversized file must stay PendingManual awaiting user confirmation"
+    );
+
+    pc_a.shutdown().await;
+    pc_b.shutdown().await;
+    phone_c.shutdown().await;
+}
+
+#[tokio::test]
+async fn step3_ask_all_mode_claim_dismiss_pull_from_b_and_remote_copy() {
+    use lm_proto::MultiDeviceFileMode;
+    use std::collections::BTreeMap;
+
+    let (dirs, pc_a, pc_b, phone_c, _) = start_three_device_cluster("s3-ask", false).await;
+    let uid = pc_a.user_id();
+
+    let updated = pc_a
+        .update_multi_device_file_policy(MultiDeviceFileMode::AskAll, None, BTreeMap::new())
+        .await
+        .expect("switch to AskAll");
+    let converged = wait_until(Duration::from_secs(6), || {
+        pc_b.get_multi_device_file_policy().updated_at_ms == updated.updated_at_ms
+            && phone_c.get_multi_device_file_policy().updated_at_ms == updated.updated_at_ms
+    })
+    .await;
+    assert!(
+        converged,
+        "AskAll policy must converge to all three devices"
+    );
+
+    let payload = b"ask-all-shared-deck-bytes".repeat(256);
+    let expected_hash = blake3_hash(&payload);
+    let src = dirs[2].path().join("deck_ask_all.pptx");
+    std::fs::write(&src, &payload).expect("write deck");
+
+    let mut a_ev = pc_a.subscribe();
+    let mut b_ev = pc_b.subscribe();
+
+    let q = phone_c
+        .enqueue_file_send(uid, src)
+        .await
+        .expect("phone_c send in AskAll mode");
+
+    // Verify both A and B receive prompt (`should_prompt: true`), and C starts with has_remote_copy == false.
+    let a_prompt = wait_event(&mut a_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileOfferPending {
+            transfer_id,
+            should_prompt,
+            ..
+        } if transfer_id == q.transfer_id && should_prompt => Some(transfer_id),
+        _ => None,
+    })
+    .await;
+    let b_prompt = wait_event(&mut b_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileOfferPending {
+            transfer_id,
+            should_prompt,
+            ..
+        } if transfer_id == q.transfer_id && should_prompt => Some(transfer_id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(a_prompt, q.transfer_id);
+    assert_eq!(b_prompt, q.transfer_id);
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let c_before = loop {
+        if let Ok(Some(ft)) = phone_c
+            .storage()
+            .get_file_transfer(q.transfer_id.clone())
+            .await
+            && ft.state == TransferState::Done
+        {
+            break ft;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "C must mark local Send record Done"
+        );
+        sleep(Duration::from_millis(25)).await;
+    };
+    assert!(!c_before.has_remote_copy);
+
+    // Ensure no duplicate MessageReceived accompanied FileOfferPending on A.
+    while let Ok(ev) = a_ev.try_recv() {
+        assert!(
+            !matches!(ev, CoreEvent::MessageReceived { ref message, .. } if message.msg_id == q.msg_id),
+            "AskAll FileOfferPending must NOT emit duplicate MessageReceived"
+        );
+    }
+
+    // B accepts/pulls -> A receives FileOfferDismissed while keeping PendingManual card.
+    pc_b.request_incoming_file(q.transfer_id.clone(), None)
+        .await
+        .expect("pc_b accept/pull");
+
+    let dismissed_by = wait_event(&mut a_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::FileOfferDismissed {
+            transfer_id,
+            claimed_by_device_id,
+        } if transfer_id == q.transfer_id => Some(claimed_by_device_id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(dismissed_by, pc_b.device_id());
+
+    let a_card_kept = pc_a
+        .storage()
+        .get_file_transfer(q.transfer_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        a_card_kept.state,
+        TransferState::PendingManual,
+        "A must retain PendingManual card after FileOfferDismissed"
+    );
+
+    let b_path = wait_event(&mut b_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            local_path,
+            ..
+        } if transfer_id == q.transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert_eq!(blake3_hash(&std::fs::read(&b_path).unwrap()), expected_hash);
+
+    // Sender C must flip has_remote_copy to true.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if pc_a.routes().len() >= 2
+            && phone_c
+                .storage()
+                .get_file_transfer(q.transfer_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|ft| ft.has_remote_copy)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "C must mark has_remote_copy = true"
+        );
+        sleep(Duration::from_millis(30)).await;
+    }
+
+    // Take C offline -> A pulls the file directly from B!
+    let c_did = phone_c.device_id();
+    phone_c.shutdown().await;
+    let c_offline = wait_until(Duration::from_secs(5), || {
+        !pc_a.routes().iter().any(|r| r.device_id == c_did)
+    })
+    .await;
+    assert!(c_offline, "phone_c must go offline");
+
+    pc_a.request_incoming_file(q.transfer_id.clone(), None)
+        .await
+        .expect("pc_a pull from pc_b");
+    let a_path = wait_event(&mut a_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            local_path,
+            ..
+        } if transfer_id == q.transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert_eq!(blake3_hash(&std::fs::read(&a_path).unwrap()), expected_hash);
+
+    pc_a.shutdown().await;
+    pc_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn step3_policy_lww_sync_converges_across_three_devices_and_rejects_stale() {
+    use lm_proto::{CAP_MULTI_DEVICE_FILE_POLICY, MultiDeviceFileMode, MultiDeviceFilePolicySync};
+    use std::collections::BTreeMap;
+
+    let (_dirs, pc_a, pc_b, phone_c, _) = start_three_device_cluster("s3-lww", false).await;
+
+    // 1. A switches to AskAll -> B and C converge.
+    let p1 = pc_a
+        .update_multi_device_file_policy(MultiDeviceFileMode::AskAll, None, BTreeMap::new())
+        .await
+        .expect("p1");
+    let ok1 = wait_until(Duration::from_secs(6), || {
+        pc_b.get_multi_device_file_policy() == p1 && phone_c.get_multi_device_file_policy() == p1
+    })
+    .await;
+    assert!(ok1, "all devices must converge to p1");
+
+    // 2. B updates to PrimaryDevice with primary=B and auto-receive override on C -> A and C converge.
+    let mut rules = BTreeMap::new();
+    rules.insert(phone_c.device_id(), true);
+    let p2 = pc_b
+        .update_multi_device_file_policy(
+            MultiDeviceFileMode::PrimaryDevice,
+            Some(pc_b.device_id()),
+            rules,
+        )
+        .await
+        .expect("p2");
+    assert!(p2.updated_at_ms > p1.updated_at_ms);
+
+    let ok2 = wait_until(Duration::from_secs(6), || {
+        pc_a.get_multi_device_file_policy() == p2 && phone_c.get_multi_device_file_policy() == p2
+    })
+    .await;
+    assert!(ok2, "all devices must converge to newer p2");
+    assert_eq!(
+        pc_a.effective_primary_device_id().await,
+        Some(pc_b.device_id())
+    );
+    assert_eq!(
+        phone_c.effective_primary_device_id().await,
+        Some(pc_b.device_id())
+    );
+
+    // 3. Send a stale AskAll frame (updated_at_ms = p1.updated_at_ms) to A -> A MUST reject it.
+    phone_c
+        .net()
+        .unwrap()
+        .send_control_frame_to_peer_if_capable(
+            pc_a.device_id(),
+            CAP_MULTI_DEVICE_FILE_POLICY,
+            ControlFrame::MultiDeviceFilePolicySync(MultiDeviceFilePolicySync {
+                mode: MultiDeviceFileMode::AskAll,
+                primary_device_id: None,
+                per_device_auto_receive: Vec::new(),
+                updated_at_ms: p1.updated_at_ms,
+            }),
+            false,
+        )
+        .await
+        .expect("send stale policy frame");
+
+    sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        pc_a.get_multi_device_file_policy(),
+        p2,
+        "stale policy frame must never overwrite newer LWW policy"
+    );
+
+    pc_a.shutdown().await;
+    pc_b.shutdown().await;
+    phone_c.shutdown().await;
+}
+
+#[tokio::test]
+async fn step3_concurrent_sibling_pull_while_send_transferring_succeeds_read_only() {
+    use lm_proto::{
+        CAP_ON_DEMAND_FILE_PULL, DEFAULT_CHUNK_SIZE, FilePullRequest, FilePullResponse,
+    };
+    use lm_storage::{FileTransferRecord, MessageRecord, MessageType, TransferDirection};
+
+    let (dirs, pc_a, pc_b, phone_c, _) = start_three_device_cluster("s3-conc-pull", false).await;
+    let uid = pc_a.user_id();
+
+    let payload = b"concurrent-sibling-read-only-serve-bytes".repeat(128);
+    let expected_hash = blake3_hash(&payload);
+    let src_path = dirs[2].path().join("concurrent_pull.bin");
+    std::fs::write(&src_path, &payload).expect("write source");
+
+    let msg_id = ulid::Ulid::new().to_string();
+    let transfer_id = ulid::Ulid::new().to_string();
+
+    phone_c
+        .storage()
+        .upsert_conversation(lm_storage::ConversationRecord {
+            conv_id: SELF_CONV_ID.to_string(),
+            conv_type: lm_storage::ConversationType::SelfChat,
+            title: "文件传输助手".to_string(),
+            is_pinned: true,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 10_000,
+        })
+        .await
+        .expect("ensure c self conv");
+    phone_c
+        .storage()
+        .insert_message(
+            MessageRecord {
+                msg_id: msg_id.clone(),
+                conv_id: SELF_CONV_ID.to_string(),
+                sender_uid: id_to_hex(&uid),
+                sender_did: id_to_hex(&phone_c.device_id()),
+                msg_type: MessageType::File,
+                content: "concurrent_pull.bin".to_string(),
+                reply_to_id: None,
+                status: MessageStatus::Sending,
+                created_at: 10_000,
+                extra_json: None,
+            },
+            Some("concurrent_pull.bin".to_string()),
+        )
+        .await
+        .expect("insert c msg");
+    phone_c
+        .storage()
+        .upsert_file_transfer(FileTransferRecord {
+            transfer_id: transfer_id.clone(),
+            msg_id: msg_id.clone(),
+            direction: TransferDirection::Send,
+            peer_did: id_to_hex(&pc_a.device_id()),
+            file_name: "concurrent_pull.bin".to_string(),
+            rel_path: String::new(),
+            total_size: payload.len() as u64,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            blake3_hash: Some(id_to_hex(&expected_hash)),
+            local_path: src_path.to_string_lossy().into_owned(),
+            chunk_bitmap: Vec::new(),
+            transferred: 0,
+            state: TransferState::Transferring,
+            updated_at: 10_000,
+            has_remote_copy: false,
+        })
+        .await
+        .expect("insert c transferring ft");
+
+    // Simulate active primary Stream 0x02 push holding main stop_key `transfer_id` on phone_c.
+    // Call `pc_a` sending FilePullRequest while `transfer_id` is active on `phone_c` via another
+    // real transfer or direct `send_control_frame_to_peer_if_capable` after triggering a paused/active
+    // card on `pc_b`.
+    pc_b.storage()
+        .upsert_conversation(lm_storage::ConversationRecord {
+            conv_id: SELF_CONV_ID.to_string(),
+            conv_type: lm_storage::ConversationType::SelfChat,
+            title: "文件传输助手".to_string(),
+            is_pinned: true,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 10_000,
+        })
+        .await
+        .expect("ensure b self conv");
+    pc_b.storage()
+        .insert_message(
+            MessageRecord {
+                msg_id: msg_id.clone(),
+                conv_id: SELF_CONV_ID.to_string(),
+                sender_uid: id_to_hex(&uid),
+                sender_did: id_to_hex(&phone_c.device_id()),
+                msg_type: MessageType::File,
+                content: "concurrent_pull.bin".to_string(),
+                reply_to_id: None,
+                status: MessageStatus::Delivered,
+                created_at: 10_000,
+                extra_json: None,
+            },
+            Some("concurrent_pull.bin".to_string()),
+        )
+        .await
+        .expect("insert b msg");
+    pc_b.storage()
+        .upsert_file_transfer(FileTransferRecord {
+            transfer_id: transfer_id.clone(),
+            msg_id: msg_id.clone(),
+            direction: TransferDirection::Recv,
+            peer_did: id_to_hex(&phone_c.device_id()),
+            file_name: "concurrent_pull.bin".to_string(),
+            rel_path: String::new(),
+            total_size: payload.len() as u64,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            blake3_hash: Some(id_to_hex(&expected_hash)),
+            local_path: String::new(),
+            chunk_bitmap: Vec::new(),
+            transferred: 0,
+            state: TransferState::PendingManual,
+            updated_at: 10_000,
+            has_remote_copy: false,
+        })
+        .await
+        .expect("insert b pending card");
+
+    // Sibling B sends FilePullRequest directly to C (while C's record is Send + Transferring for A)
+    // and receives Accepted + complete file over read-only serve!
+    let mut b_ev = pc_b.subscribe();
+    let reply = pc_b
+        .net()
+        .unwrap()
+        .send_control_frame_to_peer_if_capable(
+            phone_c.device_id(),
+            CAP_ON_DEMAND_FILE_PULL,
+            ControlFrame::FilePullRequest(FilePullRequest {
+                transfer_id: transfer_id.clone(),
+            }),
+            true,
+        )
+        .await
+        .expect("send pull req");
+    assert!(
+        matches!(
+            reply,
+            Some(ControlFrame::FilePullResponse(
+                FilePullResponse::Accepted { .. }
+            ))
+        ),
+        "sibling B pull must be Accepted while Send record is Transferring to A, got {reply:?}"
+    );
+    let b_local_path = wait_event(&mut b_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id: tid,
+            local_path,
+            ..
+        } if tid == transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        blake3_hash(&std::fs::read(&b_local_path).unwrap()),
+        expected_hash
+    );
+
+    // C's Transferring Send record must remain untouched (read-only serve), with has_remote_copy flipped to true.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Some(ft)) = phone_c
+            .storage()
+            .get_file_transfer(transfer_id.clone())
+            .await
+            && ft.has_remote_copy
+        {
+            assert_eq!(ft.state, TransferState::Transferring);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "C must mark has_remote_copy = true while keeping Send record Transferring"
+        );
+        sleep(Duration::from_millis(25)).await;
+    }
+
+    pc_a.shutdown().await;
+    pc_b.shutdown().await;
+    phone_c.shutdown().await;
+}
+
+trait TestOwnDeviceCountExt {
+    fn own_other_online_devices_count(&self) -> usize;
+}
+
+impl TestOwnDeviceCountExt for LimesCore {
+    fn own_other_online_devices_count(&self) -> usize {
+        self.online_devices_for_user(self.user_id()).len()
+    }
+}

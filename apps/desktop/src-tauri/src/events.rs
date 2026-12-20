@@ -1,5 +1,6 @@
 use lm_core::{CoreEvent, SELF_CONV_ID, id_to_hex};
 use lm_net::Route;
+use lm_proto::MultiDeviceFileMode;
 use lm_storage::{
     ConversationType, DataDirLayout, MessageRecord, MessageStatus, MessageType, ProfileConfig,
     TransferDirection,
@@ -143,6 +144,18 @@ pub enum UiCoreEvent {
         rel_path: String,
         total_size: u64,
         blake3_hash: String,
+        should_prompt: bool,
+    },
+    FileOfferDismissed {
+        transfer_id: String,
+        claimed_by_device_id: String,
+    },
+    MultiDeviceFilePolicyUpdated {
+        mode: MultiDeviceFileMode,
+        primary_device_id: Option<String>,
+        effective_primary_device_id: Option<String>,
+        per_device_auto_receive: std::collections::BTreeMap<String, bool>,
+        updated_at_ms: u64,
     },
     FileTransferProgress {
         transfer_id: String,
@@ -461,6 +474,7 @@ fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
             rel_path,
             total_size,
             blake3_hash,
+            should_prompt,
         } => Some(UiCoreEvent::FileOfferPending {
             transfer_id,
             msg_id,
@@ -470,6 +484,24 @@ fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
             rel_path,
             total_size,
             blake3_hash,
+            should_prompt,
+        }),
+        CoreEvent::FileOfferDismissed {
+            transfer_id,
+            claimed_by_device_id,
+        } => Some(UiCoreEvent::FileOfferDismissed {
+            transfer_id,
+            claimed_by_device_id: id_to_hex(&claimed_by_device_id),
+        }),
+        CoreEvent::MultiDeviceFilePolicyUpdated {
+            policy,
+            effective_primary_device_id,
+        } => Some(UiCoreEvent::MultiDeviceFilePolicyUpdated {
+            mode: policy.mode,
+            primary_device_id: policy.primary_device_id,
+            effective_primary_device_id: effective_primary_device_id.map(|d| id_to_hex(&d)),
+            per_device_auto_receive: policy.per_device_auto_receive,
+            updated_at_ms: policy.updated_at_ms,
         }),
         CoreEvent::FileTransferProgress(prog) => Some(UiCoreEvent::FileTransferProgress {
             transfer_id: prog.transfer_id,
@@ -790,10 +822,19 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
             transfer_id,
             msg_id,
             peer_user_id,
+            peer_device_id,
             file_name,
+            should_prompt,
             ..
         } => {
+            if !should_prompt {
+                return;
+            }
             let local_uid_hex = id_to_hex(&state.core.user_id());
+            let local_did_hex = id_to_hex(&state.core.device_id());
+            if id_to_hex(peer_device_id) == local_did_hex {
+                return;
+            }
             let linked_msg = state
                 .core
                 .storage()
@@ -807,20 +848,22 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                 .map(|m| m.sender_uid.clone())
                 .or_else(|| peer_user_id.map(|u| id_to_hex(&u)))
                 .unwrap_or_default();
-            if sender_uid_hex == local_uid_hex {
-                return;
-            }
 
             let conv_id = linked_msg
                 .as_ref()
                 .map(|m| m.conv_id.clone())
                 .unwrap_or_else(|| {
-                    if !sender_uid_hex.is_empty() {
+                    if sender_uid_hex == local_uid_hex {
+                        SELF_CONV_ID.to_string()
+                    } else if !sender_uid_hex.is_empty() {
                         format!("dm:{sender_uid_hex}")
                     } else {
                         SELF_CONV_ID.to_string()
                     }
                 });
+            if sender_uid_hex == local_uid_hex && conv_id != SELF_CONV_ID {
+                return;
+            }
 
             let conv = state
                 .core
@@ -838,7 +881,9 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                 "dm".to_string()
             };
 
-            let (sender_name, sender_avatar) = if sender_uid_hex.is_empty() {
+            let (sender_name, sender_avatar) = if conv_type == "self_chat" {
+                ("文件传输助手".to_string(), None)
+            } else if sender_uid_hex.is_empty() {
                 ("同事".to_string(), None)
             } else {
                 resolve_peer_name_and_avatar(&state, &sender_uid_hex).await
@@ -876,6 +921,19 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                     timestamp_ms: now_ms,
                 },
             );
+        }
+        CoreEvent::FileOfferDismissed { transfer_id, .. } => {
+            if state
+                .get_active_notification()
+                .is_some_and(|n| n.id == *transfer_id && n.is_file_offer)
+            {
+                crate::notify::dismiss_notify_popup_inner(app);
+            }
+        }
+        CoreEvent::MultiDeviceFilePolicyUpdated { policy, .. } => {
+            let mut next_cfg = state.config_snapshot();
+            next_cfg.multi_device_file = policy.clone();
+            state.replace_config(next_cfg);
         }
         _ => {}
     }

@@ -17,26 +17,27 @@ use lm_net::{
 };
 use lm_proto::{
     CAP_ALLOW_RELAY, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP,
-    CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_ON_DEMAND_FILE_PULL, CAP_REACTIONS, CAP_SHARE_ACTIVE,
-    CAP_SHARE_CABINET, CAP_SIGNED_UPDATE, CAP_UPDATE_SEEDER, CardAction, CardActionKind,
-    ChatMessage, ClipboardPayload, ClipboardSync, ClockSourceKind, ControlFrame,
+    CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_ON_DEMAND_FILE_PULL, CAP_PRIMARY_DEVICE, CAP_REACTIONS,
+    CAP_SHARE_ACTIVE, CAP_SHARE_CABINET, CAP_SIGNED_UPDATE, CAP_UPDATE_SEEDER, CardAction,
+    CardActionKind, ChatMessage, ClipboardPayload, ClipboardSync, ClockSourceKind, ControlFrame,
     DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceCert, DeviceId, DeviceRevocation, DeviceType,
-    EphemeralFrame, FilePullRequest, FilePullResponse, FileRejectReason, FileTransferMetaItem,
-    GroupAnnouncement, GroupMetaSync, MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS,
-    MAX_RAFFLE_PARTICIPANTS, MAX_REACTION_EMOJI_BYTES, MAX_SHARE_CABINETS_PER_NODE, MessageKind,
-    MessageReaction, MessageRecall, NudgeAck, NudgeFrame, PROTO_VERSION, PairingQrPayload,
-    PairingRequest, PairingResponse, PresenceStatus, ProfileRequest, ProfileSync, PublicKeyBytes,
-    RaffleAction, RaffleActionKind, ReadReceipt, ReleaseManifest, SYNC_OVERLAP_WINDOW_MS,
-    ShareListRequest, ShareListResponse, ShareMetaRequest, ShareMetaResponse, SharePullRequest,
-    ShareSearchRequest, ShareSearchResponse, SyncRequest, SyncScope, TypingIndicator,
-    UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId, has_capability,
+    EphemeralFrame, FilePullRequest, FilePullResponse, FileRejectReason, FileTransferClaimSync,
+    FileTransferMetaItem, GroupAnnouncement, GroupMetaSync, MAX_MULTI_DEVICE_POLICY_ENTRIES,
+    MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS, MAX_RAFFLE_PARTICIPANTS, MAX_REACTION_EMOJI_BYTES,
+    MAX_SHARE_CABINETS_PER_NODE, MessageKind, MessageReaction, MessageRecall, MultiDeviceFileMode,
+    NudgeAck, NudgeFrame, PROTO_VERSION, PairingQrPayload, PairingRequest, PairingResponse,
+    PresenceStatus, ProfileRequest, ProfileSync, PublicKeyBytes, RaffleAction, RaffleActionKind,
+    ReadReceipt, ReleaseManifest, SYNC_OVERLAP_WINDOW_MS, ShareListRequest, ShareListResponse,
+    ShareMetaRequest, ShareMetaResponse, SharePullRequest, ShareSearchRequest, ShareSearchResponse,
+    SyncRequest, SyncScope, TypingIndicator, UpdateAnnounce, UpdatePackageRequest, UpdateQuery,
+    UserId, has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceRecord, FileTransferRecord,
     GroupMemberRecord, GroupReadStatus, GroupRecord, GroupRole, MessageReactionRecord,
-    MessageRecord, MessageStatus, MessageType, PeerRecord, ReadReceiptRecord,
-    SHARE_CABINET_CONV_ID, ShareCabinetConfig, Storage, StorageError, TransferDirection,
-    TransferState, disable_app_lock as storage_disable_app_lock,
+    MessageRecord, MessageStatus, MessageType, MultiDeviceFileSettingsConfig, PeerRecord,
+    ReadReceiptRecord, SHARE_CABINET_CONV_ID, ShareCabinetConfig, Storage, StorageError,
+    TransferDirection, TransferState, disable_app_lock as storage_disable_app_lock,
     is_app_lock_enabled as storage_is_app_lock_enabled,
     reset_app_lock_with_recovery_code as storage_reset_app_lock,
     setup_app_lock as storage_setup_app_lock, verify_app_lock_password as storage_verify_app_lock,
@@ -78,8 +79,11 @@ use crate::state::{
     AckNoticeExtra, ActivePairingSession, CardWireEnvelope, LocalProfileState, MAX_STICKER_BYTES,
     PollCardExtra, PollMode, PollOptionItem, QueuedSendJob, SharedCoreState, StickerExtra,
     StickerWireEnvelope, build_file_transfer_meta_item, detect_avatar_mime, device_type_to_kind,
-    encode_base64, is_system_transfer_msg_id, merge_card_action_into_extra,
-    push_file_transfer_meta_to_own_devices,
+    encode_base64, is_device_auto_receive_enabled, is_system_transfer_msg_id,
+    merge_card_action_into_extra, normalize_multi_device_policy,
+    push_file_transfer_claim_to_own_devices, push_file_transfer_meta_to_own_devices,
+    push_file_transfer_meta_to_own_devices_except, push_multi_device_file_policy_to_device,
+    push_multi_device_file_policy_to_own_devices,
 };
 use crate::update::{
     ActiveUpdateDownload, UpdateDownloadPhase, UpdateManagerState, UpdateStatusSnapshot,
@@ -270,12 +274,19 @@ impl LimesCore {
         let has_initial_shared_release = update_mgr.shared_release.is_some();
 
         let limes_cfg = storage.load_config()?;
+        let initial_multi_device_policy =
+            normalize_multi_device_policy(&limes_cfg.multi_device_file, &local_uid, |_, did| {
+                revoked_set.contains(did)
+            });
         let share_mgr = ShareManagerState::from_configs(limes_cfg.share.cabinets.clone());
         let has_initial_active_share = share_mgr.has_any_active_cabinet();
 
         let state = Arc::new(SharedCoreState {
             auto_reply_cfg: RwLock::new(config.auto_reply.clone()),
             file_policy: RwLock::new(config.file_policy.clone()),
+            multi_device_file_policy: RwLock::new(initial_multi_device_policy),
+            effective_primary_device: RwLock::new(None),
+            claimed_transfers: Mutex::new(HashMap::new()),
             allow_nudge: AtomicBool::new(config.allow_nudge),
             send_read_receipts: AtomicBool::new(config.send_read_receipts),
             network_id: RwLock::new(config.network_id.clone()),
@@ -310,6 +321,11 @@ impl LimesCore {
             net: RwLock::new(None),
         });
         state.register_verified_device_user(local_did, local_uid);
+        let initial_effective_primary = state.resolve_effective_primary_device().await;
+        if let Ok(mut guard) = state.effective_primary_device.write() {
+            *guard = initial_effective_primary;
+        }
+        let is_initial_primary = initial_effective_primary == Some(local_did);
 
         // Compute capability flags.
         let mut capability_flags = match initial_device_type {
@@ -327,6 +343,9 @@ impl LimesCore {
         }
         if has_initial_active_share {
             capability_flags |= CAP_SHARE_ACTIVE;
+        }
+        if is_initial_primary {
+            capability_flags |= CAP_PRIMARY_DEVICE;
         }
 
         // Build `lm-net` configuration wired to `lm-core` handlers & policies.
@@ -392,6 +411,7 @@ impl LimesCore {
         if let Ok(mut guard) = state.net.write() {
             *guard = Some(Arc::clone(&net_node));
         }
+        let _ = state.refresh_primary_device_flag().await;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -894,6 +914,7 @@ impl LimesCore {
             response.display_name.clone(),
             response.department.clone(),
         );
+        let _ = self.state.refresh_primary_device_flag().await;
 
         self.state.emit(CoreEvent::DevicePaired {
             user_id: new_uid,
@@ -925,6 +946,8 @@ impl LimesCore {
                 }
             }
             let _ = pull_peer_profile_inner(&bg_state, peer_device_id, true).await;
+            push_multi_device_file_policy_to_device(Arc::clone(&bg_state), peer_device_id).await;
+            push_multi_device_file_policy_to_own_devices(bg_state).await;
         });
 
         Ok(response)
@@ -954,6 +977,7 @@ impl LimesCore {
             .storage
             .revoke_device(id_to_hex(&revoked_device_id))
             .await?;
+        let _ = self.state.refresh_primary_device_flag().await;
 
         let local_uid = self.user_id();
         self.state.emit(CoreEvent::DeviceRevoked {
@@ -1924,7 +1948,9 @@ impl LimesCore {
     // 5. File & Folder Streaming Send Queue + Threshold Manual Confirmation
     // -----------------------------------------------------------------------
 
-    /// Enqueues a single file transfer to `target_user_id`'s first reachable online device.
+    /// Enqueues a single file transfer to `target_user_id`'s highest-priority reachable device,
+    /// applying same-account multi-device routing policy when `target_user_id == self.user_id()`
+    /// and the account has `>= 3` non-revoked devices.
     pub async fn enqueue_file_send(
         &self,
         target_user_id: UserId,
@@ -1933,15 +1959,223 @@ impl LimesCore {
         if self.state.is_user_blocked(&target_user_id) {
             return Err(CoreError::PeerBlocked);
         }
+        let local_uid = self.user_id();
+        if target_user_id == local_uid {
+            let local_did = self.device_id();
+            let device_count = self.state.own_non_revoked_device_count().await;
+            if device_count >= 3 {
+                let policy = self.state.get_multi_device_file_policy();
+                match policy.mode {
+                    MultiDeviceFileMode::PrimaryDevice => {
+                        let effective_primary = self.state.refresh_primary_device_flag().await;
+                        let online_own = self.state.own_other_online_devices();
+                        if let Some(primary_did) = effective_primary
+                            && primary_did != local_did
+                            && online_own.contains(&primary_did)
+                            && is_device_auto_receive_enabled(&policy, &primary_did, true)
+                        {
+                            return self
+                                .enqueue_file_send_to_device_inner(
+                                    primary_did,
+                                    file_path,
+                                    Some(SELF_CONV_ID.to_string()),
+                                    true,
+                                )
+                                .await;
+                        }
+                        return self.enqueue_local_only_self_file(file_path).await;
+                    }
+                    MultiDeviceFileMode::AskAll => {
+                        return self.enqueue_local_only_self_file(file_path).await;
+                    }
+                }
+            }
+            let devices = self.state.online_devices_for_user(&target_user_id);
+            let target_did = devices.first().copied().ok_or(CoreError::PeerOffline)?;
+            return self
+                .enqueue_file_send_to_device_inner(
+                    target_did,
+                    file_path,
+                    Some(SELF_CONV_ID.to_string()),
+                    true,
+                )
+                .await;
+        }
         let devices = self.state.online_devices_for_user(&target_user_id);
         let target_did = devices.first().copied().ok_or(CoreError::PeerOffline)?;
-        let conv_id = if target_user_id == self.user_id() {
-            SELF_CONV_ID.to_string()
-        } else {
-            dm_conv_id(&target_user_id)
+        self.enqueue_file_send_to_device_inner(
+            target_did,
+            file_path,
+            Some(dm_conv_id(&target_user_id)),
+            true,
+        )
+        .await
+    }
+
+    async fn enqueue_local_only_self_file(
+        &self,
+        file_path: PathBuf,
+    ) -> Result<QueuedTransferInfo, CoreError> {
+        let meta = tokio::fs::metadata(&file_path).await?;
+        if !meta.is_file() {
+            return Err(CoreError::InvalidArgument(format!(
+                "path is not a regular file: {}",
+                file_path.display()
+            )));
+        }
+        let file_name = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::InvalidArgument("invalid UTF-8 file name".into()))?
+            .to_string();
+
+        let now_ms = now_unix_ms() as i64;
+        let conv_id = SELF_CONV_ID.to_string();
+        self.state
+            .ensure_conversation_for_id(&conv_id, now_ms)
+            .await?;
+
+        let msg_id = ulid::Ulid::new().to_string();
+        let transfer_id = ulid::Ulid::new().to_string();
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+        let local_did_hex = id_to_hex(&local_did);
+        let chunk_size = self.state.config.file_policy.chunk_size;
+        let clamped_chunk_size = chunk_size.clamp(1, lm_proto::MAX_CHUNK_SIZE);
+        let total_size = meta.len();
+
+        self.state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: msg_id.clone(),
+                    conv_id: conv_id.clone(),
+                    sender_uid: id_to_hex(&local_uid),
+                    sender_did: local_did_hex.clone(),
+                    msg_type: MessageType::File,
+                    content: file_name.clone(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: now_ms,
+                    extra_json: None,
+                },
+                Some(file_name.clone()),
+            )
+            .await?;
+
+        let ft_record = FileTransferRecord {
+            transfer_id: transfer_id.clone(),
+            msg_id: msg_id.clone(),
+            direction: TransferDirection::Send,
+            peer_did: local_did_hex,
+            file_name: file_name.clone(),
+            rel_path: String::new(),
+            total_size,
+            chunk_size,
+            blake3_hash: None,
+            local_path: file_path.to_string_lossy().into_owned(),
+            chunk_bitmap: Vec::new(),
+            transferred: total_size,
+            state: TransferState::Queued,
+            updated_at: now_ms,
+            has_remote_copy: false,
         };
-        self.enqueue_file_send_to_device(target_did, file_path, Some(conv_id))
+        self.state
+            .storage
+            .upsert_file_transfer(ft_record.clone())
+            .await?;
+
+        let st_bg = Arc::clone(&self.state);
+        let bg_path = file_path.clone();
+        let bg_tid = transfer_id.clone();
+        let bg_msg_id = msg_id.clone();
+        let bg_conv_id = conv_id;
+        let bg_file_name = file_name.clone();
+        tokio::spawn(async move {
+            let hash_res =
+                tokio::task::spawn_blocking(move || hash_file_blake3_sync(&bg_path)).await;
+            let (hashed_size, blake3_bytes) = match hash_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    warn!(%err, transfer_id = %bg_tid, "failed hashing local self-transfer file");
+                    let is_canceled_mem = st_bg
+                        .canceled_transfers
+                        .lock()
+                        .map(|mut set| set.remove(&bg_tid))
+                        .unwrap_or(false);
+                    let current_state = st_bg
+                        .storage
+                        .get_file_transfer(bg_tid.clone())
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|r| r.state);
+                    if !is_canceled_mem && current_state != Some(TransferState::Canceled) {
+                        let _ = st_bg
+                            .storage
+                            .update_transfer_state(
+                                bg_tid,
+                                TransferState::Failed,
+                                None,
+                                now_unix_ms() as i64,
+                            )
+                            .await;
+                    }
+                    return;
+                }
+                Err(err) => {
+                    warn!(%err, transfer_id = %bg_tid, "hash task join error for local self-transfer");
+                    return;
+                }
+            };
+            let Some(updated) = finalize_local_only_self_transfer(
+                &st_bg,
+                ft_record,
+                hashed_size,
+                blake3_bytes,
+                now_unix_ms() as i64,
+            )
             .await
+            else {
+                return;
+            };
+            let _ = updated;
+            st_bg.emit(CoreEvent::FileTransferCompleted {
+                transfer_id: bg_tid.clone(),
+                direction: TransferDirection::Send,
+                file_name: bg_file_name.clone(),
+                rel_path: String::new(),
+                total_size: hashed_size,
+                local_path: file_path,
+                instant_matched: false,
+            });
+            let item = FileTransferMetaItem {
+                transfer_id: bg_tid,
+                msg_id: bg_msg_id,
+                conv_id: bg_conv_id,
+                sender_uid: local_uid,
+                sender_did: local_did,
+                origin_peer_did: local_did,
+                file_name: bg_file_name,
+                rel_path: String::new(),
+                total_size: hashed_size,
+                chunk_size: clamped_chunk_size,
+                blake3_hash: Some(blake3_bytes),
+                created_at_ms: now_ms.max(0) as u64,
+            };
+            if item.validate().is_ok() {
+                push_file_transfer_meta_to_own_devices(st_bg, vec![item]).await;
+            }
+        });
+
+        Ok(QueuedTransferInfo {
+            transfer_id,
+            msg_id,
+            file_name,
+            rel_path: String::new(),
+            total_size,
+        })
     }
 
     /// Enqueues a single file transfer to a specific `target_device_id` on the streaming send queue.
@@ -1950,6 +2184,17 @@ impl LimesCore {
         target_device_id: DeviceId,
         file_path: PathBuf,
         conv_id: Option<String>,
+    ) -> Result<QueuedTransferInfo, CoreError> {
+        self.enqueue_file_send_to_device_inner(target_device_id, file_path, conv_id, false)
+            .await
+    }
+
+    async fn enqueue_file_send_to_device_inner(
+        &self,
+        target_device_id: DeviceId,
+        file_path: PathBuf,
+        conv_id: Option<String>,
+        exclude_target_from_meta: bool,
     ) -> Result<QueuedTransferInfo, CoreError> {
         let meta = tokio::fs::metadata(&file_path).await?;
         if !meta.is_file() {
@@ -2057,8 +2302,10 @@ impl LimesCore {
             };
             if item.validate().is_ok() {
                 let st_meta = Arc::clone(&self.state);
+                let exclude = exclude_target_from_meta.then_some(target_device_id);
                 tokio::spawn(async move {
-                    push_file_transfer_meta_to_own_devices(st_meta, vec![item]).await;
+                    push_file_transfer_meta_to_own_devices_except(st_meta, vec![item], exclude)
+                        .await;
                 });
             }
         }
@@ -2083,15 +2330,246 @@ impl LimesCore {
         if self.state.is_user_blocked(&target_user_id) {
             return Err(CoreError::PeerBlocked);
         }
+        let local_uid = self.user_id();
+        if target_user_id == local_uid {
+            let local_did = self.device_id();
+            let device_count = self.state.own_non_revoked_device_count().await;
+            if device_count >= 3 {
+                let policy = self.state.get_multi_device_file_policy();
+                match policy.mode {
+                    MultiDeviceFileMode::PrimaryDevice => {
+                        let effective_primary = self.state.refresh_primary_device_flag().await;
+                        let online_own = self.state.own_other_online_devices();
+                        if let Some(primary_did) = effective_primary
+                            && primary_did != local_did
+                            && online_own.contains(&primary_did)
+                            && is_device_auto_receive_enabled(&policy, &primary_did, true)
+                        {
+                            return self
+                                .enqueue_folder_send_to_device_inner(
+                                    primary_did,
+                                    folder_path,
+                                    Some(SELF_CONV_ID.to_string()),
+                                    true,
+                                )
+                                .await;
+                        }
+                        return self.enqueue_local_only_self_folder(folder_path).await;
+                    }
+                    MultiDeviceFileMode::AskAll => {
+                        return self.enqueue_local_only_self_folder(folder_path).await;
+                    }
+                }
+            }
+            let devices = self.state.online_devices_for_user(&target_user_id);
+            let target_did = devices.first().copied().ok_or(CoreError::PeerOffline)?;
+            return self
+                .enqueue_folder_send_to_device_inner(
+                    target_did,
+                    folder_path,
+                    Some(SELF_CONV_ID.to_string()),
+                    true,
+                )
+                .await;
+        }
         let devices = self.state.online_devices_for_user(&target_user_id);
         let target_did = devices.first().copied().ok_or(CoreError::PeerOffline)?;
-        let conv_id = if target_user_id == self.user_id() {
-            SELF_CONV_ID.to_string()
-        } else {
-            dm_conv_id(&target_user_id)
-        };
-        self.enqueue_folder_send_to_device(target_did, folder_path, Some(conv_id))
-            .await
+        self.enqueue_folder_send_to_device_inner(
+            target_did,
+            folder_path,
+            Some(dm_conv_id(&target_user_id)),
+            true,
+        )
+        .await
+    }
+
+    async fn enqueue_local_only_self_folder(
+        &self,
+        folder_path: PathBuf,
+    ) -> Result<FolderSendReport, CoreError> {
+        let folder_path_bg = folder_path.clone();
+        let (folder_name, entries) =
+            tokio::task::spawn_blocking(move || collect_folder_entries(&folder_path_bg))
+                .await
+                .map_err(|e| CoreError::TaskJoin(e.to_string()))??;
+        if entries.is_empty() {
+            return Err(CoreError::InvalidArgument(format!(
+                "folder contains no regular files: {}",
+                folder_path.display()
+            )));
+        }
+
+        let now_ms = now_unix_ms() as i64;
+        let conv_id = SELF_CONV_ID.to_string();
+        self.state
+            .ensure_conversation_for_id(&conv_id, now_ms)
+            .await?;
+
+        let msg_id = ulid::Ulid::new().to_string();
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+        let local_did_hex = id_to_hex(&local_did);
+        let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+
+        let summary_json = serde_json::json!({
+            "folder_name": folder_name,
+            "total_files": entries.len(),
+            "total_bytes": total_bytes,
+        })
+        .to_string();
+
+        self.state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: msg_id.clone(),
+                    conv_id: conv_id.clone(),
+                    sender_uid: id_to_hex(&local_uid),
+                    sender_did: local_did_hex.clone(),
+                    msg_type: MessageType::Folder,
+                    content: summary_json,
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: now_ms,
+                    extra_json: None,
+                },
+                Some(folder_name.clone()),
+            )
+            .await?;
+
+        let chunk_size = self.state.config.file_policy.chunk_size;
+        let clamped_chunk_size = chunk_size.clamp(1, lm_proto::MAX_CHUNK_SIZE);
+        let mut transfers = Vec::with_capacity(entries.len());
+        let mut work_items = Vec::with_capacity(entries.len());
+
+        for entry in entries {
+            let transfer_id = ulid::Ulid::new().to_string();
+            let ft_record = FileTransferRecord {
+                transfer_id: transfer_id.clone(),
+                msg_id: msg_id.clone(),
+                direction: TransferDirection::Send,
+                peer_did: local_did_hex.clone(),
+                file_name: entry.file_name.clone(),
+                rel_path: entry.rel_path.clone(),
+                total_size: entry.size,
+                chunk_size,
+                blake3_hash: None,
+                local_path: entry.abs_path.to_string_lossy().into_owned(),
+                chunk_bitmap: Vec::new(),
+                transferred: entry.size,
+                state: TransferState::Queued,
+                updated_at: now_ms,
+                has_remote_copy: false,
+            };
+            self.state
+                .storage
+                .upsert_file_transfer(ft_record.clone())
+                .await?;
+            transfers.push(QueuedTransferInfo {
+                transfer_id: transfer_id.clone(),
+                msg_id: msg_id.clone(),
+                file_name: entry.file_name.clone(),
+                rel_path: entry.rel_path.clone(),
+                total_size: entry.size,
+            });
+            work_items.push((ft_record, entry));
+        }
+
+        let st_bg = Arc::clone(&self.state);
+        let bg_msg_id = msg_id.clone();
+        let bg_conv_id = conv_id.clone();
+        tokio::spawn(async move {
+            let mut meta_items = Vec::with_capacity(work_items.len());
+            for (ft_record, entry) in work_items {
+                let path_for_hash = entry.abs_path.clone();
+                let hash_res =
+                    tokio::task::spawn_blocking(move || hash_file_blake3_sync(&path_for_hash))
+                        .await;
+                let (hashed_size, blake3_bytes) = match hash_res {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => {
+                        warn!(%err, transfer_id = %ft_record.transfer_id, "failed hashing local folder entry");
+                        let is_canceled_mem = st_bg
+                            .canceled_transfers
+                            .lock()
+                            .map(|mut set| set.remove(&ft_record.transfer_id))
+                            .unwrap_or(false);
+                        let current_state = st_bg
+                            .storage
+                            .get_file_transfer(ft_record.transfer_id.clone())
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|r| r.state);
+                        if !is_canceled_mem && current_state != Some(TransferState::Canceled) {
+                            let _ = st_bg
+                                .storage
+                                .update_transfer_state(
+                                    ft_record.transfer_id,
+                                    TransferState::Failed,
+                                    None,
+                                    now_unix_ms() as i64,
+                                )
+                                .await;
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        warn!(%err, transfer_id = %ft_record.transfer_id, "hash task join error for folder entry");
+                        continue;
+                    }
+                };
+                let Some(updated) = finalize_local_only_self_transfer(
+                    &st_bg,
+                    ft_record,
+                    hashed_size,
+                    blake3_bytes,
+                    now_unix_ms() as i64,
+                )
+                .await
+                else {
+                    continue;
+                };
+                st_bg.emit(CoreEvent::FileTransferCompleted {
+                    transfer_id: updated.transfer_id.clone(),
+                    direction: TransferDirection::Send,
+                    file_name: entry.file_name.clone(),
+                    rel_path: entry.rel_path.clone(),
+                    total_size: hashed_size,
+                    local_path: entry.abs_path,
+                    instant_matched: false,
+                });
+                let item = FileTransferMetaItem {
+                    transfer_id: updated.transfer_id,
+                    msg_id: bg_msg_id.clone(),
+                    conv_id: bg_conv_id.clone(),
+                    sender_uid: local_uid,
+                    sender_did: local_did,
+                    origin_peer_did: local_did,
+                    file_name: entry.file_name,
+                    rel_path: entry.rel_path,
+                    total_size: hashed_size,
+                    chunk_size: clamped_chunk_size,
+                    blake3_hash: Some(blake3_bytes),
+                    created_at_ms: now_ms.max(0) as u64,
+                };
+                if item.validate().is_ok() {
+                    meta_items.push(item);
+                }
+            }
+            if !meta_items.is_empty() {
+                push_file_transfer_meta_to_own_devices(st_bg, meta_items).await;
+            }
+        });
+
+        Ok(FolderSendReport {
+            msg_id,
+            conv_id,
+            folder_name,
+            total_files: transfers.len(),
+            total_bytes,
+            transfers,
+        })
     }
 
     /// Enqueues a recursive folder streaming send targeting a specific `target_device_id`.
@@ -2100,6 +2578,17 @@ impl LimesCore {
         target_device_id: DeviceId,
         folder_path: PathBuf,
         conv_id: Option<String>,
+    ) -> Result<FolderSendReport, CoreError> {
+        self.enqueue_folder_send_to_device_inner(target_device_id, folder_path, conv_id, false)
+            .await
+    }
+
+    async fn enqueue_folder_send_to_device_inner(
+        &self,
+        target_device_id: DeviceId,
+        folder_path: PathBuf,
+        conv_id: Option<String>,
+        exclude_target_from_meta: bool,
     ) -> Result<FolderSendReport, CoreError> {
         let folder_path_bg = folder_path.clone();
         let (folder_name, entries) =
@@ -2233,8 +2722,9 @@ impl LimesCore {
 
         if !meta_items.is_empty() {
             let st_meta = Arc::clone(&self.state);
+            let exclude = exclude_target_from_meta.then_some(target_device_id);
             tokio::spawn(async move {
-                push_file_transfer_meta_to_own_devices(st_meta, meta_items).await;
+                push_file_transfer_meta_to_own_devices_except(st_meta, meta_items, exclude).await;
             });
         }
 
@@ -2491,179 +2981,7 @@ impl LimesCore {
         transfer_id: String,
         custom_save_target: IncomingSaveTarget,
     ) -> Result<(), CoreError> {
-        // 1. Fast path: initial Stream 0x02 is still open awaiting manual confirmation.
-        let pending_entry = {
-            let mut guard = match self.state.pending_transfers.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.remove(&transfer_id)
-        };
-        if let Some(entry) = pending_entry {
-            let custom_path = resolve_incoming_save_path(&custom_save_target, &entry.file_name);
-            let _ = entry.decision_tx.send(FileOfferDecision::Accept {
-                custom_final_path: custom_path,
-            });
-            return Ok(());
-        }
-
-        // 2. On-demand pull path: look up persisted transfer metadata and request sender re-stream.
-        let Some(rec) = self
-            .state
-            .storage
-            .get_file_transfer(transfer_id.clone())
-            .await?
-        else {
-            return Err(CoreError::TransferNotFound(transfer_id));
-        };
-        if rec.direction != TransferDirection::Recv {
-            return Err(CoreError::InvalidArgument(
-                "仅支持拉取接收方向的文件记录".to_string(),
-            ));
-        }
-        if rec.state == TransferState::Done {
-            return Ok(());
-        }
-        if rec.state == TransferState::Canceled {
-            return Err(CoreError::InvalidArgument("该传输已取消".to_string()));
-        }
-        if self.state.is_transfer_active(&transfer_id) {
-            return Ok(());
-        }
-
-        let net = self.state.net()?;
-        let local_did = self.device_id();
-        let online_routes: HashSet<DeviceId> = net
-            .routes()
-            .into_iter()
-            .filter(|r| {
-                r.device_id != local_did
-                    && !self.state.is_user_blocked(&r.user_id)
-                    && !self
-                        .state
-                        .is_device_revoked_for_user(&r.user_id, &r.device_id)
-            })
-            .map(|r| r.device_id)
-            .collect();
-
-        // Ordered multi-source candidate list (deduplicated, excluding local device):
-        // Tier 1: own other online devices (already Desktop > Android, Direct > Relayed).
-        // Tier 2: persisted `file_transfers.peer_did` if online.
-        // Tier 3: immutable original `messages.sender_did` if online (enables cross-source fallback
-        //         even after an interrupted pull rewrote `file_transfers.peer_did`).
-        let mut candidates = Vec::new();
-        for did in self.state.own_other_online_devices() {
-            if did != local_did && online_routes.contains(&did) && !candidates.contains(&did) {
-                candidates.push(did);
-            }
-        }
-        if let Ok(rec_peer_did) = hex_to_id(&rec.peer_did)
-            && rec_peer_did != local_did
-            && online_routes.contains(&rec_peer_did)
-            && !candidates.contains(&rec_peer_did)
-        {
-            candidates.push(rec_peer_did);
-        }
-        if !rec.msg_id.trim().is_empty()
-            && let Ok(Some(msg)) = self.state.storage.get_message(rec.msg_id.clone()).await
-            && let Ok(sender_did) = hex_to_id(&msg.sender_did)
-            && sender_did != local_did
-            && online_routes.contains(&sender_did)
-            && !candidates.contains(&sender_did)
-        {
-            candidates.push(sender_did);
-        }
-
-        if candidates.is_empty() {
-            return Err(CoreError::InvalidArgument(
-                "暂无在线的可用文件来源设备（己方已收设备与原发送方均不在线）".to_string(),
-            ));
-        }
-
-        let has_partial_progress = !rec.chunk_bitmap.is_empty() || rec.transferred > 0;
-        let custom_save_path = if !has_partial_progress {
-            resolve_incoming_save_path(&custom_save_target, &rec.file_name)
-        } else {
-            None
-        };
-
-        let expected_size = (rec.total_size > 0).then_some(rec.total_size);
-        let expected_blake3 = rec.blake3_hash.clone();
-        let prev_state = rec.state;
-        let _ = self
-            .state
-            .storage
-            .update_transfer_state(
-                transfer_id.clone(),
-                TransferState::Queued,
-                None,
-                now_unix_ms() as i64,
-            )
-            .await;
-
-        let mut last_error: Option<String> = None;
-        for candidate_did in candidates {
-            // Authorize incoming Stream 0x02 offer BEFORE sending FilePullRequest to avoid races,
-            // pinning expected size and BLAKE3 digest to block bait-and-switch responses.
-            self.state.register_authorized_pull_expected(
-                transfer_id.clone(),
-                candidate_did,
-                custom_save_path.clone(),
-                expected_size,
-                expected_blake3.clone(),
-            );
-
-            let req = FilePullRequest {
-                transfer_id: transfer_id.clone(),
-            };
-            let reply = tokio::time::timeout(
-                Duration::from_secs(5),
-                net.send_control_frame_to_peer_if_capable(
-                    candidate_did,
-                    CAP_ON_DEMAND_FILE_PULL,
-                    ControlFrame::FilePullRequest(req),
-                    true,
-                ),
-            )
-            .await;
-
-            match reply {
-                Ok(Ok(Some(ControlFrame::FilePullResponse(FilePullResponse::Accepted {
-                    ..
-                })))) => {
-                    return Ok(());
-                }
-                Ok(Ok(Some(ControlFrame::FilePullResponse(FilePullResponse::Rejected {
-                    reason,
-                    ..
-                })))) => {
-                    self.state.remove_authorized_pull(&transfer_id);
-                    last_error = Some(reason);
-                }
-                Ok(Ok(None)) => {
-                    self.state.remove_authorized_pull(&transfer_id);
-                    last_error =
-                        Some("对方当前版本暂不支持按需拉取，请让发送端重新发送".to_string());
-                }
-                Ok(Ok(other)) => {
-                    self.state.remove_authorized_pull(&transfer_id);
-                    last_error = Some(format!("来源设备返回异常响应：{other:?}"));
-                }
-                Ok(Err(err)) => {
-                    self.state.remove_authorized_pull(&transfer_id);
-                    last_error = Some(format!("连接来源设备失败：{err}"));
-                }
-                Err(_) => {
-                    self.state.remove_authorized_pull(&transfer_id);
-                    last_error = Some("请求来源设备超时（5 秒）".to_string());
-                }
-            }
-        }
-
-        rollback_failed_file_pull(&self.state, &transfer_id, prev_state).await;
-        Err(CoreError::InvalidArgument(last_error.unwrap_or_else(
-            || "暂无在线的可用文件来源设备（己方已收设备与原发送方均不在线）".to_string(),
-        )))
+        request_incoming_file_with_state(&self.state, transfer_id, custom_save_target).await
     }
 
     /// Approves an incoming large file waiting in `pending_manual` (desktop `[Accept]` or `[Save As...]`).
@@ -2685,6 +3003,23 @@ impl LimesCore {
         let _ = entry.decision_tx.send(FileOfferDecision::Accept {
             custom_final_path: custom_save_path,
         });
+        if !is_system_transfer_msg_id(&entry.msg_id) {
+            let now_ms = now_unix_ms();
+            let local_did = self.state.local_device_id();
+            self.state
+                .record_transfer_claimed(&entry.transfer_id, local_did, false, now_ms);
+            let st_claim = Arc::clone(&self.state);
+            let claim = FileTransferClaimSync {
+                transfer_id: entry.transfer_id,
+                claimed_by_device_id: local_did,
+                completed: false,
+                blake3_hash: None,
+                updated_at_ms: now_ms,
+            };
+            tokio::spawn(async move {
+                push_file_transfer_claim_to_own_devices(st_claim, claim).await;
+            });
+        }
         Ok(())
     }
 
@@ -4875,6 +5210,97 @@ impl LimesCore {
         }
     }
 
+    /// Returns a snapshot of the persisted/synced multi-device incoming file routing policy.
+    pub fn get_multi_device_file_policy(&self) -> MultiDeviceFileSettingsConfig {
+        self.state.get_multi_device_file_policy()
+    }
+
+    /// Computes and refreshes the active primary device for the local account.
+    pub async fn effective_primary_device_id(&self) -> Option<DeviceId> {
+        self.state.refresh_primary_device_flag().await
+    }
+
+    /// Updates, persists, refreshes `CAP_PRIMARY_DEVICE`, and broadcasts the same-account
+    /// multi-device incoming file routing policy (LWW `updated_at_ms`).
+    pub async fn update_multi_device_file_policy(
+        &self,
+        mode: MultiDeviceFileMode,
+        primary_device_id: Option<DeviceId>,
+        per_device_auto_receive: BTreeMap<DeviceId, bool>,
+    ) -> Result<MultiDeviceFileSettingsConfig, CoreError> {
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+        let local_uid_hex = id_to_hex(&local_uid);
+
+        if let Some(target_primary) = primary_device_id {
+            if self
+                .state
+                .is_device_revoked_for_user(&local_uid, &target_primary)
+            {
+                return Err(CoreError::InvalidArgument(
+                    "不能将已吊销设备设为主设备".to_string(),
+                ));
+            }
+            let belongs_to_self = target_primary == local_did
+                || self.state.verified_user_for_device(&target_primary) == Some(local_uid)
+                || self
+                    .state
+                    .storage
+                    .get_device(id_to_hex(&target_primary))
+                    .await?
+                    .is_some_and(|d| {
+                        !d.is_revoked && d.user_id.eq_ignore_ascii_case(&local_uid_hex)
+                    });
+            if !belongs_to_self {
+                return Err(CoreError::InvalidArgument(
+                    "指定的主设备不属于当前账号或尚未完成配对验证".to_string(),
+                ));
+            }
+        }
+
+        let mut normalized_overrides: BTreeMap<String, bool> = BTreeMap::new();
+        for (did, enabled) in per_device_auto_receive {
+            if self.state.is_device_revoked_for_user(&local_uid, &did) {
+                continue;
+            }
+            let canon = id_to_hex(&did);
+            if normalized_overrides.len() < MAX_MULTI_DEVICE_POLICY_ENTRIES
+                || normalized_overrides.contains_key(&canon)
+            {
+                normalized_overrides.insert(canon, enabled);
+            }
+        }
+
+        let prev_ts = self.state.get_multi_device_file_policy().updated_at_ms;
+        let updated_at_ms = now_unix_ms().max(prev_ts.saturating_add(1));
+        let policy = MultiDeviceFileSettingsConfig {
+            mode,
+            primary_device_id: primary_device_id.map(|d| id_to_hex(&d)),
+            per_device_auto_receive: normalized_overrides,
+            updated_at_ms,
+        };
+
+        let mut cfg = self.state.storage.load_config()?;
+        cfg.multi_device_file = policy.clone();
+        self.state.storage.save_config(&cfg)?;
+
+        if let Ok(mut guard) = self.state.multi_device_file_policy.write() {
+            *guard = policy.clone();
+        }
+        let effective_primary_device_id = self.state.refresh_primary_device_flag().await;
+        self.state.emit(CoreEvent::MultiDeviceFilePolicyUpdated {
+            policy: policy.clone(),
+            effective_primary_device_id,
+        });
+
+        let st_bg = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            push_multi_device_file_policy_to_own_devices(st_bg).await;
+        });
+
+        Ok(policy)
+    }
+
     /// Dynamically updates the active file receive root directory for subsequent incoming transfers.
     pub fn set_recv_root(&self, new_root: PathBuf) {
         if let Ok(net) = self.state.net() {
@@ -6246,6 +6672,11 @@ async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent) {
             on_peer_device_online(state, peer.user_id, peer.device_id, need_profile_pull);
         }
         NetEvent::Discovery(DiscoveryEvent::PeerUpdated(peer)) => {
+            let prev_uid = state
+                .device_to_user
+                .read()
+                .ok()
+                .and_then(|m| m.get(&peer.device_id).copied());
             state.register_device_user(peer.device_id, peer.user_id);
             if state.is_user_blocked(&peer.user_id) || state.is_device_revoked(&peer.device_id) {
                 return;
@@ -6253,6 +6684,7 @@ async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent) {
             let uid_hex = id_to_hex(&peer.user_id);
             let is_same_account =
                 peer.user_id == state.local_user_id() && peer.device_id != state.local_device_id();
+            let transitioned_to_same_account = is_same_account && prev_uid != Some(peer.user_id);
             let need_pull = if is_same_account {
                 let snap = state.local_profile_snapshot();
                 peer.profile_version > snap.profile_version
@@ -6279,7 +6711,9 @@ async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent) {
                 route: Route::Direct(peer.quic_addr),
             });
 
-            if need_pull {
+            if transitioned_to_same_account {
+                on_peer_device_online(state, peer.user_id, peer.device_id, true);
+            } else if need_pull {
                 let st = Arc::clone(state);
                 tokio::spawn(async move {
                     let _ = pull_peer_profile_inner(&st, peer.device_id, false).await;
@@ -6562,6 +6996,7 @@ async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent) {
                         }
 
                         let st_meta = Arc::clone(state);
+                        let claim_tid = ft.transfer_id.clone();
                         tokio::spawn(async move {
                             if let Some(item) = build_file_transfer_meta_item(
                                 &st_meta,
@@ -6571,8 +7006,23 @@ async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent) {
                             )
                             .await
                             {
-                                push_file_transfer_meta_to_own_devices(st_meta, vec![item]).await;
+                                push_file_transfer_meta_to_own_devices(
+                                    Arc::clone(&st_meta),
+                                    vec![item],
+                                )
+                                .await;
                             }
+                            let now_ms = now_unix_ms();
+                            let local_did = st_meta.local_device_id();
+                            st_meta.record_transfer_claimed(&claim_tid, local_did, true, now_ms);
+                            let claim = FileTransferClaimSync {
+                                transfer_id: claim_tid,
+                                claimed_by_device_id: local_did,
+                                completed: true,
+                                blake3_hash: Some(result.blake3_file_hash),
+                                updated_at_ms: now_ms,
+                            };
+                            push_file_transfer_claim_to_own_devices(st_meta, claim).await;
                         });
                     }
                 }
@@ -6678,12 +7128,13 @@ fn on_peer_device_online(
         });
     }
 
-    // 3. Same-account device came online -> trigger automatic incremental history & profile sync!
+    // 3. Same-account device came online -> trigger automatic incremental history, profile & policy sync!
     if peer_uid == state.local_user_id() && peer_did != state.local_device_id() {
         let st = Arc::clone(state);
         tokio::spawn(async move {
             let _ = pull_peer_profile_inner(&st, peer_did, false).await;
             let _ = sync_with_own_device_inner(&st, peer_did).await;
+            push_multi_device_file_policy_to_device(st, peer_did).await;
         });
         return;
     }
@@ -7000,6 +7451,7 @@ pub(crate) async fn run_outbound_send_job_with_token(
             {
                 ft.state = TransferState::Done;
                 ft.updated_at = done_ts;
+                ft.has_remote_copy = true;
                 if ft.blake3_hash.is_none() {
                     ft.blake3_hash = Some(hash_hex);
                 }
@@ -7030,6 +7482,10 @@ pub(crate) async fn run_outbound_send_job_with_token(
                         None,
                         done_ts,
                     )
+                    .await;
+                let _ = state
+                    .storage
+                    .mark_transfer_has_remote_copy(job.transfer_id.clone(), done_ts)
                     .await;
             }
             let _ = state
@@ -7193,7 +7649,7 @@ fn resolve_incoming_save_path(target: &IncomingSaveTarget, file_name: &str) -> O
 async fn rollback_failed_file_pull(
     state: &Arc<SharedCoreState>,
     transfer_id: &str,
-    prev_state: TransferState,
+    prev_record: &FileTransferRecord,
 ) {
     state.remove_authorized_pull(transfer_id);
     if let Ok(Some(cur)) = state
@@ -7202,16 +7658,308 @@ async fn rollback_failed_file_pull(
         .await
         && cur.state == TransferState::Queued
     {
+        if prev_record.state == TransferState::Done {
+            let mut restored = prev_record.clone();
+            restored.updated_at = now_unix_ms() as i64;
+            let _ = state.storage.upsert_file_transfer(restored).await;
+        } else {
+            let _ = state
+                .storage
+                .update_transfer_state(
+                    transfer_id.to_string(),
+                    prev_record.state,
+                    None,
+                    now_unix_ms() as i64,
+                )
+                .await;
+        }
+    }
+}
+
+pub(crate) async fn request_incoming_file_auto(
+    state: &Arc<SharedCoreState>,
+    transfer_id: String,
+) -> Result<(), CoreError> {
+    request_incoming_file_with_state(state, transfer_id, IncomingSaveTarget::Default).await
+}
+
+async fn request_incoming_file_with_state(
+    state: &Arc<SharedCoreState>,
+    transfer_id: String,
+    custom_save_target: IncomingSaveTarget,
+) -> Result<(), CoreError> {
+    // 1. Fast path: initial Stream 0x02 is still open awaiting manual confirmation.
+    let pending_entry = {
+        let mut guard = match state.pending_transfers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.remove(&transfer_id)
+    };
+    if let Some(entry) = pending_entry {
+        let custom_path = resolve_incoming_save_path(&custom_save_target, &entry.file_name);
+        let _ = entry.decision_tx.send(FileOfferDecision::Accept {
+            custom_final_path: custom_path,
+        });
+        if !is_system_transfer_msg_id(&entry.msg_id) {
+            let now_ms = now_unix_ms();
+            let local_did = state.local_device_id();
+            state.record_transfer_claimed(&entry.transfer_id, local_did, false, now_ms);
+            let st_claim = Arc::clone(state);
+            let claim = FileTransferClaimSync {
+                transfer_id: entry.transfer_id,
+                claimed_by_device_id: local_did,
+                completed: false,
+                blake3_hash: None,
+                updated_at_ms: now_ms,
+            };
+            tokio::spawn(async move {
+                push_file_transfer_claim_to_own_devices(st_claim, claim).await;
+            });
+        }
+        return Ok(());
+    }
+
+    // 2. On-demand pull path: look up persisted transfer metadata and request sender re-stream.
+    let Some(rec) = state.storage.get_file_transfer(transfer_id.clone()).await? else {
+        return Err(CoreError::TransferNotFound(transfer_id));
+    };
+    if rec.direction != TransferDirection::Recv {
+        return Err(CoreError::InvalidArgument(
+            "仅支持拉取接收方向的文件记录".to_string(),
+        ));
+    }
+    let is_redownload = rec.state == TransferState::Done;
+    if is_redownload {
+        let exists_on_disk = !rec.local_path.trim().is_empty()
+            && tokio::fs::metadata(&rec.local_path)
+                .await
+                .is_ok_and(|m| m.is_file());
+        if exists_on_disk {
+            return Ok(());
+        }
+    }
+    if rec.state == TransferState::Canceled {
+        return Err(CoreError::InvalidArgument("该传输已取消".to_string()));
+    }
+    if state.is_transfer_active(&transfer_id) {
+        return Ok(());
+    }
+
+    let net = state.net()?;
+    let local_did = state.local_device_id();
+    let online_routes: HashSet<DeviceId> = net
+        .routes()
+        .into_iter()
+        .filter(|r| {
+            r.device_id != local_did
+                && !state.is_user_blocked(&r.user_id)
+                && !state.is_device_revoked_for_user(&r.user_id, &r.device_id)
+        })
+        .map(|r| r.device_id)
+        .collect();
+
+    // Ordered multi-source candidate list (deduplicated, excluding local device):
+    // Tier 1: own other online devices (Primary > others, Desktop > Android, Direct > Relayed).
+    // Tier 2: persisted `file_transfers.peer_did` if online.
+    // Tier 3: immutable original `messages.sender_did` if online (enables cross-source fallback
+    //         even after an interrupted pull rewrote `file_transfers.peer_did`).
+    let mut candidates = Vec::new();
+    for did in state.own_other_online_devices() {
+        if did != local_did && online_routes.contains(&did) && !candidates.contains(&did) {
+            candidates.push(did);
+        }
+    }
+    if let Ok(rec_peer_did) = hex_to_id(&rec.peer_did)
+        && rec_peer_did != local_did
+        && online_routes.contains(&rec_peer_did)
+        && !candidates.contains(&rec_peer_did)
+    {
+        candidates.push(rec_peer_did);
+    }
+    if !rec.msg_id.trim().is_empty()
+        && let Ok(Some(msg)) = state.storage.get_message(rec.msg_id.clone()).await
+        && let Ok(sender_did) = hex_to_id(&msg.sender_did)
+        && sender_did != local_did
+        && online_routes.contains(&sender_did)
+        && !candidates.contains(&sender_did)
+    {
+        candidates.push(sender_did);
+    }
+
+    if candidates.is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "暂无在线的可用文件来源设备（己方已收设备与原发送方均不在线）".to_string(),
+        ));
+    }
+
+    let has_partial_progress =
+        !is_redownload && (!rec.chunk_bitmap.is_empty() || rec.transferred > 0);
+    let custom_save_path = if !has_partial_progress {
+        resolve_incoming_save_path(&custom_save_target, &rec.file_name)
+    } else {
+        None
+    };
+
+    let expected_size = (rec.total_size > 0).then_some(rec.total_size);
+    let expected_blake3 = rec.blake3_hash.clone();
+    let prev_record = rec.clone();
+    if is_redownload {
+        let mut reset_rec = rec.clone();
+        reset_rec.chunk_bitmap = Vec::new();
+        reset_rec.transferred = 0;
+        reset_rec.state = TransferState::Queued;
+        reset_rec.updated_at = now_unix_ms() as i64;
+        let _ = state.storage.upsert_file_transfer(reset_rec).await;
+    } else {
         let _ = state
             .storage
             .update_transfer_state(
-                transfer_id.to_string(),
-                prev_state,
+                transfer_id.clone(),
+                TransferState::Queued,
                 None,
                 now_unix_ms() as i64,
             )
             .await;
     }
+
+    let mut last_error: Option<String> = None;
+    for candidate_did in candidates {
+        // Authorize incoming Stream 0x02 offer BEFORE sending FilePullRequest to avoid races,
+        // pinning expected size and BLAKE3 digest to block bait-and-switch responses.
+        state.register_authorized_pull_expected(
+            transfer_id.clone(),
+            candidate_did,
+            custom_save_path.clone(),
+            expected_size,
+            expected_blake3.clone(),
+        );
+
+        let req = FilePullRequest {
+            transfer_id: transfer_id.clone(),
+        };
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            net.send_control_frame_to_peer_if_capable(
+                candidate_did,
+                CAP_ON_DEMAND_FILE_PULL,
+                ControlFrame::FilePullRequest(req),
+                true,
+            ),
+        )
+        .await;
+
+        match reply {
+            Ok(Ok(Some(ControlFrame::FilePullResponse(FilePullResponse::Accepted { .. })))) => {
+                if !is_system_transfer_msg_id(&rec.msg_id) {
+                    let now_ms = now_unix_ms();
+                    state.record_transfer_claimed(&transfer_id, local_did, false, now_ms);
+                    let claim_hash = expected_blake3.as_deref().and_then(|h| hex_to_id(h).ok());
+                    let st_claim = Arc::clone(state);
+                    let claim = FileTransferClaimSync {
+                        transfer_id,
+                        claimed_by_device_id: local_did,
+                        completed: false,
+                        blake3_hash: claim_hash,
+                        updated_at_ms: now_ms,
+                    };
+                    tokio::spawn(async move {
+                        push_file_transfer_claim_to_own_devices(st_claim, claim).await;
+                    });
+                }
+                return Ok(());
+            }
+            Ok(Ok(Some(ControlFrame::FilePullResponse(FilePullResponse::Rejected {
+                reason,
+                ..
+            })))) => {
+                state.remove_authorized_pull(&transfer_id);
+                last_error = Some(reason);
+            }
+            Ok(Ok(None)) => {
+                state.remove_authorized_pull(&transfer_id);
+                last_error = Some("对方当前版本暂不支持按需拉取，请让发送端重新发送".to_string());
+            }
+            Ok(Ok(other)) => {
+                state.remove_authorized_pull(&transfer_id);
+                last_error = Some(format!("来源设备返回异常响应：{other:?}"));
+            }
+            Ok(Err(err)) => {
+                state.remove_authorized_pull(&transfer_id);
+                last_error = Some(format!("连接来源设备失败：{err}"));
+            }
+            Err(_) => {
+                state.remove_authorized_pull(&transfer_id);
+                last_error = Some("请求来源设备超时（5 秒）".to_string());
+            }
+        }
+    }
+
+    rollback_failed_file_pull(state, &transfer_id, &prev_record).await;
+    Err(CoreError::InvalidArgument(last_error.unwrap_or_else(
+        || "暂无在线的可用文件来源设备（己方已收设备与原发送方均不在线）".to_string(),
+    )))
+}
+
+pub(crate) async fn finalize_local_only_self_transfer(
+    state: &Arc<SharedCoreState>,
+    ft_record: FileTransferRecord,
+    hashed_size: u64,
+    blake3_bytes: lm_proto::HashBytes,
+    done_ts: i64,
+) -> Option<FileTransferRecord> {
+    let tid = ft_record.transfer_id.clone();
+    let is_canceled_mem = state
+        .canceled_transfers
+        .lock()
+        .map(|mut set| set.remove(&tid))
+        .unwrap_or(false);
+    let current = state
+        .storage
+        .get_file_transfer(tid.clone())
+        .await
+        .ok()
+        .flatten();
+    if is_canceled_mem
+        || current
+            .as_ref()
+            .is_some_and(|r| r.state == TransferState::Canceled)
+    {
+        debug!(
+            transfer_id = %tid,
+            "skipping local self-transfer completion because task was canceled during hashing"
+        );
+        return None;
+    }
+
+    let mut updated = current.unwrap_or(ft_record);
+    updated.total_size = hashed_size;
+    updated.transferred = hashed_size;
+    updated.blake3_hash = Some(id_to_hex(&blake3_bytes));
+    updated.state = TransferState::Done;
+    updated.updated_at = done_ts;
+    if let Err(err) = state.storage.upsert_file_transfer(updated.clone()).await {
+        warn!(%err, transfer_id = %tid, "failed marking local self-transfer Done");
+        return None;
+    }
+    Some(updated)
+}
+
+fn hash_file_blake3_sync(path: &Path) -> Result<(u64, lm_proto::HashBytes), std::io::Error> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((total, *hasher.finalize().as_bytes()))
 }
 
 // ---------------------------------------------------------------------------

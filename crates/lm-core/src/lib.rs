@@ -34,6 +34,7 @@ pub use events::{
 pub use identity::{
     CoreIdentity, SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, short_id_hex,
 };
+pub use lm_storage::{MultiDeviceFileMode, MultiDeviceFileSettingsConfig};
 pub use raffle::{
     BlindBoxDrawEntry, BlindBoxRevealMode, BlindBoxVerification, RaffleCardExtra, RaffleCardMode,
     RaffleSignupParticipant, RaffleSubMode, SignupRaffleOutcome, compute_blind_box_commit,

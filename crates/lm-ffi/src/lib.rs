@@ -1582,6 +1582,42 @@ impl ReteMobileEngine {
         })
     }
 
+    pub fn get_multi_device_file_policy(&self) -> Result<FfiMultiDeviceFilePolicy, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let policy = core.get_multi_device_file_policy();
+            let effective_primary = core.effective_primary_device_id().await;
+            Ok(build_ffi_multi_device_policy(&policy, effective_primary))
+        })
+    }
+
+    pub fn update_multi_device_file_policy(
+        &self,
+        mode: FfiMultiDeviceFileMode,
+        primary_device_id: Option<String>,
+        per_device_auto_receive: Vec<FfiDeviceAutoReceiveRule>,
+    ) -> Result<FfiMultiDeviceFilePolicy, FfiError> {
+        let primary_did = match primary_device_id {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                Some(parse_hex_id(raw.trim(), "primary_device_id")?)
+            }
+            _ => None,
+        };
+        let mut overrides = std::collections::BTreeMap::new();
+        for rule in per_device_auto_receive {
+            let did = parse_hex_id(rule.device_id.trim(), "per_device_auto_receive.device_id")?;
+            overrides.insert(did, rule.enabled);
+        }
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let updated = core
+                .update_multi_device_file_policy(mode.into(), primary_did, overrides)
+                .await?;
+            let effective_primary = core.effective_primary_device_id().await;
+            Ok(build_ffi_multi_device_policy(&updated, effective_primary))
+        })
+    }
+
     pub fn push_clipboard_text(&self, text: String) -> Result<u32, FfiError> {
         let core = self.core_handle()?;
         self.block_on(async move {
@@ -2194,6 +2230,7 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             rel_path,
             total_size,
             blake3_hash,
+            should_prompt,
         } => Some(FfiCoreEvent::FileOfferPending {
             transfer_id,
             msg_id,
@@ -2203,6 +2240,20 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             rel_path,
             total_size,
             blake3_hash,
+            should_prompt,
+        }),
+        CoreEvent::FileOfferDismissed {
+            transfer_id,
+            claimed_by_device_id,
+        } => Some(FfiCoreEvent::FileOfferDismissed {
+            transfer_id,
+            claimed_by_device_id: id_to_hex(&claimed_by_device_id),
+        }),
+        CoreEvent::MultiDeviceFilePolicyUpdated {
+            policy,
+            effective_primary_device_id,
+        } => Some(FfiCoreEvent::MultiDeviceFilePolicyUpdated {
+            policy: build_ffi_multi_device_policy(&policy, effective_primary_device_id),
         }),
         CoreEvent::FileTransferProgress(prog) => Some(FfiCoreEvent::FileTransferProgress {
             transfer_id: prog.transfer_id,
@@ -2394,6 +2445,26 @@ fn summarize_message_preview(msg: &MessageRecord) -> String {
             }
             msg.content.clone()
         }
+    }
+}
+
+fn build_ffi_multi_device_policy(
+    policy: &lm_storage::MultiDeviceFileSettingsConfig,
+    effective_primary_device_id: Option<lm_proto::DeviceId>,
+) -> FfiMultiDeviceFilePolicy {
+    FfiMultiDeviceFilePolicy {
+        mode: policy.mode.into(),
+        primary_device_id: policy.primary_device_id.clone(),
+        effective_primary_device_id: effective_primary_device_id.map(|d| id_to_hex(&d)),
+        per_device_auto_receive: policy
+            .per_device_auto_receive
+            .iter()
+            .map(|(k, v)| FfiDeviceAutoReceiveRule {
+                device_id: k.clone(),
+                enabled: *v,
+            })
+            .collect(),
+        updated_at_ms: policy.updated_at_ms,
     }
 }
 

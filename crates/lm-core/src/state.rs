@@ -9,16 +9,18 @@ use std::time::{Duration, Instant};
 use lm_crypto::verify_device_cert;
 use lm_net::{DirectNetNode, FileOfferDecision, TransferStopToken};
 use lm_proto::{
-    CAP_MULTI_DEVICE_FILE_PULL, CardAction, CardActionKind, ChatMessage, ClockSourceKind,
-    ControlFrame, DeviceCert, DeviceId, DeviceType, FileTransferMetaItem, FileTransferMetaSync,
-    GroupMetaSync, HashBytes, MAX_CARD_TEXT_CHARS, MAX_CHUNK_SIZE, MAX_FILE_TRANSFER_META_ITEMS,
-    MAX_POLL_OPTIONS, MessageKind, MessageReaction, PresenceStatus, ProfileSync, PublicKeyBytes,
-    ReadReceipt, SyncBatch, SyncScope, UserId,
+    CAP_MULTI_DEVICE_FILE_POLICY, CAP_MULTI_DEVICE_FILE_PULL, CAP_PRIMARY_DEVICE, CardAction,
+    CardActionKind, ChatMessage, ClockSourceKind, ControlFrame, DeviceCert, DeviceId, DeviceType,
+    FileTransferClaimSync, FileTransferMetaItem, FileTransferMetaSync, GroupMetaSync, HashBytes,
+    MAX_CARD_TEXT_CHARS, MAX_CHUNK_SIZE, MAX_FILE_TRANSFER_META_ITEMS,
+    MAX_MULTI_DEVICE_POLICY_ENTRIES, MAX_POLL_OPTIONS, MessageKind, MessageReaction,
+    MultiDeviceFileMode, MultiDeviceFilePolicySync, PresenceStatus, ProfileSync, PublicKeyBytes,
+    ReadReceipt, SyncBatch, SyncScope, UserId, has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeviceKind, DeviceRecord, FileTransferRecord,
-    MessageReactionRecord, MessageRecord, MessageStatus, MessageType, PeerRecord, Storage,
-    SyncCursorRecord, TransferDirection,
+    MessageReactionRecord, MessageRecord, MessageStatus, MessageType,
+    MultiDeviceFileSettingsConfig, PeerRecord, Storage, SyncCursorRecord, TransferDirection,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -100,6 +102,17 @@ pub enum AuthorizedPullMatch {
     Matched(Option<PathBuf>),
 }
 
+/// Hard cap on in-memory tracked claimed transfers (prevents unbounded growth).
+pub const MAX_CLAIMED_TRANSFERS: usize = 4096;
+
+/// Tracks that a `transfer_id` has been claimed (started or completed) by a same-account device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimedTransferEntry {
+    pub claimed_by_device_id: DeviceId,
+    pub completed: bool,
+    pub updated_at_ms: u64,
+}
+
 /// Outbound file or folder-entry transfer queued for the streaming send worker.
 #[derive(Debug, Clone)]
 pub struct QueuedSendJob {
@@ -140,6 +153,9 @@ pub struct SharedCoreState {
     pub nudge_recv_cooldown: Mutex<HashMap<UserId, Instant>>,
     pub auto_reply_cfg: RwLock<AutoReplyConfig>,
     pub file_policy: RwLock<FileTransferPolicyConfig>,
+    pub multi_device_file_policy: RwLock<MultiDeviceFileSettingsConfig>,
+    pub effective_primary_device: RwLock<Option<DeviceId>>,
+    pub claimed_transfers: Mutex<HashMap<String, ClaimedTransferEntry>>,
     pub allow_nudge: AtomicBool,
     pub send_read_receipts: AtomicBool,
     pub auto_reply_cooldown: Mutex<HashMap<UserId, Instant>>,
@@ -581,14 +597,29 @@ impl SharedCoreState {
 
     /// Returns all currently reachable, non-revoked online `DeviceId`s belonging to `user_id`
     /// (excluding our own local device), deterministically ordered by:
-    /// 1. `DeviceType::Desktop` before `DeviceType::Android`
-    /// 2. `Route::Direct(_)` before `Route::Relayed { .. }`
-    /// 3. `device_id` lexicographic order
+    /// 1. Primary device priority:
+    ///    - For colleagues: `CAP_PRIMARY_DEVICE` advertised (`0`) before others (`1`).
+    ///    - For own account: `effective_primary_did` or `CAP_PRIMARY_DEVICE` (`0`) before others (`1`).
+    /// 2. `DeviceType::Desktop` before `DeviceType::Android`
+    /// 3. `Route::Direct(_)` before `Route::Relayed { .. }`
+    /// 4. `device_id` lexicographic order
     pub fn online_devices_for_user(&self, user_id: &UserId) -> Vec<DeviceId> {
         let Ok(net) = self.net() else {
             return Vec::new();
         };
+        let local_uid = self.local_user_id();
         let local_did = self.local_device_id();
+        let is_self_user = *user_id == local_uid;
+        let effective_primary_did = if is_self_user {
+            self.cached_effective_primary_device()
+        } else {
+            None
+        };
+        let caps_by_did: HashMap<DeviceId, u32> = net
+            .peers()
+            .into_iter()
+            .map(|p| (p.device_id, p.capability_flags))
+            .collect();
         let mut matched: Vec<_> = net
             .routes()
             .into_iter()
@@ -599,6 +630,19 @@ impl SharedCoreState {
             })
             .collect();
         matched.sort_by_key(|route| {
+            let caps = caps_by_did.get(&route.device_id).copied().unwrap_or(0);
+            let has_primary_cap = has_capability(caps, CAP_PRIMARY_DEVICE);
+            let primary_rank = if is_self_user {
+                if effective_primary_did == Some(route.device_id) || has_primary_cap {
+                    0u8
+                } else {
+                    1u8
+                }
+            } else if has_primary_cap {
+                0u8
+            } else {
+                1u8
+            };
             let type_rank = match route.device_type {
                 DeviceType::Desktop => 0u8,
                 DeviceType::Android => 1u8,
@@ -607,9 +651,189 @@ impl SharedCoreState {
                 lm_net::Route::Direct(_) => 0u8,
                 lm_net::Route::Relayed { .. } => 1u8,
             };
-            (type_rank, route_rank, route.device_id)
+            (primary_rank, type_rank, route_rank, route.device_id)
         });
         matched.into_iter().map(|route| route.device_id).collect()
+    }
+
+    /// Returns a snapshot of the persisted/synced multi-device incoming file policy.
+    pub fn get_multi_device_file_policy(&self) -> MultiDeviceFileSettingsConfig {
+        self.multi_device_file_policy
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the cached effective primary `DeviceId` (for synchronous routing priority checks).
+    pub fn cached_effective_primary_device(&self) -> Option<DeviceId> {
+        self.effective_primary_device.read().ok().and_then(|g| *g)
+    }
+
+    /// Elects the effective primary device for the local account:
+    /// 1. Configured `primary_device_id` if valid, belonging to this account, and not revoked;
+    /// 2. Otherwise the earliest-issued (`issued_at` asc, tie-break `device_id` asc) non-revoked
+    ///    `Desktop` device across local device + `storage.list_devices_for_user(local_uid)`;
+    /// 3. If no desktop exists, the earliest-issued non-revoked `Android` device.
+    pub async fn resolve_effective_primary_device(&self) -> Option<DeviceId> {
+        let local_uid = self.local_user_id();
+        let local_did = self.local_device_id();
+        let local_uid_hex = id_to_hex(&local_uid);
+        let local_cert = self.local_device_cert();
+        let policy = self.get_multi_device_file_policy();
+
+        let mut candidates: HashMap<DeviceId, (DeviceKind, i64)> = HashMap::new();
+        if !self.is_device_revoked_for_user(&local_uid, &local_did) {
+            candidates.insert(
+                local_did,
+                (
+                    device_type_to_kind(local_cert.device_type),
+                    local_cert.issued_at as i64,
+                ),
+            );
+        }
+
+        if let Ok(devices) = self
+            .storage
+            .list_devices_for_user(local_uid_hex.clone())
+            .await
+        {
+            for dev in devices {
+                if dev.is_revoked || !dev.user_id.eq_ignore_ascii_case(&local_uid_hex) {
+                    continue;
+                }
+                if let Ok(did) = hex_to_id(&dev.device_id)
+                    && !self.is_device_revoked_for_user(&local_uid, &did)
+                {
+                    candidates
+                        .entry(did)
+                        .and_modify(|entry| {
+                            if dev.issued_at < entry.1 {
+                                *entry = (dev.device_type, dev.issued_at);
+                            }
+                        })
+                        .or_insert((dev.device_type, dev.issued_at));
+                }
+            }
+        }
+
+        if let Some(raw) = policy.primary_device_id.as_deref()
+            && let Ok(cfg_did) = hex_to_id(raw.trim())
+            && !self.is_device_revoked_for_user(&local_uid, &cfg_did)
+            && (candidates.contains_key(&cfg_did)
+                || self.verified_user_for_device(&cfg_did) == Some(local_uid))
+        {
+            return Some(cfg_did);
+        }
+
+        candidates
+            .into_iter()
+            .min_by_key(|(did, (kind, issued_at))| {
+                let kind_rank = match kind {
+                    DeviceKind::Desktop => 0u8,
+                    DeviceKind::Android => 1u8,
+                };
+                (kind_rank, *issued_at, *did)
+            })
+            .map(|(did, _)| did)
+    }
+
+    /// Recomputes `effective_primary_device`, updates the cached value, and dynamically toggles
+    /// `CAP_PRIMARY_DEVICE` on `DirectNetNode` whenever the local device's role changes.
+    pub async fn refresh_primary_device_flag(&self) -> Option<DeviceId> {
+        let elected = self.resolve_effective_primary_device().await;
+        if let Ok(mut guard) = self.effective_primary_device.write() {
+            *guard = elected;
+        }
+        let is_local_primary = elected == Some(self.local_device_id());
+        if let Ok(net) = self.net() {
+            let currently_set =
+                has_capability(net.local_profile().capability_flags, CAP_PRIMARY_DEVICE);
+            if currently_set != is_local_primary {
+                net.set_primary_device_flag(is_local_primary);
+            }
+        }
+        elected
+    }
+
+    /// Counts distinct non-revoked devices belonging to the local account across:
+    /// local device + stored `devices` rows + currently online own devices.
+    pub async fn own_non_revoked_device_count(&self) -> usize {
+        let local_uid = self.local_user_id();
+        let local_did = self.local_device_id();
+        let local_uid_hex = id_to_hex(&local_uid);
+        let mut seen: HashSet<DeviceId> = HashSet::new();
+        if !self.is_device_revoked_for_user(&local_uid, &local_did) {
+            seen.insert(local_did);
+        }
+        if let Ok(devices) = self
+            .storage
+            .list_devices_for_user(local_uid_hex.clone())
+            .await
+        {
+            for dev in devices {
+                if !dev.is_revoked
+                    && dev.user_id.eq_ignore_ascii_case(&local_uid_hex)
+                    && let Ok(did) = hex_to_id(&dev.device_id)
+                    && !self.is_device_revoked_for_user(&local_uid, &did)
+                {
+                    seen.insert(did);
+                }
+            }
+        }
+        for did in self.own_other_online_devices() {
+            seen.insert(did);
+        }
+        seen.len()
+    }
+
+    /// Records a transfer claim (started or completed) with bounded capacity.
+    /// Returns `true` if this `transfer_id` was NOT previously recorded as claimed.
+    pub fn record_transfer_claimed(
+        &self,
+        transfer_id: &str,
+        claimed_by_device_id: DeviceId,
+        completed: bool,
+        updated_at_ms: u64,
+    ) -> bool {
+        let mut guard = match self.claimed_transfers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(existing) = guard.get_mut(transfer_id) {
+            let should_update = (completed && !existing.completed)
+                || (completed == existing.completed && updated_at_ms >= existing.updated_at_ms);
+            if should_update {
+                existing.claimed_by_device_id = claimed_by_device_id;
+                existing.completed = existing.completed || completed;
+                existing.updated_at_ms = existing.updated_at_ms.max(updated_at_ms);
+            }
+            return false;
+        }
+        if guard.len() >= MAX_CLAIMED_TRANSFERS
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.updated_at_ms)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            transfer_id.to_string(),
+            ClaimedTransferEntry {
+                claimed_by_device_id,
+                completed,
+                updated_at_ms,
+            },
+        );
+        true
+    }
+
+    pub fn is_transfer_claimed(&self, transfer_id: &str) -> bool {
+        let guard = match self.claimed_transfers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.contains_key(transfer_id)
     }
 
     /// Returns all currently reachable, non-revoked online own devices (same `UserID`, different `DeviceID`).
@@ -2436,10 +2660,25 @@ pub(crate) async fn push_file_transfer_meta_to_own_devices(
     state: Arc<SharedCoreState>,
     items: Vec<FileTransferMetaItem>,
 ) {
+    push_file_transfer_meta_to_own_devices_except(state, items, None).await;
+}
+
+/// Same as [`push_file_transfer_meta_to_own_devices`], optionally skipping `exclude_did` (e.g.
+/// when Stream `0x02` is being pushed directly to the primary device so it never receives a
+/// duplicate premature metadata card).
+pub(crate) async fn push_file_transfer_meta_to_own_devices_except(
+    state: Arc<SharedCoreState>,
+    items: Vec<FileTransferMetaItem>,
+    exclude_did: Option<DeviceId>,
+) {
     if items.is_empty() {
         return;
     }
-    let targets = state.own_other_online_devices();
+    let targets: Vec<DeviceId> = state
+        .own_other_online_devices()
+        .into_iter()
+        .filter(|did| exclude_did != Some(*did))
+        .collect();
     if targets.is_empty() {
         return;
     }
@@ -2470,6 +2709,297 @@ pub(crate) async fn push_file_transfer_meta_to_own_devices(
                     "failed broadcasting FileTransferMetaSync to own device"
                 );
             }
+        }
+    }
+}
+
+/// Normalizes a [`MultiDeviceFileSettingsConfig`]: lowercases valid hex IDs, skips invalid or
+/// revoked devices, and caps `per_device_auto_receive` at `MAX_MULTI_DEVICE_POLICY_ENTRIES` (64).
+pub(crate) fn normalize_multi_device_policy(
+    raw: &MultiDeviceFileSettingsConfig,
+    local_uid: &UserId,
+    is_revoked: impl Fn(&UserId, &DeviceId) -> bool,
+) -> MultiDeviceFileSettingsConfig {
+    let primary_device_id = raw
+        .primary_device_id
+        .as_deref()
+        .and_then(|s| hex_to_id(s.trim()).ok())
+        .filter(|did| !is_revoked(local_uid, did))
+        .map(|did| id_to_hex(&did));
+
+    let mut per_device_auto_receive: BTreeMap<String, bool> = BTreeMap::new();
+    for (k, v) in &raw.per_device_auto_receive {
+        if let Ok(did) = hex_to_id(k.trim())
+            && !is_revoked(local_uid, &did)
+        {
+            let canon = id_to_hex(&did);
+            if per_device_auto_receive.len() < MAX_MULTI_DEVICE_POLICY_ENTRIES
+                || per_device_auto_receive.contains_key(&canon)
+            {
+                per_device_auto_receive.insert(canon, *v);
+            }
+        }
+    }
+
+    MultiDeviceFileSettingsConfig {
+        mode: raw.mode,
+        primary_device_id,
+        per_device_auto_receive,
+        updated_at_ms: raw.updated_at_ms,
+    }
+}
+
+/// Converts persisted policy config into a validated wire [`MultiDeviceFilePolicySync`] frame,
+/// normalizing keys to lowercase hex, skipping invalid/revoked devices, and capping at 64 entries.
+pub(crate) fn policy_config_to_wire(
+    cfg: &MultiDeviceFileSettingsConfig,
+    local_uid: &UserId,
+    is_revoked: impl Fn(&UserId, &DeviceId) -> bool,
+) -> MultiDeviceFilePolicySync {
+    let norm = normalize_multi_device_policy(cfg, local_uid, &is_revoked);
+    let primary_device_id = norm
+        .primary_device_id
+        .as_deref()
+        .and_then(|s| hex_to_id(s).ok());
+    let per_device_auto_receive: Vec<(DeviceId, bool)> = norm
+        .per_device_auto_receive
+        .iter()
+        .filter_map(|(k, v)| hex_to_id(k).ok().map(|did| (did, *v)))
+        .take(MAX_MULTI_DEVICE_POLICY_ENTRIES)
+        .collect();
+    MultiDeviceFilePolicySync {
+        mode: norm.mode,
+        primary_device_id,
+        per_device_auto_receive,
+        updated_at_ms: norm.updated_at_ms,
+    }
+}
+
+/// Converts a wire [`MultiDeviceFilePolicySync`] frame into normalized storage config, skipping
+/// revoked devices and capping entries at `MAX_MULTI_DEVICE_POLICY_ENTRIES` (64).
+pub(crate) fn policy_wire_to_config(
+    wire: &MultiDeviceFilePolicySync,
+    local_uid: &UserId,
+    is_revoked: impl Fn(&UserId, &DeviceId) -> bool,
+) -> MultiDeviceFileSettingsConfig {
+    let primary_device_id = wire
+        .primary_device_id
+        .filter(|did| !is_revoked(local_uid, did))
+        .map(|did| id_to_hex(&did));
+    let mut per_device_auto_receive: BTreeMap<String, bool> = BTreeMap::new();
+    for (did, enabled) in &wire.per_device_auto_receive {
+        if !is_revoked(local_uid, did) {
+            let canon = id_to_hex(did);
+            if per_device_auto_receive.len() < MAX_MULTI_DEVICE_POLICY_ENTRIES
+                || per_device_auto_receive.contains_key(&canon)
+            {
+                per_device_auto_receive.insert(canon, *enabled);
+            }
+        }
+    }
+    MultiDeviceFileSettingsConfig {
+        mode: wire.mode,
+        primary_device_id,
+        per_device_auto_receive,
+        updated_at_ms: wire.updated_at_ms,
+    }
+}
+
+/// Deterministic total-order tie-break key for equal-`updated_at_ms` LWW policy conflicts.
+pub(crate) fn policy_tie_key(
+    cfg: &MultiDeviceFileSettingsConfig,
+) -> (u8, Option<String>, Vec<(String, bool)>) {
+    let mode_rank = match cfg.mode {
+        MultiDeviceFileMode::PrimaryDevice => 0u8,
+        MultiDeviceFileMode::AskAll => 1u8,
+    };
+    let primary = cfg
+        .primary_device_id
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase());
+    let mut rules: BTreeMap<String, bool> = BTreeMap::new();
+    for (k, v) in &cfg.per_device_auto_receive {
+        rules.insert(k.to_ascii_lowercase(), *v);
+    }
+    (mode_rank, primary, rules.into_iter().collect())
+}
+
+/// Evaluates whether `device_id` is allowed to auto-receive in `PrimaryDevice` mode.
+/// Primary defaults to `true`; secondary defaults to `false`; explicit overrides win.
+pub(crate) fn is_device_auto_receive_enabled(
+    policy: &MultiDeviceFileSettingsConfig,
+    device_id: &DeviceId,
+    is_primary: bool,
+) -> bool {
+    let did_hex = id_to_hex(device_id);
+    for (k, enabled) in &policy.per_device_auto_receive {
+        if k.trim().eq_ignore_ascii_case(&did_hex) {
+            return *enabled;
+        }
+    }
+    is_primary
+}
+
+/// Pushes a [`FileTransferClaimSync`] frame to all other online same-account devices capable of
+/// `CAP_MULTI_DEVICE_FILE_POLICY`.
+pub(crate) async fn push_file_transfer_claim_to_own_devices(
+    state: Arc<SharedCoreState>,
+    claim: FileTransferClaimSync,
+) {
+    if let Err(err) = claim.validate() {
+        tracing::warn!(%err, "skipping invalid outbound FileTransferClaimSync frame");
+        return;
+    }
+    let targets = state.own_other_online_devices();
+    if targets.is_empty() {
+        return;
+    }
+    let Ok(net) = state.net() else {
+        return;
+    };
+    for target_did in targets {
+        if let Err(err) = net
+            .send_control_frame_to_peer_if_capable(
+                target_did,
+                CAP_MULTI_DEVICE_FILE_POLICY,
+                ControlFrame::FileTransferClaimSync(claim.clone()),
+                false,
+            )
+            .await
+        {
+            debug!(
+                target_did = %id_to_hex(&target_did),
+                %err,
+                "failed broadcasting FileTransferClaimSync to own device"
+            );
+        }
+    }
+}
+
+/// Sends our current normalized [`MultiDeviceFilePolicySync`] to a single own device.
+pub(crate) async fn push_multi_device_file_policy_to_device(
+    state: Arc<SharedCoreState>,
+    target_did: DeviceId,
+) {
+    if target_did == state.local_device_id() {
+        return;
+    }
+    let local_uid = state.local_user_id();
+    let policy = state.get_multi_device_file_policy();
+    let wire = policy_config_to_wire(&policy, &local_uid, |u, d| {
+        state.is_device_revoked_for_user(u, d)
+    });
+    if let Err(err) = wire.validate() {
+        tracing::warn!(%err, "skipping invalid outbound MultiDeviceFilePolicySync");
+        return;
+    }
+    let Ok(net) = state.net() else {
+        return;
+    };
+    if let Err(err) = net
+        .send_control_frame_to_peer_if_capable(
+            target_did,
+            CAP_MULTI_DEVICE_FILE_POLICY,
+            ControlFrame::MultiDeviceFilePolicySync(wire),
+            false,
+        )
+        .await
+    {
+        debug!(
+            target_did = %id_to_hex(&target_did),
+            %err,
+            "failed pushing MultiDeviceFilePolicySync to own device"
+        );
+    }
+}
+
+/// Broadcasts our current normalized [`MultiDeviceFilePolicySync`] to all other online own devices.
+pub(crate) async fn push_multi_device_file_policy_to_own_devices(state: Arc<SharedCoreState>) {
+    let targets = state.own_other_online_devices();
+    if targets.is_empty() {
+        return;
+    }
+    let local_uid = state.local_user_id();
+    let policy = state.get_multi_device_file_policy();
+    let wire = policy_config_to_wire(&policy, &local_uid, |u, d| {
+        state.is_device_revoked_for_user(u, d)
+    });
+    if let Err(err) = wire.validate() {
+        tracing::warn!(%err, "skipping invalid outbound MultiDeviceFilePolicySync");
+        return;
+    }
+    let Ok(net) = state.net() else {
+        return;
+    };
+    for target_did in targets {
+        if let Err(err) = net
+            .send_control_frame_to_peer_if_capable(
+                target_did,
+                CAP_MULTI_DEVICE_FILE_POLICY,
+                ControlFrame::MultiDeviceFilePolicySync(wire.clone()),
+                false,
+            )
+            .await
+        {
+            debug!(
+                target_did = %id_to_hex(&target_did),
+                %err,
+                "failed broadcasting MultiDeviceFilePolicySync to own device"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod multi_device_policy_tests {
+    use super::*;
+
+    #[test]
+    fn policy_normalization_lowercases_skips_invalid_revoked_and_caps_at_64() {
+        let local_uid: UserId = [0x01; 32];
+        let revoked_did: DeviceId = [0xEE; 32];
+        let valid_upper_did: DeviceId = [0xAB; 32];
+
+        let mut map = BTreeMap::new();
+        map.insert("not-a-hex-id".to_string(), true);
+        map.insert(id_to_hex(&revoked_did).to_ascii_uppercase(), true);
+        map.insert(id_to_hex(&valid_upper_did).to_ascii_uppercase(), true);
+        for i in 0u8..80 {
+            let mut did = [0u8; 32];
+            did[0] = i;
+            did[31] = 0x55;
+            map.insert(id_to_hex(&did).to_ascii_uppercase(), i % 2 == 0);
+        }
+
+        let raw = MultiDeviceFileSettingsConfig {
+            mode: MultiDeviceFileMode::AskAll,
+            primary_device_id: Some(id_to_hex(&revoked_did).to_ascii_uppercase()),
+            per_device_auto_receive: map,
+            updated_at_ms: 42_000,
+        };
+
+        let wire = policy_config_to_wire(&raw, &local_uid, |_, d| *d == revoked_did);
+        assert!(wire.validate().is_ok());
+        assert_eq!(
+            wire.primary_device_id, None,
+            "revoked primary must be stripped"
+        );
+        assert_eq!(
+            wire.per_device_auto_receive.len(),
+            MAX_MULTI_DEVICE_POLICY_ENTRIES,
+            "entries must be capped at 64"
+        );
+        assert!(
+            !wire
+                .per_device_auto_receive
+                .iter()
+                .any(|(d, _)| *d == revoked_did)
+        );
+
+        let roundtrip = policy_wire_to_config(&wire, &local_uid, |_, d| *d == revoked_did);
+        assert!(roundtrip.per_device_auto_receive.len() <= MAX_MULTI_DEVICE_POLICY_ENTRIES);
+        for key in roundtrip.per_device_auto_receive.keys() {
+            assert_eq!(key, &key.to_ascii_lowercase(), "keys must be lowercase hex");
         }
     }
 }

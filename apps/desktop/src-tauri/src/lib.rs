@@ -274,6 +274,8 @@ pub fn run() {
             commands_6b::pair_with_payload,
             commands_6b::list_my_devices,
             commands_6b::revoke_device,
+            commands_6b::get_multi_device_file_policy,
+            commands_6b::update_multi_device_file_policy,
             commands_6b::get_app_settings,
             commands_6b::update_app_settings,
             commands_6b::import_chat_wallpaper,
