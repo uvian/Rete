@@ -965,6 +965,28 @@ pub struct PairingQrDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingPayloadPreviewDto {
+    pub proto_version: u16,
+    pub user_id: String,
+    pub device_id: String,
+    pub direct_addrs: Vec<String>,
+    pub bridge_addrs: Vec<String>,
+    pub expires_at_ms: u64,
+    pub is_expired: bool,
+    pub is_self_device: bool,
+    pub is_same_account: bool,
+    pub has_other_bound_devices: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingJoinResultDto {
+    pub user_id: String,
+    pub display_name: String,
+    pub department: String,
+    pub device_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MyDeviceDto {
     pub device_id: String,
     pub device_name: String,

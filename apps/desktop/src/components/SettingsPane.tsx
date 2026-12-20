@@ -3576,6 +3576,7 @@ export function SettingsPane({
       {devicesModalOpen ? (
         <DevicesAndPairingModal
           hasMasterUserKey={selfProfile.has_master_user_key}
+          onRefreshSnapshot={onRefreshSnapshot}
           onClose={() => setDevicesModalOpen(false)}
           onNotify={onNotify}
         />

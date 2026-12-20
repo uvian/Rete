@@ -896,6 +896,26 @@ export interface PairingQrDto {
   bridge_addrs: string[];
 }
 
+export interface PairingPayloadPreviewDto {
+  proto_version: number;
+  user_id: string;
+  device_id: string;
+  direct_addrs: string[];
+  bridge_addrs: string[];
+  expires_at_ms: number;
+  is_expired: boolean;
+  is_self_device: boolean;
+  is_same_account: boolean;
+  has_other_bound_devices: boolean;
+}
+
+export interface PairingJoinResultDto {
+  user_id: string;
+  display_name: string;
+  department: string;
+  device_name: string;
+}
+
 export interface MyDeviceDto {
   device_id: string;
   device_name: string;

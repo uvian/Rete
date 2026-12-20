@@ -35,6 +35,8 @@ import type {
   NetworkStatusDto,
   OcrRecognizeResponseDto,
   OcrStatusDto,
+  PairingJoinResultDto,
+  PairingPayloadPreviewDto,
   PairingQrDto,
   PendingOcrTargetDto,
   PollMode,
@@ -895,6 +897,16 @@ export const limesApi = {
 
   cancelPairingQr(): Promise<void> {
     return invoke<void>("cancel_pairing_qr");
+  },
+
+  parsePairingPayload(payload: string): Promise<PairingPayloadPreviewDto> {
+    return invoke<PairingPayloadPreviewDto>("parse_pairing_payload", {
+      payload,
+    });
+  },
+
+  pairWithPayload(payload: string): Promise<PairingJoinResultDto> {
+    return invoke<PairingJoinResultDto>("pair_with_payload", { payload });
   },
 
   listMyDevices(): Promise<MyDeviceDto[]> {

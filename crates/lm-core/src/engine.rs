@@ -42,7 +42,7 @@ use lm_storage::{
     setup_app_lock as storage_setup_app_lock, verify_app_lock_password as storage_verify_app_lock,
 };
 use tokio::sync::{broadcast, mpsc, watch};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use crate::clock::{
@@ -721,6 +721,35 @@ impl LimesCore {
     /// adopting ONLY the issued `DeviceCert` + `user_pk` (never holding `user_sk`), updating local
     /// persistence and live network identity, and triggering an immediate same-account history sync.
     pub async fn pair_with_qr(&self, qr: &PairingQrPayload) -> Result<PairingResponse, CoreError> {
+        let old_uid = self.user_id();
+        let local_did = self.device_id();
+        if qr.device_id == local_did {
+            return Err(CoreError::PairingRejected(
+                "不能绑定本机生成的配对码".to_string(),
+            ));
+        }
+        if qr.user_id == old_uid {
+            return Err(CoreError::PairingRejected(
+                "本机已属于该账号，无需重复绑定".to_string(),
+            ));
+        }
+        if self.has_master_user_key() {
+            let local_did_hex = id_to_hex(&local_did);
+            let devices = self
+                .state
+                .storage
+                .list_devices_for_user(id_to_hex(&old_uid))
+                .await?;
+            if devices
+                .iter()
+                .any(|d| d.device_id != local_did_hex && !d.is_revoked)
+            {
+                return Err(CoreError::PairingRejected(
+                    "当前主设备名下已绑定其他设备，请先移除下属设备后再加入其他账号".to_string(),
+                ));
+            }
+        }
+
         if now_unix_ms()
             > qr.expires_at_ms
                 .saturating_add(PAIRING_CLIENT_CLOCK_SKEW_MS)
@@ -795,7 +824,6 @@ impl LimesCore {
         }
 
         let new_uid = qr.user_id;
-        let local_did = self.device_id();
         self.state.register_verified_device_user(local_did, new_uid);
         self.state
             .register_verified_device_user(qr.device_id, new_uid);
@@ -844,6 +872,19 @@ impl LimesCore {
                 last_seen_at: now_ms,
             })
             .await?;
+
+        if old_uid != new_uid {
+            let old_uid_hex = id_to_hex(&old_uid);
+            if let Some(mut old_peer) = self.state.storage.get_peer(old_uid_hex.clone()).await?
+                && old_peer.is_self
+            {
+                old_peer.is_self = false;
+                self.state.storage.upsert_peer(old_peer).await?;
+                if let Err(err) = self.state.storage.remove_contact(old_uid_hex, false).await {
+                    warn!(%err, "failed removing stale old self contact after pairing");
+                }
+            }
+        }
 
         // Update live UDP beacons and Stream 0x01 control profile immediately.
         net.adopt_paired_identity(

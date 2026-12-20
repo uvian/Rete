@@ -3,12 +3,14 @@ import {
   AlertTriangle,
   Archive,
   Check,
+  ClipboardPaste,
   Copy,
   Download,
   FolderCog,
   HardDrive,
   KeyRound,
   Laptop,
+  Link2,
   Lock,
   MessageSquareReply,
   QrCode,
@@ -29,6 +31,7 @@ import type {
   ConversationDto,
   DataDirMigrationDto,
   MyDeviceDto,
+  PairingPayloadPreviewDto,
   PairingQrDto,
   StorageStatsDto,
   UpdateAppSettingsPatch,
@@ -53,13 +56,16 @@ const primaryBtnClass =
 
 export function DevicesAndPairingModal({
   hasMasterUserKey,
+  onRefreshSnapshot,
   onClose,
   onNotify,
 }: {
   hasMasterUserKey: boolean;
+  onRefreshSnapshot?: () => Promise<void>;
   onClose: () => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
 }) {
+  const [leftTab, setLeftTab] = useState<"generate" | "join">("generate");
   const [devices, setDevices] = useState<MyDeviceDto[]>([]);
   const [loading, setLoading] = useState(true);
   const [qr, setQr] = useState<PairingQrDto | null>(null);
@@ -67,10 +73,19 @@ export function DevicesAndPairingModal({
   const [remainingSecs, setRemainingSecs] = useState(0);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [copiedPayload, setCopiedPayload] = useState(false);
+  const [joinInput, setJoinInput] = useState("");
+  const [joinPreview, setJoinPreview] =
+    useState<PairingPayloadPreviewDto | null>(null);
+  const [joinParseError, setJoinParseError] = useState<string | null>(null);
+  const [joinParsing, setJoinParsing] = useState(false);
+  const [joinBusy, setJoinBusy] = useState(false);
+  const [joinError, setJoinError] = useState<string | null>(null);
+  const [joinRemainingSecs, setJoinRemainingSecs] = useState(0);
+  const parseSeqRef = useRef(0);
   const copiedTimerRef = useRef<number | null>(null);
   const qrActiveRef = useRef(false);
   qrActiveRef.current = qr !== null;
-  const canClose = !qrBusy && revokingId === null;
+  const canClose = !qrBusy && !joinBusy && revokingId === null;
   useEscapeClose(true, onClose, canClose);
 
   useEffect(() => {
@@ -136,6 +151,154 @@ export function DevicesAndPairingModal({
     }, 500);
     return () => window.clearInterval(timer);
   }, [qr]);
+
+  useEffect(() => {
+    const seq = ++parseSeqRef.current;
+    const trimmed = joinInput.trim();
+    setJoinError(null);
+    if (!trimmed) {
+      setJoinPreview(null);
+      setJoinParseError(null);
+      setJoinParsing(false);
+      return;
+    }
+    if (!isTauriRuntime()) {
+      setJoinPreview(null);
+      setJoinParseError("解析配对码需要在桌面端运行时使用");
+      setJoinParsing(false);
+      return;
+    }
+    setJoinParsing(true);
+    const timer = window.setTimeout(() => {
+      void limesApi
+        .parsePairingPayload(trimmed)
+        .then((preview) => {
+          if (seq !== parseSeqRef.current) return;
+          setJoinPreview(preview);
+          setJoinParseError(null);
+        })
+        .catch((err) => {
+          if (seq !== parseSeqRef.current) return;
+          setJoinPreview(null);
+          setJoinParseError(String(err));
+        })
+        .finally(() => {
+          if (seq !== parseSeqRef.current) return;
+          setJoinParsing(false);
+        });
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [joinInput]);
+
+  useEffect(() => {
+    if (!joinPreview) {
+      setJoinRemainingSecs(0);
+      return;
+    }
+    const update = () => {
+      const rem = Math.max(
+        0,
+        Math.ceil((joinPreview.expires_at_ms - Date.now()) / 1000),
+      );
+      setJoinRemainingSecs(rem);
+      return rem;
+    };
+    if (update() === 0) return;
+    const timer = window.setInterval(() => {
+      if (update() === 0) {
+        window.clearInterval(timer);
+      }
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [joinPreview]);
+
+  const joinBlockReason = joinPreview
+    ? joinPreview.is_self_device
+      ? {
+          tone: "error" as const,
+          text: "不能绑定本机生成的配对码，请在另一台电脑上粘贴。",
+        }
+      : joinPreview.is_same_account
+        ? {
+            tone: "warn" as const,
+            text: "本机已属于该账号，无需重复绑定。",
+          }
+        : joinPreview.has_other_bound_devices
+          ? {
+              tone: "error" as const,
+              text: "当前主设备名下已绑定其他设备，请先移除下属设备后再加入其他账号。",
+            }
+          : null
+    : null;
+
+  const handlePasteJoinPayload = async () => {
+    if (joinBusy) return;
+    try {
+      if (!navigator.clipboard || !navigator.clipboard.readText) {
+        onNotify("请点击输入框后按 Ctrl+V 粘贴配对码");
+        return;
+      }
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) {
+        onNotify("剪贴板暂无内容，请先在主电脑复制配对码");
+        return;
+      }
+      setJoinInput(text.trim());
+    } catch {
+      onNotify("无法直接读取剪贴板，请点击输入框后按 Ctrl+V 粘贴");
+    }
+  };
+
+  const handleClearJoinInput = () => {
+    if (joinBusy) return;
+    parseSeqRef.current += 1;
+    setJoinInput("");
+    setJoinPreview(null);
+    setJoinParseError(null);
+    setJoinError(null);
+    setJoinParsing(false);
+  };
+
+  const handleJoinWithPayload = async () => {
+    const trimmed = joinInput.trim();
+    if (
+      !trimmed ||
+      !joinPreview ||
+      joinBlockReason ||
+      joinBusy ||
+      joinParsing
+    ) {
+      return;
+    }
+    if (!isTauriRuntime()) {
+      onNotify("绑定已有账号需要在桌面端运行时使用");
+      return;
+    }
+    setJoinBusy(true);
+    setJoinError(null);
+    try {
+      const res = await limesApi.pairWithPayload(trimmed);
+      parseSeqRef.current += 1;
+      setJoinInput("");
+      setJoinPreview(null);
+      setJoinParseError(null);
+      setJoinError(null);
+      setQr(null);
+      setCopiedPayload(false);
+      onNotify(
+        `已成功绑定账号「${res.display_name}」，正在自动同步聊天记录与资料`,
+      );
+      await onRefreshSnapshot?.();
+      await loadDevices();
+      setLeftTab("generate");
+    } catch (err) {
+      const msg = String(err);
+      setJoinError(msg);
+      onNotify(`加入已有账号失败：${msg}`, "error");
+    } finally {
+      setJoinBusy(false);
+    }
+  };
 
   const handleGenerateQr = async () => {
     if (!isTauriRuntime()) {
@@ -212,8 +375,9 @@ export function DevicesAndPairingModal({
           </div>
           <button
             type="button"
+            disabled={!canClose}
             onClick={onClose}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] disabled:opacity-35"
             aria-label="关闭"
           >
             <X size={16} strokeWidth={1.75} />
@@ -221,118 +385,349 @@ export function DevicesAndPairingModal({
         </div>
 
         <div className="grid flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 md:grid-cols-2">
-          {/* Left: QR Pairing */}
+          {/* Left: QR Pairing / Join Existing Account */}
           <div className="flex flex-col rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-4">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[var(--lm-text-primary)]">
-                一次性扫码配对（120 秒有效）
-              </span>
-              {qr && remainingSecs > 0 ? (
-                <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--lm-brand-text)] tabular-nums">
-                  剩余 {remainingSecs}s
-                </span>
-              ) : null}
+            <div
+              role="tablist"
+              aria-label="设备配对方式"
+              className="mb-3 grid grid-cols-2 gap-1 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface)] p-1"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={leftTab === "generate"}
+                disabled={joinBusy}
+                onClick={() => setLeftTab("generate")}
+                className={`inline-flex h-7 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2 text-xs font-medium transition disabled:opacity-50 ${
+                  leftTab === "generate"
+                    ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-text-primary)] shadow-xs"
+                    : "text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
+                }`}
+              >
+                <QrCode size={13} strokeWidth={1.75} />
+                生成配对码
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={leftTab === "join"}
+                disabled={joinBusy}
+                onClick={() => setLeftTab("join")}
+                className={`inline-flex h-7 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2 text-xs font-medium transition disabled:opacity-50 ${
+                  leftTab === "join"
+                    ? "bg-[var(--lm-surface-elevated)] text-[var(--lm-text-primary)] shadow-xs"
+                    : "text-[var(--lm-text-secondary)] hover:text-[var(--lm-text-primary)]"
+                }`}
+              >
+                <Link2 size={13} strokeWidth={1.75} />
+                加入已有账号
+              </button>
             </div>
-            <p className="mt-1 text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
-              使用新设备扫描二维码即可完成授权并自动同步聊天记录。
-            </p>
 
-            <div className="my-4 flex flex-1 flex-col items-center justify-center">
-              {!hasMasterUserKey ? (
-                <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 text-center text-xs text-[var(--lm-text-muted)]">
-                  当前设备为已配对设备，仅当前主设备可生成新设备配对码。
+            {leftTab === "generate" ? (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--lm-text-primary)]">
+                    一次性扫码配对（120 秒有效）
+                  </span>
+                  {qr && remainingSecs > 0 ? (
+                    <span className="shrink-0 rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--lm-brand-text)] tabular-nums">
+                      剩余 {remainingSecs}s
+                    </span>
+                  ) : null}
                 </div>
-              ) : qr ? (
-                <div className="flex flex-col items-center">
-                  <div className="relative overflow-hidden rounded-lg border border-[var(--lm-border)] bg-white p-2.5 shadow-xs">
-                    <div
-                      className={`h-56 w-56 ${remainingSecs === 0 ? "opacity-20 blur-[1px]" : ""}`}
-                      dangerouslySetInnerHTML={{ __html: qr.qr_svg }}
-                    />
-                    {remainingSecs === 0 ? (
-                      <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/35 text-white">
-                        <span className="text-xs font-medium">二维码已过期</span>
-                        <button
-                          type="button"
-                          onClick={() => void handleGenerateQr()}
-                          className="mt-2 rounded-md bg-[var(--lm-brand)] px-3 py-1 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)]"
-                        >
-                          重新生成
-                        </button>
+                <p className="mt-1 text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
+                  使用新设备扫描二维码或复制配对码，即可完成授权并自动同步聊天记录。
+                </p>
+
+                <div className="my-4 flex flex-1 flex-col items-center justify-center">
+                  {!hasMasterUserKey ? (
+                    <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 text-center text-xs text-[var(--lm-text-muted)]">
+                      当前设备为已配对设备，仅当前主设备可生成新设备配对码。
+                    </div>
+                  ) : qr ? (
+                    <div className="flex flex-col items-center">
+                      <div className="relative overflow-hidden rounded-lg border border-[var(--lm-border)] bg-white p-2.5 shadow-xs">
+                        <div
+                          className={`h-56 w-56 ${remainingSecs === 0 ? "opacity-20 blur-[1px]" : ""}`}
+                          dangerouslySetInnerHTML={{ __html: qr.qr_svg }}
+                        />
+                        {remainingSecs === 0 ? (
+                          <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/35 text-white">
+                            <span className="text-xs font-medium">二维码已过期</span>
+                            <button
+                              type="button"
+                              onClick={() => void handleGenerateQr()}
+                              className="mt-2 rounded-md bg-[var(--lm-brand)] px-3 py-1 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)]"
+                            >
+                              重新生成
+                            </button>
+                          </div>
+                        ) : null}
                       </div>
+                      <div className="mt-2.5 max-w-full [overflow-wrap:anywhere] text-center font-mono text-[10px] text-[var(--lm-text-muted)]">
+                        直连：{qr.direct_addrs.slice(0, 2).join(" / ")}
+                        {qr.bridge_addrs.length > 0
+                          ? ` · 中继 ${qr.bridge_addrs.length} 个`
+                          : ""}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={remainingSecs === 0}
+                        onClick={() => void handleCopyPayload()}
+                        className={`${secondaryBtnClass} mt-2.5`}
+                      >
+                        {copiedPayload ? (
+                          <>
+                            <Check
+                              size={13}
+                              strokeWidth={2}
+                              className="text-[#2EA121] dark:text-[#6CD368]"
+                            />
+                            已复制配对码
+                          </>
+                        ) : (
+                          <>
+                            <Copy size={13} strokeWidth={1.75} />
+                            复制配对码
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex h-56 w-56 flex-col items-center justify-center rounded-lg border border-dashed border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-center">
+                      <QrCode
+                        size={28}
+                        strokeWidth={1.5}
+                        className="mb-2 text-[var(--lm-text-muted)]"
+                      />
+                      <span className="px-3 text-[11px] text-[var(--lm-text-muted)]">
+                        点击下方按钮生成一次性配对二维码
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {hasMasterUserKey ? (
+                  <div className="flex items-center justify-end gap-2">
+                    {qr ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQr(null);
+                          setCopiedPayload(false);
+                          if (isTauriRuntime()) {
+                            void limesApi.cancelPairingQr().catch(() => {});
+                          }
+                        }}
+                        className={secondaryBtnClass}
+                      >
+                        作废二维码
+                      </button>
                     ) : null}
+                    <button
+                      type="button"
+                      disabled={qrBusy}
+                      onClick={() => void handleGenerateQr()}
+                      className={primaryBtnClass}
+                    >
+                      <RefreshCw size={13} strokeWidth={1.75} />
+                      {qrBusy ? "生成中..." : qr ? "刷新二维码" : "生成配对二维码"}
+                    </button>
                   </div>
-                  <div className="mt-2.5 max-w-full [overflow-wrap:anywhere] text-center font-mono text-[10px] text-[var(--lm-text-muted)]">
-                    直连：{qr.direct_addrs.slice(0, 2).join(" / ")}
-                    {qr.bridge_addrs.length > 0
-                      ? ` · 中继 ${qr.bridge_addrs.length} 个`
-                      : ""}
+                ) : null}
+              </>
+            ) : (
+              <div className="flex flex-1 flex-col gap-3">
+                <div>
+                  <span className="text-xs font-semibold text-[var(--lm-text-primary)]">
+                    粘贴配对码加入已有账号
+                  </span>
+                  <p className="mt-1 text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
+                    在主电脑点击「生成配对二维码 → 复制配对码」，粘贴到此处即可绑定同一账号。
+                  </p>
+                </div>
+
+                {!hasMasterUserKey ? (
+                  <div className="flex items-start gap-2 rounded-lg border border-[#F5D0A9] bg-[#FFF7EB] px-3 py-2 text-[11px] leading-relaxed text-[#9A4D00] dark:border-[#6B4A23] dark:bg-[#3A2B18] dark:text-[#FFBE73]">
+                    <AlertTriangle
+                      size={13}
+                      strokeWidth={1.75}
+                      className="mt-0.5 shrink-0"
+                    />
+                    <span>
+                      本机已是副设备，无需重复加入；如需换绑可继续粘贴新主设备的配对码。
+                    </span>
                   </div>
+                ) : null}
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="join-pairing-payload-input"
+                      className="text-[11px] font-medium text-[var(--lm-text-secondary)]"
+                    >
+                      配对码内容
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={joinBusy}
+                        onClick={() => void handlePasteJoinPayload()}
+                        className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-45"
+                      >
+                        <ClipboardPaste size={12} strokeWidth={1.75} />
+                        粘贴
+                      </button>
+                      <button
+                        type="button"
+                        disabled={joinBusy || !joinInput}
+                        onClick={handleClearJoinInput}
+                        className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-45"
+                      >
+                        <X size={12} strokeWidth={1.75} />
+                        清空
+                      </button>
+                    </div>
+                  </div>
+                  <textarea
+                    id="join-pairing-payload-input"
+                    rows={3}
+                    disabled={joinBusy}
+                    value={joinInput}
+                    onChange={(e) => setJoinInput(e.target.value)}
+                    placeholder='请粘贴主电脑「复制配对码」生成的 JSON 内容（如 {"v":1,...}）'
+                    className="w-full resize-none rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-2.5 py-2 font-mono text-[11px] leading-relaxed text-[var(--lm-text-primary)] placeholder:font-sans placeholder:text-[var(--lm-text-muted)] focus:border-[var(--lm-brand)] focus:outline-none disabled:opacity-60"
+                  />
+                </div>
+
+                {joinParsing ? (
+                  <div className="rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-3 py-2 text-[11px] text-[var(--lm-text-muted)]">
+                    正在解析配对码...
+                  </div>
+                ) : joinParseError ? (
+                  <div className="flex items-start gap-2 rounded-lg border border-[#F9C6C4] bg-[#FEECEB] px-3 py-2 text-[11px] leading-relaxed text-[#D83931] dark:border-[#5C2B2C] dark:bg-[#422325] dark:text-[#FF827D]">
+                    <ShieldAlert
+                      size={13}
+                      strokeWidth={1.75}
+                      className="mt-0.5 shrink-0"
+                    />
+                    <span className="[overflow-wrap:anywhere]">{joinParseError}</span>
+                  </div>
+                ) : joinPreview ? (
+                  <div className="space-y-2 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 text-[11px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="shrink-0 text-[var(--lm-text-muted)]">
+                        主账号 ID
+                      </span>
+                      <span className="font-mono font-medium text-[var(--lm-text-primary)]">
+                        {joinPreview.user_id.slice(0, 12)}
+                      </span>
+                    </div>
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="shrink-0 text-[var(--lm-text-muted)]">
+                        {joinPreview.direct_addrs.length > 0
+                          ? "直连地址"
+                          : "中继地址"}
+                      </span>
+                      <span className="min-w-0 text-right font-mono text-[10.5px] text-[var(--lm-text-primary)] [overflow-wrap:anywhere]">
+                        {joinPreview.direct_addrs.length > 0
+                          ? joinPreview.direct_addrs.slice(0, 2).join(" / ")
+                          : joinPreview.bridge_addrs.slice(0, 2).join(" / ")}
+                        {joinPreview.direct_addrs.length > 0 &&
+                        joinPreview.bridge_addrs.length > 0
+                          ? ` · 中继 ${joinPreview.bridge_addrs.length} 个`
+                          : ""}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 border-t border-[var(--lm-border-subtle)] pt-2">
+                      <span className="shrink-0 text-[var(--lm-text-muted)]">
+                        有效期
+                      </span>
+                      {joinPreview.is_expired || joinRemainingSecs === 0 ? (
+                        <span className="text-right text-[#9A4D00] dark:text-[#FFBE73]">
+                          客户端时间提示已过期，但仍可尝试
+                        </span>
+                      ) : (
+                        <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 font-medium text-[var(--lm-brand-text)] tabular-nums">
+                          剩余 {joinRemainingSecs}s
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ) : null}
+
+                {joinBlockReason ? (
+                  <div
+                    className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-[11px] leading-relaxed ${
+                      joinBlockReason.tone === "warn"
+                        ? "border-[#F5D0A9] bg-[#FFF7EB] text-[#9A4D00] dark:border-[#6B4A23] dark:bg-[#3A2B18] dark:text-[#FFBE73]"
+                        : "border-[#F9C6C4] bg-[#FEECEB] text-[#D83931] dark:border-[#5C2B2C] dark:bg-[#422325] dark:text-[#FF827D]"
+                    }`}
+                  >
+                    {joinBlockReason.tone === "warn" ? (
+                      <AlertTriangle
+                        size={13}
+                        strokeWidth={1.75}
+                        className="mt-0.5 shrink-0"
+                      />
+                    ) : (
+                      <ShieldAlert
+                        size={13}
+                        strokeWidth={1.75}
+                        className="mt-0.5 shrink-0"
+                      />
+                    )}
+                    <span>{joinBlockReason.text}</span>
+                  </div>
+                ) : joinPreview && !joinParseError ? (
+                  <p className="text-[11px] leading-relaxed text-[var(--lm-text-secondary)]">
+                    绑定后本机将作为副设备归属该账号，不保存主密钥，并自动同步主电脑的聊天记录与资料。
+                  </p>
+                ) : null}
+
+                {joinError ? (
+                  <div className="flex items-start gap-2 rounded-lg border border-[#F9C6C4] bg-[#FEECEB] px-3 py-2 text-[11px] leading-relaxed text-[#D83931] dark:border-[#5C2B2C] dark:bg-[#422325] dark:text-[#FF827D]">
+                    <ShieldAlert
+                      size={13}
+                      strokeWidth={1.75}
+                      className="mt-0.5 shrink-0"
+                    />
+                    <span className="[overflow-wrap:anywhere]">{joinError}</span>
+                  </div>
+                ) : null}
+
+                <div className="mt-auto pt-1">
                   <button
                     type="button"
-                    disabled={remainingSecs === 0}
-                    onClick={() => void handleCopyPayload()}
-                    className={`${secondaryBtnClass} mt-2.5`}
+                    disabled={
+                      joinBusy ||
+                      joinParsing ||
+                      !joinPreview ||
+                      joinBlockReason !== null
+                    }
+                    onClick={() => void handleJoinWithPayload()}
+                    className={`${primaryBtnClass} w-full`}
                   >
-                    {copiedPayload ? (
+                    {joinBusy ? (
                       <>
-                        <Check
+                        <RefreshCw
                           size={13}
-                          strokeWidth={2}
-                          className="text-[#2EA121] dark:text-[#6CD368]"
+                          strokeWidth={1.75}
+                          className="animate-spin"
                         />
-                        已复制配对码
+                        正在连接主设备（最多 10 秒）...
                       </>
                     ) : (
                       <>
-                        <Copy size={13} strokeWidth={1.75} />
-                        复制配对码
+                        <Link2 size={13} strokeWidth={1.75} />
+                        确认绑定此账号
                       </>
                     )}
                   </button>
                 </div>
-              ) : (
-                <div className="flex h-56 w-56 flex-col items-center justify-center rounded-lg border border-dashed border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] text-center">
-                  <QrCode
-                    size={28}
-                    strokeWidth={1.5}
-                    className="mb-2 text-[var(--lm-text-muted)]"
-                  />
-                  <span className="px-3 text-[11px] text-[var(--lm-text-muted)]">
-                    点击下方按钮生成一次性配对二维码
-                  </span>
-                </div>
-              )}
-            </div>
-
-            {hasMasterUserKey ? (
-              <div className="flex items-center justify-end gap-2">
-                {qr ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setQr(null);
-                      setCopiedPayload(false);
-                      if (isTauriRuntime()) {
-                        void limesApi.cancelPairingQr().catch(() => {});
-                      }
-                    }}
-                    className={secondaryBtnClass}
-                  >
-                    作废二维码
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  disabled={qrBusy}
-                  onClick={() => void handleGenerateQr()}
-                  className={primaryBtnClass}
-                >
-                  <RefreshCw size={13} strokeWidth={1.75} />
-                  {qrBusy ? "生成中..." : qr ? "刷新二维码" : "生成配对二维码"}
-                </button>
               </div>
-            ) : null}
+            )}
           </div>
 
           {/* Right: Bound Devices List */}

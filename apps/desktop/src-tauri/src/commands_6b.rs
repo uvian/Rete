@@ -9,8 +9,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use base64::Engine as _;
 
@@ -19,7 +21,7 @@ use lm_core::{
     SELF_CONV_ID, hex_to_id, id_to_hex,
 };
 use lm_net::Route;
-use lm_proto::PresenceStatus;
+use lm_proto::{PROTO_VERSION, PairingQrPayload, PresenceStatus};
 use lm_storage::{
     BackupExportOptions, BootstrapConfig, DataDirLayout, DeviceKind, LimesConfig, MediaKindFilter,
     MediaQuery, MessageSearchFilter, ReadableExportFormat, available_disk_bytes, day_range_utc_ms,
@@ -36,9 +38,10 @@ use crate::dto::{
     AppLockResetDto, AppLockStatusDto, AppSettingsDto, BackupExportDto, BackupMergeDto,
     CleanupResultDto, ConversationMediaItemDto, DataDirMigrationDto, DateJumpResultDto,
     DiagnosticExportDto, GlobalSearchResultDto, MediaSenderOptionDto, MediaWallItemDto,
-    MediaWallResultDto, MyDeviceDto, PairingQrDto, RecvDirMigrationDto, SearchFileHitDto,
-    SearchGroupHitDto, SearchMessageHitDto, SearchPeerHitDto, StorageStatsDto, UiConnectionKind,
-    UiDeviceType, UiPresence, is_image_file_name, mime_for_image_name,
+    MediaWallResultDto, MyDeviceDto, PairingJoinResultDto, PairingPayloadPreviewDto, PairingQrDto,
+    RecvDirMigrationDto, SearchFileHitDto, SearchGroupHitDto, SearchMessageHitDto,
+    SearchPeerHitDto, StorageStatsDto, UiConnectionKind, UiDeviceType, UiPresence,
+    is_image_file_name, mime_for_image_name,
 };
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::notify::{
@@ -855,7 +858,7 @@ pub async fn reset_app_lock_with_recovery_code(
 // 4. One-Time QR Pairing & My Device Management
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct PairingQrCompactPayload {
     v: u16,
     u: String,
@@ -863,8 +866,122 @@ struct PairingQrCompactPayload {
     pk: String,
     s: String,
     exp: u64,
+    #[serde(default)]
     dir: Vec<String>,
+    #[serde(default)]
     br: Vec<String>,
+}
+
+fn decode_pairing_compact_payload(raw: &str) -> Result<PairingQrPayload, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("配对码内容为空，请粘贴主电脑生成的配对码".to_string());
+    }
+    let compact: PairingQrCompactPayload = serde_json::from_str(trimmed)
+        .map_err(|_| "配对码格式无效，请完整复制主电脑生成的配对码 JSON".to_string())?;
+    if compact.v != PROTO_VERSION {
+        return Err(format!(
+            "配对码协议版本不兼容（当前支持 v{PROTO_VERSION}，收到 v{}）",
+            compact.v
+        ));
+    }
+    let user_id = hex_to_id(compact.u.trim()).map_err(|_| "配对码中的账号标识无效".to_string())?;
+    let device_id =
+        hex_to_id(compact.d.trim()).map_err(|_| "配对码中的设备标识无效".to_string())?;
+    let dev_pk = hex_to_id(compact.pk.trim()).map_err(|_| "配对码中的设备公钥无效".to_string())?;
+    let pairing_secret =
+        hex_to_id(compact.s.trim()).map_err(|_| "配对码中的一次性密钥无效".to_string())?;
+
+    let direct_addrs: Vec<String> = compact
+        .dir
+        .into_iter()
+        .filter_map(|s| s.trim().parse::<SocketAddr>().ok().map(|a| a.to_string()))
+        .collect();
+    let bridge_addrs: Vec<String> = compact
+        .br
+        .into_iter()
+        .filter_map(|s| s.trim().parse::<SocketAddr>().ok().map(|a| a.to_string()))
+        .collect();
+    if direct_addrs.is_empty() && bridge_addrs.is_empty() {
+        return Err("配对码缺少有效的连接地址".to_string());
+    }
+
+    Ok(PairingQrPayload {
+        proto_version: compact.v,
+        user_id,
+        device_id,
+        dev_pk,
+        direct_addrs,
+        bridge_addrs,
+        pairing_secret,
+        expires_at_ms: compact.exp,
+    })
+}
+
+async fn has_other_active_bound_devices(core: &LimesCore) -> Result<bool, String> {
+    if !core.has_master_user_key() {
+        return Ok(false);
+    }
+    let self_uid_hex = id_to_hex(&core.user_id());
+    let self_did_hex = id_to_hex(&core.device_id());
+    let devices = core
+        .storage()
+        .list_devices_for_user(self_uid_hex)
+        .await
+        .map_err(err_str)?;
+    Ok(devices
+        .iter()
+        .any(|d| d.device_id != self_did_hex && !d.is_revoked))
+}
+
+#[tauri::command]
+pub async fn parse_pairing_payload(
+    state: State<'_, DesktopAppState>,
+    payload: String,
+) -> Result<PairingPayloadPreviewDto, String> {
+    let qr = decode_pairing_compact_payload(&payload)?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let self_uid = state.core.user_id();
+    let self_did = state.core.device_id();
+    let has_other_bound_devices = has_other_active_bound_devices(&state.core).await?;
+
+    Ok(PairingPayloadPreviewDto {
+        proto_version: qr.proto_version,
+        user_id: id_to_hex(&qr.user_id),
+        device_id: id_to_hex(&qr.device_id),
+        direct_addrs: qr.direct_addrs,
+        bridge_addrs: qr.bridge_addrs,
+        expires_at_ms: qr.expires_at_ms,
+        is_expired: now_ms > qr.expires_at_ms,
+        is_self_device: qr.device_id == self_did,
+        is_same_account: qr.user_id == self_uid,
+        has_other_bound_devices,
+    })
+}
+
+#[tauri::command]
+pub async fn pair_with_payload(
+    state: State<'_, DesktopAppState>,
+    payload: String,
+) -> Result<PairingJoinResultDto, String> {
+    let qr = decode_pairing_compact_payload(&payload)?;
+    let resp = tokio::time::timeout(Duration::from_secs(10), state.core.pair_with_qr(&qr))
+        .await
+        .map_err(|_| {
+            "连接主设备超时（10 秒），请确认两台电脑在同一局域网且主电脑已放行防火墙并保持配对码有效"
+                .to_string()
+        })?
+        .map_err(|err| crate::errors::humanize_core_error(&err))?;
+
+    Ok(PairingJoinResultDto {
+        user_id: id_to_hex(&qr.user_id),
+        display_name: resp.display_name,
+        department: resp.department,
+        device_name: resp.device_cert.device_name,
+    })
 }
 
 #[tauri::command]
@@ -2094,5 +2211,76 @@ mod tests {
         assert!(sanitize_wallpaper_ref("image:../secret.png").is_none());
         assert!(sanitize_wallpaper_ref("image:sub/a.png").is_none());
         assert!(sanitize_wallpaper_ref("image:readme.txt").is_none());
+    }
+
+    #[test]
+    fn decodes_and_validates_pairing_compact_payload() {
+        let u = "11".repeat(32);
+        let d = "22".repeat(32);
+        let pk = "33".repeat(32);
+        let s = "44".repeat(32);
+        let raw = serde_json::json!({
+            "v": PROTO_VERSION,
+            "u": u,
+            "d": d,
+            "pk": pk,
+            "s": s,
+            "exp": 1_800_000_000_000u64,
+            "dir": ["192.168.1.10:47682", "not-an-addr"],
+            "br": ["10.0.0.1:47682"]
+        })
+        .to_string();
+
+        let parsed = decode_pairing_compact_payload(&format!("  {raw}\n")).expect("valid payload");
+        assert_eq!(parsed.proto_version, PROTO_VERSION);
+        assert_eq!(parsed.user_id, [0x11; 32]);
+        assert_eq!(parsed.device_id, [0x22; 32]);
+        assert_eq!(parsed.dev_pk, [0x33; 32]);
+        assert_eq!(parsed.pairing_secret, [0x44; 32]);
+        assert_eq!(parsed.direct_addrs, vec!["192.168.1.10:47682"]);
+        assert_eq!(parsed.bridge_addrs, vec!["10.0.0.1:47682"]);
+        assert_eq!(parsed.expires_at_ms, 1_800_000_000_000u64);
+
+        // Bridge-only payload should also pass.
+        let bridge_only = serde_json::json!({
+            "v": PROTO_VERSION,
+            "u": u,
+            "d": d,
+            "pk": pk,
+            "s": s,
+            "exp": 1_800_000_000_000u64,
+            "dir": [],
+            "br": ["10.0.0.2:47682"]
+        })
+        .to_string();
+        assert!(decode_pairing_compact_payload(&bridge_only).is_ok());
+
+        // Reject empty, invalid JSON, wrong version, bad hex, and missing valid addresses.
+        assert!(decode_pairing_compact_payload("   ").is_err());
+        assert!(decode_pairing_compact_payload("{bad json").is_err());
+
+        let wrong_ver = serde_json::json!({
+            "v": PROTO_VERSION + 1,
+            "u": u, "d": d, "pk": pk, "s": s,
+            "exp": 1000u64, "dir": ["127.0.0.1:47682"], "br": []
+        })
+        .to_string();
+        assert!(decode_pairing_compact_payload(&wrong_ver).is_err());
+
+        let bad_hex = serde_json::json!({
+            "v": PROTO_VERSION,
+            "u": "abcd", "d": d, "pk": pk, "s": s,
+            "exp": 1000u64, "dir": ["127.0.0.1:47682"], "br": []
+        })
+        .to_string();
+        assert!(decode_pairing_compact_payload(&bad_hex).is_err());
+
+        let no_addr = serde_json::json!({
+            "v": PROTO_VERSION,
+            "u": u, "d": d, "pk": pk, "s": s,
+            "exp": 1000u64, "dir": ["invalid"], "br": []
+        })
+        .to_string();
+        assert!(decode_pairing_compact_payload(&no_addr).is_err());
     }
 }

@@ -5026,3 +5026,148 @@ async fn same_account_dual_device_realtime_collab_read_presence_and_profile() {
     phone.shutdown().await;
     bob.shutdown().await;
 }
+
+#[tokio::test]
+async fn desktop_to_desktop_pairing_cleans_stale_self_peer_and_enforces_safeguards() {
+    let dir_a = TempDir::new("d2d-a");
+    let dir_b = TempDir::new("d2d-b");
+    let dir_c = TempDir::new("d2d-c");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "DesktopA",
+            "OFFICE-PC-A",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_b.path(),
+            "DesktopB",
+            "OFFICE-PC-B",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_c.path(),
+            "DesktopC",
+            "OFFICE-PC-C",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let desktop_c = nodes.pop().expect("desktop_c");
+    let desktop_b = nodes.pop().expect("desktop_b");
+    let desktop_a = nodes.pop().expect("desktop_a");
+
+    wait_for_peer(&desktop_a, desktop_b.device_id(), Duration::from_secs(5)).await;
+    wait_for_peer(&desktop_b, desktop_a.device_id(), Duration::from_secs(5)).await;
+
+    let old_b_uid = desktop_b.user_id();
+    let old_b_did = desktop_b.device_id();
+    let old_b_uid_hex = id_to_hex(&old_b_uid);
+    let a_uid_hex = id_to_hex(&desktop_a.user_id());
+    assert_ne!(old_b_uid, desktop_a.user_id());
+    assert!(desktop_b.has_master_user_key());
+
+    // Record a local self note on B before pairing to confirm history is preserved non-destructively.
+    let pre_note = desktop_b
+        .send_self_note("副电脑换绑前本地备忘".into(), None)
+        .await
+        .expect("pre-pair self note on B");
+
+    // 1. Self-binding own QR must be rejected before hitting the network.
+    let qr_self = desktop_a.create_pairing_qr().await.expect("create self qr");
+    match desktop_a.pair_with_qr(&qr_self).await {
+        Err(CoreError::PairingRejected(msg)) => {
+            assert!(
+                msg.contains("不能绑定本机生成的配对码"),
+                "unexpected: {msg}"
+            );
+        }
+        other => panic!("expected self-device PairingRejected, got {other:?}"),
+    }
+
+    // 2. Desktop B joins Desktop A's account via Stream 0x05.
+    let resp = desktop_b
+        .pair_with_qr(&qr_self)
+        .await
+        .expect("desktop_b pair_with_qr");
+    assert_eq!(resp.display_name, "DesktopA");
+    assert_eq!(desktop_b.user_id(), desktop_a.user_id());
+    assert_eq!(desktop_b.device_id(), old_b_did);
+    assert_ne!(desktop_b.device_id(), desktop_a.device_id());
+    assert!(
+        !desktop_b.has_master_user_key(),
+        "secondary desktop B must drop master user_sk after pairing"
+    );
+
+    // 3. Stale old_b_uid peer must be cleaned up, leaving exactly one is_self peer (Desktop A's uid).
+    assert!(
+        desktop_b
+            .storage()
+            .get_peer(old_b_uid_hex.clone())
+            .await
+            .expect("query old_b_uid peer")
+            .is_none(),
+        "stale old self peer should be removed after pairing"
+    );
+    let b_peers = desktop_b
+        .storage()
+        .list_peers(true)
+        .await
+        .expect("list desktop_b peers");
+    let self_peers: Vec<_> = b_peers.iter().filter(|p| p.is_self).collect();
+    assert_eq!(self_peers.len(), 1, "must keep exactly one is_self peer");
+    assert_eq!(self_peers[0].user_id, a_uid_hex);
+
+    // Desktop B's own device record must remain under the new account, and pre-existing history stays intact.
+    let b_devices = desktop_b
+        .storage()
+        .list_devices_for_user(a_uid_hex.clone())
+        .await
+        .expect("list devices for new account on B");
+    assert!(
+        b_devices
+            .iter()
+            .any(|d| d.device_id == id_to_hex(&old_b_did) && !d.is_revoked),
+        "secondary desktop's device row must stay attached to the new account"
+    );
+    let preserved_note = desktop_b
+        .storage()
+        .get_message(pre_note.msg_id)
+        .await
+        .expect("query preserved note");
+    assert!(
+        preserved_note.is_some(),
+        "non-destructive cleanup must preserve historical messages"
+    );
+
+    // 4. Re-binding to the same account must be rejected locally.
+    let qr_a2 = desktop_a
+        .create_pairing_qr()
+        .await
+        .expect("create second qr");
+    match desktop_b.pair_with_qr(&qr_a2).await {
+        Err(CoreError::PairingRejected(msg)) => {
+            assert!(msg.contains("本机已属于该账号"), "unexpected: {msg}");
+        }
+        other => panic!("expected same-account PairingRejected, got {other:?}"),
+    }
+
+    // 5. Primary Desktop A already has active bound Desktop B, so joining Desktop C must be rejected.
+    let qr_c = desktop_c.create_pairing_qr().await.expect("create qr on C");
+    match desktop_a.pair_with_qr(&qr_c).await {
+        Err(CoreError::PairingRejected(msg)) => {
+            assert!(msg.contains("已绑定其他设备"), "unexpected: {msg}");
+        }
+        other => panic!("expected bound-devices PairingRejected, got {other:?}"),
+    }
+    assert!(desktop_a.has_master_user_key());
+    assert_eq!(desktop_a.user_id(), desktop_b.user_id());
+
+    desktop_a.shutdown().await;
+    desktop_b.shutdown().await;
+    desktop_c.shutdown().await;
+}

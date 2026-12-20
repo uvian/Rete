@@ -270,6 +270,8 @@ pub fn run() {
             commands_6b::reset_app_lock_with_recovery_code,
             commands_6b::create_pairing_qr,
             commands_6b::cancel_pairing_qr,
+            commands_6b::parse_pairing_payload,
+            commands_6b::pair_with_payload,
             commands_6b::list_my_devices,
             commands_6b::revoke_device,
             commands_6b::get_app_settings,
