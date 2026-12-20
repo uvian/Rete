@@ -20,6 +20,7 @@ import type {
   DesktopNotificationDto,
   DiagnosticExportDto,
   DroppedItemInfoDto,
+  ElevatedActionResultDto,
   GlobalSearchResultDto,
   GroupDto,
   GroupReadStatusDto,
@@ -1072,6 +1073,24 @@ export const limesApi = {
 
   diagnoseWindowsNetwork(): Promise<NetworkDiagnosticReportDto> {
     return invoke<NetworkDiagnosticReportDto>("diagnose_windows_network_cmd");
+  },
+
+  configureWindowsFirewall(
+    includePublic: boolean,
+  ): Promise<ElevatedActionResultDto> {
+    return invoke<ElevatedActionResultDto>("configure_windows_firewall_cmd", {
+      includePublic,
+    });
+  },
+
+  setWindowsNetworkProfileCategory(
+    interfaceIndex: number,
+    category: "Private" | "Public",
+  ): Promise<ElevatedActionResultDto> {
+    return invoke<ElevatedActionResultDto>(
+      "set_windows_network_profile_category_cmd",
+      { interfaceIndex, category },
+    );
   },
 
   exportDiagnosticLogs(outputPath: string): Promise<DiagnosticExportDto> {

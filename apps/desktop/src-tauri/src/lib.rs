@@ -108,6 +108,14 @@ fn append_startup_log_entry(data_dir: &std::path::Path, silent_start: bool) {
 }
 
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(exit_code) = system_win::maybe_run_elevated_helper(&args) {
+            std::process::exit(exit_code);
+        }
+    }
+
     init_tracing();
 
     let silent_start = std::env::args().any(|a| a == "--silent" || a == "--minimized");
@@ -280,6 +288,8 @@ pub fn run() {
             commands_6b::export_conversation_readable,
             commands_6b::restart_app,
             commands_6b::diagnose_windows_network_cmd,
+            commands_6b::configure_windows_firewall_cmd,
+            commands_6b::set_windows_network_profile_category_cmd,
             commands_6b::export_diagnostic_logs,
             // Fix-5 commands (Workbench Clipboard, Quick Phrases, Collaborative Cards)
             commands_fix5::get_clipboard_monitor_status,

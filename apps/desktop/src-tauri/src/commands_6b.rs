@@ -48,8 +48,9 @@ use crate::nudge::{
 use crate::qr::encode_qr_svg;
 use crate::state::DesktopAppState;
 use crate::system_win::{
-    NetworkDiagnosticReportDto, ShortcutStatusDto, diagnose_windows_network,
-    is_windows_autostart_enabled, set_windows_autostart,
+    ElevatedActionResultDto, NetworkDiagnosticReportDto, ShortcutStatusDto,
+    configure_windows_firewall, diagnose_windows_network, is_windows_autostart_enabled,
+    set_windows_autostart, set_windows_network_profile_category,
 };
 
 fn err_str(err: impl std::fmt::Display) -> String {
@@ -1799,6 +1800,33 @@ pub async fn diagnose_windows_network_cmd(
     tokio::task::spawn_blocking(move || diagnose_windows_network(&nics, quic_port, discovery_port))
         .await
         .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn configure_windows_firewall_cmd(
+    state: State<'_, DesktopAppState>,
+    include_public: bool,
+) -> Result<ElevatedActionResultDto, String> {
+    let quic_port = state.core.quic_addr().port();
+    let discovery_port = state.core.discovery_addr().port();
+
+    tokio::task::spawn_blocking(move || {
+        configure_windows_firewall(discovery_port, quic_port, include_public)
+    })
+    .await
+    .map_err(err_str)?
+}
+
+#[tauri::command]
+pub async fn set_windows_network_profile_category_cmd(
+    interface_index: u32,
+    category: String,
+) -> Result<ElevatedActionResultDto, String> {
+    tokio::task::spawn_blocking(move || {
+        set_windows_network_profile_category(interface_index, &category)
+    })
+    .await
+    .map_err(err_str)?
 }
 
 pub(crate) fn redact_sensitive_text(raw: &str, network_id: &str) -> String {

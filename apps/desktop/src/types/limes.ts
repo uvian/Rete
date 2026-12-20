@@ -1037,6 +1037,18 @@ export interface NetworkCheckItemDto {
   suggestion: string | null;
 }
 
+export type NetworkProfileCategory =
+  | "Public"
+  | "Private"
+  | "DomainAuthenticated";
+
+export interface NetworkProfileDto {
+  interface_index: number;
+  interface_alias: string;
+  profile_name: string;
+  category: NetworkProfileCategory;
+}
+
 export interface NetworkDiagnosticReportDto {
   checked_at_ms: number;
   overall_status: "ok" | "warn" | "error";
@@ -1044,7 +1056,21 @@ export interface NetworkDiagnosticReportDto {
   discovery_port: number;
   nic_count: number;
   is_bridge: boolean;
+  network_profiles: NetworkProfileDto[];
   items: NetworkCheckItemDto[];
+}
+
+export interface ElevatedActionResultDto {
+  ok: boolean;
+  code:
+    | "ok"
+    | "cancelled"
+    | "gpo_blocked"
+    | "domain_readonly"
+    | "unsupported"
+    | "error";
+  message: string;
+  method: string | null;
 }
 
 export interface DiagnosticExportDto {
