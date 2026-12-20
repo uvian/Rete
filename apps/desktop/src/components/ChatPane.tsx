@@ -27,6 +27,7 @@ import {
   Copy,
   CornerUpLeft,
   Dices,
+  Download,
   ExternalLink,
   Eye,
   FileText,
@@ -62,6 +63,7 @@ import {
 } from "../lib/appearance";
 import { useCasMediaSrc } from "../lib/casMediaCache";
 import {
+  classifyTransferCard,
   CONNECTION_META,
   formatBytes,
   formatDateDivider,
@@ -69,6 +71,8 @@ import {
   formatSpeed,
   isImageName,
   localDayKey,
+  MISSING_LOCAL_BADGE,
+  ON_DEMAND_TRANSFER_BADGE,
   PRESENCE_META,
   TRANSFER_STATE_META,
 } from "../lib/format";
@@ -237,6 +241,8 @@ interface ChatPaneProps {
   ) => Promise<void>;
   onRejectTransfer: (transferId: string) => Promise<void>;
   onCancelTransfer: (transferId: string) => Promise<void>;
+  promptedTransferIds?: ReadonlySet<string>;
+  dismissedTransferIds?: ReadonlySet<string>;
   onRevealFile: (path: string) => Promise<void>;
   onOpenFile: (path: string) => Promise<void>;
   onSaveDraftLocal: (
@@ -571,6 +577,8 @@ export const ChatPane = memo(function ChatPane({
   onAcceptTransfer,
   onRejectTransfer,
   onCancelTransfer,
+  promptedTransferIds,
+  dismissedTransferIds,
   onRevealFile,
   onOpenFile,
   onSaveDraftLocal,
@@ -2813,8 +2821,22 @@ export const ChatPane = memo(function ChatPane({
                                       ) : null}
 
                                       {msg.transfers.slice(0, 6).map((ft) => {
+                                        const hasLocalPath = Boolean(
+                                          ft.local_path &&
+                                            ft.local_path.trim().length > 0,
+                                        );
                                         const canOpenLocal =
-                                          hasUsableLocalTransferPath(ft);
+                                          hasLocalPath &&
+                                          ft.local_exists &&
+                                          (ft.direction === "send" ||
+                                            ft.state === "done");
+                                        const canRevealLocal =
+                                          hasLocalPath && ft.local_exists;
+                                        const cardKind = classifyTransferCard(
+                                          ft,
+                                          promptedTransferIds,
+                                          dismissedTransferIds,
+                                        );
                                         const isImageTransfer =
                                           canOpenLocal &&
                                           (ft.is_image ||
@@ -2841,7 +2863,11 @@ export const ChatPane = memo(function ChatPane({
                                               ? 100
                                               : 0;
                                         const stateMeta =
-                                          TRANSFER_STATE_META[ft.state];
+                                          cardKind === "on_demand_sync"
+                                            ? ON_DEMAND_TRANSFER_BADGE
+                                            : cardKind === "redownload"
+                                              ? MISSING_LOCAL_BADGE
+                                              : TRANSFER_STATE_META[ft.state];
 
                                         if (
                                           isImageTransfer &&
@@ -3002,7 +3028,13 @@ export const ChatPane = memo(function ChatPane({
                                               </div>
                                             ) : null}
 
-                                            {ft.state === "pending_manual" ? (
+                                            {cardKind === "on_demand_sync" ? (
+                                              <p className="mt-2 text-[11px] text-[var(--lm-text-muted)]">
+                                                已同步记录，点击下载至本机
+                                              </p>
+                                            ) : null}
+
+                                            {cardKind === "ask_offer" ? (
                                               <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-[var(--lm-border-subtle)] pt-2.5">
                                                 <button
                                                   type="button"
@@ -3020,7 +3052,7 @@ export const ChatPane = memo(function ChatPane({
                                                 >
                                                   <Check
                                                     size={12}
-                                                    strokeWidth={2}
+                                                    strokeWidth={1.75}
                                                   />
                                                   接收
                                                 </button>
@@ -3057,44 +3089,129 @@ export const ChatPane = memo(function ChatPane({
                                               </div>
                                             ) : null}
 
-                                            {canOpenLocal ||
-                                            ft.state === "queued" ||
-                                            ft.state === "transferring" ? (
+                                            {cardKind === "on_demand_sync" ? (
+                                              <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-[var(--lm-border-subtle)] pt-2">
+                                                <button
+                                                  type="button"
+                                                  disabled={busyTransferIds.has(ft.transfer_id)}
+                                                  onClick={() =>
+                                                    void runTransferAction(
+                                                      ft.transfer_id,
+                                                      () =>
+                                                        onAcceptTransfer(
+                                                          ft.transfer_id,
+                                                        ),
+                                                    )
+                                                  }
+                                                  className="inline-flex h-7 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                                                >
+                                                  <Download
+                                                    size={12}
+                                                    strokeWidth={1.75}
+                                                  />
+                                                  下载
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  disabled={busyTransferIds.has(ft.transfer_id)}
+                                                  onClick={() =>
+                                                    void handleSaveAsPending(ft)
+                                                  }
+                                                  className="inline-flex h-7 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-[var(--lm-border)] px-2.5 text-[11px] text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)] disabled:opacity-45"
+                                                >
+                                                  <FolderOpen
+                                                    size={12}
+                                                    strokeWidth={1.75}
+                                                  />
+                                                  另存为
+                                                </button>
+                                              </div>
+                                            ) : null}
+
+                                            {cardKind === "redownload" ? (
+                                              <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-[var(--lm-border-subtle)] pt-2">
+                                                <button
+                                                  type="button"
+                                                  disabled={busyTransferIds.has(ft.transfer_id)}
+                                                  onClick={() =>
+                                                    void runTransferAction(
+                                                      ft.transfer_id,
+                                                      () =>
+                                                        onAcceptTransfer(
+                                                          ft.transfer_id,
+                                                        ),
+                                                    )
+                                                  }
+                                                  className="inline-flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                                                >
+                                                  <Download
+                                                    size={12}
+                                                    strokeWidth={1.75}
+                                                  />
+                                                  重新下载
+                                                </button>
+                                                {canRevealLocal ? (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                      void onRevealFile(
+                                                        ft.local_path,
+                                                      )
+                                                    }
+                                                    className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                                                  >
+                                                    <FolderSearch
+                                                      size={12}
+                                                      strokeWidth={1.75}
+                                                    />
+                                                    打开所在目录
+                                                  </button>
+                                                ) : null}
+                                              </div>
+                                            ) : null}
+
+                                            {cardKind !== "ask_offer" &&
+                                            cardKind !== "on_demand_sync" &&
+                                            cardKind !== "redownload" &&
+                                            (canOpenLocal ||
+                                              canRevealLocal ||
+                                              ft.state === "queued" ||
+                                              ft.state === "transferring") ? (
                                               <div className="mt-2 flex flex-wrap items-center justify-between gap-1 border-t border-[var(--lm-border-subtle)] pt-2">
                                                 <div className="flex flex-wrap items-center gap-1">
                                                   {canOpenLocal ? (
-                                                    <>
-                                                      <button
-                                                        type="button"
-                                                        onClick={() =>
-                                                          void onOpenFile(
-                                                            ft.local_path,
-                                                          )
-                                                        }
-                                                        className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                                                      >
-                                                        <ExternalLink
-                                                          size={12}
-                                                          strokeWidth={1.75}
-                                                        />
-                                                        打开文件
-                                                      </button>
-                                                      <button
-                                                        type="button"
-                                                        onClick={() =>
-                                                          void onRevealFile(
-                                                            ft.local_path,
-                                                          )
-                                                        }
-                                                        className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                                                      >
-                                                        <FolderSearch
-                                                          size={12}
-                                                          strokeWidth={1.75}
-                                                        />
-                                                        在文件夹中显示
-                                                      </button>
-                                                    </>
+                                                    <button
+                                                      type="button"
+                                                      onClick={() =>
+                                                        void onOpenFile(
+                                                          ft.local_path,
+                                                        )
+                                                      }
+                                                      className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                                                    >
+                                                      <ExternalLink
+                                                        size={12}
+                                                        strokeWidth={1.75}
+                                                      />
+                                                      打开
+                                                    </button>
+                                                  ) : null}
+                                                  {canRevealLocal ? (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() =>
+                                                        void onRevealFile(
+                                                          ft.local_path,
+                                                        )
+                                                      }
+                                                      className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                                                    >
+                                                      <FolderSearch
+                                                        size={12}
+                                                        strokeWidth={1.75}
+                                                      />
+                                                      打开所在目录
+                                                    </button>
                                                   ) : null}
                                                 </div>
 

@@ -30,6 +30,7 @@ import type {
   MediaKindFilter,
   MediaWallResultDto,
   MessageDto,
+  MultiDeviceFilePolicyDto,
   MyDeviceDto,
   NetworkDiagnosticReportDto,
   NetworkStatusDto,
@@ -57,6 +58,7 @@ import type {
   UiCoreEvent,
   UiPresence,
   UpdateAppSettingsPatch,
+  UpdateMultiDeviceFilePolicyRequest,
   UpdateStatusDto,
   UpsertLocalShareCabinetPayload,
   WebShareStatusDto,
@@ -915,6 +917,18 @@ export const limesApi = {
 
   revokeDevice(deviceId: string): Promise<void> {
     return invoke<void>("revoke_device", { deviceId });
+  },
+
+  getMultiDeviceFilePolicy(): Promise<MultiDeviceFilePolicyDto> {
+    return invoke<MultiDeviceFilePolicyDto>("get_multi_device_file_policy");
+  },
+
+  updateMultiDeviceFilePolicy(
+    request: UpdateMultiDeviceFilePolicyRequest,
+  ): Promise<MultiDeviceFilePolicyDto> {
+    return invoke<MultiDeviceFilePolicyDto>("update_multi_device_file_policy", {
+      request,
+    });
   },
 
   // --- Session 6B: Real Settings Persistence & Storage/Backup/Diagnostics ---

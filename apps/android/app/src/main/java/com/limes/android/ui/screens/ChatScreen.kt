@@ -127,8 +127,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.limes.android.core.CardParser
 import com.limes.android.core.CollabCard
+import com.limes.android.core.AndroidTransferCardKind
 import com.limes.android.core.FileUriHelper
 import com.limes.android.core.ReteEngineHolder
+import com.limes.android.core.classifyAndroidTransferCard
 import com.limes.android.core.ReteUiState
 import com.limes.android.ffi.FfiBlindBoxRevealMode
 import com.limes.android.ffi.FfiCoreEvent
@@ -186,6 +188,9 @@ fun ChatScreen(
     val activePeer = peerUid?.let { peersById[it] }
     val transfersByMsgId = remember(uiState.transfers) {
         uiState.transfers.associateBy { it.msgId }
+    }
+    val autoLimitBytes = remember(uiState.networkStatus) {
+        (uiState.networkStatus?.androidAutoAcceptMaxMb ?: 20uL).toLong().coerceAtLeast(1L) * 1024L * 1024L
     }
 
     var messages by remember(convId) { mutableStateOf<List<FfiMessage>>(emptyList()) }
@@ -414,11 +419,15 @@ fun ChatScreen(
                 is FfiCoreEvent.GroupUpdated -> if (ev.groupId == groupId) requestReload(markRead = false)
                 is FfiCoreEvent.GroupAnnouncementUpdated -> if (ev.groupId == groupId) requestReload(markRead = false)
                 is FfiCoreEvent.FileOfferPending,
+                is FfiCoreEvent.FileOfferDismissed,
                 is FfiCoreEvent.FileTransferCompleted,
                 is FfiCoreEvent.FileTransferFailed,
                 -> {
                     ReteEngineHolder.refreshTransfersAsync()
-                    if (ev is FfiCoreEvent.FileOfferPending || ev is FfiCoreEvent.FileTransferCompleted) {
+                    if (ev is FfiCoreEvent.FileOfferPending ||
+                        ev is FfiCoreEvent.FileOfferDismissed ||
+                        ev is FfiCoreEvent.FileTransferCompleted
+                    ) {
                         requestReload(markRead = false)
                     }
                 }
@@ -860,6 +869,11 @@ fun ChatScreen(
                             it.remark.ifBlank { it.displayName }
                         } ?: "同事"
                         val transfer = transfersByMsgId[msg.msgId]
+                        val transferLocalExists = transfer?.let {
+                            uiState.transferLocalExists[it.transferId] == true
+                        } ?: false
+                        val isTransferPrompted = transfer != null && transfer.transferId in uiState.promptedTransferIds
+                        val isTransferDismissed = transfer != null && transfer.transferId in uiState.dismissedTransferIds
                         val quoted = msg.replyToId?.let { messagesById[it] }
                         val quotedSenderName = quoted?.let { q ->
                             if (q.senderUid == selfUid) "我" else peersById[q.senderUid]?.let {
@@ -885,6 +899,10 @@ fun ChatScreen(
                             groupReadCount = groupReadCountByMsgId[msg.msgId] ?: 0,
                             groupTargetCount = groupTotal,
                             transfer = transfer,
+                            transferLocalExists = transferLocalExists,
+                            isTransferPrompted = isTransferPrompted,
+                            isTransferDismissed = isTransferDismissed,
+                            autoLimitBytes = autoLimitBytes,
                             isTransferBusy = isTransferBusy,
                             isCardBusy = msg.msgId in pendingCardMsgIds,
                             quotedMessage = quoted,
@@ -903,6 +921,7 @@ fun ChatScreen(
                             onOpenFile = { path ->
                                 FileUriHelper.openFileWithSystemApp(context, path)
                                     .onFailure { err ->
+                                        ReteEngineHolder.refreshTransfersAsync()
                                         Toast.makeText(
                                             context,
                                             ErrorHumanizer.humanize(err, "无法打开文件"),
@@ -1574,6 +1593,10 @@ private fun ChatMessageRow(
     groupReadCount: Int,
     groupTargetCount: Int,
     transfer: FfiTransfer?,
+    transferLocalExists: Boolean,
+    isTransferPrompted: Boolean,
+    isTransferDismissed: Boolean,
+    autoLimitBytes: Long,
     isTransferBusy: Boolean,
     isCardBusy: Boolean,
     quotedMessage: FfiMessage?,
@@ -1743,9 +1766,10 @@ private fun ChatMessageRow(
                             )
                         }
 
-                        msg.msgType == FfiMessageType.IMAGE ||
+                        (msg.msgType == FfiMessageType.IMAGE && transfer != null && transferLocalExists) ||
                             (msg.msgType == FfiMessageType.FILE &&
                                 transfer?.state == FfiTransferState.DONE &&
+                                transferLocalExists &&
                                 FileUriHelper.isImageFilename(transfer.fileName)) -> {
                             val imgPath = transfer?.localPath?.takeIf { it.isNotBlank() }
                             if (imgPath != null) {
@@ -1774,10 +1798,14 @@ private fun ChatMessageRow(
                             }
                         }
 
-                        msg.msgType == FfiMessageType.FILE || msg.msgType == FfiMessageType.FOLDER -> {
+                        msg.msgType == FfiMessageType.FILE || msg.msgType == FfiMessageType.FOLDER || msg.msgType == FfiMessageType.IMAGE -> {
                             FileBubbleCard(
                                 fallbackName = msg.content,
                                 transfer = transfer,
+                                localExists = transferLocalExists,
+                                isPrompted = isTransferPrompted,
+                                isDismissed = isTransferDismissed,
+                                autoLimitBytes = autoLimitBytes,
                                 busy = isTransferBusy,
                                 onOpen = onOpenFile,
                                 onPull = onPullTransfer,
@@ -1897,6 +1925,10 @@ private fun ChatMessageRow(
 private fun FileBubbleCard(
     fallbackName: String,
     transfer: FfiTransfer?,
+    localExists: Boolean,
+    isPrompted: Boolean,
+    isDismissed: Boolean,
+    autoLimitBytes: Long,
     busy: Boolean,
     onOpen: (String) -> Unit,
     onPull: (String) -> Unit,
@@ -1909,11 +1941,30 @@ private fun FileBubbleCard(
     val total = transfer?.totalSize?.toLong() ?: 0L
     val transferred = transfer?.transferred?.toLong() ?: 0L
     val progress = if (total > 0L) (transferred.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+    val isSend = transfer?.direction == com.limes.android.ffi.FfiTransferDirection.SEND
+    val cardKind = if (transfer != null) {
+        classifyAndroidTransferCard(
+            isSend = isSend,
+            isDone = transfer.state == FfiTransferState.DONE,
+            isPendingManual = transfer.state == FfiTransferState.PENDING_MANUAL,
+            localPath = transfer.localPath,
+            localExists = localExists,
+            isPrompted = isPrompted,
+            isDismissed = isDismissed,
+        )
+    } else {
+        AndroidTransferCardKind.OTHER
+    }
 
     Column(
         modifier = Modifier
             .widthIn(min = 210.dp, max = 260.dp)
-            .clickable(enabled = transfer?.state == FfiTransferState.DONE && !transfer.localPath.isBlank()) {
+            .clickable(
+                enabled = transfer != null &&
+                    localExists &&
+                    transfer.localPath.isNotBlank() &&
+                    (isSend || transfer.state == FfiTransferState.DONE),
+            ) {
                 transfer?.localPath?.let(onOpen)
             },
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1947,10 +1998,67 @@ private fun FileBubbleCard(
             }
         }
 
-        when (transfer?.state) {
-            FfiTransferState.PENDING_MANUAL -> {
+        when {
+            transfer == null -> Unit
+
+            cardKind == AndroidTransferCardKind.LOCAL_READY -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        tint = colors.statusOnlineText,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "已完成 · 点击打开",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.statusOnlineText,
+                    )
+                }
+            }
+
+            cardKind == AndroidTransferCardKind.REDOWNLOAD -> {
                 Text(
-                    text = "文件较大，点击即可下载",
+                    text = "本地文件已移除，可重新下载",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Button(
+                    enabled = !busy,
+                    onClick = { onPull(transfer.transferId) },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.height(34.dp),
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("重新下载", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            cardKind == AndroidTransferCardKind.ASK_OFFER -> {
+                Text(
+                    text = if (total > autoLimitBytes) "文件较大，请确认是否接收" else "收到文件，请确认是否接收",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Button(
+                    enabled = !busy,
+                    onClick = { onPull(transfer.transferId) },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.height(34.dp),
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("接收", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            cardKind == AndroidTransferCardKind.ON_DEMAND_SYNC -> {
+                Text(
+                    text = "已同步记录，点击下载至本机",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1966,9 +2074,7 @@ private fun FileBubbleCard(
                 }
             }
 
-            FfiTransferState.QUEUED,
-            FfiTransferState.TRANSFERRING,
-            -> {
+            transfer.state == FfiTransferState.QUEUED || transfer.state == FfiTransferState.TRANSFERRING -> {
                 LinearProgressIndicator(
                     progress = { progress },
                     modifier = Modifier
@@ -2018,9 +2124,7 @@ private fun FileBubbleCard(
                 }
             }
 
-            FfiTransferState.PAUSED,
-            FfiTransferState.FAILED,
-            -> {
+            transfer.state == FfiTransferState.PAUSED || transfer.state == FfiTransferState.FAILED -> {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2054,30 +2158,19 @@ private fun FileBubbleCard(
                 }
             }
 
-            FfiTransferState.DONE -> {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.FolderOpen,
-                        contentDescription = null,
-                        tint = colors.statusOnlineText,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = "已完成 · 点击打开",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.statusOnlineText,
-                    )
-                }
+            transfer.state == FfiTransferState.DONE -> {
+                Text(
+                    text = if (isSend) "已发送 · 本地文件已移除" else "已完成",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
-            FfiTransferState.CANCELED -> {
+            transfer.state == FfiTransferState.CANCELED -> {
                 Text("已取消", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
 
-            null -> Unit
+            else -> Unit
         }
     }
 }

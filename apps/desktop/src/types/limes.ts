@@ -20,6 +20,22 @@ export type MessageStatus =
 
 export type TransferDirection = "send" | "recv";
 
+export type MultiDeviceFileMode = "primary_device" | "ask_all";
+
+export interface MultiDeviceFilePolicyDto {
+  mode: MultiDeviceFileMode;
+  primary_device_id: string | null;
+  effective_primary_device_id: string | null;
+  per_device_auto_receive: Record<string, boolean>;
+  updated_at_ms: number;
+}
+
+export interface UpdateMultiDeviceFilePolicyRequest {
+  mode: MultiDeviceFileMode;
+  primary_device_id: string | null;
+  per_device_auto_receive: Record<string, boolean>;
+}
+
 export type TransferState =
   | "pending_manual"
   | "queued"
@@ -150,6 +166,7 @@ export interface TransferDto {
   state: TransferState;
   connection_kind: UiConnectionKind;
   is_image: boolean;
+  has_remote_copy: boolean;
   updated_at: number;
 }
 
@@ -604,6 +621,20 @@ export type UiCoreEvent =
       rel_path: string;
       total_size: number;
       blake3_hash: string;
+      should_prompt: boolean;
+    }
+  | {
+      type: "file_offer_dismissed";
+      transfer_id: string;
+      claimed_by_device_id: string;
+    }
+  | {
+      type: "multi_device_file_policy_updated";
+      mode: MultiDeviceFileMode;
+      primary_device_id: string | null;
+      effective_primary_device_id: string | null;
+      per_device_auto_receive: Record<string, boolean>;
+      updated_at_ms: number;
     }
   | {
       type: "file_transfer_progress";

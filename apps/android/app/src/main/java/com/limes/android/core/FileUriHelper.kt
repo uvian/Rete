@@ -21,9 +21,62 @@ internal data class CachedFileEntry(
     val lastModifiedMs: Long,
 )
 
+internal enum class OutgoingCacheTransferState {
+    PENDING_MANUAL,
+    QUEUED,
+    TRANSFERRING,
+    PAUSED,
+    DONE,
+    FAILED,
+    CANCELED,
+}
+
+internal data class OutgoingTransferSnapshot(
+    val isSend: Boolean,
+    val localPath: String,
+    val state: OutgoingCacheTransferState,
+    val hasRemoteCopy: Boolean,
+    val updatedAtMs: Long,
+)
+
+internal enum class AndroidTransferCardKind {
+    ASK_OFFER,
+    ON_DEMAND_SYNC,
+    LOCAL_READY,
+    REDOWNLOAD,
+    OTHER,
+}
+
+internal fun classifyAndroidTransferCard(
+    isSend: Boolean,
+    isDone: Boolean,
+    isPendingManual: Boolean,
+    localPath: String,
+    localExists: Boolean,
+    isPrompted: Boolean,
+    isDismissed: Boolean,
+): AndroidTransferCardKind {
+    val hasLocalPath = localPath.isNotBlank()
+    if (isDone && hasLocalPath && localExists) {
+        return AndroidTransferCardKind.LOCAL_READY
+    }
+    if (!isSend && isDone && !localExists) {
+        return AndroidTransferCardKind.REDOWNLOAD
+    }
+    if (!isSend && isPendingManual) {
+        return if (isPrompted || (!isDismissed && hasLocalPath)) {
+            AndroidTransferCardKind.ASK_OFFER
+        } else {
+            AndroidTransferCardKind.ON_DEMAND_SYNC
+        }
+    }
+    return AndroidTransferCardKind.OTHER
+}
+
 object FileUriHelper {
     private const val OUTGOING_CACHE_DIR = "outgoing_picks"
-    const val DEFAULT_OUTGOING_MAX_AGE_MS = 72L * 60L * 60L * 1000L // 3 days
+    const val DEFAULT_OUTGOING_MAX_AGE_MS = 24L * 60L * 60L * 1000L // 24 hours once remote copy exists
+    const val DEFAULT_OUTGOING_UNCLAIMED_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1000L // 7 days safety cap
     const val DEFAULT_OUTGOING_MIN_GRACE_MS = 60L * 60L * 1000L // 1 hour
     const val DEFAULT_OUTGOING_MAX_TOTAL_BYTES = 512L * 1024L * 1024L // 512 MB
 
@@ -141,10 +194,44 @@ object FileUriHelper {
     }
 
     /**
+     * Collects outgoing cache paths that must NOT be deleted:
+     * 1. Any non-terminal send transfer (`state != DONE && state != CANCELED`).
+     * 2. Any completed send transfer where `hasRemoteCopy == false` and age < [unclaimedMaxAgeMs] (7-day cap).
+     * Once `hasRemoteCopy == true`, the path leaves [protectedPaths] and follows the normal 24h/quota policy.
+     */
+    internal fun collectProtectedOutgoingPaths(
+        transfers: List<OutgoingTransferSnapshot>,
+        nowMs: Long,
+        unclaimedMaxAgeMs: Long = DEFAULT_OUTGOING_UNCLAIMED_MAX_AGE_MS,
+    ): Set<String> {
+        val protectedPaths = HashSet<String>()
+        for (tr in transfers) {
+            if (!tr.isSend || tr.localPath.isBlank()) continue
+            val isNotTerminal = tr.state != OutgoingCacheTransferState.DONE &&
+                tr.state != OutgoingCacheTransferState.CANCELED
+            val isUnclaimedWithinCap = tr.state == OutgoingCacheTransferState.DONE &&
+                !tr.hasRemoteCopy &&
+                (nowMs - tr.updatedAtMs).coerceAtLeast(0L) < unclaimedMaxAgeMs
+            if (isNotTerminal || isUnclaimedWithinCap) {
+                protectedPaths.add(tr.localPath)
+            }
+        }
+        return protectedPaths
+    }
+
+    fun localFileExists(filePath: String): Boolean {
+        if (filePath.isBlank()) return false
+        return runCatching {
+            val file = File(filePath)
+            file.exists() && file.isFile
+        }.getOrDefault(false)
+    }
+
+    /**
      * Pure selection algorithm for pruning `outgoing_picks`:
-     * 1. Never prune any path in [protectedPaths] (active/paused/failed send transfers).
+     * 1. Never prune any path in [protectedPaths] (active/paused/failed/unclaimed send transfers).
      * 2. Never prune any file modified within [minGraceMs] (protects in-flight copies/enqueues).
-     * 3. Prune eligible files older than [maxAgeMs].
+     * 3. Prune eligible files older than [maxAgeMs] (default 24h once remote copy is confirmed).
      * 4. If total remaining cache size exceeds [maxTotalBytes], evict oldest eligible files first.
      */
     internal fun selectOutgoingFilesToPrune(

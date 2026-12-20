@@ -201,6 +201,7 @@ interface ToastNotice {
   id: number;
   message: string;
   tone: "info" | "error";
+  transferId?: string;
   action?: {
     label: string;
     onClick: () => void;
@@ -419,6 +420,7 @@ function buildBrowserPreviewData(): {
         state: "done",
         connection_kind: "direct",
         is_image: false,
+        has_remote_copy: true,
         updated_at: now - 180_000,
       },
       {
@@ -439,6 +441,7 @@ function buildBrowserPreviewData(): {
         state: "canceled",
         connection_kind: "relayed",
         is_image: false,
+        has_remote_copy: false,
         updated_at: now - 540_000,
       },
     ],
@@ -950,6 +953,15 @@ export function App() {
   const [appSettings, setAppSettings] = useState<AppSettingsDto>(() =>
     buildDefaultSettings(),
   );
+  const appSettingsRef = useRef<AppSettingsDto>(appSettings);
+  appSettingsRef.current = appSettings;
+  const [promptedTransferIds, setPromptedTransferIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [dismissedTransferIds, setDismissedTransferIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [multiDeviceEventTick, setMultiDeviceEventTick] = useState(0);
   const [openAppLockOnSettings, setOpenAppLockOnSettings] = useState(false);
   const [jumpTargetMsgId, setJumpTargetMsgId] = useState<string | null>(null);
   const [historyWindowConvId, setHistoryWindowConvId] = useState<string | null>(
@@ -1142,9 +1154,13 @@ export function App() {
       message: string,
       tone: "info" | "error" = "info",
       action?: { label: string; onClick: () => void },
+      transferId?: string,
     ) => {
       const id = toastIdRef.current++;
-      setToasts((prev) => [...prev.slice(-2), { id, message, tone, action }]);
+      setToasts((prev) => [
+        ...prev.slice(-2),
+        { id, message, tone, transferId, action },
+      ]);
       const timerId = window.setTimeout(() => {
         toastTimersRef.current.delete(timerId);
         setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -2136,15 +2152,81 @@ export function App() {
           break;
         }
         case "file_offer_pending": {
-          h.notify(`收到大文件「${ev.file_name}」，请确认接收或另存为`);
+          if (ev.should_prompt) {
+            setPromptedTransferIds((prev) => {
+              const next = new Set(prev);
+              next.add(ev.transfer_id);
+              return next;
+            });
+            setDismissedTransferIds((prev) => {
+              if (!prev.has(ev.transfer_id)) return prev;
+              const next = new Set(prev);
+              next.delete(ev.transfer_id);
+              return next;
+            });
+            const thresholdBytes =
+              Math.max(1, appSettingsRef.current.desktop_auto_accept_max_mb) *
+              1024 *
+              1024;
+            const kindLabel =
+              ev.total_size > thresholdBytes ? "收到大文件" : "收到文件";
+            h.notify(
+              `${kindLabel}「${ev.file_name}」，请确认接收或另存为`,
+              "info",
+              undefined,
+              ev.transfer_id,
+            );
+          }
           void h.refreshSnapshot();
           if (activeConvIdRef.current) {
             void h.loadConversationMessages(activeConvIdRef.current, false);
           }
           break;
         }
+        case "file_offer_dismissed": {
+          setPromptedTransferIds((prev) => {
+            if (!prev.has(ev.transfer_id)) return prev;
+            const next = new Set(prev);
+            next.delete(ev.transfer_id);
+            return next;
+          });
+          setDismissedTransferIds((prev) => {
+            if (prev.has(ev.transfer_id)) return prev;
+            const next = new Set(prev);
+            next.add(ev.transfer_id);
+            return next;
+          });
+          setToasts((prev) =>
+            prev.filter((t) => t.transferId !== ev.transfer_id),
+          );
+          void h.refreshSnapshot();
+          if (activeConvIdRef.current) {
+            void h.loadConversationMessages(activeConvIdRef.current, false);
+          }
+          break;
+        }
+        case "multi_device_file_policy_updated": {
+          setMultiDeviceEventTick((t) => t + 1);
+          void h.refreshSnapshot();
+          break;
+        }
         case "file_transfer_completed": {
           clearTransferProgress(ev.transfer_id);
+          setPromptedTransferIds((prev) => {
+            if (!prev.has(ev.transfer_id)) return prev;
+            const next = new Set(prev);
+            next.delete(ev.transfer_id);
+            return next;
+          });
+          setDismissedTransferIds((prev) => {
+            if (!prev.has(ev.transfer_id)) return prev;
+            const next = new Set(prev);
+            next.delete(ev.transfer_id);
+            return next;
+          });
+          setToasts((prev) =>
+            prev.filter((t) => t.transferId !== ev.transfer_id),
+          );
           h.notify(
             `${ev.direction === "send" ? "发送完成" : "接收完成"}：${ev.file_name}`,
           );
@@ -2155,13 +2237,33 @@ export function App() {
           break;
         }
         case "file_transfer_rejected": {
-          if (ev.transfer_id) clearTransferProgress(ev.transfer_id);
+          if (ev.transfer_id) {
+            const tid = ev.transfer_id;
+            clearTransferProgress(tid);
+            setPromptedTransferIds((prev) => {
+              if (!prev.has(tid)) return prev;
+              const next = new Set(prev);
+              next.delete(tid);
+              return next;
+            });
+            setToasts((prev) => prev.filter((t) => t.transferId !== tid));
+          }
           h.notify(`文件「${ev.file_name}」已被拒收：${ev.detail}`, "error");
           void h.refreshSnapshot();
           break;
         }
         case "file_transfer_failed": {
-          if (ev.transfer_id) clearTransferProgress(ev.transfer_id);
+          if (ev.transfer_id) {
+            const tid = ev.transfer_id;
+            clearTransferProgress(tid);
+            setPromptedTransferIds((prev) => {
+              if (!prev.has(tid)) return prev;
+              const next = new Set(prev);
+              next.delete(tid);
+              return next;
+            });
+            setToasts((prev) => prev.filter((t) => t.transferId !== tid));
+          }
           h.notify(`文件传输失败：${ev.reason}`, "error");
           void h.refreshSnapshot();
           break;
@@ -2174,11 +2276,13 @@ export function App() {
         }
         case "device_paired": {
           h.notify(`新设备「${ev.device_name}」已成功配对，正在自动同步记录`);
+          setMultiDeviceEventTick((t) => t + 1);
           void h.refreshSnapshot();
           break;
         }
         case "device_revoked": {
           h.notify("已移除指定设备授权");
+          setMultiDeviceEventTick((t) => t + 1);
           void h.refreshSnapshot();
           break;
         }
@@ -4324,10 +4428,12 @@ export function App() {
             onConsumeJumpTarget={() => setJumpTargetMsgId(null)}
             onJumpToMessageAround={(cid, mid) => handleJumpToConversation(cid, mid)}
             onReturnToLatest={handleReturnToLatest}
+            promptedTransferIds={promptedTransferIds}
+            dismissedTransferIds={dismissedTransferIds}
             onAcceptTransfer={async (tid, customPath) => {
               try {
                 await limesApi.acceptPendingTransfer(tid, customPath);
-                notify("已同意接收大文件");
+                notify("已开始下载文件");
                 await refreshSnapshot();
               } catch (err) {
                 notify(`接收失败：${String(err)}`, "error");
@@ -4336,7 +4442,7 @@ export function App() {
             onRejectTransfer={async (tid) => {
               try {
                 await limesApi.rejectPendingTransfer(tid);
-                notify("已拒收大文件");
+                notify("已拒收文件");
                 await refreshSnapshot();
                 if (activeConvId) {
                   await loadConversationMessages(activeConvId, false);
@@ -4522,12 +4628,14 @@ export function App() {
           isCompact={isCompact}
           transfers={snapshot.transfers}
           liveProgress={liveProgress}
+          promptedTransferIds={promptedTransferIds}
+          dismissedTransferIds={dismissedTransferIds}
           networkStatus={snapshot.network_status}
           onRefreshTransfers={refreshSnapshot}
           onAcceptTransfer={async (tid, customPath) => {
             try {
               await limesApi.acceptPendingTransfer(tid, customPath);
-              notify("已开始接收大文件");
+              notify("已开始下载文件");
               await refreshSnapshot();
             } catch (err) {
               notify(`接收失败：${String(err)}`, "error");
@@ -4536,7 +4644,7 @@ export function App() {
           onRejectTransfer={async (tid) => {
             try {
               await limesApi.rejectPendingTransfer(tid);
-              notify("已拒收大文件");
+              notify("已拒收文件");
               await refreshSnapshot();
             } catch (err) {
               notify(`拒收失败：${String(err)}`, "error");
@@ -4980,6 +5088,7 @@ export function App() {
           onResetAvatar={handleResetAvatar}
           onToggleRelay={handleToggleRelay}
           onRefreshDiscovery={handleRefreshDiscovery}
+          multiDeviceEventTick={multiDeviceEventTick}
           onNotify={notify}
         />
       )}

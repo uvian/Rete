@@ -11,6 +11,7 @@ import {
   ArrowUpRight,
   Check,
   ChevronDown,
+  Download,
   ExternalLink,
   FolderOpen,
   FolderSearch,
@@ -22,10 +23,13 @@ import {
   X,
 } from "lucide-react";
 import {
+  classifyTransferCard,
   CONNECTION_META,
   formatBytes,
   formatSpeed,
   formatTimestamp,
+  MISSING_LOCAL_BADGE,
+  ON_DEMAND_TRANSFER_BADGE,
   TRANSFER_STATE_META,
 } from "../lib/format";
 import { limesApi } from "../lib/ipc";
@@ -43,6 +47,8 @@ interface TransferCenterPaneProps {
   isCompact?: boolean;
   transfers: TransferDto[];
   liveProgress: Record<string, LiveTransferProgress>;
+  promptedTransferIds?: ReadonlySet<string>;
+  dismissedTransferIds?: ReadonlySet<string>;
   networkStatus: NetworkStatusDto;
   onRefreshTransfers: () => Promise<void>;
   onAcceptTransfer: (
@@ -92,6 +98,8 @@ export function TransferCenterPane({
   isCompact = false,
   transfers,
   liveProgress,
+  promptedTransferIds,
+  dismissedTransferIds,
   networkStatus,
   onRefreshTransfers,
   onAcceptTransfer,
@@ -306,8 +314,8 @@ export function TransferCenterPane({
     { id: "all" as const, label: "全部任务", shortLabel: "全部", count: counts.all },
     {
       id: "pending" as const,
-      label: "待确认大文件",
-      shortLabel: "待确认",
+      label: "待接收",
+      shortLabel: "待接收",
       count: counts.pending,
     },
     {
@@ -407,16 +415,25 @@ export function TransferCenterPane({
                 : t.state === "done"
                   ? 100
                   : 0;
-            const stateMeta = TRANSFER_STATE_META[t.state];
+            const cardKind = classifyTransferCard(
+              t,
+              promptedTransferIds,
+              dismissedTransferIds,
+            );
+            const stateMeta =
+              cardKind === "on_demand_sync"
+                ? ON_DEMAND_TRANSFER_BADGE
+                : cardKind === "redownload"
+                  ? MISSING_LOCAL_BADGE
+                  : TRANSFER_STATE_META[t.state];
             const routeMeta = CONNECTION_META[t.connection_kind];
             const ended = isEndedState(t.state);
             const hasLocalPath = t.local_path.trim().length > 0;
-            const canOpenLocal = hasLocalPath && t.local_exists;
-            const canRevealLocal =
+            const canOpenLocal =
               hasLocalPath &&
-              (t.local_exists ||
-                t.state === "done" ||
-                t.direction === "send");
+              t.local_exists &&
+              (t.direction === "send" || t.state === "done");
+            const canRevealLocal = hasLocalPath && t.local_exists;
             const canJumpToMsg = Boolean(t.conv_id && t.msg_id);
             const isDeleting = deletingIds.has(t.transfer_id);
             const isActionBusy = busyTransferIds.has(t.transfer_id);
@@ -480,12 +497,17 @@ export function TransferCenterPane({
                         <span className="whitespace-nowrap">
                           {formatTimestamp(t.updated_at)}
                         </span>
+                        {cardKind === "on_demand_sync" ? (
+                          <span className="whitespace-nowrap text-[var(--lm-text-secondary)]">
+                            · 已同步记录，点击下载
+                          </span>
+                        ) : null}
                       </div>
                     </div>
                   </div>
 
                   <div className="flex shrink-0 flex-wrap items-center gap-1 pl-11 lg:pl-0">
-                    {t.state === "pending_manual" ? (
+                    {cardKind === "ask_offer" ? (
                       <>
                         <button
                           type="button"
@@ -525,6 +547,49 @@ export function TransferCenterPane({
                       </>
                     ) : null}
 
+                    {cardKind === "on_demand_sync" ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isActionBusy}
+                          onClick={() =>
+                            void withTransferBusy(t.transfer_id, () =>
+                              onAcceptTransfer(t.transfer_id),
+                            )
+                          }
+                          className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-2.5 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                        >
+                          <Download size={13} strokeWidth={1.75} />
+                          下载
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isActionBusy}
+                          onClick={() => void handleSaveAs(t)}
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--lm-border)] px-2.5 text-xs text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)] disabled:opacity-45"
+                        >
+                          <FolderOpen size={13} strokeWidth={1.75} />
+                          另存为
+                        </button>
+                      </>
+                    ) : null}
+
+                    {cardKind === "redownload" ? (
+                      <button
+                        type="button"
+                        disabled={isActionBusy}
+                        onClick={() =>
+                          void withTransferBusy(t.transfer_id, () =>
+                            onAcceptTransfer(t.transfer_id),
+                          )
+                        }
+                        className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-2.5 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                      >
+                        <Download size={13} strokeWidth={1.75} />
+                        重新下载
+                      </button>
+                    ) : null}
+
                     {t.state === "queued" || t.state === "transferring" ? (
                       <button
                         type="button"
@@ -559,7 +624,7 @@ export function TransferCenterPane({
                         className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
                       >
                         <FolderSearch size={13} strokeWidth={1.75} />
-                        定位文件
+                        打开所在目录
                       </button>
                     ) : null}
 

@@ -15,6 +15,7 @@ import com.limes.android.ffi.FfiBlindBoxRevealMode
 import com.limes.android.ffi.FfiBroadcastReport
 import com.limes.android.ffi.FfiConversation
 import com.limes.android.ffi.FfiCoreEvent
+import com.limes.android.ffi.FfiDeviceAutoReceiveRule
 import com.limes.android.ffi.FfiDraft
 import com.limes.android.ffi.FfiException
 import com.limes.android.ffi.FfiGroupDetail
@@ -23,6 +24,8 @@ import com.limes.android.ffi.FfiMediaItem
 import com.limes.android.ffi.FfiMediaKindFilter
 import com.limes.android.ffi.FfiMessage
 import com.limes.android.ffi.FfiMessageReaction
+import com.limes.android.ffi.FfiMultiDeviceFileMode
+import com.limes.android.ffi.FfiMultiDeviceFilePolicy
 import com.limes.android.ffi.FfiNetworkStatus
 import com.limes.android.ffi.FfiNudgeAck
 import com.limes.android.ffi.FfiOwnDevice
@@ -91,6 +94,11 @@ data class ReteUiState(
     val conversations: List<FfiConversation> = emptyList(),
     val draftsByConv: Map<String, FfiDraft> = emptyMap(),
     val transfers: List<FfiTransfer> = emptyList(),
+    val transferLocalExists: Map<String, Boolean> = emptyMap(),
+    val promptedTransferIds: Set<String> = emptySet(),
+    val dismissedTransferIds: Set<String> = emptySet(),
+    val ownDevices: List<FfiOwnDevice> = emptyList(),
+    val multiDevicePolicy: FfiMultiDeviceFilePolicy? = null,
     val remoteCabinets: List<FfiRemoteShareCabinet> = emptyList(),
     val wifiHintIp: String? = null,
     val wifiHintInterface: String? = null,
@@ -400,27 +408,75 @@ object ReteEngineHolder {
                 -> refreshCoordinator.requestConversations(immediate = false)
 
                 is FfiCoreEvent.FileOfferPending,
+                is FfiCoreEvent.FileOfferDismissed,
                 is FfiCoreEvent.FileTransferProgress,
                 is FfiCoreEvent.FileTransferCompleted,
                 is FfiCoreEvent.FileTransferFailed,
                 is FfiCoreEvent.FileTransferRejected,
                 -> {
-                    if (event is FfiCoreEvent.FileTransferProgress) {
-                        patchTransferProgress(
-                            transferId = event.transferId,
-                            transferred = event.transferredBytes,
-                            total = event.totalBytes,
-                        )
-                    } else {
-                        // Terminal & offer-pending transfer events bypass debounce for immediate UI feedback.
-                        refreshCoordinator.requestTransfers(immediate = true)
-                        if (event is FfiCoreEvent.FileOfferPending || event is FfiCoreEvent.FileTransferCompleted) {
+                    when (event) {
+                        is FfiCoreEvent.FileTransferProgress -> {
+                            patchTransferProgress(
+                                transferId = event.transferId,
+                                transferred = event.transferredBytes,
+                                total = event.totalBytes,
+                            )
+                        }
+
+                        is FfiCoreEvent.FileOfferPending -> {
+                            if (event.shouldPrompt) {
+                                _uiState.update { st ->
+                                    st.copy(
+                                        promptedTransferIds = st.promptedTransferIds + event.transferId,
+                                        dismissedTransferIds = st.dismissedTransferIds - event.transferId,
+                                    )
+                                }
+                            }
+                            refreshCoordinator.requestTransfers(immediate = true)
                             refreshCoordinator.requestConversations(immediate = true)
+                        }
+
+                        is FfiCoreEvent.FileOfferDismissed -> {
+                            _uiState.update { st ->
+                                st.copy(
+                                    promptedTransferIds = st.promptedTransferIds - event.transferId,
+                                    dismissedTransferIds = st.dismissedTransferIds + event.transferId,
+                                )
+                            }
+                            refreshCoordinator.requestTransfers(immediate = true)
+                            refreshCoordinator.requestConversations(immediate = true)
+                        }
+
+                        else -> {
+                            val terminalId = when (event) {
+                                is FfiCoreEvent.FileTransferCompleted -> event.transferId
+                                is FfiCoreEvent.FileTransferFailed -> event.transferId
+                                is FfiCoreEvent.FileTransferRejected -> event.transferId
+                                else -> null
+                            }
+                            if (terminalId != null) {
+                                _uiState.update { st ->
+                                    st.copy(
+                                        promptedTransferIds = st.promptedTransferIds - terminalId,
+                                        dismissedTransferIds = st.dismissedTransferIds - terminalId,
+                                    )
+                                }
+                            }
+                            // Terminal transfer events bypass debounce for immediate UI feedback.
+                            refreshCoordinator.requestTransfers(immediate = true)
+                            if (event is FfiCoreEvent.FileTransferCompleted) {
+                                refreshCoordinator.requestConversations(immediate = true)
+                            }
                         }
                     }
                     if (event is FfiCoreEvent.FileTransferRejected) {
                         _userNotices.tryEmit("文件传输被拒：${event.fileName}")
                     }
+                }
+
+                is FfiCoreEvent.MultiDeviceFilePolicyUpdated -> {
+                    _uiState.update { st -> st.copy(multiDevicePolicy = event.policy) }
+                    refreshCoordinator.requestSnapshot(immediate = false)
                 }
 
                 is FfiCoreEvent.ClipboardTextReceived -> Unit
@@ -1097,7 +1153,33 @@ object ReteEngineHolder {
         }
 
     suspend fun listOwnDevices(): Result<List<FfiOwnDevice>> =
-        ioCall { it.listOwnDevices() }
+        ioCall {
+            val list = it.listOwnDevices()
+            _uiState.update { st -> st.copy(ownDevices = list) }
+            list
+        }
+
+    suspend fun getMultiDeviceFilePolicy(): Result<FfiMultiDeviceFilePolicy> =
+        ioCall {
+            val policy = it.getMultiDeviceFilePolicy()
+            _uiState.update { st -> st.copy(multiDevicePolicy = policy) }
+            policy
+        }
+
+    suspend fun updateMultiDeviceFilePolicy(
+        mode: FfiMultiDeviceFileMode,
+        primaryDeviceId: String?,
+        perDeviceAutoReceive: List<FfiDeviceAutoReceiveRule>,
+    ): Result<FfiMultiDeviceFilePolicy> =
+        ioCall {
+            val updated = it.updateMultiDeviceFilePolicy(
+                mode = mode,
+                primaryDeviceId = primaryDeviceId,
+                perDeviceAutoReceive = perDeviceAutoReceive,
+            )
+            _uiState.update { st -> st.copy(multiDevicePolicy = updated) }
+            updated
+        }
 
     suspend fun revokeDevice(deviceId: String): Result<Boolean> =
         ioCall {
@@ -1366,14 +1448,27 @@ object ReteEngineHolder {
     }
 
     private fun pruneOutgoingCacheSafely(appContext: Context) {
-        val protectedPaths = _uiState.value.transfers
-            .filter { tr ->
-                tr.direction == FfiTransferDirection.SEND &&
-                    tr.localPath.isNotBlank() &&
-                    tr.state != FfiTransferState.DONE &&
-                    tr.state != FfiTransferState.CANCELED
-            }
-            .mapTo(HashSet()) { it.localPath }
+        val snapshots = _uiState.value.transfers.map { tr ->
+            OutgoingTransferSnapshot(
+                isSend = tr.direction == FfiTransferDirection.SEND,
+                localPath = tr.localPath,
+                state = when (tr.state) {
+                    FfiTransferState.PENDING_MANUAL -> OutgoingCacheTransferState.PENDING_MANUAL
+                    FfiTransferState.QUEUED -> OutgoingCacheTransferState.QUEUED
+                    FfiTransferState.TRANSFERRING -> OutgoingCacheTransferState.TRANSFERRING
+                    FfiTransferState.PAUSED -> OutgoingCacheTransferState.PAUSED
+                    FfiTransferState.DONE -> OutgoingCacheTransferState.DONE
+                    FfiTransferState.FAILED -> OutgoingCacheTransferState.FAILED
+                    FfiTransferState.CANCELED -> OutgoingCacheTransferState.CANCELED
+                },
+                hasRemoteCopy = tr.hasRemoteCopy,
+                updatedAtMs = tr.updatedAtMs,
+            )
+        }
+        val protectedPaths = FileUriHelper.collectProtectedOutgoingPaths(
+            transfers = snapshots,
+            nowMs = System.currentTimeMillis(),
+        )
         val removed = FileUriHelper.pruneOutgoingCache(appContext, protectedPaths)
         if (removed > 0) {
             Log.i(TAG, "Pruned $removed expired/over-quota outgoing cache file(s)")
@@ -1392,6 +1487,13 @@ object ReteEngineHolder {
             val draftRevSnapshot = draftRevisions.mapValues { (_, v) -> v.get() }
             val drafts = active.listDrafts().associateBy { it.convId }
             val transfers = active.listTransfers()
+            val localExistsMap = transfers.associate { tr ->
+                tr.transferId to FileUriHelper.localFileExists(tr.localPath)
+            }
+            val ownDevices = runCatching { active.listOwnDevices() }.getOrElse { _uiState.value.ownDevices }
+            val multiDevicePolicy = runCatching { active.getMultiDeviceFilePolicy() }.getOrElse {
+                _uiState.value.multiDevicePolicy
+            }
             transfersLoadedFromCore.set(true)
             val cabinets = active.listRemoteShareCabinets()
             val lockStatus = active.getAppLockStatus()
@@ -1408,6 +1510,9 @@ object ReteEngineHolder {
                     conversations = convs,
                     draftsByConv = mergeDraftMaps(it.draftsByConv, drafts, draftRevSnapshot),
                     transfers = transfers,
+                    transferLocalExists = localExistsMap,
+                    ownDevices = ownDevices,
+                    multiDevicePolicy = multiDevicePolicy,
                     remoteCabinets = cabinets,
                     appLockEnabled = if (canApplyLockStatus) lockStatus.enabled else it.appLockEnabled,
                     appLockCoreLocked = if (canApplyLockStatus) lockStatus.locked else it.appLockCoreLocked,
@@ -1464,11 +1569,21 @@ object ReteEngineHolder {
 
     private fun refreshTransfers() {
         val active = engine ?: return
-        runCatching { active.listTransfers() }
-            .onSuccess { list ->
-                transfersLoadedFromCore.set(true)
-                _uiState.update { it.copy(transfers = list) }
+        runCatching {
+            val list = active.listTransfers()
+            val localExistsMap = list.associate { tr ->
+                tr.transferId to FileUriHelper.localFileExists(tr.localPath)
             }
+            list to localExistsMap
+        }.onSuccess { (list, localExistsMap) ->
+            transfersLoadedFromCore.set(true)
+            _uiState.update {
+                it.copy(
+                    transfers = list,
+                    transferLocalExists = localExistsMap,
+                )
+            }
+        }
     }
 
     private fun patchTransferProgress(transferId: String, transferred: ULong, total: ULong) {

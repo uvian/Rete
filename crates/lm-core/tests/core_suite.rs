@@ -5320,7 +5320,8 @@ async fn online_devices_for_user_prefers_desktop_over_android_and_direct_over_re
     );
     assert_eq!(alice_phone.user_id(), alice_pc.user_id());
 
-    // Wait for Bob to see BOTH Alice's relayed Desktop AND Alice's direct Android.
+    // Wait for Bob to see BOTH Alice's relayed Desktop AND Alice's direct Android,
+    // and for Alice's phone to propagate its cleared CAP_PRIMARY_DEVICE flag after pairing.
     let bob_sees_both = wait_until(Duration::from_secs(6), || {
         let routes = bob.routes();
         let has_relayed_pc = routes.iter().any(|r| {
@@ -5333,12 +5334,18 @@ async fn online_devices_for_user_prefers_desktop_over_android_and_direct_over_re
                 && r.device_id == alice_phone.device_id()
                 && r.route.is_direct()
         });
-        has_relayed_pc && has_direct_phone
+        let phone_demoted = bob.net().ok().is_some_and(|net| {
+            net.peers().iter().any(|p| {
+                p.device_id == alice_phone.device_id()
+                    && !lm_proto::has_capability(p.capability_flags, lm_proto::CAP_PRIMARY_DEVICE)
+            })
+        });
+        has_relayed_pc && has_direct_phone && phone_demoted
     })
     .await;
     assert!(
         bob_sees_both,
-        "bob must see both relayed PC and direct Phone"
+        "bob must see both relayed PC and direct Phone with phone demoted from primary"
     );
 
     let ranked = bob.online_devices_for_user(alice_pc.user_id());
@@ -5477,8 +5484,8 @@ async fn multi_device_desktop_first_own_seed_fallback_and_isolation() {
     assert_eq!(phone_c.user_id(), alice_uid);
     assert_eq!(pc_b.user_id(), alice_uid);
 
-    // Wait for full mesh route convergence.
-    let ready = wait_until(Duration::from_secs(6), || {
+    // Wait for full mesh route and primary election convergence before Bob sends file1.
+    let ready = wait_until(Duration::from_secs(8), || {
         let bob_devs = bob.online_devices_for_user(alice_uid);
         bob_devs.len() == 3
             && pc_a.online_devices_for_user(alice_uid).len() == 2
@@ -5489,6 +5496,42 @@ async fn multi_device_desktop_first_own_seed_fallback_and_isolation() {
     })
     .await;
     assert!(ready, "cluster routes did not converge in time");
+
+    let primary_deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let pa = pc_a.effective_primary_device_id().await;
+        let pb = pc_b.effective_primary_device_id().await;
+        let pc = phone_c.effective_primary_device_id().await;
+        let converged = if let Some(target) = pa
+            && pb == Some(target)
+            && pc == Some(target)
+        {
+            bob.net().ok().is_some_and(|net| {
+                let peers = net.peers();
+                [pc_a.device_id(), pc_b.device_id(), phone_c.device_id()]
+                    .into_iter()
+                    .all(|did| {
+                        peers.iter().any(|p| {
+                            p.device_id == did
+                                && lm_proto::has_capability(
+                                    p.capability_flags,
+                                    lm_proto::CAP_PRIMARY_DEVICE,
+                                ) == (did == target)
+                        })
+                    })
+            })
+        } else {
+            false
+        };
+        if converged {
+            break;
+        }
+        assert!(
+            Instant::now() < primary_deadline,
+            "alice devices and bob must converge on a single primary CAP_PRIMARY_DEVICE"
+        );
+        sleep(Duration::from_millis(30)).await;
+    }
 
     // -----------------------------------------------------------------------
     // Scenario 1: Desktop-first delivery (PC A + Phone C both online)

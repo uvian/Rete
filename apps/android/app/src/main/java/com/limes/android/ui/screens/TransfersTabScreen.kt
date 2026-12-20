@@ -63,9 +63,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.limes.android.core.AndroidTransferCardKind
 import com.limes.android.core.FileUriHelper
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
+import com.limes.android.core.classifyAndroidTransferCard
 import com.limes.android.ffi.FfiTransfer
 import com.limes.android.ffi.FfiTransferCleanupScope
 import com.limes.android.ffi.FfiTransferDirection
@@ -385,6 +387,9 @@ fun TransfersTabScreen(uiState: ReteUiState) {
                     val busy = transfer.transferId in busyIds
                     TransferRecordCard(
                         transfer = transfer,
+                        localExists = uiState.transferLocalExists[transfer.transferId] == true,
+                        isPrompted = transfer.transferId in uiState.promptedTransferIds,
+                        isDismissed = transfer.transferId in uiState.dismissedTransferIds,
                         speedBps = speedById[transfer.transferId],
                         isBusy = busy,
                         onAcceptPull = {
@@ -444,6 +449,7 @@ fun TransfersTabScreen(uiState: ReteUiState) {
                         onOpen = {
                             FileUriHelper.openFileWithSystemApp(context, transfer.localPath)
                                 .onFailure { err ->
+                                    ReteEngineHolder.refreshTransfersAsync()
                                     Toast.makeText(
                                         context,
                                         ErrorHumanizer.humanize(err, "无法打开文件"),
@@ -546,6 +552,9 @@ fun TransfersTabScreen(uiState: ReteUiState) {
 @Composable
 private fun TransferRecordCard(
     transfer: FfiTransfer,
+    localExists: Boolean,
+    isPrompted: Boolean,
+    isDismissed: Boolean,
     speedBps: Double?,
     isBusy: Boolean,
     onAcceptPull: () -> Unit,
@@ -561,15 +570,27 @@ private fun TransferRecordCard(
     val done = transfer.transferred.toLong().coerceIn(0L, if (total > 0L) total else Long.MAX_VALUE)
     val progress = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
     val pct = (progress * 100f).toInt().coerceIn(0, 100)
+    val cardKind = classifyAndroidTransferCard(
+        isSend = isSend,
+        isDone = transfer.state == FfiTransferState.DONE,
+        isPendingManual = transfer.state == FfiTransferState.PENDING_MANUAL,
+        localPath = transfer.localPath,
+        localExists = localExists,
+        isPrompted = isPrompted,
+        isDismissed = isDismissed,
+    )
 
-    val (stateText, stateColor) = when (transfer.state) {
-        FfiTransferState.PENDING_MANUAL -> "待下载" to MaterialTheme.colorScheme.primary
-        FfiTransferState.QUEUED -> "等待中" to colors.statusAwayText
-        FfiTransferState.TRANSFERRING -> (if (isSend) "发送中" else "接收中") to MaterialTheme.colorScheme.primary
-        FfiTransferState.PAUSED -> "已暂停" to colors.statusAwayText
-        FfiTransferState.DONE -> "已完成" to colors.statusOnlineText
-        FfiTransferState.FAILED -> "已中断" to colors.statusBusyText
-        FfiTransferState.CANCELED -> "已取消" to MaterialTheme.colorScheme.onSurfaceVariant
+    val (stateText, stateColor) = when {
+        cardKind == AndroidTransferCardKind.ASK_OFFER -> "待确认" to colors.statusAwayText
+        cardKind == AndroidTransferCardKind.ON_DEMAND_SYNC -> "按需下载" to MaterialTheme.colorScheme.primary
+        cardKind == AndroidTransferCardKind.REDOWNLOAD -> "本地已移除" to MaterialTheme.colorScheme.onSurfaceVariant
+        transfer.state == FfiTransferState.PENDING_MANUAL -> "待下载" to MaterialTheme.colorScheme.primary
+        transfer.state == FfiTransferState.QUEUED -> "等待中" to colors.statusAwayText
+        transfer.state == FfiTransferState.TRANSFERRING -> (if (isSend) "发送中" else "接收中") to MaterialTheme.colorScheme.primary
+        transfer.state == FfiTransferState.PAUSED -> "已暂停" to colors.statusAwayText
+        transfer.state == FfiTransferState.DONE -> "已完成" to colors.statusOnlineText
+        transfer.state == FfiTransferState.FAILED -> "已中断" to colors.statusBusyText
+        else -> "已取消" to MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     val showProgressBar = when (transfer.state) {
@@ -716,8 +737,8 @@ private fun TransferRecordCard(
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    when (transfer.state) {
-                        FfiTransferState.PENDING_MANUAL -> {
+                    when {
+                        cardKind == AndroidTransferCardKind.ASK_OFFER -> {
                             TextButton(enabled = !isBusy, onClick = onCancel) {
                                 Text("忽略", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
@@ -725,13 +746,46 @@ private fun TransferRecordCard(
                             TextButton(enabled = !isBusy, onClick = onAcceptPull) {
                                 Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(17.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("下载文件")
+                                Text("接收")
                             }
                         }
 
-                        FfiTransferState.QUEUED,
-                        FfiTransferState.TRANSFERRING,
-                        -> {
+                        cardKind == AndroidTransferCardKind.ON_DEMAND_SYNC -> {
+                            Text(
+                                text = "已同步记录",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(enabled = !isBusy, onClick = onAcceptPull) {
+                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("下载")
+                            }
+                        }
+
+                        cardKind == AndroidTransferCardKind.REDOWNLOAD -> {
+                            IconButton(
+                                enabled = !isBusy,
+                                onClick = onDeleteRecord,
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "删除记录",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            TextButton(enabled = !isBusy, onClick = onAcceptPull) {
+                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("重新下载")
+                            }
+                        }
+
+                        transfer.state == FfiTransferState.QUEUED ||
+                            transfer.state == FfiTransferState.TRANSFERRING -> {
                             IconButton(
                                 enabled = !isBusy,
                                 onClick = onPause,
@@ -757,9 +811,8 @@ private fun TransferRecordCard(
                             }
                         }
 
-                        FfiTransferState.PAUSED,
-                        FfiTransferState.FAILED,
-                        -> {
+                        transfer.state == FfiTransferState.PAUSED ||
+                            transfer.state == FfiTransferState.FAILED -> {
                             if (isEnded) {
                                 IconButton(
                                     enabled = !isBusy,
@@ -788,20 +841,22 @@ private fun TransferRecordCard(
                             }
                         }
 
-                        FfiTransferState.DONE -> {
-                            IconButton(
-                                enabled = !isBusy,
-                                onClick = onDeleteRecord,
-                                modifier = Modifier.size(36.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = "删除记录",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                        transfer.state == FfiTransferState.DONE -> {
+                            if (isEnded) {
+                                IconButton(
+                                    enabled = !isBusy,
+                                    onClick = onDeleteRecord,
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "删除记录",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
-                            if (transfer.localPath.isNotBlank()) {
+                            if (localExists && transfer.localPath.isNotBlank()) {
                                 TextButton(onClick = onOpen) {
                                     Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
@@ -810,7 +865,7 @@ private fun TransferRecordCard(
                             }
                         }
 
-                        FfiTransferState.CANCELED -> {
+                        transfer.state == FfiTransferState.CANCELED -> {
                             TextButton(enabled = !isBusy, onClick = onDeleteRecord) {
                                 Icon(
                                     imageVector = Icons.Rounded.DeleteOutline,

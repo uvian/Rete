@@ -1,5 +1,6 @@
 import type {
   PeerDto,
+  TransferDto,
   TransferState,
   UiConnectionKind,
   UiPresence,
@@ -219,6 +220,47 @@ export const TRANSFER_STATE_META: Record<
       "bg-[#F2F3F5] text-[#8F959E] dark:bg-[#2A2C32] dark:text-[#8E949E]",
   },
 };
+
+export const ON_DEMAND_TRANSFER_BADGE = {
+  label: "按需下载",
+  badgeClass:
+    "bg-[#EBF1FF] text-[#245BDB] dark:bg-[#203354] dark:text-[#7AA3FF]",
+};
+
+export const MISSING_LOCAL_BADGE = {
+  label: "本地已移除",
+  badgeClass:
+    "bg-[#F2F3F5] text-[#646A73] dark:bg-[#2A2C32] dark:text-[#9AA0A6]",
+};
+
+export type TransferCardKind =
+  | "ask_offer"
+  | "on_demand_sync"
+  | "local_ready"
+  | "redownload"
+  | "other";
+
+export function classifyTransferCard(
+  ft: TransferDto,
+  promptedIds?: ReadonlySet<string>,
+  dismissedIds?: ReadonlySet<string>,
+): TransferCardKind {
+  const hasLocalPath = ft.local_path.trim().length > 0;
+  if (ft.state === "done" && hasLocalPath && ft.local_exists) {
+    return "local_ready";
+  }
+  if (ft.direction === "recv" && ft.state === "done" && !ft.local_exists) {
+    return "redownload";
+  }
+  if (ft.direction === "recv" && ft.state === "pending_manual") {
+    const isDismissed = Boolean(dismissedIds?.has(ft.transfer_id));
+    const isPrompted = Boolean(promptedIds?.has(ft.transfer_id));
+    return isPrompted || (!isDismissed && hasLocalPath)
+      ? "ask_offer"
+      : "on_demand_sync";
+  }
+  return "other";
+}
 
 export function isImageName(name: string): boolean {
   const lower = name.toLowerCase();
