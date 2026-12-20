@@ -36,6 +36,10 @@ pub enum CoreEvent {
         device_id: DeviceId,
         display_name: String,
     },
+    ContactRemoved {
+        user_id: UserId,
+        deleted_chat_history: bool,
+    },
     PeerProfileUpdated {
         user_id: UserId,
         display_name: String,

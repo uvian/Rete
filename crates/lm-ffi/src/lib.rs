@@ -71,6 +71,11 @@ pub fn start_engine(
         device_name.trim().to_string()
     };
 
+    let cfg = CoreConfig::android(PathBuf::from(trimmed_dir), clean_name.clone(), clean_name);
+    start_engine_with_config(cfg)
+}
+
+fn start_engine_with_config(cfg: CoreConfig) -> Result<Arc<ReteMobileEngine>, FfiError> {
     let runtime = RuntimeBuilder::new_multi_thread()
         .worker_threads(2)
         .thread_name("rete-core")
@@ -80,7 +85,6 @@ pub fn start_engine(
             msg: format!("failed to build tokio runtime: {e}"),
         })?;
 
-    let cfg = CoreConfig::android(PathBuf::from(trimmed_dir), clean_name.clone(), clean_name);
     let auto_accept_mb = cfg.file_policy.android_auto_accept_max_mb;
     let core = Arc::new(runtime.block_on(LimesCore::start(cfg))?);
 
@@ -551,6 +555,16 @@ impl ReteMobileEngine {
             core.set_peer_blocked(uid, blocked).await?;
             Ok(())
         })
+    }
+
+    pub fn remove_contact(
+        &self,
+        user_id: String,
+        delete_chat_history: bool,
+    ) -> Result<bool, FfiError> {
+        let uid = parse_hex_id(&user_id, "user_id")?;
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.remove_contact(uid, delete_chat_history).await?) })
     }
 
     // -----------------------------------------------------------------------
@@ -1461,6 +1475,15 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             route_kind: FfiRouteKind::Offline,
             route_label: "离线".to_string(),
         }),
+        CoreEvent::ContactRemoved { user_id, .. } => Some(FfiCoreEvent::PeerChanged {
+            user_id: id_to_hex(&user_id),
+            device_id: String::new(),
+            display_name: String::new(),
+            presence: FfiPresenceStatus::Away,
+            is_online: false,
+            route_kind: FfiRouteKind::Offline,
+            route_label: "已移除".to_string(),
+        }),
         CoreEvent::PeerProfileUpdated {
             user_id,
             display_name,
@@ -1837,22 +1860,40 @@ mod tests {
         assert_eq!(ffi_protocol_version(), 1);
     }
 
-    fn lock_ffi_test_port() -> std::sync::MutexGuard<'static, ()> {
-        // Tests start real engines on the default UDP multicast discovery port with open network_id,
-        // so serialize them to prevent cross-test peer discovery on the same host.
-        static GUARD: Mutex<()> = Mutex::new(());
-        match GUARD.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        }
+    fn start_isolated_test_engine(
+        data_dir: &std::path::Path,
+        device_name: &str,
+    ) -> Result<Arc<ReteMobileEngine>, FfiError> {
+        static TEST_NET_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = TEST_NET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut cfg = CoreConfig::android(data_dir, device_name, device_name);
+        cfg.bind_ip = Ipv4Addr::LOCALHOST;
+        cfg.quic_port = 0;
+        cfg.quic_auto_increment = false;
+        cfg.discovery_port = 0;
+        cfg.network_id = format!("lm-ffi-test-{}-{seq}", std::process::id());
+        cfg.simulated_bind_ip = Some(Ipv4Addr::LOCALHOST);
+        cfg.simulated_subnets = vec![lm_net::SimulatedSubnet::with_port(
+            "sim:ffi-test",
+            Ipv4Addr::new(127, 0, 0, 0),
+            Ipv4Addr::new(255, 0, 0, 0),
+            0,
+        )];
+        start_engine_with_config(cfg)
+    }
+
+    #[test]
+    fn start_engine_rejects_empty_data_dir() {
+        let err = start_engine("   ".into(), "Empty-Dir-Test".into())
+            .err()
+            .expect("empty data_dir must fail");
+        assert!(matches!(err, FfiError::InvalidArgument { .. }));
     }
 
     #[test]
     fn engine_starts_with_mobile_defaults_and_shuts_down_cleanly() {
-        let _serial = lock_ffi_test_port();
         let dir = temp_data_dir("rete_ffi_defaults");
-        let engine = start_engine(dir.to_string_lossy().into_owned(), "Pixel-Test".into())
-            .expect("engine should start");
+        let engine = start_isolated_test_engine(&dir, "Pixel-Test").expect("engine should start");
 
         assert!(engine.is_running());
 
@@ -1872,6 +1913,16 @@ mod tests {
 
         let net = engine.get_network_status().expect("network status");
         assert!(net.quic_port > 0);
+        assert!(net.discovery_port > 0);
+        assert_ne!(
+            net.discovery_port,
+            lm_proto::DEFAULT_DISCOVERY_PORT,
+            "unit tests must never bind or broadcast on default LAN discovery port 47681"
+        );
+        assert!(
+            net.network_id.starts_with("lm-ffi-test-"),
+            "unit tests must run inside an isolated network_id"
+        );
         assert!(!net.relay_enabled);
         assert_eq!(net.android_auto_accept_max_mb, 20);
 
@@ -1937,10 +1988,8 @@ mod tests {
 
     #[test]
     fn parse_pairing_qr_validates_compact_payload() {
-        let _serial = lock_ffi_test_port();
         let dir = temp_data_dir("rete_ffi_qr");
-        let engine = start_engine(dir.to_string_lossy().into_owned(), "QR-Test".into())
-            .expect("engine should start");
+        let engine = start_isolated_test_engine(&dir, "QR-Test").expect("engine should start");
 
         let uid = id_to_hex(&[1u8; 32]);
         let did = id_to_hex(&[2u8; 32]);
@@ -1975,10 +2024,8 @@ mod tests {
 
     #[test]
     fn test_app_lock_pin_and_recovery_roundtrip() {
-        let _serial = lock_ffi_test_port();
         let dir = temp_data_dir("rete_ffi_lock");
-        let engine = start_engine(dir.to_string_lossy().into_owned(), "Lock-Test".into())
-            .expect("engine should start");
+        let engine = start_isolated_test_engine(&dir, "Lock-Test").expect("engine should start");
 
         let recovery = engine.set_app_lock_pin("123456".into()).expect("set pin");
         assert!(recovery.len() >= 24);
@@ -2028,10 +2075,8 @@ mod tests {
             }
         }
 
-        let _serial = lock_ffi_test_port();
         let dir = temp_data_dir("rete_ffi_reentrant");
-        let engine = start_engine(dir.to_string_lossy().into_owned(), "Reent-Test".into())
-            .expect("engine should start");
+        let engine = start_isolated_test_engine(&dir, "Reent-Test").expect("engine should start");
 
         let called = Arc::new(AtomicUsize::new(0));
         let saw_ok = Arc::new(AtomicUsize::new(0));
@@ -2061,10 +2106,8 @@ mod tests {
 
     #[test]
     fn reject_incoming_file_does_not_overwrite_done_transfer() {
-        let _serial = lock_ffi_test_port();
         let dir = temp_data_dir("rete_ffi_reject_done");
-        let engine = start_engine(dir.to_string_lossy().into_owned(), "Reject-Test".into())
-            .expect("engine should start");
+        let engine = start_isolated_test_engine(&dir, "Reject-Test").expect("engine should start");
 
         let core = engine.core_handle().expect("core handle");
         let did_hex = id_to_hex(&core.device_id());
@@ -2152,10 +2195,8 @@ mod tests {
             }
         }
 
-        let _serial = lock_ffi_test_port();
         let dir = temp_data_dir("rete_ffi_reent_shutdown");
-        let engine = start_engine(dir.to_string_lossy().into_owned(), "Reent-Shut".into())
-            .expect("engine should start");
+        let engine = start_isolated_test_engine(&dir, "Reent-Shut").expect("engine should start");
         let triggered = Arc::new(AtomicUsize::new(0));
         let completed = Arc::new(AtomicUsize::new(0));
         engine.set_event_listener(Box::new(ShutdownListener {
@@ -2195,10 +2236,8 @@ mod tests {
             fn on_event(&self, _event: FfiCoreEvent) {}
         }
 
-        let _serial = lock_ffi_test_port();
         let dir = temp_data_dir("rete_ffi_drop_listener");
-        let engine = start_engine(dir.to_string_lossy().into_owned(), "Drop-Test".into())
-            .expect("engine should start");
+        let engine = start_isolated_test_engine(&dir, "Drop-Test").expect("engine should start");
         let dropped = Arc::new(AtomicUsize::new(0));
         engine.set_event_listener(Box::new(DropCanary(Arc::clone(&dropped))));
 
@@ -2279,5 +2318,137 @@ mod tests {
         ));
         pump.close();
         assert!(pump.next_batch().is_none());
+    }
+
+    #[test]
+    fn remove_contact_forbids_self_and_respects_chat_history_flag() {
+        let dir = temp_data_dir("rete_ffi_remove_contact");
+        let engine = start_isolated_test_engine(&dir, "Remove-Test").expect("engine should start");
+
+        let self_profile = engine.get_self_profile().expect("self profile");
+        assert!(
+            matches!(
+                engine.remove_contact(self_profile.user_id.clone(), false),
+                Err(FfiError::InvalidArgument { .. })
+            ),
+            "removing local self account must be rejected"
+        );
+
+        let peer_a = id_to_hex(&[0xAAu8; 32]);
+        let dev_a = id_to_hex(&[0xA1u8; 32]);
+        let peer_b = id_to_hex(&[0xBBu8; 32]);
+        let dev_b = id_to_hex(&[0xB1u8; 32]);
+        let seed_peers = [
+            (peer_a.clone(), dev_a, "Colleague A"),
+            (peer_b.clone(), dev_b, "Colleague B"),
+        ];
+
+        let core = engine.core_handle().expect("core handle");
+        engine
+            .block_on(async move {
+                for (uid, did, name) in seed_peers {
+                    core.storage()
+                        .upsert_peer(lm_storage::PeerRecord {
+                            user_id: uid.clone(),
+                            display_name: name.to_string(),
+                            department: "QA".to_string(),
+                            avatar_hash: None,
+                            remark: String::new(),
+                            status_text: String::new(),
+                            offline_notice: String::new(),
+                            profile_version: 1,
+                            is_blocked: false,
+                            is_self: false,
+                            updated_at: 1000,
+                        })
+                        .await?;
+                    core.storage()
+                        .upsert_device(lm_storage::DeviceRecord {
+                            device_id: did.clone(),
+                            user_id: uid.clone(),
+                            device_name: "PC".to_string(),
+                            device_type: lm_storage::DeviceKind::Desktop,
+                            pub_key: vec![1u8; 32],
+                            dh_pub_key: vec![2u8; 32],
+                            cert_sig: vec![3u8; 64],
+                            issued_at: 1000,
+                            is_revoked: false,
+                            last_seen_at: 1000,
+                        })
+                        .await?;
+                    let conv_id = format!("dm:{uid}");
+                    core.storage()
+                        .upsert_conversation(lm_storage::ConversationRecord {
+                            conv_id: conv_id.clone(),
+                            conv_type: lm_storage::ConversationType::Dm,
+                            title: name.to_string(),
+                            is_pinned: false,
+                            is_muted: false,
+                            unread_count: 0,
+                            last_msg_id: None,
+                            last_msg_at: 1000,
+                        })
+                        .await?;
+                    core.storage()
+                        .insert_message(
+                            MessageRecord {
+                                msg_id: format!("m_{uid}"),
+                                conv_id,
+                                sender_uid: uid,
+                                sender_did: did,
+                                msg_type: MessageType::Text,
+                                content: format!("hello from {name}"),
+                                reply_to_id: None,
+                                status: MessageStatus::Delivered,
+                                created_at: 1000,
+                                extra_json: None,
+                            },
+                            None,
+                        )
+                        .await?;
+                }
+                Ok(())
+            })
+            .expect("seed contacts");
+
+        // 1. Remove peer A while keeping chat history.
+        assert!(
+            engine
+                .remove_contact(peer_a.clone(), false)
+                .expect("remove A")
+        );
+        let peers_after_a = engine.list_peers(true).expect("list peers");
+        assert!(!peers_after_a.iter().any(|p| p.user_id == peer_a));
+        assert!(peers_after_a.iter().any(|p| p.user_id == peer_b));
+        assert_eq!(
+            engine
+                .get_messages(format!("dm:{peer_a}"), 20, None)
+                .expect("msgs A")
+                .len(),
+            1,
+            "chat history must be preserved when delete_chat_history = false"
+        );
+
+        // 2. Remove peer B AND delete its chat history.
+        assert!(
+            engine
+                .remove_contact(peer_b.clone(), true)
+                .expect("remove B")
+        );
+        let peers_after_b = engine.list_peers(true).expect("list peers");
+        assert!(!peers_after_b.iter().any(|p| p.user_id == peer_b));
+        assert!(
+            engine
+                .get_messages(format!("dm:{peer_b}"), 20, None)
+                .expect("msgs B")
+                .is_empty(),
+            "chat history must be deleted when delete_chat_history = true"
+        );
+        let convs = engine.list_conversations().expect("convs");
+        assert!(convs.iter().any(|c| c.conv_id == format!("dm:{peer_a}")));
+        assert!(!convs.iter().any(|c| c.conv_id == format!("dm:{peer_b}")));
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

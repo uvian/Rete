@@ -43,6 +43,10 @@ pub enum UiCoreEvent {
         device_id: String,
         display_name: String,
     },
+    ContactRemoved {
+        user_id: String,
+        deleted_chat_history: bool,
+    },
     PeerProfileUpdated {
         user_id: String,
         display_name: String,
@@ -287,6 +291,13 @@ fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
             user_id: id_to_hex(&user_id),
             device_id: id_to_hex(&device_id),
             display_name,
+        }),
+        CoreEvent::ContactRemoved {
+            user_id,
+            deleted_chat_history,
+        } => Some(UiCoreEvent::ContactRemoved {
+            user_id: id_to_hex(&user_id),
+            deleted_chat_history,
         }),
         CoreEvent::PeerProfileUpdated {
             user_id,

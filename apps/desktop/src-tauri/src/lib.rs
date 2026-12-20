@@ -214,6 +214,7 @@ pub fn run() {
             commands::update_profile,
             commands::set_peer_remark,
             commands::set_peer_blocked,
+            commands::remove_contact,
             commands::create_group,
             commands::update_group_members,
             commands::publish_group_announcement,

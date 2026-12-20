@@ -243,6 +243,16 @@ impl RouteTable {
         ev
     }
 
+    /// Completely removes a peer (both direct and relayed routes) from the routing table.
+    pub fn remove_peer(&mut self, device_id: &DeviceId) -> Option<RouteEvent> {
+        let slot = self.slots.remove(device_id)?;
+        slot.active.map(|prev| RouteEvent::PeerLost {
+            device_id: prev.device_id,
+            user_id: prev.user_id,
+            display_name: prev.display_name,
+        })
+    }
+
     /// Records a single relayed peer advertised by `bridge_id` in a verified `BridgeGossip` chunk.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_relayed(

@@ -1,16 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
   Ban,
   Check,
   ChevronLeft,
+  Copy,
   FileUp,
   Globe,
   MessageSquare,
   Monitor,
+  MoreHorizontal,
   RefreshCw,
   Send,
   ShieldCheck,
   Smartphone,
+  Trash2,
   UserCheck,
   Users,
 } from "lucide-react";
@@ -18,6 +21,8 @@ import { CONNECTION_META, peerLabel, PRESENCE_META } from "../lib/format";
 import { limesApi } from "../lib/ipc";
 import type { PeerDto } from "../types/limes";
 import { Avatar } from "./ui/Avatar";
+import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
+import { Tooltip } from "./ui/Tooltip";
 
 interface ContactDetailPaneProps {
   peer: PeerDto | null;
@@ -27,6 +32,7 @@ interface ContactDetailPaneProps {
   onStartChat: (userId: string) => Promise<void>;
   onSaveRemark: (userId: string, remark: string) => Promise<void>;
   onToggleBlocked: (userId: string, blocked: boolean) => Promise<void>;
+  onRequestRemoveContact: (peer: PeerDto) => void;
   onRefreshDiscovery: () => Promise<void>;
   onNotify: (msg: string, tone?: "info" | "error") => void;
 }
@@ -39,6 +45,7 @@ export function ContactDetailPane({
   onStartChat,
   onSaveRemark,
   onToggleBlocked,
+  onRequestRemoveContact,
   onRefreshDiscovery,
   onNotify,
 }: ContactDetailPaneProps) {
@@ -46,6 +53,9 @@ export function ContactDetailPane({
   const [savingRemark, setSavingRemark] = useState(false);
   const [togglingBlock, setTogglingBlock] = useState(false);
   const [startingChat, setStartingChat] = useState(false);
+  const [moreMenuPos, setMoreMenuPos] = useState<{ x: number; y: number } | null>(
+    null,
+  );
 
   const [manualAddr, setManualAddr] = useState("");
   const [manualText, setManualText] = useState("");
@@ -85,7 +95,42 @@ export function ContactDetailPane({
 
   useEffect(() => {
     setRemark(peer?.remark ?? "");
+    setMoreMenuPos(null);
   }, [peer?.user_id, peer?.remark]);
+
+  const moreMenuGroups = useMemo<ContextMenuGroup[]>(() => {
+    if (!peer) return [];
+    return [
+      {
+        id: "info",
+        items: [
+          {
+            id: "copy-uid",
+            label: "复制用户 ID",
+            icon: Copy,
+            onSelect: () => {
+              void navigator.clipboard
+                ?.writeText(peer.user_id)
+                .then(() => onNotify("已复制用户 ID"))
+                .catch(() => onNotify("复制失败，请手动选中复制", "error"));
+            },
+          },
+        ],
+      },
+      {
+        id: "danger",
+        items: [
+          {
+            id: "remove-contact",
+            label: "移除联系人",
+            icon: Trash2,
+            danger: true,
+            onSelect: () => onRequestRemoveContact(peer),
+          },
+        ],
+      },
+    ];
+  }, [peer, onNotify, onRequestRemoveContact]);
 
   if (manualIpMode) {
     const handleManualSendText = async () => {
@@ -322,11 +367,13 @@ export function ContactDetailPane({
                   >
                     {peer.is_online ? presenceMeta.label : "离线"}
                   </span>
-                  <span
-                    className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${routeMeta.pillClass}`}
-                  >
-                    {routeMeta.label}
-                  </span>
+                  {peer.is_online ? (
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${routeMeta.pillClass}`}
+                    >
+                      {routeMeta.label}
+                    </span>
+                  ) : null}
                 </div>
 
                 <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[var(--lm-text-muted)]">
@@ -386,6 +433,22 @@ export function ContactDetailPane({
                 <MessageSquare size={14} strokeWidth={1.75} />
                 发消息
               </button>
+
+              <Tooltip label="更多操作" side="bottom">
+                <button
+                  type="button"
+                  onClick={(e: ReactMouseEvent<HTMLButtonElement>) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setMoreMenuPos({ x: rect.right, y: rect.bottom + 6 });
+                  }}
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--lm-border)] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                  aria-label="更多操作"
+                  aria-haspopup="menu"
+                  aria-expanded={moreMenuPos !== null}
+                >
+                  <MoreHorizontal size={16} strokeWidth={1.75} />
+                </button>
+              </Tooltip>
             </div>
           </div>
 
@@ -480,6 +543,14 @@ export function ContactDetailPane({
         </div>
       </div>
       </div>
+
+      <ContextMenu
+        open={moreMenuPos !== null && peer !== null}
+        x={moreMenuPos?.x ?? 0}
+        y={moreMenuPos?.y ?? 0}
+        groups={moreMenuGroups}
+        onClose={() => setMoreMenuPos(null)}
+      />
     </main>
   );
 }

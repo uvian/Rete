@@ -278,6 +278,10 @@ export const limesApi = {
     return invoke<void>("set_peer_blocked", { userId, blocked });
   },
 
+  removeContact(userId: string, deleteChatHistory: boolean): Promise<boolean> {
+    return invoke<boolean>("remove_contact", { userId, deleteChatHistory });
+  },
+
   createGroup(name: string, memberUserIds: string[]): Promise<GroupDto> {
     return invoke<GroupDto>("create_group", { name, memberUserIds });
   },

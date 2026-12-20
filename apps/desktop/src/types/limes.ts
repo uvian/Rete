@@ -476,6 +476,11 @@ export type UiCoreEvent =
       display_name: string;
     }
   | {
+      type: "contact_removed";
+      user_id: string;
+      deleted_chat_history: boolean;
+    }
+  | {
       type: "peer_profile_updated";
       user_id: string;
       display_name: string;

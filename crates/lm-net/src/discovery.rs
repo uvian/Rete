@@ -557,18 +557,35 @@ impl DiscoveryState {
         }
     }
 
-    /// Removes a direct peer and any associated route entry (e.g. if blocked/revoked locally).
+    /// Removes a peer and any associated direct/relayed route entries (e.g. if removed/revoked locally).
     pub fn remove_peer(&mut self, device_id: &DeviceId) -> Option<DiscoveryEvent> {
-        let peer = self.peers.remove(device_id)?;
-        let _ = self.route_table.remove_direct(device_id);
-        if peer.is_bridge {
+        let direct_peer = self.peers.remove(device_id);
+        let route_lost = self.route_table.remove_peer(device_id);
+        if let Some(ref peer) = direct_peer
+            && peer.is_bridge
+        {
             let _ = self.route_table.invalidate_bridge(device_id);
         }
-        Some(DiscoveryEvent::PeerOffline {
-            device_id: peer.device_id,
-            user_id: peer.user_id,
-            display_name: peer.display_name,
-        })
+        if let Some(peer) = direct_peer {
+            Some(DiscoveryEvent::PeerOffline {
+                device_id: peer.device_id,
+                user_id: peer.user_id,
+                display_name: peer.display_name,
+            })
+        } else if let Some(RouteEvent::PeerLost {
+            device_id,
+            user_id,
+            display_name,
+        }) = route_lost
+        {
+            Some(DiscoveryEvent::PeerOffline {
+                device_id,
+                user_id,
+                display_name,
+            })
+        } else {
+            None
+        }
     }
 
     /// Decodes, verifies, anti-replay checks, and records a raw UDP discovery/gossip datagram.

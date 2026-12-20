@@ -7,6 +7,7 @@ import type { CreateRaffleSubmitPayload } from "./components/CollabCards";
 import { ContactDetailPane } from "./components/ContactDetailPane";
 import { ContactsSidebar } from "./components/ContactsSidebar";
 import { ConversationSidebar } from "./components/ConversationSidebar";
+import { RemoveContactModal } from "./components/RemoveContactModal";
 import {
   BroadcastModal,
   CreateGroupModal,
@@ -849,6 +850,8 @@ export function App() {
   const [selectedContactId, setSelectedContactId] = useState<string | null>(
     null,
   );
+  const [removeContactTarget, setRemoveContactTarget] =
+    useState<PeerDto | null>(null);
   const [manualIpMode, setManualIpMode] = useState(false);
 
   const [broadcastOpen, setBroadcastOpen] = useState(false);
@@ -1982,6 +1985,56 @@ export function App() {
           if (activeConvIdRef.current) {
             void h.loadConversationMessages(activeConvIdRef.current, false);
           }
+          break;
+        }
+        case "contact_removed": {
+          setOfflineNoticesByUser((prev) => {
+            if (!(ev.user_id in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[ev.user_id];
+            return copy;
+          });
+          setSelectedContactId((prev) =>
+            prev === ev.user_id ? null : prev,
+          );
+          if (ev.deleted_chat_history) {
+            const dmCid = `dm:${ev.user_id}`;
+            setMessagesByConv((prev) => {
+              if (!(dmCid in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[dmCid];
+              return copy;
+            });
+            setDraftsByConv((prev) => {
+              if (!(dmCid in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[dmCid];
+              return copy;
+            });
+            setHasMoreOlderByConv((prev) => {
+              if (!(dmCid in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[dmCid];
+              return copy;
+            });
+            setLoadingOlderByConv((prev) => {
+              if (!(dmCid in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[dmCid];
+              return copy;
+            });
+            markedReadIdsRef.current.delete(dmCid);
+            draftLocalEditAtRef.current.delete(dmCid);
+            if (historyWindowConvIdRef.current === dmCid) {
+              setHistoryWindowConvId(null);
+              setJumpTargetMsgId(null);
+            }
+            if (activeConvIdRef.current === dmCid) {
+              setActiveConvId(null);
+              setCompactView("list");
+            }
+          }
+          void h.refreshSnapshot();
           break;
         }
         case "peer_offline":
@@ -4071,6 +4124,37 @@ export function App() {
                 if (isCompact) setCompactView("detail");
               }}
               onOpenBroadcast={() => setBroadcastOpen(true)}
+              onStartChat={(uid) => {
+                void (async () => {
+                  if (!isTauriRuntime()) {
+                    selectConversation(`dm:${uid}`, { switchToMessages: true });
+                    return;
+                  }
+                  try {
+                    const convId = await limesApi.openDmConversation(uid);
+                    await refreshSnapshot();
+                    selectConversation(convId, { switchToMessages: true });
+                  } catch (err) {
+                    notify(`打开会话失败：${String(err)}`, "error");
+                  }
+                })();
+              }}
+              onToggleBlocked={(uid, blocked) => {
+                void (async () => {
+                  if (!isTauriRuntime()) {
+                    notify(blocked ? "已本地屏蔽该联系人" : "已解除屏蔽");
+                    return;
+                  }
+                  try {
+                    await limesApi.setPeerBlocked(uid, blocked);
+                    await refreshSnapshot();
+                    notify(blocked ? "已本地屏蔽该联系人" : "已解除屏蔽");
+                  } catch (err) {
+                    notify(`操作失败：${String(err)}`, "error");
+                  }
+                })();
+              }}
+              onRequestRemoveContact={(peer) => setRemoveContactTarget(peer)}
               networkStatus={snapshot.network_status}
               onToggleRelay={handleToggleRelay}
               onRefreshDiscovery={handleRefreshDiscovery}
@@ -4124,6 +4208,7 @@ export function App() {
                   notify(`操作失败：${String(err)}`, "error");
                 }
               }}
+              onRequestRemoveContact={(peer) => setRemoveContactTarget(peer)}
               onRefreshDiscovery={handleRefreshDiscovery}
               onNotify={notify}
             />
@@ -4666,6 +4751,96 @@ export function App() {
           onRevealFile={handleRevealFile}
           onNotify={notify}
           onClose={() => setSearchModalState(null)}
+        />
+      ) : null}
+
+      {removeContactTarget ? (
+        <RemoveContactModal
+          peer={removeContactTarget}
+          onConfirm={async (uid, deleteChatHistory) => {
+            const dmCid = `dm:${uid}`;
+            const clearLocalContactState = () => {
+              setSelectedContactId((prev) => (prev === uid ? null : prev));
+              if (isCompact) setCompactView("list");
+              setOfflineNoticesByUser((prev) => {
+                if (!(uid in prev)) return prev;
+                const copy = { ...prev };
+                delete copy[uid];
+                return copy;
+              });
+              if (deleteChatHistory) {
+                setMessagesByConv((prev) => {
+                  if (!(dmCid in prev)) return prev;
+                  const copy = { ...prev };
+                  delete copy[dmCid];
+                  return copy;
+                });
+                setDraftsByConv((prev) => {
+                  if (!(dmCid in prev)) return prev;
+                  const copy = { ...prev };
+                  delete copy[dmCid];
+                  return copy;
+                });
+                setHasMoreOlderByConv((prev) => {
+                  if (!(dmCid in prev)) return prev;
+                  const copy = { ...prev };
+                  delete copy[dmCid];
+                  return copy;
+                });
+                setLoadingOlderByConv((prev) => {
+                  if (!(dmCid in prev)) return prev;
+                  const copy = { ...prev };
+                  delete copy[dmCid];
+                  return copy;
+                });
+                markedReadIdsRef.current.delete(dmCid);
+                draftLocalEditAtRef.current.delete(dmCid);
+                if (historyWindowConvIdRef.current === dmCid) {
+                  setHistoryWindowConvId(null);
+                  setJumpTargetMsgId(null);
+                }
+                if (activeConvIdRef.current === dmCid) {
+                  setActiveConvId(null);
+                }
+              }
+            };
+
+            if (!isTauriRuntime()) {
+              setSnapshot((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      peers: prev.peers.filter((p) => p.user_id !== uid),
+                      conversations: deleteChatHistory
+                        ? prev.conversations.filter((c) => c.conv_id !== dmCid)
+                        : prev.conversations,
+                    }
+                  : prev,
+              );
+              clearLocalContactState();
+              notify(
+                deleteChatHistory
+                  ? "已移除联系人并删除聊天记录"
+                  : "已移除联系人",
+              );
+              return;
+            }
+
+            try {
+              await limesApi.removeContact(uid, deleteChatHistory);
+              clearLocalContactState();
+              await refreshSnapshot();
+              notify(
+                deleteChatHistory
+                  ? "已移除联系人并删除聊天记录"
+                  : "已移除联系人",
+              );
+            } catch (err) {
+              notify(`移除联系人失败：${String(err)}`, "error");
+              throw err;
+            }
+          }}
+          onClose={() => setRemoveContactTarget(null)}
         />
       ) : null}
 

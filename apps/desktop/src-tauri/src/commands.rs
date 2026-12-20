@@ -2562,6 +2562,20 @@ pub async fn set_peer_blocked(
 }
 
 #[tauri::command]
+pub async fn remove_contact(
+    state: State<'_, DesktopAppState>,
+    user_id: String,
+    delete_chat_history: bool,
+) -> Result<bool, String> {
+    let uid = parse_user_id(&user_id)?;
+    state
+        .core
+        .remove_contact(uid, delete_chat_history)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 pub async fn create_group(
     state: State<'_, DesktopAppState>,
     name: String,

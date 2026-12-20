@@ -1,16 +1,20 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
   Ban,
   Globe,
+  MessageSquare,
   Monitor,
   Search,
   Send,
   Smartphone,
+  Trash2,
+  UserCheck,
 } from "lucide-react";
 import { CONNECTION_META, peerLabel } from "../lib/format";
 import type { NetworkStatusDto, PeerDto } from "../types/limes";
 import { NetworkCapsule } from "./NetworkCapsule";
 import { Avatar } from "./ui/Avatar";
+import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
 import { Tooltip } from "./ui/Tooltip";
 
 interface ContactsSidebarProps {
@@ -20,6 +24,9 @@ interface ContactsSidebarProps {
   onSelectPeer: (userId: string) => void;
   onSelectManualIp: () => void;
   onOpenBroadcast: () => void;
+  onStartChat: (userId: string) => void;
+  onToggleBlocked: (userId: string, blocked: boolean) => void;
+  onRequestRemoveContact: (peer: PeerDto) => void;
   networkStatus: NetworkStatusDto;
   onToggleRelay: (enabled: boolean) => Promise<void>;
   onRefreshDiscovery: () => Promise<void>;
@@ -35,6 +42,9 @@ export function ContactsSidebar({
   onSelectPeer,
   onSelectManualIp,
   onOpenBroadcast,
+  onStartChat,
+  onToggleBlocked,
+  onRequestRemoveContact,
   networkStatus,
   onToggleRelay,
   onRefreshDiscovery,
@@ -42,6 +52,11 @@ export function ContactsSidebar({
 }: ContactsSidebarProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ContactFilter>("all");
+  const [contextMenu, setContextMenu] = useState<{
+    userId: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -71,6 +86,60 @@ export function ContactsSidebar({
     (p) => !p.is_self && p.is_online && !p.is_blocked,
   ).length;
   const blockedCount = peers.filter((p) => !p.is_self && p.is_blocked).length;
+
+  const contextPeer = useMemo(
+    () =>
+      contextMenu
+        ? peers.find((p) => p.user_id === contextMenu.userId) ?? null
+        : null,
+    [contextMenu, peers],
+  );
+
+  const contextMenuGroups = useMemo<ContextMenuGroup[]>(() => {
+    if (!contextPeer) return [];
+    return [
+      {
+        id: "primary",
+        items: [
+          {
+            id: "start-chat",
+            label: "发消息",
+            icon: MessageSquare,
+            disabled: contextPeer.is_blocked,
+            onSelect: () => onStartChat(contextPeer.user_id),
+          },
+          {
+            id: "toggle-block",
+            label: contextPeer.is_blocked ? "解除屏蔽" : "屏蔽联系人",
+            icon: contextPeer.is_blocked ? UserCheck : Ban,
+            onSelect: () =>
+              onToggleBlocked(contextPeer.user_id, !contextPeer.is_blocked),
+          },
+        ],
+      },
+      {
+        id: "danger",
+        items: [
+          {
+            id: "remove-contact",
+            label: "移除联系人",
+            icon: Trash2,
+            danger: true,
+            onSelect: () => onRequestRemoveContact(contextPeer),
+          },
+        ],
+      },
+    ];
+  }, [contextPeer, onStartChat, onToggleBlocked, onRequestRemoveContact]);
+
+  const handleRowContextMenu = (
+    e: ReactMouseEvent<HTMLButtonElement>,
+    userId: string,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu({ userId, x: e.clientX, y: e.clientY });
+  };
 
   return (
     <section
@@ -185,6 +254,7 @@ export function ContactsSidebar({
           <div className="space-y-0.5">
             {filtered.map((peer) => {
               const active = !manualIpSelected && selectedUserId === peer.user_id;
+              const isContextTarget = contextMenu?.userId === peer.user_id;
               const routeMeta = CONNECTION_META[peer.connection_kind];
               const hasDesktop = peer.online_devices.some(
                 (d) => d.device_type === "desktop",
@@ -198,10 +268,13 @@ export function ContactsSidebar({
                   key={peer.user_id}
                   type="button"
                   onClick={() => onSelectPeer(peer.user_id)}
+                  onContextMenu={(e) => handleRowContextMenu(e, peer.user_id)}
                   className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition ${
                     active
                       ? "bg-[var(--lm-active-row)]"
-                      : "hover:bg-[var(--lm-surface)]"
+                      : isContextTarget
+                        ? "bg-[var(--lm-hover)]"
+                        : "hover:bg-[var(--lm-surface)]"
                   }`}
                 >
                   <Avatar
@@ -262,6 +335,14 @@ export function ContactsSidebar({
         status={networkStatus}
         onToggleRelay={onToggleRelay}
         onRefreshDiscovery={onRefreshDiscovery}
+      />
+
+      <ContextMenu
+        open={contextMenu !== null && contextPeer !== null}
+        x={contextMenu?.x ?? 0}
+        y={contextMenu?.y ?? 0}
+        groups={contextMenuGroups}
+        onClose={() => setContextMenu(null)}
       />
     </section>
   );

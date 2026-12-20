@@ -345,6 +345,49 @@ pub fn list_blocked_peer_ids(conn: &Connection) -> Result<Vec<String>, StorageEr
     collect_rows(stmt, [], |row| Ok(row.get(0)?))
 }
 
+/// Removes a non-self contact from `peers` and `devices`, optionally also deleting its `dm:<uid>`
+/// conversation (including messages, FTS5 entries, drafts, and cascaded child records).
+pub fn remove_contact(
+    conn: &mut Connection,
+    user_id: &str,
+    delete_chat_history: bool,
+) -> Result<bool, StorageError> {
+    let tx = conn.transaction()?;
+    let is_self: Option<i64> = tx
+        .query_row(
+            "SELECT is_self FROM peers WHERE user_id = ?1",
+            params![user_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if is_self == Some(1) {
+        return Err(StorageError::InvalidArgument(
+            "cannot remove local self contact",
+        ));
+    }
+
+    tx.execute("DELETE FROM devices WHERE user_id = ?1", params![user_id])?;
+    let changed = tx.execute(
+        "DELETE FROM peers WHERE user_id = ?1 AND is_self = 0",
+        params![user_id],
+    )?;
+
+    if delete_chat_history {
+        let dm_conv_id = format!("dm:{user_id}");
+        tx.execute(
+            "DELETE FROM messages_fts WHERE conv_id = ?1",
+            params![&dm_conv_id],
+        )?;
+        tx.execute(
+            "DELETE FROM conversations WHERE conv_id = ?1",
+            params![&dm_conv_id],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(changed > 0)
+}
+
 // ---------------------------------------------------------------------------
 // 2. Devices
 // ---------------------------------------------------------------------------

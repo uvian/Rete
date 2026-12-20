@@ -213,6 +213,18 @@ impl Storage {
         self.db.with_reader_async(repo::list_blocked_peer_ids).await
     }
 
+    pub async fn remove_contact(
+        &self,
+        user_id: String,
+        delete_chat_history: bool,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::remove_contact(conn, &user_id, delete_chat_history)
+            })
+            .await
+    }
+
     // -----------------------------------------------------------------------
     // Devices (async)
     // -----------------------------------------------------------------------

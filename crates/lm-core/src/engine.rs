@@ -4343,6 +4343,113 @@ impl LimesCore {
         self.state.is_user_blocked(&user_id)
     }
 
+    /// Removes a non-self contact from local persistence (`peers`, `devices`, and optionally its
+    /// `dm:<uid>` conversation + messages), evicts all of its in-memory routes / QUIC connections
+    /// / caches, and broadcasts [`CoreEvent::ContactRemoved`].
+    pub async fn remove_contact(
+        &self,
+        user_id: UserId,
+        delete_chat_history: bool,
+    ) -> Result<bool, CoreError> {
+        if user_id == self.user_id() {
+            return Err(CoreError::InvalidArgument(
+                "cannot remove local self contact".to_string(),
+            ));
+        }
+
+        let uid_hex = id_to_hex(&user_id);
+        let mut device_ids: std::collections::HashSet<DeviceId> = std::collections::HashSet::new();
+
+        if let Ok(devices) = self
+            .state
+            .storage
+            .list_devices_for_user(uid_hex.clone())
+            .await
+        {
+            for dev in devices {
+                if let Ok(did) = hex_to_id(&dev.device_id) {
+                    device_ids.insert(did);
+                }
+            }
+        }
+        if let Ok(map) = self.state.device_to_user.read() {
+            for (&did, &uid) in map.iter() {
+                if uid == user_id {
+                    device_ids.insert(did);
+                }
+            }
+        }
+        if let Ok(map) = self.state.verified_device_to_user.read() {
+            for (&did, &uid) in map.iter() {
+                if uid == user_id {
+                    device_ids.insert(did);
+                }
+            }
+        }
+        if let Ok(net) = self.state.net() {
+            for route in net.routes() {
+                if route.user_id == user_id {
+                    device_ids.insert(route.device_id);
+                }
+            }
+        }
+
+        let removed = self
+            .state
+            .storage
+            .remove_contact(uid_hex, delete_chat_history)
+            .await?;
+
+        if let Ok(mut set) = self.state.blocked_users.write() {
+            set.remove(&user_id);
+        }
+        if let Ok(mut map) = self.state.peer_user_pks.write() {
+            map.remove(&user_id);
+        }
+        if let Ok(mut map) = self.state.device_to_user.write() {
+            map.retain(|did, uid| *uid != user_id && !device_ids.contains(did));
+        }
+        if let Ok(mut map) = self.state.verified_device_to_user.write() {
+            map.retain(|did, uid| *uid != user_id && !device_ids.contains(did));
+        }
+        if let Ok(mut map) = self.state.nudge_sent_cooldown.lock() {
+            map.remove(&user_id);
+        }
+        if let Ok(mut map) = self.state.nudge_recv_cooldown.lock() {
+            map.remove(&user_id);
+        }
+        if let Ok(mut map) = self.state.auto_reply_cooldown.lock() {
+            map.remove(&user_id);
+        }
+
+        let mut share_changed = false;
+        if let Ok(mut share_mgr) = self.state.share_manager.lock() {
+            for did in &device_ids {
+                if share_mgr.remove_remote_device(did) {
+                    share_changed = true;
+                }
+            }
+        }
+
+        if let Ok(net) = self.state.net() {
+            for did in &device_ids {
+                net.evict_peer(did).await;
+            }
+        }
+
+        if share_changed {
+            self.state.emit(CoreEvent::RemoteShareCabinetsUpdated);
+        }
+        if removed || !device_ids.is_empty() || delete_chat_history {
+            self.state.emit(CoreEvent::ContactRemoved {
+                user_id,
+                deleted_chat_history: delete_chat_history,
+            });
+        }
+
+        Ok(removed)
+    }
+
     // -----------------------------------------------------------------------
     // 9. Presence, Profile / Status Text / Offline Notice Pre-Sync & Auto-Reply
     // -----------------------------------------------------------------------

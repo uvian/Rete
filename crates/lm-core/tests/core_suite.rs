@@ -4530,3 +4530,135 @@ async fn review_android_1_duplicate_receive_rejected_without_clobbering_stop_tok
     assert!(policy.active.lock().unwrap().is_none());
     assert_eq!(policy.unregistered.load(Ordering::Relaxed), 2);
 }
+
+#[tokio::test]
+async fn remove_contact_evicts_route_cleans_storage_and_emits_event() {
+    let dir_a = TempDir::new("remove-contact-a");
+    let dir_b = TempDir::new("remove-contact-b");
+
+    let sub_a = SimulatedSubnet::with_port(
+        "sim:rm-a",
+        Ipv4Addr::new(10, 99, 1, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        0,
+    );
+    let sub_b = SimulatedSubnet::with_port(
+        "sim:rm-b",
+        Ipv4Addr::new(10, 99, 2, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        0,
+    );
+    let alice = LimesCore::start(fast_loopback_config(
+        dir_a.path(),
+        "Alice",
+        "Alice-PC",
+        DeviceType::Desktop,
+        sub_a,
+    ))
+    .await
+    .expect("start alice");
+    let bob = LimesCore::start(fast_loopback_config(
+        dir_b.path(),
+        "Bob",
+        "Bob-PC",
+        DeviceType::Desktop,
+        sub_b,
+    ))
+    .await
+    .expect("start bob");
+
+    // Connect Alice -> Bob manually so Bob appears in Alice's routes, peers, and devices without
+    // automatic periodic rediscovery racing the assertion.
+    let bob_uid = bob.user_id();
+    let bob_uid_hex = id_to_hex(&bob_uid);
+    let bob_did = bob.device_id();
+    alice
+        .add_manual_peer(bob.quic_addr())
+        .await
+        .expect("manual connect bob");
+    alice
+        .send_direct_message(bob_uid, "before removal".to_string(), None)
+        .await
+        .expect("send dm");
+
+    assert!(
+        alice.routes().iter().any(|r| r.device_id == bob_did),
+        "bob must be in alice's live route table"
+    );
+    assert!(
+        alice
+            .storage()
+            .get_peer(bob_uid_hex.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Self-removal must be rejected.
+    let self_err = alice.remove_contact(alice.user_id(), true).await;
+    assert!(
+        matches!(self_err, Err(CoreError::InvalidArgument(_))),
+        "removing local self contact must fail"
+    );
+
+    // Shut down Bob so no further packets arrive, then remove contact with delete_chat_history = true.
+    bob.shutdown().await;
+    let mut rx = alice.subscribe();
+    let removed = alice
+        .remove_contact(bob_uid, true)
+        .await
+        .expect("remove contact");
+    assert!(removed);
+
+    assert!(
+        !alice.routes().iter().any(|r| r.device_id == bob_did),
+        "bob must be evicted from in-memory routes immediately"
+    );
+    assert!(
+        alice
+            .storage()
+            .get_peer(bob_uid_hex.clone())
+            .await
+            .unwrap()
+            .is_none(),
+        "bob peer row must be deleted"
+    );
+    assert!(
+        alice
+            .storage()
+            .list_devices_for_user(bob_uid_hex.clone())
+            .await
+            .unwrap()
+            .is_empty(),
+        "bob device rows must be deleted"
+    );
+    assert!(
+        alice
+            .storage()
+            .get_conversation(dm_conv_id(&bob_uid))
+            .await
+            .unwrap()
+            .is_none(),
+        "dm conversation must be deleted when delete_chat_history = true"
+    );
+
+    let mut saw_removed_event = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            CoreEvent::ContactRemoved {
+                user_id,
+                deleted_chat_history: true,
+            } if user_id == bob_uid
+        ) {
+            saw_removed_event = true;
+            break;
+        }
+    }
+    assert!(
+        saw_removed_event,
+        "must broadcast CoreEvent::ContactRemoved"
+    );
+
+    alice.shutdown().await;
+}

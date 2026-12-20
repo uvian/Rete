@@ -318,6 +318,15 @@ fn print_core_event(ev: CoreEvent, last_pct: &AtomicU64, started: Instant) {
                 short_id_hex(&device_id)
             );
         }
+        CoreEvent::ContactRemoved {
+            user_id,
+            deleted_chat_history,
+        } => {
+            println!(
+                "[PEER] x removed uid={} deleted_chat_history={deleted_chat_history}",
+                short_id_hex(&user_id)
+            );
+        }
         CoreEvent::PeerProfileUpdated {
             user_id,
             display_name,
