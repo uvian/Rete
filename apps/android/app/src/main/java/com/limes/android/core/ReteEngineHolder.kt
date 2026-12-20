@@ -11,6 +11,8 @@ import android.util.Log
 import com.limes.android.ffi.CoreEventListener
 import com.limes.android.ffi.FfiAppLockResetResult
 import com.limes.android.ffi.FfiAppLockStatus
+import com.limes.android.ffi.FfiBlindBoxRevealMode
+import com.limes.android.ffi.FfiBroadcastReport
 import com.limes.android.ffi.FfiConversation
 import com.limes.android.ffi.FfiCoreEvent
 import com.limes.android.ffi.FfiException
@@ -24,7 +26,9 @@ import com.limes.android.ffi.FfiOwnDevice
 import com.limes.android.ffi.FfiPairingQrInfo
 import com.limes.android.ffi.FfiPeerInfo
 import com.limes.android.ffi.FfiPeerRoute
+import com.limes.android.ffi.FfiPollMode
 import com.limes.android.ffi.FfiPresenceStatus
+import com.limes.android.ffi.FfiRaffleSubMode
 import com.limes.android.ffi.FfiRemoteShareCabinet
 import com.limes.android.ffi.FfiSelfProfile
 import com.limes.android.ffi.FfiSendResult
@@ -65,6 +69,14 @@ enum class EnginePhase {
     Error,
 }
 
+data class IncomingClipboardItem(
+    val id: Long,
+    val senderDid: String,
+    val senderDeviceName: String,
+    val text: String,
+    val sentAtMs: Long,
+)
+
 data class ReteUiState(
     val phase: EnginePhase = EnginePhase.Stopped,
     val errorMessage: String? = null,
@@ -79,6 +91,7 @@ data class ReteUiState(
     val wifiHintInterface: String? = null,
     val eventCount: Long = 0L,
     val defaultSaveDir: String = "",
+    val accentHex: String = AppearancePrefs.DEFAULT_ACCENT_HEX,
     val appLockEnabled: Boolean = false,
     val appLockCoreLocked: Boolean = false,
     val appLockBiometricUnlocked: Boolean = false,
@@ -332,6 +345,15 @@ object ReteEngineHolder {
     private var appContextRef: Context? = null
 
     private val activeLanNetworks = ConcurrentHashMap<Network, LinkProperties>()
+    private val clipboardIdSeq = AtomicLong(1L)
+    private val clipboardItemsById = LinkedHashMap<Long, IncomingClipboardItem>()
+    private val clipboardMapLock = Any()
+
+    private val _isAppInForeground = MutableStateFlow(false)
+    val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
+
+    private val _incomingClipboardBanner = MutableStateFlow<IncomingClipboardItem?>(null)
+    val incomingClipboardBanner: StateFlow<IncomingClipboardItem?> = _incomingClipboardBanner.asStateFlow()
 
     private val _uiState = MutableStateFlow(ReteUiState())
     val uiState: StateFlow<ReteUiState> = _uiState.asStateFlow()
@@ -344,6 +366,9 @@ object ReteEngineHolder {
 
     private val listener = object : CoreEventListener {
         override fun onEvent(event: FfiCoreEvent) {
+            if (event is FfiCoreEvent.ClipboardTextReceived) {
+                recordIncomingClipboard(event.senderDid, event.text, event.sentAtMs.toLong())
+            }
             _events.tryEmit(event)
             _uiState.update { it.copy(eventCount = it.eventCount + 1L) }
             when (event) {
@@ -388,9 +413,7 @@ object ReteEngineHolder {
                     }
                 }
 
-                is FfiCoreEvent.ClipboardTextReceived -> {
-                    _userNotices.tryEmit("收到来自其他设备的剪贴板内容")
-                }
+                is FfiCoreEvent.ClipboardTextReceived -> Unit
 
                 is FfiCoreEvent.AppLockChanged -> {
                     appLockEpoch.incrementAndGet()
@@ -441,6 +464,7 @@ object ReteEngineHolder {
         val bioEnabled = AppLockPrefs.isBiometricEnabled(appContext)
         val timeoutSecs = AppLockPrefs.getLockTimeoutSeconds(appContext)
         val cachedLockEnabled = AppLockPrefs.isCachedLockEnabled(appContext)
+        val savedAccentHex = AppearancePrefs.getAccentHex(appContext)
         if (defaultSaveDirPath.isEmpty()) {
             val saveDir = File(appContext.filesDir, "rete_data/files").apply { mkdirs() }
             defaultSaveDirPath = saveDir.absolutePath
@@ -448,6 +472,7 @@ object ReteEngineHolder {
         _uiState.update {
             it.copy(
                 defaultSaveDir = defaultSaveDirPath,
+                accentHex = savedAccentHex,
                 appLockBiometricEnabled = bioEnabled,
                 appLockTimeoutSeconds = timeoutSecs,
                 // Always restore cached lock state while engine is null to prevent cold/restart flashes.
@@ -650,6 +675,92 @@ object ReteEngineHolder {
     suspend fun submitCardJielong(msgId: String, text: String): Result<String> =
         ioCall { it.submitCardJielong(msgId, text) }
 
+    suspend fun sendAckNotice(
+        convId: String,
+        title: String,
+        body: String,
+        replyToId: String? = null,
+    ): Result<FfiSendResult> = ioCall {
+        val res = it.sendAckNotice(convId, title, body, replyToId)
+        refreshCoordinator.awaitConversationsNow()
+        res
+    }
+
+    suspend fun sendPollCard(
+        convId: String,
+        mode: FfiPollMode,
+        title: String,
+        description: String,
+        options: List<String>,
+        replyToId: String? = null,
+    ): Result<FfiSendResult> = ioCall {
+        val res = it.sendPollCard(convId, mode, title, description, options, replyToId)
+        refreshCoordinator.awaitConversationsNow()
+        res
+    }
+
+    suspend fun sendSignupRaffleCard(
+        convId: String,
+        title: String,
+        description: String,
+        subMode: FfiRaffleSubMode,
+        drawCount: UShort,
+        groupCount: UShort,
+        maxParticipants: UShort? = null,
+        replyToId: String? = null,
+    ): Result<FfiSendResult> = ioCall {
+        val res = it.sendSignupRaffleCard(
+            convId,
+            title,
+            description,
+            subMode,
+            drawCount,
+            groupCount,
+            maxParticipants,
+            replyToId,
+        )
+        refreshCoordinator.awaitConversationsNow()
+        res
+    }
+
+    suspend fun sendBlindBoxRaffleCard(
+        convId: String,
+        title: String,
+        description: String,
+        pool: List<String>,
+        revealMode: FfiBlindBoxRevealMode,
+        replyToId: String? = null,
+    ): Result<FfiSendResult> = ioCall {
+        val res = it.sendBlindBoxRaffleCard(convId, title, description, pool, revealMode, replyToId)
+        refreshCoordinator.awaitConversationsNow()
+        res
+    }
+
+    suspend fun finalizeSignupRaffle(msgId: String): Result<String> =
+        ioCall { it.finalizeSignupRaffle(msgId) }
+
+    suspend fun revealBlindBoxRaffle(msgId: String): Result<String> =
+        ioCall { it.revealBlindBoxRaffle(msgId) }
+
+    suspend fun broadcastTextMessage(
+        targetUserIds: List<String>,
+        text: String,
+    ): Result<FfiBroadcastReport> = ioCall {
+        val report = it.broadcastTextMessage(targetUserIds, text)
+        refreshCoordinator.awaitConversationsNow()
+        report
+    }
+
+    suspend fun broadcastFile(
+        targetUserIds: List<String>,
+        filePath: String,
+    ): Result<FfiBroadcastReport> = ioCall {
+        val report = it.broadcastFile(targetUserIds, filePath)
+        refreshCoordinator.awaitConversationsNow()
+        refreshCoordinator.awaitTransfersNow()
+        report
+    }
+
     suspend fun joinSignupRaffle(msgId: String): Result<String> =
         ioCall { it.joinSignupRaffle(msgId) }
 
@@ -696,6 +807,89 @@ object ReteEngineHolder {
     ): Result<Unit> = ioCall {
         it.updateProfile(displayName, department, statusText, offlineNotice, null)
         refreshSnapshot()
+    }
+
+    suspend fun updateAvatar(avatarBytes: ByteArray): Result<Unit> = ioCall {
+        it.updateAvatar(avatarBytes)
+        refreshSnapshot()
+    }
+
+    suspend fun clearAvatar(): Result<Unit> = ioCall {
+        it.clearAvatar()
+        refreshSnapshot()
+    }
+
+    fun setAccentHex(context: Context, hex: String): String {
+        val normalized = AppearancePrefs.setAccentHex(context, hex)
+        _uiState.update { it.copy(accentHex = normalized) }
+        return normalized
+    }
+
+    fun resetAccentHex(context: Context): String {
+        val normalized = AppearancePrefs.resetAccentHex(context)
+        _uiState.update { it.copy(accentHex = normalized) }
+        return normalized
+    }
+
+    fun dismissClipboardBanner(id: Long? = null) {
+        _incomingClipboardBanner.update { current ->
+            if (id == null || current?.id == id) null else current
+        }
+    }
+
+    fun findClipboardItem(id: Long): IncomingClipboardItem? = synchronized(clipboardMapLock) {
+        clipboardItemsById[id]
+    }
+
+    fun latestClipboardIdFor(senderDid: String, text: String, sentAtMs: Long): Long? =
+        synchronized(clipboardMapLock) {
+            clipboardItemsById.values.lastOrNull {
+                it.senderDid == senderDid && it.sentAtMs == sentAtMs && it.text == text
+            }?.id
+        }
+
+    private fun recordIncomingClipboard(senderDid: String, text: String, sentAtMs: Long) {
+        val id = clipboardIdSeq.getAndIncrement()
+        val initialName = _uiState.value.peerRoutes
+            .firstOrNull { it.deviceId == senderDid }
+            ?.deviceName
+            ?.takeIf { it.isNotBlank() }
+            ?: "我的电脑"
+        val item = IncomingClipboardItem(
+            id = id,
+            senderDid = senderDid,
+            senderDeviceName = initialName,
+            text = text,
+            sentAtMs = sentAtMs,
+        )
+        synchronized(clipboardMapLock) {
+            clipboardItemsById[id] = item
+            while (clipboardItemsById.size > 16) {
+                val eldest = clipboardItemsById.keys.firstOrNull() ?: break
+                clipboardItemsById.remove(eldest)
+            }
+        }
+        if (_isAppInForeground.value) {
+            _incomingClipboardBanner.value = item
+        }
+        // Best-effort resolve authoritative device name from own_devices in background.
+        val active = engine
+        if (active != null) {
+            scope.launch {
+                val resolvedName = runCatching {
+                    active.listOwnDevices().firstOrNull { it.deviceId == senderDid }?.deviceName
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: return@launch
+                val updated = item.copy(senderDeviceName = resolvedName)
+                synchronized(clipboardMapLock) {
+                    if (clipboardItemsById.containsKey(id)) {
+                        clipboardItemsById[id] = updated
+                    }
+                }
+                _incomingClipboardBanner.update { cur ->
+                    if (cur?.id == id) updated else cur
+                }
+            }
+        }
     }
 
     suspend fun setPresence(presence: FfiPresenceStatus): Result<Unit> =
@@ -833,10 +1027,12 @@ object ReteEngineHolder {
     }
 
     fun onAppEnteredBackground(context: Context) {
+        _isAppInForeground.value = false
         AppLockPrefs.setLastBackgroundAtMs(context, System.currentTimeMillis())
     }
 
     fun onAppReturnedToForeground(context: Context) {
+        _isAppInForeground.value = true
         val state = _uiState.value
         if (!state.appLockEnabled) {
             AppLockPrefs.setLastBackgroundAtMs(context, 0L)
@@ -956,6 +1152,8 @@ object ReteEngineHolder {
                     ReteUiState(
                         phase = EnginePhase.Stopped,
                         defaultSaveDir = defaultSaveDirPath,
+                        accentHex = ctx?.let { AppearancePrefs.getAccentHex(it) }
+                            ?: AppearancePrefs.DEFAULT_ACCENT_HEX,
                         appLockEnabled = cachedLockEnabled,
                         appLockCoreLocked = cachedLockEnabled,
                         appLockBiometricEnabled = bioEnabled,

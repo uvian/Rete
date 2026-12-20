@@ -1,6 +1,11 @@
 package com.limes.android
 
 import android.Manifest
+import android.app.KeyguardManager
+import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -10,25 +15,38 @@ import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.PeopleOutline
 import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -70,6 +88,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.limes.android.core.EnginePhase
+import com.limes.android.core.IncomingClipboardItem
 import com.limes.android.core.IncomingSharePayload
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
@@ -92,6 +111,7 @@ import com.limes.android.ui.theme.StatusBusy
 import com.limes.android.ui.theme.StatusMuted
 import com.limes.android.ui.theme.StatusOnline
 import com.limes.android.ui.theme.reteColors
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -110,6 +130,7 @@ class MainActivity : FragmentActivity() {
 
     private val pendingShare = MutableStateFlow<IncomingSharePayload?>(null)
     private val pendingChatNav = MutableStateFlow<PendingChatNavigation?>(null)
+    private val pendingClipboardCopyId = MutableStateFlow<Long?>(null)
 
     private val requestNotificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -129,12 +150,15 @@ class MainActivity : FragmentActivity() {
         consumeIncomingIntent(intent)
 
         setContent {
-            ReteTheme {
+            val uiState by ReteEngineHolder.uiState.collectAsStateWithLifecycle()
+            ReteTheme(accentHex = uiState.accentHex) {
                 ReteAppRoot(
                     pendingShareFlow = pendingShare,
                     onConsumeShare = { pendingShare.value = null },
                     pendingChatNavFlow = pendingChatNav,
                     onConsumeChatNav = { pendingChatNav.value = null },
+                    pendingClipboardCopyIdFlow = pendingClipboardCopyId,
+                    onConsumeClipboardCopy = { pendingClipboardCopyId.value = null },
                     onAppLockEnabledChanged = ::applySecureFlag,
                 )
             }
@@ -187,7 +211,19 @@ class MainActivity : FragmentActivity() {
             return
         }
 
-        // 2. Notification click deep-link to a specific conversation
+        // 2. Notification click action: copy clipboard content safely after gaining focus
+        if (incoming.action == ReteForegroundService.ACTION_COPY_CLIPBOARD) {
+            val clipId = incoming.getLongExtra(ReteForegroundService.EXTRA_CLIPBOARD_ID, -1L)
+            if (clipId > 0L) {
+                pendingClipboardCopyId.value = clipId
+            }
+            incoming.action = Intent.ACTION_MAIN
+            runCatching { incoming.setDataAndType(null, null) }
+            runCatching { incoming.removeExtra(ReteForegroundService.EXTRA_CLIPBOARD_ID) }
+            return
+        }
+
+        // 3. Notification click deep-link to a specific conversation
         val convId = runCatching { incoming.getStringExtra(ReteForegroundService.EXTRA_CONV_ID) }.getOrNull()
         if (!convId.isNullOrBlank()) {
             val title = runCatching {
@@ -235,6 +271,8 @@ private fun ReteAppRoot(
     onConsumeShare: () -> Unit,
     pendingChatNavFlow: MutableStateFlow<PendingChatNavigation?>,
     onConsumeChatNav: () -> Unit,
+    pendingClipboardCopyIdFlow: MutableStateFlow<Long?>,
+    onConsumeClipboardCopy: () -> Unit,
     onAppLockEnabledChanged: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
@@ -242,6 +280,8 @@ private fun ReteAppRoot(
     val uiState by ReteEngineHolder.uiState.collectAsStateWithLifecycle()
     val pendingShare by pendingShareFlow.collectAsStateWithLifecycle()
     val pendingChatNav by pendingChatNavFlow.collectAsStateWithLifecycle()
+    val pendingClipId by pendingClipboardCopyIdFlow.collectAsStateWithLifecycle()
+    val clipboardBanner by ReteEngineHolder.incomingClipboardBanner.collectAsStateWithLifecycle()
 
     var openPastePairingSignal by remember { mutableIntStateOf(0) }
     var refreshDevicesSignal by remember { mutableIntStateOf(0) }
@@ -264,6 +304,32 @@ private fun ReteAppRoot(
         ReteEngineHolder.userNotices.collect { msg ->
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
         }
+    }
+
+    // Auto-dismiss foreground clipboard banner after 10 seconds.
+    LaunchedEffect(clipboardBanner?.id) {
+        val currentId = clipboardBanner?.id ?: return@LaunchedEffect
+        delay(10_000L)
+        ReteEngineHolder.dismissClipboardBanner(currentId)
+    }
+
+    // Handle notification "复制内容" tap once app has focus and App Lock is unlocked (Android 10+ compliant).
+    LaunchedEffect(pendingClipId, uiState.isAppLocked, hasUnlockedThisSession) {
+        val clipId = pendingClipId ?: return@LaunchedEffect
+        if (uiState.isAppLocked || !hasUnlockedThisSession) return@LaunchedEffect
+        val item = ReteEngineHolder.findClipboardItem(clipId)
+        if (item != null) {
+            copyTextToSystemClipboard(context, item.text)
+            Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+            ReteEngineHolder.dismissClipboardBanner(clipId)
+            runCatching {
+                context.getSystemService(NotificationManager::class.java)
+                    ?.cancel(ReteForegroundService.CLIPBOARD_NOTIFICATION_TAG, ReteForegroundService.CLIPBOARD_NOTIFICATION_ID)
+            }
+        } else {
+            Toast.makeText(context, "该剪贴板内容已过期", Toast.LENGTH_SHORT).show()
+        }
+        onConsumeClipboardCopy()
     }
 
     fun openChat(convId: String, title: String) {
@@ -360,6 +426,35 @@ private fun ReteAppRoot(
                         },
                     )
                 }
+            }
+        }
+
+        // Foreground clipboard banner (PC -> Phone)
+        val isDeviceLocked = remember(clipboardBanner?.id) {
+            runCatching {
+                context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+            }.getOrDefault(false)
+        }
+        AnimatedVisibility(
+            visible = clipboardBanner != null && !uiState.isAppLocked && hasUnlockedThisSession,
+            enter = fadeIn() + slideInVertically { -it },
+            exit = fadeOut() + slideOutVertically { -it },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+        ) {
+            clipboardBanner?.let { item ->
+                ClipboardBannerBar(
+                    item = item,
+                    hideContent = isDeviceLocked,
+                    onCopy = {
+                        copyTextToSystemClipboard(context, item.text)
+                        Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+                        ReteEngineHolder.dismissClipboardBanner(item.id)
+                    },
+                    onDismiss = { ReteEngineHolder.dismissClipboardBanner(item.id) },
+                )
             }
         }
 
@@ -584,6 +679,84 @@ private fun EngineStatusPill(phase: EnginePhase) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+private fun copyTextToSystemClipboard(context: Context, text: String) {
+    runCatching {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("Rete", text))
+    }
+}
+
+@Composable
+private fun ClipboardBannerBar(
+    item: IncomingClipboardItem,
+    hideContent: Boolean,
+    onCopy: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface,
+        shadowElevation = 6.dp,
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(9.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ContentPaste,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(7.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "来自 ${item.senderDeviceName} 的剪贴板",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (hideContent) "锁屏状态下已隐藏内容" else item.text.replace('\n', ' ').trim(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Button(
+                onClick = onCopy,
+                enabled = !hideContent,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Text("复制", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            }
+            IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "关闭",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
     }
 }

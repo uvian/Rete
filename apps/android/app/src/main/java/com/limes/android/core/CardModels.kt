@@ -24,13 +24,27 @@ sealed interface CollabCard {
         val entriesByUser: Map<String, String>,
     ) : CollabCard
 
+    data class RaffleDrawEntry(
+        val slotIndex: Int,
+        val lotText: String?,
+    )
+
     data class Raffle(
         val mode: String, // "signup" | "blind_box"
         val title: String,
         val description: String,
+        val subMode: String = "draw", // "draw" | "order" | "group"
+        val drawCount: Int = 1,
+        val groupCount: Int = 2,
+        val maxParticipants: Int? = null,
+        val revealMode: String = "after_all_drawn", // "immediate" | "after_all_drawn"
+        val hasHostSeedLocal: Boolean = false,
+        val revealedSeed: String? = null,
+        val finalizedParticipants: List<String> = emptyList(),
         val participantCount: Int,
         val joinedUserIds: Set<String>,
         val drawnUserIds: Set<String>,
+        val drawsByUser: Map<String, RaffleDrawEntry> = emptyMap(),
         val poolSize: Int,
         val myLotText: String?,
         val finalized: Boolean,
@@ -138,22 +152,66 @@ object CardParser {
                             while (keys.hasNext()) add(keys.next())
                         }
                     }
-                    val myLot = drawsObj?.optJSONObject(selfUserId)?.optString("lot_text")
-                        ?.takeIf { it.isNotBlank() && it != "null" }
+                    val drawsMap = buildMap<String, CollabCard.RaffleDrawEntry> {
+                        if (drawsObj != null) {
+                            val keys = drawsObj.keys()
+                            while (keys.hasNext()) {
+                                val uid = keys.next()
+                                val entry = drawsObj.optJSONObject(uid) ?: continue
+                                val lot = entry.optString("lot_text")
+                                    .takeIf { it.isNotBlank() && it != "null" }
+                                put(
+                                    uid,
+                                    CollabCard.RaffleDrawEntry(
+                                        slotIndex = entry.optInt("slot_index", 0),
+                                        lotText = lot,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    val myLot = drawsMap[selfUserId]?.lotText
                     val poolArr = obj.optJSONArray("pool")
                     val finalizedArr = obj.optJSONArray("finalized_participants")
+                    val finalizedParticipants = buildList<String> {
+                        if (finalizedArr != null) {
+                            for (i in 0 until finalizedArr.length()) {
+                                val uid = finalizedArr.optString(i)
+                                if (uid.isNotBlank() && uid != "null") add(uid)
+                            }
+                        }
+                    }
                     val revealedSeed = obj.optString("revealed_seed")
                         .takeIf { it.isNotBlank() && it != "null" }
+                    val hasHostSeedLocal = obj.optString("host_seed_local")
+                        .takeIf { it.isNotBlank() && it != "null" } != null
+                    val maxParts = if (obj.has("max_participants") && !obj.isNull("max_participants")) {
+                        obj.optInt("max_participants", 0).takeIf { it > 0 }
+                    } else {
+                        null
+                    }
+                    val isFinalized = obj.optBoolean("finalized", false) ||
+                        finalizedParticipants.isNotEmpty() ||
+                        revealedSeed != null
                     CollabCard.Raffle(
                         mode = mode,
                         title = obj.optCleanString("title").ifBlank { "抽签" },
                         description = obj.optCleanString("description"),
+                        subMode = obj.optCleanString("sub_mode").ifBlank { "draw" },
+                        drawCount = obj.optInt("draw_count", 1).coerceAtLeast(1),
+                        groupCount = obj.optInt("group_count", 2).coerceAtLeast(2),
+                        maxParticipants = maxParts,
+                        revealMode = obj.optCleanString("reveal_mode").ifBlank { "after_all_drawn" },
+                        hasHostSeedLocal = hasHostSeedLocal,
+                        revealedSeed = revealedSeed,
+                        finalizedParticipants = finalizedParticipants,
                         participantCount = if (mode == "blind_box") drawn.size else joined.size,
                         joinedUserIds = joined,
                         drawnUserIds = drawn,
+                        drawsByUser = drawsMap,
                         poolSize = poolArr?.length() ?: 0,
                         myLotText = myLot,
-                        finalized = (finalizedArr?.length() ?: 0) > 0 || revealedSeed != null,
+                        finalized = isFinalized,
                     )
                 }
 

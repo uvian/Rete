@@ -6,9 +6,11 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +36,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentPasteGo
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -43,8 +46,11 @@ import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -74,6 +80,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -88,6 +95,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.limes.android.BuildConfig
 import com.limes.android.core.AppLockPrefs
+import com.limes.android.core.AppearancePrefs
 import com.limes.android.core.BiometricAvailability
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
@@ -97,13 +105,16 @@ import com.limes.android.ffi.FfiPresenceStatus
 import com.limes.android.ui.components.AvatarBadge
 import com.limes.android.ui.components.DeviceTypeBadge
 import com.limes.android.ui.components.ErrorHumanizer
+import com.limes.android.ui.components.PresenceBadge
 import com.limes.android.ui.components.RecoveryCodeSavedCard
+import com.limes.android.ui.components.SafeBitmapLoader
 import com.limes.android.ui.components.SectionCard
-import com.limes.android.ui.components.presenceColor
 import com.limes.android.ui.components.presenceLabel
 import com.limes.android.ui.components.shortHexId
 import com.limes.android.ui.theme.reteColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -119,6 +130,8 @@ fun ProfileTabScreen(
     val net = uiState.networkStatus
 
     var showEditProfile by remember { mutableStateOf(false) }
+    var showAvatarSheet by remember { mutableStateOf(false) }
+    var showAccentSheet by remember { mutableStateOf(false) }
     var showPairingSheet by remember { mutableStateOf(false) }
     var showDevicesSheet by remember { mutableStateOf(false) }
     var showClipboardSheet by remember { mutableStateOf(false) }
@@ -126,10 +139,43 @@ fun ProfileTabScreen(
     var showAboutDialog by remember { mutableStateOf(false) }
 
     var updatingPresence by remember { mutableStateOf(false) }
+    var updatingAvatar by remember { mutableStateOf(false) }
     var ownDevices by remember { mutableStateOf<List<FfiOwnDevice>>(emptyList()) }
     var loadingDevices by remember { mutableStateOf(false) }
     var revokeConfirmDevice by remember { mutableStateOf<FfiOwnDevice?>(null) }
     var revokingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    val avatarPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri == null || updatingAvatar) return@rememberLauncherForActivityResult
+        updatingAvatar = true
+        scope.launch {
+            val encoded = withContext(Dispatchers.IO) {
+                SafeBitmapLoader.encodeAvatarBytes(context, uri)
+            }
+            encoded.onSuccess { bytes ->
+                ReteEngineHolder.updateAvatar(bytes)
+                    .onSuccess {
+                        Toast.makeText(context, "头像已更新并同步至电脑", Toast.LENGTH_SHORT).show()
+                    }
+                    .onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            ErrorHumanizer.humanize(err, "头像更新失败，请重试"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+            }.onFailure { err ->
+                Toast.makeText(
+                    context,
+                    ErrorHumanizer.humanize(err, "读取头像图片失败"),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+            updatingAvatar = false
+        }
+    }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -188,7 +234,7 @@ fun ProfileTabScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Profile Card + crisp 4-state presence segmented selector
+        // Profile Card + crisp 5-state presence segmented selector (aligned with Desktop)
         item {
             SectionCard {
                 Column(
@@ -196,75 +242,106 @@ fun ProfileTabScreen(
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showEditProfile = true },
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        AvatarBadge(
-                            name = profile?.displayName ?: "我",
-                            seed = profile?.userId ?: "self",
-                            size = 56.dp,
-                            showPresenceDot = true,
-                            isOnline = true,
-                            presence = profile?.presence ?: FfiPresenceStatus.ONLINE,
-                        )
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable(enabled = !updatingAvatar) { showAvatarSheet = true },
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = profile?.displayName?.ifBlank { "未命名用户" } ?: "加载中…",
-                                style = MaterialTheme.typography.titleLarge,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            AvatarBadge(
+                                name = profile?.displayName ?: "我",
+                                seed = profile?.userId ?: "self",
+                                size = 56.dp,
+                                avatarHash = profile?.avatarHash,
+                                showPresenceDot = true,
+                                isOnline = true,
+                                presence = profile?.presence ?: FfiPresenceStatus.ONLINE,
+                                badgeBorderColor = MaterialTheme.colorScheme.surface,
                             )
-                            Text(
-                                text = listOfNotNull(
-                                    profile?.department?.takeIf { it.isNotBlank() },
-                                    profile?.deviceName?.takeIf { it.isNotBlank() },
-                                ).joinToString(" · ").ifBlank { "本机设备" },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = profile?.statusText?.takeIf { it.isNotBlank() } ?: "点击编辑个人资料与个性签名",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (profile?.statusText.isNullOrBlank()) {
-                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            if (updatingAvatar) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.35f)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color.White,
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { showEditProfile = true },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Text(
+                                    text = profile?.displayName?.ifBlank { "未命名用户" } ?: "加载中…",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = listOfNotNull(
+                                        profile?.department?.takeIf { it.isNotBlank() },
+                                        profile?.deviceName?.takeIf { it.isNotBlank() },
+                                    ).joinToString(" · ").ifBlank { "本机设备" },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = profile?.statusText?.takeIf { it.isNotBlank() } ?: "点击编辑个人资料，轻触头像更换",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (profile?.statusText.isNullOrBlank()) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = "编辑资料",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
                             )
                         }
-                        Icon(
-                            imageVector = Icons.Rounded.Edit,
-                            contentDescription = "编辑资料",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp),
-                        )
                     }
 
                     HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         listOf(
                             FfiPresenceStatus.ONLINE,
                             FfiPresenceStatus.BUSY,
                             FfiPresenceStatus.AWAY,
                             FfiPresenceStatus.DO_NOT_DISTURB,
+                            FfiPresenceStatus.INVISIBLE,
                         ).forEach { st ->
                             val selected = profile?.presence == st
                             Surface(
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(8.dp),
                                 color = if (selected) {
                                     MaterialTheme.colorScheme.primaryContainer
                                 } else {
@@ -296,27 +373,24 @@ fun ProfileTabScreen(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .padding(horizontal = 4.dp),
+                                        .padding(horizontal = 2.dp),
                                     horizontalArrangement = Arrangement.Center,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(7.dp)
-                                            .clip(CircleShape)
-                                            .background(presenceColor(true, st)),
-                                    )
-                                    Spacer(modifier = Modifier.width(5.dp))
+                                    PresenceBadge(presence = st, size = 10.dp)
+                                    Spacer(modifier = Modifier.width(3.dp))
                                     Text(
                                         text = presenceLabel(true, st),
-                                        style = MaterialTheme.typography.labelMedium,
+                                        style = MaterialTheme.typography.labelSmall,
                                         color = if (selected) {
-                                            MaterialTheme.colorScheme.primary
+                                            MaterialTheme.reteColors.brandText
                                         } else {
                                             MaterialTheme.colorScheme.onSurface
                                         },
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                         maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Clip,
                                     )
                                 }
                             }
@@ -415,10 +489,35 @@ fun ProfileTabScreen(
             }
         }
 
-        // Security & About group
+        // Appearance, Security & About group
         item {
+            val accentLabel = AppearancePrefs.presetLabelFor(uiState.accentHex) ?: "自定义 ${uiState.accentHex}"
+            val accentColor = remember(uiState.accentHex) {
+                val rgb = AppearancePrefs.parseHexRgb(uiState.accentHex)
+                Color(rgb.r, rgb.g, rgb.b)
+            }
             SectionCard {
                 Column {
+                    ProfileMenuRow(
+                        icon = Icons.Rounded.Palette,
+                        title = "主题强调色",
+                        subtitle = accentLabel,
+                        trailing = {
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(accentColor)
+                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
+                            )
+                        },
+                        onClick = { showAccentSheet = true },
+                    )
+                    HorizontalDivider(
+                        color = MaterialTheme.reteColors.subtleDivider,
+                        thickness = 0.5.dp,
+                        modifier = Modifier.padding(start = 56.dp),
+                    )
                     ProfileMenuRow(
                         icon = Icons.Rounded.Fingerprint,
                         title = "应用锁",
@@ -439,6 +538,79 @@ fun ProfileTabScreen(
                 }
             }
         }
+    }
+
+    if (showAvatarSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { if (!updatingAvatar) showAvatarSheet = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = "更换个人头像",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+                ProfileMenuRow(
+                    icon = Icons.Rounded.PhotoLibrary,
+                    title = "从相册选择图片",
+                    subtitle = "自动缩放至 512×512 并压缩至 512 KB 以内",
+                    onClick = {
+                        showAvatarSheet = false
+                        avatarPicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    },
+                )
+                if (!profile?.avatarHash.isNullOrBlank()) {
+                    HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
+                    ProfileMenuRow(
+                        icon = Icons.Rounded.Restore,
+                        title = "恢复默认头像",
+                        subtitle = "清除自定义头像并同步至其他设备",
+                        onClick = {
+                            showAvatarSheet = false
+                            updatingAvatar = true
+                            scope.launch {
+                                ReteEngineHolder.clearAvatar()
+                                    .onSuccess {
+                                        Toast.makeText(context, "已恢复默认头像", Toast.LENGTH_SHORT).show()
+                                    }
+                                    .onFailure { err ->
+                                        Toast.makeText(
+                                            context,
+                                            ErrorHumanizer.humanize(err, "清除头像失败，请重试"),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                updatingAvatar = false
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    if (showAccentSheet) {
+        AccentColorBottomSheet(
+            currentHex = uiState.accentHex,
+            onDismiss = { showAccentSheet = false },
+            onSelectHex = { hex ->
+                ReteEngineHolder.setAccentHex(context, hex)
+            },
+            onResetDefault = {
+                ReteEngineHolder.resetAccentHex(context)
+                Toast.makeText(context, "已恢复默认主题色（瑞特朱红）", Toast.LENGTH_SHORT).show()
+            },
+        )
     }
 
     if (showEditProfile) {
@@ -804,9 +976,9 @@ fun ProfileTabScreen(
                         modifier = Modifier.clickable { versionTapCount++ },
                     )
                     Text(
-                        text = "纯离线局域网通信 · 端到端加密 · 零落盘中继",
+                        text = "局域网通信 端到端加密 跃点传输",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = MaterialTheme.reteColors.brandText,
                     )
                     HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
                     Column(
@@ -1311,6 +1483,7 @@ private fun ProfileMenuRow(
     icon: ImageVector,
     title: String,
     subtitle: String,
+    trailing: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     Row(
@@ -1343,12 +1516,182 @@ private fun ProfileMenuRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        if (trailing != null) {
+            Spacer(modifier = Modifier.width(8.dp))
+            trailing()
+            Spacer(modifier = Modifier.width(4.dp))
+        }
         Icon(
             imageVector = Icons.Rounded.ChevronRight,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
             modifier = Modifier.size(20.dp),
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun AccentColorBottomSheet(
+    currentHex: String,
+    onDismiss: () -> Unit,
+    onSelectHex: (String) -> Unit,
+    onResetDefault: () -> Unit,
+) {
+    var hexInput by remember(currentHex) { mutableStateOf(currentHex) }
+    var hexError by remember { mutableStateOf<String?>(null) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "主题强调色",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = {
+                        onResetDefault()
+                        hexInput = AppearancePrefs.DEFAULT_ACCENT_HEX
+                        hexError = null
+                    },
+                ) {
+                    Text("恢复默认")
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                AppearancePrefs.ACCENT_PRESETS.forEach { preset ->
+                    val selected = currentHex.equals(preset.hex, ignoreCase = true)
+                    val rgb = remember(preset.hex) { AppearancePrefs.parseHexRgb(preset.hex) }
+                    val swatchColor = Color(rgb.r, rgb.g, rgb.b)
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                        },
+                        border = BorderStroke(
+                            width = if (selected) 1.5.dp else 0.5.dp,
+                            color = if (selected) swatchColor else MaterialTheme.colorScheme.outlineVariant,
+                        ),
+                        modifier = Modifier.clickable {
+                            hexInput = preset.hex
+                            hexError = null
+                            onSelectHex(preset.hex)
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .background(swatchColor),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = preset.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (selected) MaterialTheme.reteColors.brandText else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
+
+            Text(
+                text = "自定义 Hex 色值",
+                style = MaterialTheme.typography.titleSmall,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                val previewNormalized = AppearancePrefs.normalizeHexColor(hexInput)
+                val previewColor = remember(previewNormalized, currentHex) {
+                    val rgb = AppearancePrefs.parseHexRgb(previewNormalized ?: currentHex)
+                    Color(rgb.r, rgb.g, rgb.b)
+                }
+                Box(
+                    modifier = Modifier
+                        .padding(top = 12.dp)
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(previewColor)
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
+                )
+                OutlinedTextField(
+                    value = hexInput,
+                    onValueChange = {
+                        hexInput = it.take(7)
+                        hexError = null
+                    },
+                    label = { Text("例如 #D94826") },
+                    isError = hexError != null,
+                    supportingText = hexError?.let { msg -> { Text(msg) } },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    modifier = Modifier.padding(top = 8.dp),
+                    onClick = {
+                        val normalized = AppearancePrefs.normalizeHexColor(hexInput)
+                        if (normalized == null) {
+                            hexError = "请输入 6 位 Hex 色值"
+                        } else {
+                            hexError = null
+                            hexInput = normalized
+                            onSelectHex(normalized)
+                        }
+                    },
+                ) {
+                    Text("应用")
+                }
+            }
+            Text(
+                text = "自动适配明暗双色主题，并校验文字对比度满足 WCAG AA（≥ 4.5:1）。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

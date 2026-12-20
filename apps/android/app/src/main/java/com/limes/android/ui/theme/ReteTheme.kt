@@ -8,13 +8,16 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.limes.android.core.AppearancePrefs
+import com.limes.android.core.RgbColor
 
-// Rete unified brand accent: vermilion (#D94826) paired with calm warm-gray office neutrals.
+// Default Rete brand accent: vermilion (#D94826) paired with calm warm-gray office neutrals.
 val ReteVermilion = Color(0xFFD94826)
 val ReteVermilionDark = Color(0xFFFF7A59)
 val ReteVermilionSoft = Color(0xFFFBEAE5)
@@ -38,22 +41,25 @@ val DarkBorderSubtle = Color(0xFF2D2B27)
 val DarkInk = Color(0xFFF2F0EC)
 val DarkInkMuted = Color(0xFFA29C93)
 
-// Semantic status colors
-val StatusOnline = Color(0xFF16A34A)
-val StatusBusy = Color(0xFFDC2626)
-val StatusAway = Color(0xFFD97706)
-val StatusDnd = Color(0xFF9333EA)
-val StatusMuted = Color(0xFF8A857E)
+// Semantic presence colors — 100% synced with Desktop (`Avatar.tsx` & `format.ts`)
+val StatusOnline = Color(0xFF2EA121)
+val StatusBusy = Color(0xFFF54A45)
+val StatusAway = Color(0xFFFF8800)
+val StatusDnd = Color(0xFFD83931)
+val StatusInvisible = Color(0xFF8F959E)
+val StatusMuted = Color(0xFF8F959E)
 
-val RouteDirectBgLight = Color(0xFFE8F6EE)
-val RouteDirectFgLight = Color(0xFF15803D)
-val RouteDirectBgDark = Color(0xFF153021)
-val RouteDirectFgDark = Color(0xFF4ADE80)
+val RouteDirectBgLight = Color(0xFFE8F7EA)
+val RouteDirectFgLight = Color(0xFF1D7F14)
+val RouteDirectBgDark = Color(0xFF1E3A24)
+val RouteDirectFgDark = Color(0xFF6CD368)
 
-val RouteRelayBgLight = Color(0xFFFEF3E2)
-val RouteRelayFgLight = Color(0xFFB45309)
-val RouteRelayBgDark = Color(0xFF342411)
-val RouteRelayFgDark = Color(0xFFFBBF24)
+val RouteRelayBgLight = Color(0xFFEBF1FF)
+val RouteRelayFgLight = Color(0xFF245BDB)
+val RouteRelayBgDark = Color(0xFF203354)
+val RouteRelayFgDark = Color(0xFF7AA3FF)
+
+private fun RgbColor.toComposeColor(): Color = Color(red = r, green = g, blue = b)
 
 @Immutable
 data class ReteExtendedColors(
@@ -69,94 +75,109 @@ data class ReteExtendedColors(
     val bannerBg: Color,
     val bannerFg: Color,
     val subtleDivider: Color,
+    val brandText: Color,
     val statusOnlineText: Color,
     val statusAwayText: Color,
     val statusBusyText: Color,
 )
 
-private val LightExtendedColors = ReteExtendedColors(
-    bubbleOutgoing = Color(0xFFFBECE8),
-    bubbleOutgoingText = Color(0xFF261814),
-    bubbleIncoming = WarmSurface,
-    bubbleIncomingBorder = WarmBorderSubtle,
-    bubbleIncomingText = WarmInk,
-    routeDirectBg = RouteDirectBgLight,
-    routeDirectFg = RouteDirectFgLight,
-    routeRelayBg = RouteRelayBgLight,
-    routeRelayFg = RouteRelayFgLight,
-    bannerBg = Color(0xFFFFF4EE),
-    bannerFg = Color(0xFF9A3412),
-    subtleDivider = WarmBorderSubtle,
-    statusOnlineText = Color(0xFF15803D),
-    statusAwayText = Color(0xFFB45309),
-    statusBusyText = Color(0xFFB91C1C),
-)
+private fun buildExtendedColors(accentHex: String, darkTheme: Boolean): ReteExtendedColors {
+    val derived = AppearancePrefs.deriveAccentTokens(accentHex, darkTheme)
+    return if (darkTheme) {
+        ReteExtendedColors(
+            bubbleOutgoing = derived.bubbleOutgoing.toComposeColor(),
+            bubbleOutgoingText = derived.bubbleOutgoingText.toComposeColor(),
+            bubbleIncoming = Color(0xFF242320),
+            bubbleIncomingBorder = DarkBorderSubtle,
+            bubbleIncomingText = DarkInk,
+            routeDirectBg = RouteDirectBgDark,
+            routeDirectFg = RouteDirectFgDark,
+            routeRelayBg = RouteRelayBgDark,
+            routeRelayFg = RouteRelayFgDark,
+            bannerBg = derived.bannerBg.toComposeColor(),
+            bannerFg = derived.bannerFg.toComposeColor(),
+            subtleDivider = DarkBorderSubtle,
+            brandText = derived.brandText.toComposeColor(),
+            statusOnlineText = Color(0xFF6CD368),
+            statusAwayText = Color(0xFFFFB156),
+            statusBusyText = Color(0xFFFF827D),
+        )
+    } else {
+        ReteExtendedColors(
+            bubbleOutgoing = derived.bubbleOutgoing.toComposeColor(),
+            bubbleOutgoingText = derived.bubbleOutgoingText.toComposeColor(),
+            bubbleIncoming = WarmSurface,
+            bubbleIncomingBorder = WarmBorderSubtle,
+            bubbleIncomingText = WarmInk,
+            routeDirectBg = RouteDirectBgLight,
+            routeDirectFg = RouteDirectFgLight,
+            routeRelayBg = RouteRelayBgLight,
+            routeRelayFg = RouteRelayFgLight,
+            bannerBg = derived.bannerBg.toComposeColor(),
+            bannerFg = derived.bannerFg.toComposeColor(),
+            subtleDivider = WarmBorderSubtle,
+            brandText = derived.brandText.toComposeColor(),
+            statusOnlineText = Color(0xFF1D7F14),
+            statusAwayText = Color(0xFFC86600),
+            statusBusyText = Color(0xFFD83931),
+        )
+    }
+}
 
-private val DarkExtendedColors = ReteExtendedColors(
-    bubbleOutgoing = Color(0xFF3E231C),
-    bubbleOutgoingText = Color(0xFFFCEBE6),
-    bubbleIncoming = Color(0xFF242320),
-    bubbleIncomingBorder = DarkBorderSubtle,
-    bubbleIncomingText = DarkInk,
-    routeDirectBg = RouteDirectBgDark,
-    routeDirectFg = RouteDirectFgDark,
-    routeRelayBg = RouteRelayBgDark,
-    routeRelayFg = RouteRelayFgDark,
-    bannerBg = Color(0xFF332018),
-    bannerFg = Color(0xFFFDBA9C),
-    subtleDivider = DarkBorderSubtle,
-    statusOnlineText = Color(0xFF4ADE80),
-    statusAwayText = Color(0xFFFBBF24),
-    statusBusyText = Color(0xFFF87171),
-)
+private val DefaultLightExtendedColors = buildExtendedColors(AppearancePrefs.DEFAULT_ACCENT_HEX, darkTheme = false)
 
-val LocalReteColors = staticCompositionLocalOf { LightExtendedColors }
+val LocalReteColors = staticCompositionLocalOf { DefaultLightExtendedColors }
 
-private val ReteLightColorScheme = lightColorScheme(
-    primary = ReteVermilion,
-    onPrimary = Color.White,
-    primaryContainer = ReteVermilionSoft,
-    onPrimaryContainer = Color(0xFF7A220E),
-    secondary = WarmInkMuted,
-    onSecondary = Color.White,
-    secondaryContainer = WarmSurfaceAlt,
-    onSecondaryContainer = WarmInk,
-    background = WarmCanvas,
-    onBackground = WarmInk,
-    surface = WarmSurface,
-    onSurface = WarmInk,
-    surfaceVariant = WarmSurfaceAlt,
-    onSurfaceVariant = WarmInkMuted,
-    outline = WarmBorder,
-    outlineVariant = WarmBorderSubtle,
-    error = Color(0xFFDC2626),
-    onError = Color.White,
-    errorContainer = Color(0xFFFEE2E2),
-    onErrorContainer = Color(0xFF991B1B),
-)
-
-private val ReteDarkColorScheme = darkColorScheme(
-    primary = ReteVermilionDark,
-    onPrimary = Color(0xFF3A0F05),
-    primaryContainer = ReteVermilionSoftDark,
-    onPrimaryContainer = Color(0xFFFFDBD2),
-    secondary = DarkInkMuted,
-    onSecondary = DarkCanvas,
-    secondaryContainer = DarkSurfaceAlt,
-    onSecondaryContainer = DarkInk,
-    background = DarkCanvas,
-    onBackground = DarkInk,
-    surface = DarkSurface,
-    onSurface = DarkInk,
-    surfaceVariant = DarkSurfaceAlt,
-    onSurfaceVariant = DarkInkMuted,
-    outline = DarkBorder,
-    outlineVariant = DarkBorderSubtle,
-    error = Color(0xFFF87171),
-    onError = Color(0xFF450A0A),
-    errorContainer = Color(0xFF451616),
-    onErrorContainer = Color(0xFFFECACA),
-)
+private fun buildColorScheme(accentHex: String, darkTheme: Boolean) = run {
+    val derived = AppearancePrefs.deriveAccentTokens(accentHex, darkTheme)
+    if (darkTheme) {
+        darkColorScheme(
+            primary = derived.brand.toComposeColor(),
+            onPrimary = derived.onBrand.toComposeColor(),
+            primaryContainer = derived.brandContainer.toComposeColor(),
+            onPrimaryContainer = derived.onBrandContainer.toComposeColor(),
+            secondary = DarkInkMuted,
+            onSecondary = DarkCanvas,
+            secondaryContainer = DarkSurfaceAlt,
+            onSecondaryContainer = DarkInk,
+            background = DarkCanvas,
+            onBackground = DarkInk,
+            surface = DarkSurface,
+            onSurface = DarkInk,
+            surfaceVariant = DarkSurfaceAlt,
+            onSurfaceVariant = DarkInkMuted,
+            outline = DarkBorder,
+            outlineVariant = DarkBorderSubtle,
+            error = Color(0xFFFF827D),
+            onError = Color(0xFF450A0A),
+            errorContainer = Color(0xFF422325),
+            onErrorContainer = Color(0xFFFECACA),
+        )
+    } else {
+        lightColorScheme(
+            primary = derived.brand.toComposeColor(),
+            onPrimary = derived.onBrand.toComposeColor(),
+            primaryContainer = derived.brandContainer.toComposeColor(),
+            onPrimaryContainer = derived.onBrandContainer.toComposeColor(),
+            secondary = WarmInkMuted,
+            onSecondary = Color.White,
+            secondaryContainer = WarmSurfaceAlt,
+            onSecondaryContainer = WarmInk,
+            background = WarmCanvas,
+            onBackground = WarmInk,
+            surface = WarmSurface,
+            onSurface = WarmInk,
+            surfaceVariant = WarmSurfaceAlt,
+            onSurfaceVariant = WarmInkMuted,
+            outline = WarmBorder,
+            outlineVariant = WarmBorderSubtle,
+            error = Color(0xFFD83931),
+            onError = Color.White,
+            errorContainer = Color(0xFFFEECEB),
+            onErrorContainer = Color(0xFF991B1B),
+        )
+    }
+}
 
 private val ReteTypography = Typography(
     titleLarge = TextStyle(
@@ -207,27 +228,26 @@ private val ReteTypography = Typography(
     ),
 )
 
-// Calm deterministic avatar tints matching modern enterprise office design.
+// Calm deterministic corporate avatar palette aligned with Desktop (`Avatar.tsx`).
 val AvatarPalette = listOf(
-    Color(0xFFD94826),
-    Color(0xFF2563EB),
-    Color(0xFF0D9488),
-    Color(0xFF7C3AED),
-    Color(0xFFCA8A04),
-    Color(0xFFDB2777),
-    Color(0xFF4F46E5),
-    Color(0xFF059669),
+    Color(0xFF3370FF),
+    Color(0xFF00A870),
+    Color(0xFF0097A7),
+    Color(0xFFE37318),
+    Color(0xFF4E5969),
 )
 
 @Composable
 fun ReteTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    accentHex: String = AppearancePrefs.DEFAULT_ACCENT_HEX,
     content: @Composable () -> Unit,
 ) {
-    val extended = if (darkTheme) DarkExtendedColors else LightExtendedColors
+    val extended = remember(accentHex, darkTheme) { buildExtendedColors(accentHex, darkTheme) }
+    val colorScheme = remember(accentHex, darkTheme) { buildColorScheme(accentHex, darkTheme) }
     CompositionLocalProvider(LocalReteColors provides extended) {
         MaterialTheme(
-            colorScheme = if (darkTheme) ReteDarkColorScheme else ReteLightColorScheme,
+            colorScheme = colorScheme,
             typography = ReteTypography,
             content = content,
         )

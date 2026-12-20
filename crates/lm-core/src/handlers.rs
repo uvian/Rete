@@ -467,11 +467,29 @@ async fn handle_incoming_read_receipt(
         }
     }
 
+    let is_own_other_device = peer.peer_user_id == local_uid && receipt.reader_uid == local_uid;
+    let mut had_unread = false;
+    if is_own_other_device {
+        had_unread = state
+            .storage
+            .get_conversation(local_conv_id.clone())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.unread_count > 0);
+        if had_unread {
+            let _ = state.storage.clear_unread(local_conv_id.clone()).await;
+        }
+    }
+
     if !existing_ids.is_empty() {
         let _ = state
             .storage
             .record_read_receipts(existing_ids.clone(), reader_hex, read_at)
             .await;
+    }
+
+    if !existing_ids.is_empty() || had_unread {
         state.emit(CoreEvent::ReadReceiptReceived {
             conv_id: local_conv_id,
             msg_ids: existing_ids,

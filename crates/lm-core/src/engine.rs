@@ -4461,11 +4461,18 @@ impl LimesCore {
     /// Updates local presence (`Online` / `Busy` / `Away` / `DoNotDisturb`), updates UDP beacons
     /// & Stream `0x01` profile, and pushes `ProfileSync` to online peers.
     pub async fn set_presence(&self, presence: PresenceStatus) -> Result<(), CoreError> {
-        if let Ok(mut prof) = self.state.profile.write() {
+        let now_ms = now_unix_ms().max(1);
+        let ver = {
+            let mut prof = self
+                .state
+                .profile
+                .write()
+                .map_err(|_| CoreError::ShuttingDown)?;
             prof.presence = presence;
             prof.profile_version = prof.profile_version.saturating_add(1);
-        }
-        let ver = self.state.local_profile_snapshot().profile_version;
+            prof.updated_at_ms = now_ms.max(prof.updated_at_ms.saturating_add(1));
+            prof.profile_version
+        };
         if let Ok(net) = self.state.net() {
             net.update_local_profile(|p| {
                 p.presence = presence;

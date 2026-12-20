@@ -334,6 +334,75 @@ impl From<MessageRecord> for FfiMessage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPollMode {
+    Single,
+    Multi,
+    Jielong,
+}
+
+impl From<FfiPollMode> for lm_core::PollMode {
+    fn from(v: FfiPollMode) -> Self {
+        match v {
+            FfiPollMode::Single => Self::Single,
+            FfiPollMode::Multi => Self::Multi,
+            FfiPollMode::Jielong => Self::Jielong,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiRaffleSubMode {
+    Draw,
+    Order,
+    Group,
+}
+
+impl From<FfiRaffleSubMode> for lm_core::RaffleSubMode {
+    fn from(v: FfiRaffleSubMode) -> Self {
+        match v {
+            FfiRaffleSubMode::Draw => Self::Draw,
+            FfiRaffleSubMode::Order => Self::Order,
+            FfiRaffleSubMode::Group => Self::Group,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiBlindBoxRevealMode {
+    Immediate,
+    AfterAllDrawn,
+}
+
+impl From<FfiBlindBoxRevealMode> for lm_core::BlindBoxRevealMode {
+    fn from(v: FfiBlindBoxRevealMode) -> Self {
+        match v {
+            FfiBlindBoxRevealMode::Immediate => Self::Immediate,
+            FfiBlindBoxRevealMode::AfterAllDrawn => Self::AfterAllDrawn,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiBroadcastStatus {
+    Delivered { delivered_devices: u32 },
+    QueuedOffline { offline_notice: Option<String> },
+    QueuedTransfer { transfer_id: String },
+    Failed { reason: String },
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiBroadcastRecipientOutcome {
+    pub user_id: String,
+    pub msg_id: Option<String>,
+    pub status: FfiBroadcastStatus,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiBroadcastReport {
+    pub outcomes: Vec<FfiBroadcastRecipientOutcome>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSendResult {
     pub msg_id: String,

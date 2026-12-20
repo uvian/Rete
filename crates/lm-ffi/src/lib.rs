@@ -470,6 +470,29 @@ impl ReteMobileEngine {
         })
     }
 
+    pub fn update_avatar(&self, avatar_bytes: Vec<u8>) -> Result<(), FfiError> {
+        if avatar_bytes.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "avatar bytes must not be empty; use clear_avatar() to reset".to_string(),
+            });
+        }
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            core.update_profile(None, None, None, None, Some(avatar_bytes))
+                .await?;
+            Ok(())
+        })
+    }
+
+    pub fn clear_avatar(&self) -> Result<(), FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            core.update_profile(None, None, None, None, Some(Vec::new()))
+                .await?;
+            Ok(())
+        })
+    }
+
     pub fn set_presence(&self, presence: FfiPresenceStatus) -> Result<(), FfiError> {
         let core = self.core_handle()?;
         self.block_on(async move {
@@ -721,6 +744,112 @@ impl ReteMobileEngine {
         })
     }
 
+    pub fn send_ack_notice(
+        &self,
+        conv_id: String,
+        title: String,
+        body: String,
+        reply_to_id: Option<String>,
+    ) -> Result<FfiSendResult, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let report = core
+                .send_ack_notice(conv_id, title, body, reply_to_id)
+                .await?;
+            Ok(map_send_report(report))
+        })
+    }
+
+    pub fn send_poll_card(
+        &self,
+        conv_id: String,
+        mode: FfiPollMode,
+        title: String,
+        description: String,
+        options: Vec<String>,
+        reply_to_id: Option<String>,
+    ) -> Result<FfiSendResult, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let report = core
+                .send_poll_card(
+                    conv_id,
+                    mode.into(),
+                    title,
+                    description,
+                    options,
+                    reply_to_id,
+                )
+                .await?;
+            Ok(map_send_report(report))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_signup_raffle_card(
+        &self,
+        conv_id: String,
+        title: String,
+        description: String,
+        sub_mode: FfiRaffleSubMode,
+        draw_count: u16,
+        group_count: u16,
+        max_participants: Option<u16>,
+        reply_to_id: Option<String>,
+    ) -> Result<FfiSendResult, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let report = core
+                .send_signup_raffle_card(
+                    conv_id,
+                    title,
+                    description,
+                    sub_mode.into(),
+                    draw_count,
+                    group_count,
+                    max_participants,
+                    reply_to_id,
+                )
+                .await?;
+            Ok(map_send_report(report))
+        })
+    }
+
+    pub fn send_blind_box_raffle_card(
+        &self,
+        conv_id: String,
+        title: String,
+        description: String,
+        pool: Vec<String>,
+        reveal_mode: FfiBlindBoxRevealMode,
+        reply_to_id: Option<String>,
+    ) -> Result<FfiSendResult, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let report = core
+                .send_blind_box_raffle_card(
+                    conv_id,
+                    title,
+                    description,
+                    pool,
+                    reveal_mode.into(),
+                    reply_to_id,
+                )
+                .await?;
+            Ok(map_send_report(report))
+        })
+    }
+
+    pub fn finalize_signup_raffle(&self, msg_id: String) -> Result<String, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.finalize_signup_raffle(msg_id).await?) })
+    }
+
+    pub fn reveal_blind_box_raffle(&self, msg_id: String) -> Result<String, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.reveal_blind_box_raffle(msg_id).await?) })
+    }
+
     pub fn join_signup_raffle(&self, msg_id: String) -> Result<String, FfiError> {
         let core = self.core_handle()?;
         self.block_on(async move { Ok(core.join_signup_raffle(msg_id).await?) })
@@ -785,13 +914,42 @@ impl ReteMobileEngine {
                     msg: format!("unsupported conversation id: {conv_id}"),
                 });
             };
-            Ok(FfiSendResult {
-                msg_id: report.msg_id,
-                conv_id: report.conv_id,
-                delivered_devices: sat_u32(report.delivered_devices),
-                queued_offline: report.queued_offline,
-                offline_notice: report.offline_notice,
-            })
+            Ok(map_send_report(report))
+        })
+    }
+
+    /// Group-less batch broadcast of a text message to multiple colleagues' DM conversations.
+    pub fn broadcast_text_message(
+        &self,
+        target_user_ids: Vec<String>,
+        text: String,
+    ) -> Result<FfiBroadcastReport, FfiError> {
+        let mut parsed = Vec::with_capacity(target_user_ids.len());
+        for raw in target_user_ids {
+            parsed.push(parse_hex_id(&raw, "target_user_ids[]")?);
+        }
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let report = core.broadcast_text_message(parsed, text).await?;
+            Ok(map_broadcast_report(report))
+        })
+    }
+
+    /// Group-less batch broadcast of a local file to multiple colleagues' DM conversations.
+    pub fn broadcast_file(
+        &self,
+        target_user_ids: Vec<String>,
+        file_path: String,
+    ) -> Result<FfiBroadcastReport, FfiError> {
+        let mut parsed = Vec::with_capacity(target_user_ids.len());
+        for raw in target_user_ids {
+            parsed.push(parse_hex_id(&raw, "target_user_ids[]")?);
+        }
+        let path = PathBuf::from(file_path.trim());
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let report = core.broadcast_file(parsed, path).await?;
+            Ok(map_broadcast_report(report))
         })
     }
 
@@ -1431,6 +1589,42 @@ fn spawn_event_bridge(
 
 fn sat_u32(val: usize) -> u32 {
     u32::try_from(val).unwrap_or(u32::MAX)
+}
+
+fn map_send_report(report: lm_core::SendMessageReport) -> FfiSendResult {
+    FfiSendResult {
+        msg_id: report.msg_id,
+        conv_id: report.conv_id,
+        delivered_devices: sat_u32(report.delivered_devices),
+        queued_offline: report.queued_offline,
+        offline_notice: report.offline_notice,
+    }
+}
+
+fn map_broadcast_report(report: lm_core::BroadcastReport) -> FfiBroadcastReport {
+    let outcomes = report
+        .outcomes
+        .into_iter()
+        .map(|o| FfiBroadcastRecipientOutcome {
+            user_id: id_to_hex(&o.user_id),
+            msg_id: o.msg_id,
+            status: match o.status {
+                lm_core::BroadcastStatus::Delivered { delivered_devices } => {
+                    FfiBroadcastStatus::Delivered {
+                        delivered_devices: sat_u32(delivered_devices),
+                    }
+                }
+                lm_core::BroadcastStatus::QueuedOffline { offline_notice } => {
+                    FfiBroadcastStatus::QueuedOffline { offline_notice }
+                }
+                lm_core::BroadcastStatus::QueuedTransfer { transfer_id } => {
+                    FfiBroadcastStatus::QueuedTransfer { transfer_id }
+                }
+                lm_core::BroadcastStatus::Failed(reason) => FfiBroadcastStatus::Failed { reason },
+            },
+        })
+        .collect();
+    FfiBroadcastReport { outcomes }
 }
 
 fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
@@ -2447,6 +2641,112 @@ mod tests {
         let convs = engine.list_conversations().expect("convs");
         assert!(convs.iter().any(|c| c.conv_id == format!("dm:{peer_a}")));
         assert!(!convs.iter().any(|c| c.conv_id == format!("dm:{peer_b}")));
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn avatar_cards_raffles_and_broadcast_exports_work() {
+        let dir = temp_data_dir("rete_ffi_s8d_exports");
+        let engine = start_isolated_test_engine(&dir, "S8D-Test").expect("engine should start");
+
+        // 1. Avatar update & clear.
+        assert!(matches!(
+            engine.update_avatar(Vec::new()),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        let png = b"\x89PNG\r\n\x1a\nfake-avatar-bytes".to_vec();
+        engine.update_avatar(png.clone()).expect("update avatar");
+        let p_with_avatar = engine.get_self_profile().expect("profile after avatar");
+        let avatar_hash = p_with_avatar
+            .avatar_hash
+            .as_deref()
+            .expect("avatar_hash must be populated");
+        assert_eq!(avatar_hash.len(), 64);
+        let cas_path = engine
+            .resolve_cas_file_path(avatar_hash.to_string())
+            .expect("resolve avatar")
+            .expect("cas file exists");
+        assert_eq!(std::fs::read(&cas_path).expect("read cas avatar"), png);
+        engine.clear_avatar().expect("clear avatar");
+        assert!(
+            engine
+                .get_self_profile()
+                .expect("profile cleared")
+                .avatar_hash
+                .is_none()
+        );
+
+        // 2. Collaborative cards (ack notice, poll, signup & blind-box raffles) in self chat.
+        let ack = engine
+            .send_ack_notice(
+                SELF_CONV_ID.to_string(),
+                "通知".into(),
+                "请确认".into(),
+                None,
+            )
+            .expect("send ack");
+        assert!(!ack.msg_id.is_empty());
+
+        let poll = engine
+            .send_poll_card(
+                SELF_CONV_ID.to_string(),
+                FfiPollMode::Single,
+                "选择时间".into(),
+                "".into(),
+                vec!["上午".into(), "下午".into()],
+                None,
+            )
+            .expect("send poll");
+        assert!(!poll.msg_id.is_empty());
+
+        let signup = engine
+            .send_signup_raffle_card(
+                SELF_CONV_ID.to_string(),
+                "报名抽签".into(),
+                "".into(),
+                FfiRaffleSubMode::Draw,
+                1,
+                2,
+                None,
+                None,
+            )
+            .expect("send signup raffle");
+        engine
+            .join_signup_raffle(signup.msg_id.clone())
+            .expect("join signup");
+        let finalized_json = engine
+            .finalize_signup_raffle(signup.msg_id)
+            .expect("finalize signup");
+        assert!(finalized_json.contains("\"finalized\":true"));
+
+        let blind = engine
+            .send_blind_box_raffle_card(
+                SELF_CONV_ID.to_string(),
+                "盲盒".into(),
+                "".into(),
+                vec!["一等奖".into(), "谢谢参与".into()],
+                FfiBlindBoxRevealMode::AfterAllDrawn,
+                None,
+            )
+            .expect("send blind box");
+        let revealed_json = engine
+            .reveal_blind_box_raffle(blind.msg_id)
+            .expect("reveal blind box");
+        assert!(revealed_json.contains("\"revealed_seed\":\""));
+
+        // 3. Broadcast text message queues offline for unknown colleague IDs.
+        let col_a = id_to_hex(&[0x11u8; 32]);
+        let col_b = id_to_hex(&[0x22u8; 32]);
+        let report = engine
+            .broadcast_text_message(vec![col_a, col_b], "群发通知".into())
+            .expect("broadcast text");
+        assert_eq!(report.outcomes.len(), 2);
+        assert!(report.outcomes.iter().all(|o| matches!(
+            o.status,
+            FfiBroadcastStatus::QueuedOffline { .. } | FfiBroadcastStatus::Delivered { .. }
+        )));
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

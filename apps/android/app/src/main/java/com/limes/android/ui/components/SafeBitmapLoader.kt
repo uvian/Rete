@@ -1,10 +1,14 @@
 package com.limes.android.ui.components
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.net.Uri
 import android.util.LruCache
 import androidx.exifinterface.media.ExifInterface
+import com.limes.android.core.FileUriHelper
+import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.math.max
 import kotlin.math.min
@@ -37,6 +41,8 @@ internal data class PanBounds(
 object SafeBitmapLoader {
     const val THUMBNAIL_MAX_DIM_PX = 720
     const val VIEWER_MAX_DIM_PX = 2048
+    const val AVATAR_MAX_DIM_PX = 512
+    const val MAX_AVATAR_BYTES = 512 * 1024
 
     private val maxCacheBytes: Int = run {
         val maxMemKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt().coerceAtLeast(16 * 1024)
@@ -213,6 +219,51 @@ object SafeBitmapLoader {
             source
         } catch (_: Throwable) {
             source
+        }
+    }
+
+    /**
+     * Copies a picked avatar [uri] temporarily, decodes with EXIF orientation correction,
+     * scales proportionally to at most [AVATAR_MAX_DIM_PX]x[AVATAR_MAX_DIM_PX], and compresses
+     * as JPEG until size <= [MAX_AVATAR_BYTES] (512 KiB). Must be called on `Dispatchers.IO`.
+     */
+    fun encodeAvatarBytes(context: Context, uri: Uri): Result<ByteArray> = runCatching {
+        val tempFile = FileUriHelper.copyUriToCache(context, uri).getOrThrow()
+        try {
+            val decoded = decodeSampledWithExif(tempFile.absolutePath, AVATAR_MAX_DIM_PX)
+                ?: error("无法解析所选头像图片")
+            var current = decoded
+            val qualitySteps = intArrayOf(88, 78, 66, 54, 42, 32)
+            try {
+                for (q in qualitySteps) {
+                    val out = ByteArrayOutputStream()
+                    current.compress(Bitmap.CompressFormat.JPEG, q, out)
+                    val bytes = out.toByteArray()
+                    if (bytes.isNotEmpty() && bytes.size <= MAX_AVATAR_BYTES) {
+                        return@runCatching bytes
+                    }
+                }
+                val w = (current.width * 2 / 3).coerceAtLeast(128)
+                val h = (current.height * 2 / 3).coerceAtLeast(128)
+                val smaller = Bitmap.createScaledBitmap(current, w, h, true)
+                if (smaller !== current) {
+                    current.recycle()
+                    current = smaller
+                }
+                val out = ByteArrayOutputStream()
+                current.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                val bytes = out.toByteArray()
+                require(bytes.isNotEmpty() && bytes.size <= MAX_AVATAR_BYTES) {
+                    "压缩后头像仍超过 512 KB，请选择其他图片"
+                }
+                bytes
+            } finally {
+                if (!current.isRecycled) {
+                    current.recycle()
+                }
+            }
+        } finally {
+            runCatching { tempFile.delete() }
         }
     }
 }

@@ -203,6 +203,7 @@ fun MessagesTabScreen(
                         timestampMs = selfConv.lastMsgAtMs,
                         unreadCount = selfConv.unreadCount,
                         seed = SELF_CONV_ID,
+                        avatarHash = null,
                         isSelfDeviceChat = true,
                         isGroup = false,
                         isPinned = true,
@@ -241,6 +242,7 @@ fun MessagesTabScreen(
                         timestampMs = conv.lastMsgAtMs,
                         unreadCount = conv.unreadCount,
                         seed = conv.convId,
+                        avatarHash = peer?.avatarHash,
                         isSelfDeviceChat = false,
                         isGroup = conv.convType == FfiConversationType.GROUP,
                         isPinned = conv.isPinned,
@@ -364,6 +366,7 @@ private fun ConversationRow(
     timestampMs: Long,
     unreadCount: Long,
     seed: String,
+    avatarHash: String?,
     isSelfDeviceChat: Boolean,
     isGroup: Boolean,
     isPinned: Boolean,
@@ -372,12 +375,13 @@ private fun ConversationRow(
     routeKind: FfiRouteKind,
     onClick: () -> Unit,
 ) {
+    val rowBg = if (isPinned) {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
     Surface(
-        color = if (isPinned) {
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
+        color = rowBg,
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick),
@@ -394,9 +398,11 @@ private fun ConversationRow(
                 size = 46.dp,
                 isSelfDeviceChat = isSelfDeviceChat,
                 isGroup = isGroup,
+                avatarHash = avatarHash,
                 showPresenceDot = !isSelfDeviceChat && !isGroup,
                 isOnline = isOnline,
                 presence = presence,
+                badgeBorderColor = MaterialTheme.colorScheme.surface,
             )
             Spacer(modifier = Modifier.width(12.dp))
             Column(

@@ -147,6 +147,30 @@ class ReteForegroundService : Service() {
                         }
                     }
 
+                    is FfiCoreEvent.ClipboardTextReceived -> {
+                        if (!ReteEngineHolder.isAppInForeground.value) {
+                            val state = ReteEngineHolder.uiState.value
+                            val redact = shouldRedactNotification(
+                                isAppLocked = state.isAppLocked,
+                                appLockEnabled = state.appLockEnabled,
+                                isDeviceLocked = isDeviceKeyguardLocked(),
+                            )
+                            val clipId = ReteEngineHolder.latestClipboardIdFor(
+                                ev.senderDid,
+                                ev.text,
+                                ev.sentAtMs.toLong(),
+                            )
+                            val deviceName = clipId?.let { ReteEngineHolder.findClipboardItem(it)?.senderDeviceName }
+                                ?: "我的电脑"
+                            postClipboardNotification(
+                                senderDeviceName = deviceName,
+                                previewText = ev.text,
+                                clipId = clipId,
+                                redact = redact,
+                            )
+                        }
+                    }
+
                     else -> Unit
                 }
             }
@@ -406,6 +430,68 @@ class ReteForegroundService : Service() {
         }
     }
 
+    private fun postClipboardNotification(
+        senderDeviceName: String,
+        previewText: String,
+        clipId: Long?,
+        redact: Boolean,
+    ) {
+        if (!canPostNotifications()) return
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            CLIPBOARD_NOTIFICATION_ID,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val publicVersion = buildPublicFallbackNotification(
+            channelId = CHANNEL_MESSAGES_ID,
+            body = "收到来自其他设备的剪贴板内容",
+            contentIntent = openAppIntent,
+        )
+        val builder = NotificationCompat.Builder(this, CHANNEL_MESSAGES_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(if (redact) "Rete" else "来自 $senderDeviceName 的剪贴板")
+            .setContentText(
+                if (redact) {
+                    "收到来自其他设备的剪贴板内容"
+                } else {
+                    previewText.replace('\n', ' ').trim().ifBlank { "（空白文本）" }
+                },
+            )
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
+            .setContentIntent(openAppIntent)
+
+        if (!redact && clipId != null) {
+            val copyIntent = PendingIntent.getActivity(
+                this,
+                CLIPBOARD_COPY_REQUEST_CODE,
+                Intent(this, MainActivity::class.java).apply {
+                    action = ACTION_COPY_CLIPBOARD
+                    data = Uri.Builder()
+                        .scheme("rete")
+                        .authority("clipboard")
+                        .appendPath(clipId.toString())
+                        .build()
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    putExtra(EXTRA_CLIPBOARD_ID, clipId)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(0, "复制内容", copyIntent)
+        }
+        runCatching {
+            nm.notify(CLIPBOARD_NOTIFICATION_TAG, CLIPBOARD_NOTIFICATION_ID, builder.build())
+        }.onFailure { err ->
+            Log.w(TAG, "Unable to post clipboard notification", err)
+        }
+    }
+
     private fun triggerVibration() {
         runCatching {
             val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -454,11 +540,16 @@ class ReteForegroundService : Service() {
         private const val STATUS_NOTIFICATION_ID = 1001
         private const val STATUS_REQUEST_CODE = 0
         private const val CHAT_NOTIFICATION_ID = 2001
+        const val CLIPBOARD_NOTIFICATION_ID = 2002
+        const val CLIPBOARD_NOTIFICATION_TAG = "clipboard"
+        private const val CLIPBOARD_COPY_REQUEST_CODE = 2003
 
         const val ACTION_STOP = "com.limes.android.action.STOP_SERVICE"
         const val ACTION_OPEN_CHAT = "com.limes.android.action.OPEN_CHAT"
+        const val ACTION_COPY_CLIPBOARD = "com.limes.android.action.COPY_CLIPBOARD"
         const val EXTRA_CONV_ID = "com.limes.android.extra.CONV_ID"
         const val EXTRA_CONV_TITLE = "com.limes.android.extra.CONV_TITLE"
+        const val EXTRA_CLIPBOARD_ID = "com.limes.android.extra.CLIPBOARD_ID"
         const val CHANNEL_SERVICE_ID = "rete_service_status"
         const val CHANNEL_MESSAGES_ID = "rete_messages"
         const val CHANNEL_NUDGE_ID = "rete_nudge"

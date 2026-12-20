@@ -4662,3 +4662,357 @@ async fn remove_contact_evicts_route_cleans_storage_and_emits_event() {
 
     alice.shutdown().await;
 }
+
+#[tokio::test]
+async fn same_account_dual_device_realtime_collab_read_presence_and_profile() {
+    let dir_pc = TempDir::new("s8d-pc");
+    let dir_phone = TempDir::new("s8d-phone");
+    let dir_bob = TempDir::new("s8d-bob");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_pc.path(),
+            "Alice",
+            "Alice-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_phone.path(),
+            "Unpaired-Phone",
+            "Alice-Phone",
+            DeviceType::Android,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_bob.path(),
+            "Bob",
+            "Bob-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+
+    let bob = nodes.pop().unwrap();
+    let phone = nodes.pop().unwrap();
+    let pc = nodes.pop().unwrap();
+
+    wait_for_peer(&pc, phone.device_id(), Duration::from_secs(6)).await;
+    wait_for_peer(&pc, bob.device_id(), Duration::from_secs(6)).await;
+    wait_for_peer(&phone, bob.device_id(), Duration::from_secs(6)).await;
+    wait_for_peer(&bob, pc.device_id(), Duration::from_secs(6)).await;
+
+    let qr = pc.create_pairing_qr().await.expect("create pairing qr");
+    phone.pair_with_qr(&qr).await.expect("pair phone");
+    assert_eq!(phone.user_id(), pc.user_id());
+
+    let paired_seen = wait_until(Duration::from_secs(6), || {
+        pc.online_devices_for_user(pc.user_id())
+            .contains(&phone.device_id())
+            && phone
+                .online_devices_for_user(phone.user_id())
+                .contains(&pc.device_id())
+            && bob
+                .online_devices_for_user(pc.user_id())
+                .contains(&phone.device_id())
+    })
+    .await;
+    assert!(paired_seen, "all three nodes must observe paired routes");
+
+    let mut pc_ev = pc.subscribe();
+    let mut phone_ev = phone.subscribe();
+    let mut bob_ev = bob.subscribe();
+
+    let dm_bob = dm_conv_id(&bob.user_id());
+
+    // 1. Direct message from PC to Bob mirrors live to Phone (without incrementing unread).
+    let sent = pc
+        .send_direct_message(bob.user_id(), "hi bob from pc".to_string(), None)
+        .await
+        .expect("pc send dm");
+    let phone_mirrored = wait_event(&mut phone_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == sent.msg_id => {
+            Some(message)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(phone_mirrored.conv_id, dm_bob);
+    assert_eq!(phone_mirrored.content, "hi bob from pc");
+    assert_eq!(
+        phone
+            .storage()
+            .get_conversation(dm_bob.clone())
+            .await
+            .unwrap()
+            .expect("phone dm_bob")
+            .unread_count,
+        0
+    );
+
+    // 2. Bob replies -> both PC & Phone increment unread to 1; PC marks read -> Phone clears unread to 0!
+    let reply = bob
+        .send_direct_message(pc.user_id(), "reply from bob".to_string(), None)
+        .await
+        .expect("bob reply");
+    let phone_got_reply = wait_event(&mut phone_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == reply.msg_id => {
+            Some(message)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(phone_got_reply.content, "reply from bob");
+    let pc_got_reply = wait_event(&mut pc_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == reply.msg_id => {
+            Some(message)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(pc_got_reply.content, "reply from bob");
+    let unread_deadline = Instant::now() + Duration::from_secs(4);
+    let mut phone_unread = 0i64;
+    while Instant::now() < unread_deadline {
+        phone_unread = phone
+            .storage()
+            .get_conversation(dm_bob.clone())
+            .await
+            .unwrap()
+            .map(|c| c.unread_count)
+            .unwrap_or(0);
+        if phone_unread == 1 {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(phone_unread, 1);
+
+    pc.mark_messages_read(dm_bob.clone(), vec![reply.msg_id.clone()])
+        .await
+        .expect("pc mark read");
+    let phone_read_ev = wait_event(&mut phone_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::ReadReceiptReceived {
+            conv_id,
+            reader_uid,
+            ..
+        } if conv_id == dm_bob && reader_uid == pc.user_id() => Some(conv_id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(phone_read_ev, dm_bob);
+    let cleared_deadline = Instant::now() + Duration::from_secs(4);
+    let mut phone_unread_after = 1i64;
+    while Instant::now() < cleared_deadline {
+        phone_unread_after = phone
+            .storage()
+            .get_conversation(dm_bob.clone())
+            .await
+            .unwrap()
+            .map(|c| c.unread_count)
+            .unwrap_or(-1);
+        if phone_unread_after == 0 {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        phone_unread_after, 0,
+        "reading on PC must immediately clear unread badge on Phone"
+    );
+
+    // 3. Poll card created on PC -> synced to Phone & Bob; PC votes & Phone re-votes -> live CardUpdated!
+    let poll_report = pc
+        .send_poll_card(
+            dm_bob.clone(),
+            lm_core::PollMode::Single,
+            "午餐吃什么".to_string(),
+            String::new(),
+            vec!["面条".to_string(), "米饭".to_string()],
+            None,
+        )
+        .await
+        .expect("pc send poll");
+    let _ = wait_event(&mut phone_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == poll_report.msg_id => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let _ = wait_event(&mut bob_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == poll_report.msg_id => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    pc.submit_card_action(
+        poll_report.msg_id.clone(),
+        lm_proto::CardActionKind::PollVote {
+            option_ids: vec!["opt_1".to_string()],
+        },
+    )
+    .await
+    .expect("pc vote");
+    let phone_vote_json = wait_event(&mut phone_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::CardUpdated {
+            msg_id, extra_json, ..
+        } if msg_id == poll_report.msg_id && extra_json.contains("opt_1") => Some(extra_json),
+        _ => None,
+    })
+    .await;
+    assert!(phone_vote_json.contains(&id_to_hex(&pc.user_id())));
+
+    phone
+        .submit_card_action(
+            poll_report.msg_id.clone(),
+            lm_proto::CardActionKind::PollVote {
+                option_ids: vec!["opt_2".to_string()],
+            },
+        )
+        .await
+        .expect("phone revote");
+    let pc_revote_json = wait_event(&mut pc_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::CardUpdated {
+            msg_id, extra_json, ..
+        } if msg_id == poll_report.msg_id && extra_json.contains("opt_2") => Some(extra_json),
+        _ => None,
+    })
+    .await;
+    assert!(pc_revote_json.contains("opt_2"));
+
+    // 4. Signup raffle created on PC -> Bob joins -> PC finalizes -> Phone receives live CardUpdated!
+    let raffle_report = pc
+        .send_signup_raffle_card(
+            dm_bob.clone(),
+            "值班抽签".to_string(),
+            String::new(),
+            lm_core::RaffleSubMode::Draw,
+            1,
+            2,
+            None,
+            None,
+        )
+        .await
+        .expect("pc send raffle");
+    let _ = wait_event(&mut phone_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == raffle_report.msg_id => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let _ = wait_event(&mut bob_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::MessageReceived { message, .. } if message.msg_id == raffle_report.msg_id => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    bob.join_signup_raffle(raffle_report.msg_id.clone())
+        .await
+        .expect("bob join raffle");
+    let _ = wait_event(&mut pc_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::CardUpdated {
+            msg_id, extra_json, ..
+        } if msg_id == raffle_report.msg_id && extra_json.contains(&id_to_hex(&bob.user_id())) => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let _ = wait_event(&mut phone_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::CardUpdated {
+            msg_id, extra_json, ..
+        } if msg_id == raffle_report.msg_id && extra_json.contains(&id_to_hex(&bob.user_id())) => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    pc.finalize_signup_raffle(raffle_report.msg_id.clone())
+        .await
+        .expect("pc finalize raffle");
+    let phone_finalized = wait_event(&mut phone_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::CardUpdated {
+            msg_id, extra_json, ..
+        } if msg_id == raffle_report.msg_id && extra_json.contains("\"finalized\":true") => {
+            Some(extra_json)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(phone_finalized.contains("\"finalized\":true"));
+
+    // 5. Presence & Profile sync bidirectionally without broadcast loops.
+    pc.set_presence(PresenceStatus::DoNotDisturb)
+        .await
+        .expect("pc set DND");
+    let phone_presence = wait_event(&mut phone_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::PresenceChanged { presence } if presence == PresenceStatus::DoNotDisturb => {
+            Some(presence)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(phone_presence, PresenceStatus::DoNotDisturb);
+    assert_eq!(phone.presence(), PresenceStatus::DoNotDisturb);
+
+    // Ensure no ping-pong broadcast loop emits duplicate PresenceChanged events.
+    sleep(Duration::from_millis(200)).await;
+    let mut looped_presence = 0usize;
+    while let Ok(ev) = pc_ev.try_recv() {
+        if matches!(ev, CoreEvent::PresenceChanged { .. }) {
+            looped_presence += 1;
+        }
+    }
+    assert_eq!(
+        looped_presence, 1,
+        "PC should only see its own single PresenceChanged"
+    );
+    while let Ok(ev) = phone_ev.try_recv() {
+        assert!(
+            !matches!(ev, CoreEvent::PresenceChanged { .. }),
+            "Phone must not receive duplicate PresenceChanged from broadcast loop"
+        );
+    }
+
+    let new_avatar = b"\x89PNG\r\n\x1a\ns8d-avatar-phone-bytes".to_vec();
+    let expected_hash = id_to_hex(&blake3_hash(&new_avatar));
+    phone
+        .update_profile(
+            Some("Alice-Mobile".to_string()),
+            Some("Design".to_string()),
+            Some("On the go".to_string()),
+            None,
+            Some(new_avatar),
+        )
+        .await
+        .expect("phone update profile");
+    let pc_profile_ev = wait_event(&mut pc_ev, Duration::from_secs(6), |ev| match ev {
+        CoreEvent::SelfProfileUpdated {
+            display_name,
+            department,
+            avatar_hash,
+            status_text,
+            ..
+        } if display_name == "Alice-Mobile" => {
+            Some((display_name, department, avatar_hash, status_text))
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(pc_profile_ev.1, "Design");
+    assert_eq!(pc_profile_ev.2.as_deref(), Some(expected_hash.as_str()));
+    assert_eq!(pc_profile_ev.3, "On the go");
+    assert_eq!(pc.presence(), PresenceStatus::DoNotDisturb);
+
+    pc.shutdown().await;
+    phone.shutdown().await;
+    bob.shutdown().await;
+}

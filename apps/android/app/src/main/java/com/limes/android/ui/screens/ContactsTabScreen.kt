@@ -1,6 +1,9 @@
 package com.limes.android.ui.screens
 
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -11,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -21,20 +25,28 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderShared
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PeopleOutline
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -57,8 +69,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.limes.android.core.FileUriHelper
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
+import com.limes.android.ffi.FfiBroadcastStatus
 import com.limes.android.ffi.FfiPeerInfo
 import com.limes.android.ffi.FfiPeerRoute
 import com.limes.android.ui.components.AvatarBadge
@@ -69,7 +83,9 @@ import com.limes.android.ui.components.RouteChip
 import com.limes.android.ui.components.SectionCard
 import com.limes.android.ui.components.presenceLabel
 import com.limes.android.ui.theme.reteColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 const val DEFAULT_PEER_PORT = 47682
 
@@ -140,6 +156,7 @@ fun ContactsTabScreen(
     var selectedPeer by remember { mutableStateOf<FfiPeerInfo?>(null) }
     var showManualConnect by remember { mutableStateOf(false) }
     var showTeamPasscode by remember { mutableStateOf(false) }
+    var showBroadcastSheet by remember { mutableStateOf(false) }
     var showRemarkDialogFor by remember { mutableStateOf<FfiPeerInfo?>(null) }
     var showNudgeDialogFor by remember { mutableStateOf<FfiPeerInfo?>(null) }
     var blockBusyUid by remember { mutableStateOf<String?>(null) }
@@ -166,32 +183,48 @@ fun ContactsTabScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        // Quick action bar: Manual IP, Team Passphrase, Shared Cabinet
+        // Quick action bar: 2x2 balanced grid (Manual IP, Team Passphrase, Shared Cabinet, Batch Broadcast)
         Surface(color = MaterialTheme.colorScheme.surface) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                QuickActionTile(
-                    icon = Icons.Rounded.AddLink,
-                    label = "手动连接",
-                    onClick = { showManualConnect = true },
-                    modifier = Modifier.weight(1f),
-                )
-                QuickActionTile(
-                    icon = Icons.Rounded.Key,
-                    label = "团队暗号",
-                    onClick = { showTeamPasscode = true },
-                    modifier = Modifier.weight(1f),
-                )
-                QuickActionTile(
-                    icon = Icons.Rounded.FolderShared,
-                    label = "共享柜",
-                    onClick = onOpenSharedCabinets,
-                    modifier = Modifier.weight(1f),
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    QuickActionTile(
+                        icon = Icons.Rounded.AddLink,
+                        label = "手动连接",
+                        onClick = { showManualConnect = true },
+                        modifier = Modifier.weight(1f),
+                    )
+                    QuickActionTile(
+                        icon = Icons.Rounded.Key,
+                        label = "团队暗号",
+                        onClick = { showTeamPasscode = true },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    QuickActionTile(
+                        icon = Icons.Rounded.FolderShared,
+                        label = "共享柜",
+                        onClick = onOpenSharedCabinets,
+                        modifier = Modifier.weight(1f),
+                    )
+                    QuickActionTile(
+                        icon = Icons.Rounded.Campaign,
+                        label = "批量群发",
+                        onClick = { showBroadcastSheet = true },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
         HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
@@ -292,9 +325,11 @@ fun ContactsTabScreen(
                         name = displayName,
                         seed = peer.userId,
                         size = 56.dp,
+                        avatarHash = peer.avatarHash,
                         showPresenceDot = true,
                         isOnline = peer.isOnline,
                         presence = peer.presence,
+                        badgeBorderColor = MaterialTheme.colorScheme.surface,
                     )
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(
@@ -504,6 +539,13 @@ fun ContactsTabScreen(
         )
     }
 
+    if (showBroadcastSheet) {
+        BroadcastBottomSheet(
+            colleagues = colleagues.filter { !it.isBlocked },
+            onDismiss = { showBroadcastSheet = false },
+        )
+    }
+
     showRemarkDialogFor?.let { peer ->
         RemarkEditDialog(
             peer = peer,
@@ -618,9 +660,11 @@ private fun ContactRow(
                 name = name,
                 seed = peer.userId,
                 size = 44.dp,
+                avatarHash = peer.avatarHash,
                 showPresenceDot = true,
                 isOnline = peer.isOnline,
                 presence = peer.presence,
+                badgeBorderColor = MaterialTheme.colorScheme.surface,
             )
             Spacer(modifier = Modifier.width(12.dp))
             Column(
@@ -912,4 +956,326 @@ fun NudgeSendDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         },
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BroadcastBottomSheet(
+    colleagues: List<FfiPeerInfo>,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedUserIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var mode by remember { mutableStateOf("text") } // "text" | "file"
+    var messageText by remember { mutableStateOf("") }
+    var pickedFileUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var pickedFileName by remember { mutableStateOf<String?>(null) }
+    var sending by remember { mutableStateOf(false) }
+    var resultSummary by remember { mutableStateOf<String?>(null) }
+
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        pickedFileUri = uri
+        scope.launch {
+            pickedFileName = withContext(Dispatchers.IO) {
+                FileUriHelper.peekDisplayName(context, uri)
+            }
+        }
+    }
+
+    val filtered = remember(colleagues, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) colleagues else {
+            colleagues.filter {
+                it.displayName.lowercase().contains(q) ||
+                    it.remark.lowercase().contains(q) ||
+                    it.department.lowercase().contains(q)
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!sending) onDismiss() },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("批量群发（免建群）", style = MaterialTheme.typography.titleLarge)
+
+            val summary = resultSummary
+            if (summary != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.reteColors.brandText,
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
+                Button(
+                    onClick = onDismiss,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("完成")
+                }
+                return@Column
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = mode == "text",
+                    onClick = { mode = "text" },
+                    label = { Text("群发文字") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.reteColors.brandText,
+                    ),
+                )
+                FilterChip(
+                    selected = mode == "file",
+                    onClick = { mode = "file" },
+                    label = { Text("群发文件") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.reteColors.brandText,
+                    ),
+                )
+                Spacer(modifier = Modifier.weight(1f))
+                Text(
+                    text = "已选 ${selectedUserIds.size} 人",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (mode == "text") {
+                OutlinedTextField(
+                    value = messageText,
+                    onValueChange = { messageText = it },
+                    enabled = !sending,
+                    label = { Text("群发内容（独立发送至每位同事单聊）") },
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                OutlinedButton(
+                    enabled = !sending,
+                    onClick = { filePicker.launch(arrayOf("*/*")) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = pickedFileName ?: "选择要群发的本地文件",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("搜索同事姓名或部门") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "清除", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    enabled = !sending,
+                    onClick = {
+                        selectedUserIds = colleagues.filter { it.isOnline }.map { it.userId }.toSet()
+                    },
+                ) { Text("全选在线") }
+                if (selectedUserIds.isNotEmpty()) {
+                    TextButton(enabled = !sending, onClick = { selectedUserIds = emptySet() }) {
+                        Text("清空")
+                    }
+                }
+            }
+
+            if (filtered.isEmpty()) {
+                Text(
+                    text = "暂无可选同事",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 12.dp),
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp),
+                ) {
+                    items(filtered, key = { it.userId }) { peer ->
+                        val checked = peer.userId in selectedUserIds
+                        val name = peer.remark.ifBlank { peer.displayName }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !sending) {
+                                    selectedUserIds = if (checked) {
+                                        selectedUserIds - peer.userId
+                                    } else {
+                                        selectedUserIds + peer.userId
+                                    }
+                                }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { isChecked ->
+                                    selectedUserIds = if (isChecked) {
+                                        selectedUserIds + peer.userId
+                                    } else {
+                                        selectedUserIds - peer.userId
+                                    }
+                                },
+                                enabled = !sending,
+                            )
+                            AvatarBadge(
+                                name = name,
+                                seed = peer.userId,
+                                size = 34.dp,
+                                avatarHash = peer.avatarHash,
+                                showPresenceDot = true,
+                                isOnline = peer.isOnline,
+                                presence = peer.presence,
+                                badgeBorderColor = MaterialTheme.colorScheme.surface,
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = listOfNotNull(
+                                        presenceLabel(peer.isOnline, peer.presence),
+                                        peer.department.takeIf { it.isNotBlank() },
+                                    ).joinToString(" · "),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            val canSend = !sending && selectedUserIds.isNotEmpty() && (
+                (mode == "text" && messageText.isNotBlank()) ||
+                    (mode == "file" && pickedFileUri != null)
+                )
+            Button(
+                enabled = canSend,
+                onClick = {
+                    val targets = selectedUserIds.toList()
+                    sending = true
+                    scope.launch {
+                        val res = if (mode == "text") {
+                            ReteEngineHolder.broadcastTextMessage(targets, messageText.trim())
+                        } else {
+                            val uri = pickedFileUri ?: return@launch
+                            val copyRes = withContext(Dispatchers.IO) {
+                                FileUriHelper.copyUriToCache(context, uri)
+                            }
+                            val cachedFile = copyRes.getOrElse { err ->
+                                sending = false
+                                Toast.makeText(
+                                    context,
+                                    ErrorHumanizer.humanize(err, "读取所选文件失败"),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                return@launch
+                            }
+                            ReteEngineHolder.broadcastFile(targets, cachedFile.absolutePath)
+                        }
+                        res.onSuccess { report ->
+                            var delivered = 0
+                            var offline = 0
+                            var queued = 0
+                            var failed = 0
+                            report.outcomes.forEach { o ->
+                                when (o.status) {
+                                    is FfiBroadcastStatus.Delivered -> delivered++
+                                    is FfiBroadcastStatus.QueuedOffline -> offline++
+                                    is FfiBroadcastStatus.QueuedTransfer -> queued++
+                                    is FfiBroadcastStatus.Failed -> failed++
+                                }
+                            }
+                            val parts = buildList {
+                                if (delivered > 0) add("实时送达 $delivered")
+                                if (offline > 0) add("离线暂存 $offline")
+                                if (queued > 0) add("传输队列 $queued")
+                                if (failed > 0) add("失败 $failed")
+                            }
+                            resultSummary = "已向 ${report.outcomes.size} 位同事发起群发\n${parts.joinToString(" · ").ifEmpty { "已完成" }}"
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                context,
+                                ErrorHumanizer.humanize(err, "群发失败，请重试"),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        sending = false
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (sending) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("发送中…")
+                } else {
+                    Text(if (mode == "text") "发送给 ${selectedUserIds.size} 位同事" else "群发文件给 ${selectedUserIds.size} 位同事")
+                }
+            }
+        }
+    }
 }

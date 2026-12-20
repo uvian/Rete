@@ -853,6 +853,28 @@ internal open class UniffiVTableCallbackInterfaceCoreEventListener(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -881,10 +903,16 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_lm_ffi_fn_method_retemobileengine_add_manual_peer(`ptr`: Pointer,`ip`: RustBuffer.ByValue,`port`: Short,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_broadcast_file(`ptr`: Pointer,`targetUserIds`: RustBuffer.ByValue,`filePath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_broadcast_text_message(`ptr`: Pointer,`targetUserIds`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_browse_remote_share(`ptr`: Pointer,`peerDeviceId`: RustBuffer.ByValue,`shareId`: RustBuffer.ByValue,`relPath`: RustBuffer.ByValue,`passcode`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_cancel_transfer(`ptr`: Pointer,`transferId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
+    fun uniffi_lm_ffi_fn_method_retemobileengine_clear_avatar(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_lm_ffi_fn_method_retemobileengine_clear_event_listener(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_lm_ffi_fn_method_retemobileengine_confirm_pairing(`ptr`: Pointer,`payload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -896,6 +924,8 @@ internal interface UniffiLib : Library {
     fun uniffi_lm_ffi_fn_method_retemobileengine_discover_remote_share_cabinets(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_draw_blind_box_lot(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_finalize_signup_raffle(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_get_app_lock_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -947,19 +977,31 @@ internal interface UniffiLib : Library {
     ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_reject_incoming_file(`ptr`: Pointer,`transferId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_lm_ffi_fn_method_retemobileengine_remove_contact(`ptr`: Pointer,`userId`: RustBuffer.ByValue,`deleteChatHistory`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_reset_app_lock_with_recovery(`ptr`: Pointer,`recoveryCode`: RustBuffer.ByValue,`newPin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_resolve_cas_file_path(`ptr`: Pointer,`hashHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_resume_transfer(`ptr`: Pointer,`transferId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
+    fun uniffi_lm_ffi_fn_method_retemobileengine_reveal_blind_box_raffle(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_revoke_device(`ptr`: Pointer,`deviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_search_messages(`ptr`: Pointer,`query`: RustBuffer.ByValue,`convId`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_send_ack_notice(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`body`: RustBuffer.ByValue,`replyToId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_send_blind_box_raffle_card(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`description`: RustBuffer.ByValue,`pool`: RustBuffer.ByValue,`revealMode`: RustBuffer.ByValue,`replyToId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_send_file(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`filePath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_send_nudge(`ptr`: Pointer,`targetUserId`: RustBuffer.ByValue,`convId`: RustBuffer.ByValue,`message`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_send_poll_card(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`description`: RustBuffer.ByValue,`options`: RustBuffer.ByValue,`replyToId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_send_signup_raffle_card(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`description`: RustBuffer.ByValue,`subMode`: RustBuffer.ByValue,`drawCount`: Short,`groupCount`: Short,`maxParticipants`: RustBuffer.ByValue,`replyToId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_send_text(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`replyToId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -986,6 +1028,8 @@ internal interface UniffiLib : Library {
     fun uniffi_lm_ffi_fn_method_retemobileengine_toggle_reaction(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,`emoji`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_update_android_wifi_hint(`ptr`: Pointer,`name`: RustBuffer.ByValue,`ip`: RustBuffer.ByValue,`netmask`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_lm_ffi_fn_method_retemobileengine_update_avatar(`ptr`: Pointer,`avatarBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_lm_ffi_fn_method_retemobileengine_update_profile(`ptr`: Pointer,`displayName`: RustBuffer.ByValue,`department`: RustBuffer.ByValue,`statusText`: RustBuffer.ByValue,`offlineNotice`: RustBuffer.ByValue,`avatarBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1117,9 +1161,15 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_add_manual_peer(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_broadcast_file(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_broadcast_text_message(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_browse_remote_share(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_cancel_transfer(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_clear_avatar(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_clear_event_listener(
     ): Short
@@ -1132,6 +1182,8 @@ internal interface UniffiLib : Library {
     fun uniffi_lm_ffi_checksum_method_retemobileengine_discover_remote_share_cabinets(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_draw_blind_box_lot(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_finalize_signup_raffle(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_get_app_lock_status(
     ): Short
@@ -1183,19 +1235,31 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_reject_incoming_file(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_remove_contact(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_reset_app_lock_with_recovery(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_resolve_cas_file_path(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_resume_transfer(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_reveal_blind_box_raffle(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_revoke_device(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_search_messages(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_send_ack_notice(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_send_blind_box_raffle_card(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_send_file(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_send_nudge(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_send_poll_card(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_send_signup_raffle_card(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_send_text(
     ): Short
@@ -1222,6 +1286,8 @@ internal interface UniffiLib : Library {
     fun uniffi_lm_ffi_checksum_method_retemobileengine_toggle_reaction(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_update_android_wifi_hint(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_update_avatar(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_update_profile(
     ): Short
@@ -1258,10 +1324,19 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_add_manual_peer() != 32043.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_broadcast_file() != 60678.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_broadcast_text_message() != 43863.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_browse_remote_share() != 35233.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_cancel_transfer() != 59176.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_clear_avatar() != 7917.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_clear_event_listener() != 25944.toShort()) {
@@ -1280,6 +1355,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_draw_blind_box_lot() != 9047.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_finalize_signup_raffle() != 49421.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_get_app_lock_status() != 13875.toShort()) {
@@ -1357,6 +1435,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_reject_incoming_file() != 19290.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_remove_contact() != 63021.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_reset_app_lock_with_recovery() != 15080.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1366,16 +1447,31 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_resume_transfer() != 55067.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_reveal_blind_box_raffle() != 62357.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_revoke_device() != 17192.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_search_messages() != 50674.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_ack_notice() != 4776.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_blind_box_raffle_card() != 27937.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_file() != 55563.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_nudge() != 56898.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_poll_card() != 42968.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_signup_raffle_card() != 47776.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_text() != 29982.toShort()) {
@@ -1415,6 +1511,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_update_android_wifi_hint() != 52677.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_update_avatar() != 20307.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_update_profile() != 31479.toShort()) {
@@ -1867,9 +1966,21 @@ public interface ReteMobileEngineInterface {
      */
     fun `addManualPeer`(`ip`: kotlin.String, `port`: kotlin.UShort): FfiPeerRoute
     
+    /**
+     * Group-less batch broadcast of a local file to multiple colleagues' DM conversations.
+     */
+    fun `broadcastFile`(`targetUserIds`: List<kotlin.String>, `filePath`: kotlin.String): FfiBroadcastReport
+    
+    /**
+     * Group-less batch broadcast of a text message to multiple colleagues' DM conversations.
+     */
+    fun `broadcastTextMessage`(`targetUserIds`: List<kotlin.String>, `text`: kotlin.String): FfiBroadcastReport
+    
     fun `browseRemoteShare`(`peerDeviceId`: kotlin.String, `shareId`: kotlin.String, `relPath`: kotlin.String, `passcode`: kotlin.String?): FfiShareListResponse
     
     fun `cancelTransfer`(`transferId`: kotlin.String): kotlin.Boolean
+    
+    fun `clearAvatar`()
     
     /**
      * Clears the registered event listener (e.g., when tearing down callbacks).
@@ -1885,6 +1996,8 @@ public interface ReteMobileEngineInterface {
     fun `discoverRemoteShareCabinets`(): List<FfiRemoteShareCabinet>
     
     fun `drawBlindBoxLot`(`msgId`: kotlin.String): kotlin.String
+    
+    fun `finalizeSignupRaffle`(`msgId`: kotlin.String): kotlin.String
     
     fun `getAppLockStatus`(): FfiAppLockStatus
     
@@ -1955,6 +2068,8 @@ public interface ReteMobileEngineInterface {
     
     fun `rejectIncomingFile`(`transferId`: kotlin.String)
     
+    fun `removeContact`(`userId`: kotlin.String, `deleteChatHistory`: kotlin.Boolean): kotlin.Boolean
+    
     fun `resetAppLockWithRecovery`(`recoveryCode`: kotlin.String, `newPin`: kotlin.String?): FfiAppLockResetResult
     
     fun `resolveCasFilePath`(`hashHex`: kotlin.String): kotlin.String?
@@ -1964,9 +2079,15 @@ public interface ReteMobileEngineInterface {
      */
     fun `resumeTransfer`(`transferId`: kotlin.String): kotlin.Boolean
     
+    fun `revealBlindBoxRaffle`(`msgId`: kotlin.String): kotlin.String
+    
     fun `revokeDevice`(`deviceId`: kotlin.String): kotlin.Boolean
     
     fun `searchMessages`(`query`: kotlin.String, `convId`: kotlin.String?, `limit`: kotlin.UInt): List<FfiMessage>
+    
+    fun `sendAckNotice`(`convId`: kotlin.String, `title`: kotlin.String, `body`: kotlin.String, `replyToId`: kotlin.String?): FfiSendResult
+    
+    fun `sendBlindBoxRaffleCard`(`convId`: kotlin.String, `title`: kotlin.String, `description`: kotlin.String, `pool`: List<kotlin.String>, `revealMode`: FfiBlindBoxRevealMode, `replyToId`: kotlin.String?): FfiSendResult
     
     /**
      * Enqueues a file located at a real filesystem path (copied from Android `ContentResolver`
@@ -1975,6 +2096,10 @@ public interface ReteMobileEngineInterface {
     fun `sendFile`(`convId`: kotlin.String, `filePath`: kotlin.String): FfiQueuedTransfer
     
     fun `sendNudge`(`targetUserId`: kotlin.String, `convId`: kotlin.String?, `message`: kotlin.String): FfiNudgeAck
+    
+    fun `sendPollCard`(`convId`: kotlin.String, `mode`: FfiPollMode, `title`: kotlin.String, `description`: kotlin.String, `options`: List<kotlin.String>, `replyToId`: kotlin.String?): FfiSendResult
+    
+    fun `sendSignupRaffleCard`(`convId`: kotlin.String, `title`: kotlin.String, `description`: kotlin.String, `subMode`: FfiRaffleSubMode, `drawCount`: kotlin.UShort, `groupCount`: kotlin.UShort, `maxParticipants`: kotlin.UShort?, `replyToId`: kotlin.String?): FfiSendResult
     
     /**
      * Sends a text message to `self`, `dm:<user_id_hex>`, or `grp:<group_id>`.
@@ -2017,6 +2142,8 @@ public interface ReteMobileEngineInterface {
      * returns empty or is blocked by OEM SELinux rules. Passing empty `ip` clears the hint.
      */
     fun `updateAndroidWifiHint`(`name`: kotlin.String, `ip`: kotlin.String, `netmask`: kotlin.String)
+    
+    fun `updateAvatar`(`avatarBytes`: kotlin.ByteArray)
     
     fun `updateProfile`(`displayName`: kotlin.String?, `department`: kotlin.String?, `statusText`: kotlin.String?, `offlineNotice`: kotlin.String?, `avatarBytes`: kotlin.ByteArray?)
     
@@ -2144,6 +2271,38 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    /**
+     * Group-less batch broadcast of a local file to multiple colleagues' DM conversations.
+     */
+    @Throws(FfiException::class)override fun `broadcastFile`(`targetUserIds`: List<kotlin.String>, `filePath`: kotlin.String): FfiBroadcastReport {
+            return FfiConverterTypeFfiBroadcastReport.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_broadcast_file(
+        it, FfiConverterSequenceString.lower(`targetUserIds`),FfiConverterString.lower(`filePath`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Group-less batch broadcast of a text message to multiple colleagues' DM conversations.
+     */
+    @Throws(FfiException::class)override fun `broadcastTextMessage`(`targetUserIds`: List<kotlin.String>, `text`: kotlin.String): FfiBroadcastReport {
+            return FfiConverterTypeFfiBroadcastReport.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_broadcast_text_message(
+        it, FfiConverterSequenceString.lower(`targetUserIds`),FfiConverterString.lower(`text`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `browseRemoteShare`(`peerDeviceId`: kotlin.String, `shareId`: kotlin.String, `relPath`: kotlin.String, `passcode`: kotlin.String?): FfiShareListResponse {
             return FfiConverterTypeFfiShareListResponse.lift(
     callWithPointer {
@@ -2167,6 +2326,18 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     }
     )
     }
+    
+
+    
+    @Throws(FfiException::class)override fun `clearAvatar`()
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_clear_avatar(
+        it, _status)
+}
+    }
+    
     
 
     
@@ -2241,6 +2412,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_draw_blind_box_lot(
+        it, FfiConverterString.lower(`msgId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `finalizeSignupRaffle`(`msgId`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_finalize_signup_raffle(
         it, FfiConverterString.lower(`msgId`),_status)
 }
     }
@@ -2588,6 +2772,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    @Throws(FfiException::class)override fun `removeContact`(`userId`: kotlin.String, `deleteChatHistory`: kotlin.Boolean): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_remove_contact(
+        it, FfiConverterString.lower(`userId`),FfiConverterBoolean.lower(`deleteChatHistory`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `resetAppLockWithRecovery`(`recoveryCode`: kotlin.String, `newPin`: kotlin.String?): FfiAppLockResetResult {
             return FfiConverterTypeFfiAppLockResetResult.lift(
     callWithPointer {
@@ -2630,6 +2827,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    @Throws(FfiException::class)override fun `revealBlindBoxRaffle`(`msgId`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_reveal_blind_box_raffle(
+        it, FfiConverterString.lower(`msgId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `revokeDevice`(`deviceId`: kotlin.String): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     callWithPointer {
@@ -2649,6 +2859,32 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_search_messages(
         it, FfiConverterString.lower(`query`),FfiConverterOptionalString.lower(`convId`),FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `sendAckNotice`(`convId`: kotlin.String, `title`: kotlin.String, `body`: kotlin.String, `replyToId`: kotlin.String?): FfiSendResult {
+            return FfiConverterTypeFfiSendResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_send_ack_notice(
+        it, FfiConverterString.lower(`convId`),FfiConverterString.lower(`title`),FfiConverterString.lower(`body`),FfiConverterOptionalString.lower(`replyToId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `sendBlindBoxRaffleCard`(`convId`: kotlin.String, `title`: kotlin.String, `description`: kotlin.String, `pool`: List<kotlin.String>, `revealMode`: FfiBlindBoxRevealMode, `replyToId`: kotlin.String?): FfiSendResult {
+            return FfiConverterTypeFfiSendResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_send_blind_box_raffle_card(
+        it, FfiConverterString.lower(`convId`),FfiConverterString.lower(`title`),FfiConverterString.lower(`description`),FfiConverterSequenceString.lower(`pool`),FfiConverterTypeFfiBlindBoxRevealMode.lower(`revealMode`),FfiConverterOptionalString.lower(`replyToId`),_status)
 }
     }
     )
@@ -2679,6 +2915,32 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_send_nudge(
         it, FfiConverterString.lower(`targetUserId`),FfiConverterOptionalString.lower(`convId`),FfiConverterString.lower(`message`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `sendPollCard`(`convId`: kotlin.String, `mode`: FfiPollMode, `title`: kotlin.String, `description`: kotlin.String, `options`: List<kotlin.String>, `replyToId`: kotlin.String?): FfiSendResult {
+            return FfiConverterTypeFfiSendResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_send_poll_card(
+        it, FfiConverterString.lower(`convId`),FfiConverterTypeFfiPollMode.lower(`mode`),FfiConverterString.lower(`title`),FfiConverterString.lower(`description`),FfiConverterSequenceString.lower(`options`),FfiConverterOptionalString.lower(`replyToId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `sendSignupRaffleCard`(`convId`: kotlin.String, `title`: kotlin.String, `description`: kotlin.String, `subMode`: FfiRaffleSubMode, `drawCount`: kotlin.UShort, `groupCount`: kotlin.UShort, `maxParticipants`: kotlin.UShort?, `replyToId`: kotlin.String?): FfiSendResult {
+            return FfiConverterTypeFfiSendResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_send_signup_raffle_card(
+        it, FfiConverterString.lower(`convId`),FfiConverterString.lower(`title`),FfiConverterString.lower(`description`),FfiConverterTypeFfiRaffleSubMode.lower(`subMode`),FfiConverterUShort.lower(`drawCount`),FfiConverterUShort.lower(`groupCount`),FfiConverterOptionalUShort.lower(`maxParticipants`),FfiConverterOptionalString.lower(`replyToId`),_status)
 }
     }
     )
@@ -2863,6 +3125,18 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    @Throws(FfiException::class)override fun `updateAvatar`(`avatarBytes`: kotlin.ByteArray)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_update_avatar(
+        it, FfiConverterByteArray.lower(`avatarBytes`),_status)
+}
+    }
+    
+    
+
+    
     @Throws(FfiException::class)override fun `updateProfile`(`displayName`: kotlin.String?, `department`: kotlin.String?, `statusText`: kotlin.String?, `offlineNotice`: kotlin.String?, `avatarBytes`: kotlin.ByteArray?)
         = 
     callWithPointer {
@@ -2984,6 +3258,70 @@ public object FfiConverterTypeFfiAppLockStatus: FfiConverterRustBuffer<FfiAppLoc
     override fun write(value: FfiAppLockStatus, buf: ByteBuffer) {
             FfiConverterBoolean.write(value.`enabled`, buf)
             FfiConverterBoolean.write(value.`locked`, buf)
+    }
+}
+
+
+
+data class FfiBroadcastRecipientOutcome (
+    var `userId`: kotlin.String, 
+    var `msgId`: kotlin.String?, 
+    var `status`: FfiBroadcastStatus
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBroadcastRecipientOutcome: FfiConverterRustBuffer<FfiBroadcastRecipientOutcome> {
+    override fun read(buf: ByteBuffer): FfiBroadcastRecipientOutcome {
+        return FfiBroadcastRecipientOutcome(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterTypeFfiBroadcastStatus.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiBroadcastRecipientOutcome) = (
+            FfiConverterString.allocationSize(value.`userId`) +
+            FfiConverterOptionalString.allocationSize(value.`msgId`) +
+            FfiConverterTypeFfiBroadcastStatus.allocationSize(value.`status`)
+    )
+
+    override fun write(value: FfiBroadcastRecipientOutcome, buf: ByteBuffer) {
+            FfiConverterString.write(value.`userId`, buf)
+            FfiConverterOptionalString.write(value.`msgId`, buf)
+            FfiConverterTypeFfiBroadcastStatus.write(value.`status`, buf)
+    }
+}
+
+
+
+data class FfiBroadcastReport (
+    var `outcomes`: List<FfiBroadcastRecipientOutcome>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBroadcastReport: FfiConverterRustBuffer<FfiBroadcastReport> {
+    override fun read(buf: ByteBuffer): FfiBroadcastReport {
+        return FfiBroadcastReport(
+            FfiConverterSequenceTypeFfiBroadcastRecipientOutcome.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiBroadcastReport) = (
+            FfiConverterSequenceTypeFfiBroadcastRecipientOutcome.allocationSize(value.`outcomes`)
+    )
+
+    override fun write(value: FfiBroadcastReport, buf: ByteBuffer) {
+            FfiConverterSequenceTypeFfiBroadcastRecipientOutcome.write(value.`outcomes`, buf)
     }
 }
 
@@ -4210,6 +4548,146 @@ public object FfiConverterTypeFfiTransfer: FfiConverterRustBuffer<FfiTransfer> {
 
 
 
+enum class FfiBlindBoxRevealMode {
+    
+    IMMEDIATE,
+    AFTER_ALL_DRAWN;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBlindBoxRevealMode: FfiConverterRustBuffer<FfiBlindBoxRevealMode> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiBlindBoxRevealMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiBlindBoxRevealMode) = 4UL
+
+    override fun write(value: FfiBlindBoxRevealMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+sealed class FfiBroadcastStatus {
+    
+    data class Delivered(
+        val `deliveredDevices`: kotlin.UInt) : FfiBroadcastStatus() {
+        companion object
+    }
+    
+    data class QueuedOffline(
+        val `offlineNotice`: kotlin.String?) : FfiBroadcastStatus() {
+        companion object
+    }
+    
+    data class QueuedTransfer(
+        val `transferId`: kotlin.String) : FfiBroadcastStatus() {
+        companion object
+    }
+    
+    data class Failed(
+        val `reason`: kotlin.String) : FfiBroadcastStatus() {
+        companion object
+    }
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBroadcastStatus : FfiConverterRustBuffer<FfiBroadcastStatus>{
+    override fun read(buf: ByteBuffer): FfiBroadcastStatus {
+        return when(buf.getInt()) {
+            1 -> FfiBroadcastStatus.Delivered(
+                FfiConverterUInt.read(buf),
+                )
+            2 -> FfiBroadcastStatus.QueuedOffline(
+                FfiConverterOptionalString.read(buf),
+                )
+            3 -> FfiBroadcastStatus.QueuedTransfer(
+                FfiConverterString.read(buf),
+                )
+            4 -> FfiBroadcastStatus.Failed(
+                FfiConverterString.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: FfiBroadcastStatus) = when(value) {
+        is FfiBroadcastStatus.Delivered -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterUInt.allocationSize(value.`deliveredDevices`)
+            )
+        }
+        is FfiBroadcastStatus.QueuedOffline -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterOptionalString.allocationSize(value.`offlineNotice`)
+            )
+        }
+        is FfiBroadcastStatus.QueuedTransfer -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`transferId`)
+            )
+        }
+        is FfiBroadcastStatus.Failed -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+        }
+    }
+
+    override fun write(value: FfiBroadcastStatus, buf: ByteBuffer) {
+        when(value) {
+            is FfiBroadcastStatus.Delivered -> {
+                buf.putInt(1)
+                FfiConverterUInt.write(value.`deliveredDevices`, buf)
+                Unit
+            }
+            is FfiBroadcastStatus.QueuedOffline -> {
+                buf.putInt(2)
+                FfiConverterOptionalString.write(value.`offlineNotice`, buf)
+                Unit
+            }
+            is FfiBroadcastStatus.QueuedTransfer -> {
+                buf.putInt(3)
+                FfiConverterString.write(value.`transferId`, buf)
+                Unit
+            }
+            is FfiBroadcastStatus.Failed -> {
+                buf.putInt(4)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+
 enum class FfiConversationType {
     
     SELF_CHAT,
@@ -5250,6 +5728,37 @@ public object FfiConverterTypeFfiMessageType: FfiConverterRustBuffer<FfiMessageT
 
 
 
+enum class FfiPollMode {
+    
+    SINGLE,
+    MULTI,
+    JIELONG;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPollMode: FfiConverterRustBuffer<FfiPollMode> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiPollMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiPollMode) = 4UL
+
+    override fun write(value: FfiPollMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 enum class FfiPresenceStatus {
     
     ONLINE,
@@ -5274,6 +5783,37 @@ public object FfiConverterTypeFfiPresenceStatus: FfiConverterRustBuffer<FfiPrese
     override fun allocationSize(value: FfiPresenceStatus) = 4UL
 
     override fun write(value: FfiPresenceStatus, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiRaffleSubMode {
+    
+    DRAW,
+    ORDER,
+    GROUP;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRaffleSubMode: FfiConverterRustBuffer<FfiRaffleSubMode> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiRaffleSubMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiRaffleSubMode) = 4UL
+
+    override fun write(value: FfiRaffleSubMode, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -5466,6 +6006,38 @@ public object FfiConverterTypeCoreEventListener: FfiConverterCallbackInterface<C
 /**
  * @suppress
  */
+public object FfiConverterOptionalUShort: FfiConverterRustBuffer<kotlin.UShort?> {
+    override fun read(buf: ByteBuffer): kotlin.UShort? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterUShort.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.UShort?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterUShort.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.UShort?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterUShort.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalLong: FfiConverterRustBuffer<kotlin.Long?> {
     override fun read(buf: ByteBuffer): kotlin.Long? {
         if (buf.get().toInt() == 0) {
@@ -5612,6 +6184,34 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterString.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiBroadcastRecipientOutcome: FfiConverterRustBuffer<List<FfiBroadcastRecipientOutcome>> {
+    override fun read(buf: ByteBuffer): List<FfiBroadcastRecipientOutcome> {
+        val len = buf.getInt()
+        return List<FfiBroadcastRecipientOutcome>(len) {
+            FfiConverterTypeFfiBroadcastRecipientOutcome.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiBroadcastRecipientOutcome>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiBroadcastRecipientOutcome.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiBroadcastRecipientOutcome>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiBroadcastRecipientOutcome.write(it, buf)
         }
     }
 }

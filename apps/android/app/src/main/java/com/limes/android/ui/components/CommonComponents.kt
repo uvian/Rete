@@ -1,8 +1,10 @@
 package com.limes.android.ui.components
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,28 +19,44 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Smartphone
-import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.limes.android.core.ReteEngineHolder
 import com.limes.android.ffi.FfiDeviceType
 import com.limes.android.ffi.FfiPresenceStatus
 import com.limes.android.ffi.FfiRouteKind
@@ -46,9 +64,12 @@ import com.limes.android.ui.theme.AvatarPalette
 import com.limes.android.ui.theme.StatusAway
 import com.limes.android.ui.theme.StatusBusy
 import com.limes.android.ui.theme.StatusDnd
+import com.limes.android.ui.theme.StatusInvisible
 import com.limes.android.ui.theme.StatusMuted
 import com.limes.android.ui.theme.StatusOnline
 import com.limes.android.ui.theme.reteColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -63,7 +84,7 @@ fun presenceColor(isOnline: Boolean, presence: FfiPresenceStatus): Color {
         FfiPresenceStatus.BUSY -> StatusBusy
         FfiPresenceStatus.AWAY -> StatusAway
         FfiPresenceStatus.DO_NOT_DISTURB -> StatusDnd
-        FfiPresenceStatus.INVISIBLE -> StatusMuted
+        FfiPresenceStatus.INVISIBLE -> StatusInvisible
     }
 }
 
@@ -78,6 +99,60 @@ fun presenceLabel(isOnline: Boolean, presence: FfiPresenceStatus): String {
     }
 }
 
+/**
+ * Crisp vector presence indicator 100% matching Desktop `Avatar.tsx` (`PresenceBadge`):
+ * - `DO_NOT_DISTURB`: red circle (#D83931) with white rounded horizontal bar.
+ * - `INVISIBLE`: muted gray hollow ring (#8F959E).
+ * - `ONLINE` / `BUSY` / `AWAY`: solid colored circle (#2EA121 / #F54A45 / #FF8800).
+ */
+@Composable
+fun PresenceBadge(
+    presence: FfiPresenceStatus,
+    modifier: Modifier = Modifier,
+    size: Dp = 10.dp,
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val scale = this.size.minDimension / 16f
+        val center = Offset(this.size.width / 2f, this.size.height / 2f)
+        when (presence) {
+            FfiPresenceStatus.DO_NOT_DISTURB -> {
+                drawCircle(color = StatusDnd, radius = 8f * scale, center = center)
+                drawRoundRect(
+                    color = Color.White,
+                    topLeft = Offset(center.x - 4.8f * scale, center.y - 1.4f * scale),
+                    size = Size(width = 9.6f * scale, height = 2.8f * scale),
+                    cornerRadius = CornerRadius(1.4f * scale, 1.4f * scale),
+                )
+            }
+
+            FfiPresenceStatus.INVISIBLE -> {
+                drawCircle(
+                    color = StatusInvisible,
+                    radius = 6f * scale,
+                    center = center,
+                    style = Stroke(width = 2.4f * scale),
+                )
+            }
+
+            FfiPresenceStatus.ONLINE -> {
+                drawCircle(color = StatusOnline, radius = 8f * scale, center = center)
+            }
+
+            FfiPresenceStatus.BUSY -> {
+                drawCircle(color = StatusBusy, radius = 8f * scale, center = center)
+            }
+
+            FfiPresenceStatus.AWAY -> {
+                drawCircle(color = StatusAway, radius = 8f * scale, center = center)
+            }
+        }
+    }
+}
+
+private val GRAYSCALE_FILTER = ColorFilter.colorMatrix(
+    ColorMatrix().apply { setToSaturation(0f) },
+)
+
 fun avatarColorFor(seed: String): Color {
     if (seed.isEmpty()) return AvatarPalette.first()
     val idx = abs(seed.hashCode()) % AvatarPalette.size
@@ -85,9 +160,17 @@ fun avatarColorFor(seed: String): Color {
 }
 
 fun initialFor(name: String): String {
-    val trimmed = name.trim()
-    if (trimmed.isEmpty()) return "R"
-    return trimmed.first().uppercaseChar().toString()
+    val clean = name.trim()
+    if (clean.isEmpty()) return "LM"
+    // Match Desktop `initialsOf`: Chinese 2-4 char names show the last 2 characters cleanly.
+    if (clean.length in 2..4 && clean.all { it in '\u4E00'..'\u9FA5' }) {
+        return clean.takeLast(2)
+    }
+    val parts = clean.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (parts.size >= 2) {
+        return "${parts[0].first()}${parts[1].first()}".uppercase(Locale.US)
+    }
+    return clean.take(2).uppercase(Locale.US)
 }
 
 fun formatBytes(bytes: Long): String {
@@ -150,56 +233,110 @@ fun AvatarBadge(
     size: Dp = 44.dp,
     isSelfDeviceChat: Boolean = false,
     isGroup: Boolean = false,
+    avatarHash: String? = null,
     showPresenceDot: Boolean = false,
     isOnline: Boolean = false,
     presence: FfiPresenceStatus = FfiPresenceStatus.ONLINE,
+    badgeBorderColor: Color = MaterialTheme.colorScheme.surface,
 ) {
+    val normalizedHash = avatarHash?.trim()?.takeIf { it.isNotEmpty() }
+    var avatarBitmap by remember(normalizedHash, isSelfDeviceChat, isGroup) {
+        mutableStateOf<Bitmap?>(null)
+    }
+
+    LaunchedEffect(normalizedHash, isSelfDeviceChat, isGroup) {
+        if (isSelfDeviceChat || isGroup || normalizedHash == null) {
+            avatarBitmap = null
+            return@LaunchedEffect
+        }
+        val path = ReteEngineHolder.resolveCasFilePath(normalizedHash)
+        avatarBitmap = if (path != null) {
+            withContext(Dispatchers.IO) {
+                SafeBitmapLoader.loadThumbnail(path, maxDimPx = 256)
+            }
+        } else {
+            null
+        }
+    }
+
+    val isDarkSurface = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    // Match Desktop `Avatar.tsx`: offline or invisible users softly gray out without a badge dot.
+    val isGrayedOut = !isSelfDeviceChat && !isGroup && (!isOnline || presence == FfiPresenceStatus.INVISIBLE)
+    val showActiveBadge = showPresenceDot && !isGrayedOut
+
     val bgColor = when {
         isSelfDeviceChat -> MaterialTheme.colorScheme.primary
-        isGroup -> Color(0xFF475569)
+        isGroup -> Color(0xFF0097A7)
+        isGrayedOut -> if (isDarkSurface) Color(0xFF5F6368) else Color(0xFF9AA0A6)
         else -> avatarColorFor(seed)
     }
+    val fgColor = when {
+        isSelfDeviceChat -> MaterialTheme.colorScheme.onPrimary
+        isGrayedOut && isDarkSurface -> Color(0xFFE5E7EB)
+        else -> Color.White
+    }
+
+    val badgeSize = (size * 0.28f).coerceIn(10.dp, 15.dp)
+    val cutoutPad = 2.dp
+    val loadedBmp = avatarBitmap
 
     Box(modifier = modifier.size(size)) {
         Box(
             modifier = Modifier
                 .size(size)
-                .clip(RoundedCornerShape(12.dp))
-                .background(bgColor),
+                .clip(CircleShape)
+                .background(if (loadedBmp != null) MaterialTheme.colorScheme.surface else bgColor),
             contentAlignment = Alignment.Center,
         ) {
             when {
+                loadedBmp != null -> {
+                    val img = remember(loadedBmp) { loadedBmp.asImageBitmap() }
+                    Image(
+                        bitmap = img,
+                        contentDescription = name,
+                        contentScale = ContentScale.Crop,
+                        colorFilter = if (isGrayedOut) GRAYSCALE_FILTER else null,
+                        modifier = Modifier
+                            .size(size)
+                            .clip(CircleShape)
+                            .alpha(if (isGrayedOut) 0.75f else 1f),
+                    )
+                }
+
                 isSelfDeviceChat -> Icon(
                     imageVector = Icons.Rounded.Devices,
                     contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(size * 0.52f),
+                    tint = fgColor,
+                    modifier = Modifier.size(size * 0.50f),
                 )
 
                 isGroup -> Icon(
                     imageVector = Icons.Rounded.Groups,
                     contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(size * 0.55f),
+                    tint = fgColor,
+                    modifier = Modifier.size(size * 0.52f),
                 )
 
                 else -> Text(
                     text = initialFor(name),
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = (size.value * 0.40f).sp,
+                    color = fgColor,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = (size.value * 0.34f).coerceIn(11f, 20f).sp,
+                    maxLines = 1,
                 )
             }
         }
-        if (showPresenceDot) {
+        if (showActiveBadge) {
             Box(
                 modifier = Modifier
-                    .size(12.dp)
                     .align(Alignment.BottomEnd)
+                    .size(badgeSize + cutoutPad * 2)
                     .clip(CircleShape)
-                    .background(presenceColor(isOnline, presence))
-                    .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape),
-            )
+                    .background(badgeBorderColor),
+                contentAlignment = Alignment.Center,
+            ) {
+                PresenceBadge(presence = presence, size = badgeSize)
+            }
         }
     }
 }

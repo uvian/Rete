@@ -833,22 +833,26 @@ impl SharedCoreState {
                 }
 
                 // Re-check LWW under the write lock so concurrent ProfileSync updates cannot regress.
-                let applied_in_mem = if let Ok(mut prof) = self.profile.write() {
+                let (applied_in_mem, presence_changed) = if let Ok(mut prof) = self.profile.write()
+                {
                     let still_newer = profile.profile_version > prof.profile_version
                         || (profile.profile_version == prof.profile_version
                             && incoming_ts > prof.updated_at_ms);
+                    let mut pres_changed = false;
                     if still_newer {
+                        pres_changed = prof.presence != profile.presence;
                         prof.display_name = profile.display_name.clone();
                         prof.department = profile.department.clone();
                         prof.avatar_hash = parsed_avatar_hash;
+                        prof.presence = profile.presence;
                         prof.status_text = profile.status_text.clone();
                         prof.offline_notice = profile.offline_notice.clone();
                         prof.profile_version = profile.profile_version;
                         prof.updated_at_ms = incoming_ts;
                     }
-                    still_newer
+                    (still_newer, pres_changed)
                 } else {
-                    false
+                    (false, false)
                 };
 
                 if applied_in_mem {
@@ -864,16 +868,23 @@ impl SharedCoreState {
                     // Hot-update live QUIC Stream 0x01 profile & UDP DiscoveryBeacon parameters.
                     if let Ok(net) = self.net() {
                         net.update_local_profile(|p| {
+                            p.presence = profile.presence;
                             p.profile_version = profile.profile_version;
                         });
                         net.update_discovery_profile(|p| {
                             p.display_name = profile.display_name.clone();
                             p.department = profile.department.clone();
+                            p.presence = profile.presence;
                             p.status_text = profile.status_text.clone();
                             p.profile_version = profile.profile_version;
                         });
                     }
 
+                    if presence_changed {
+                        self.emit(CoreEvent::PresenceChanged {
+                            presence: profile.presence,
+                        });
+                    }
                     self.emit(CoreEvent::SelfProfileUpdated {
                         display_name: profile.display_name.clone(),
                         department: profile.department.clone(),
