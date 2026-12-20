@@ -1729,7 +1729,7 @@ export function App() {
     if (!isTauriRuntime()) {
       setUpdateStatus((prev) =>
         prev ?? {
-          current_version: "0.1.0",
+          current_version: "0.1.1",
           target_platform: "windows-x86_64",
           shared_release: null,
           available_update: null,

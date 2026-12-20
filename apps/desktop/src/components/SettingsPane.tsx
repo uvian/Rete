@@ -3592,7 +3592,7 @@ export function SettingsPane({
       }
 
       case "about": {
-        const currentVer = updateStatus?.current_version ?? "0.1.0";
+        const currentVer = updateStatus?.current_version ?? "0.1.1";
         const available = updateStatus?.available_update ?? null;
         const shared = updateStatus?.shared_release ?? null;
         const phase = updateStatus?.download_phase ?? "idle";
