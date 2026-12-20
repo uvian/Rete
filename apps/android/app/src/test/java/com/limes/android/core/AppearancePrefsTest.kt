@@ -99,4 +99,40 @@ class AppearancePrefsTest {
         }
         assertNotNull(AppearancePrefs.parseHexRgb("invalid"))
     }
+
+    @Test
+    fun parseThemeModeHandlesKnownValuesAndFallbacks() {
+        assertEquals(ThemeMode.SYSTEM, AppearancePrefs.DEFAULT_THEME_MODE)
+        assertEquals("system", ThemeMode.SYSTEM.id)
+        assertEquals("跟随系统", ThemeMode.SYSTEM.label)
+        assertEquals("light", ThemeMode.LIGHT.id)
+        assertEquals("浅色", ThemeMode.LIGHT.label)
+        assertEquals("dark", ThemeMode.DARK.id)
+        assertEquals("深色", ThemeMode.DARK.label)
+
+        assertEquals(ThemeMode.SYSTEM, AppearancePrefs.parseThemeMode("system"))
+        assertEquals(ThemeMode.LIGHT, AppearancePrefs.parseThemeMode("light"))
+        assertEquals(ThemeMode.DARK, AppearancePrefs.parseThemeMode("dark"))
+
+        assertEquals(ThemeMode.LIGHT, AppearancePrefs.parseThemeMode("  LIGHT  "))
+        assertEquals(ThemeMode.DARK, AppearancePrefs.parseThemeMode("Dark"))
+        assertEquals(ThemeMode.SYSTEM, AppearancePrefs.parseThemeMode("SyStEm"))
+
+        assertEquals(ThemeMode.SYSTEM, AppearancePrefs.parseThemeMode(null))
+        assertEquals(ThemeMode.SYSTEM, AppearancePrefs.parseThemeMode(""))
+        assertEquals(ThemeMode.SYSTEM, AppearancePrefs.parseThemeMode("   "))
+        assertEquals(ThemeMode.SYSTEM, AppearancePrefs.parseThemeMode("sepia"))
+    }
+
+    @Test
+    fun resolveIsDarkMatchesThemeModeAndSystemSetting() {
+        assertFalse(AppearancePrefs.resolveIsDark(ThemeMode.SYSTEM, systemDark = false))
+        assertTrue(AppearancePrefs.resolveIsDark(ThemeMode.SYSTEM, systemDark = true))
+
+        assertFalse(AppearancePrefs.resolveIsDark(ThemeMode.LIGHT, systemDark = false))
+        assertFalse(AppearancePrefs.resolveIsDark(ThemeMode.LIGHT, systemDark = true))
+
+        assertTrue(AppearancePrefs.resolveIsDark(ThemeMode.DARK, systemDark = false))
+        assertTrue(AppearancePrefs.resolveIsDark(ThemeMode.DARK, systemDark = true))
+    }
 }

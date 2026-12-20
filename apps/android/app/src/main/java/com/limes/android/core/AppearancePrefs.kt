@@ -48,13 +48,27 @@ data class DerivedAccentPalette(
 )
 
 /**
- * Local appearance preference store (accent color hex) matching Desktop `appearance.ts` aesthetics.
+ * App color theme preference persisted locally (aligned with Desktop appearance settings).
+ */
+enum class ThemeMode(
+    val id: String,
+    val label: String,
+) {
+    SYSTEM("system", "跟随系统"),
+    LIGHT("light", "浅色"),
+    DARK("dark", "深色"),
+}
+
+/**
+ * Local appearance preference store (accent color hex & theme mode) matching Desktop `appearance.ts` aesthetics.
  */
 object AppearancePrefs {
     private const val PREFS_NAME = "rete_appearance_prefs"
     private const val KEY_ACCENT_HEX = "accent_hex"
+    private const val KEY_THEME_MODE = "theme_mode"
 
     const val DEFAULT_ACCENT_HEX = "#D94826"
+    val DEFAULT_THEME_MODE: ThemeMode = ThemeMode.SYSTEM
 
     val ACCENT_PRESETS: List<AccentPreset> = listOf(
         AccentPreset(id = "rete-vermilion", label = "瑞特朱红", hex = "#D94826"),
@@ -81,6 +95,27 @@ object AppearancePrefs {
     }
 
     fun resetAccentHex(context: Context): String = setAccentHex(context, DEFAULT_ACCENT_HEX)
+
+    fun getThemeMode(context: Context): ThemeMode {
+        val raw = prefs(context).getString(KEY_THEME_MODE, DEFAULT_THEME_MODE.id)
+        return parseThemeMode(raw)
+    }
+
+    fun setThemeMode(context: Context, mode: ThemeMode): ThemeMode {
+        prefs(context).edit().putString(KEY_THEME_MODE, mode.id).apply()
+        return mode
+    }
+
+    fun parseThemeMode(raw: String?): ThemeMode {
+        val clean = raw?.trim()?.lowercase(java.util.Locale.US) ?: return DEFAULT_THEME_MODE
+        return ThemeMode.entries.firstOrNull { it.id == clean } ?: DEFAULT_THEME_MODE
+    }
+
+    fun resolveIsDark(mode: ThemeMode, systemDark: Boolean): Boolean = when (mode) {
+        ThemeMode.SYSTEM -> systemDark
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    }
 
     fun presetLabelFor(hex: String): String? {
         val normalized = normalizeHexColor(hex) ?: return null

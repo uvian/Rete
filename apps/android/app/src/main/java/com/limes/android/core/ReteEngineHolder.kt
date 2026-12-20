@@ -97,6 +97,7 @@ data class ReteUiState(
     val eventCount: Long = 0L,
     val defaultSaveDir: String = "",
     val accentHex: String = AppearancePrefs.DEFAULT_ACCENT_HEX,
+    val themeMode: ThemeMode = AppearancePrefs.DEFAULT_THEME_MODE,
     val appLockEnabled: Boolean = false,
     val appLockCoreLocked: Boolean = false,
     val appLockBiometricUnlocked: Boolean = false,
@@ -471,6 +472,7 @@ object ReteEngineHolder {
         val timeoutSecs = AppLockPrefs.getLockTimeoutSeconds(appContext)
         val cachedLockEnabled = AppLockPrefs.isCachedLockEnabled(appContext)
         val savedAccentHex = AppearancePrefs.getAccentHex(appContext)
+        val savedThemeMode = AppearancePrefs.getThemeMode(appContext)
         if (defaultSaveDirPath.isEmpty()) {
             val saveDir = File(appContext.filesDir, "rete_data/files").apply { mkdirs() }
             defaultSaveDirPath = saveDir.absolutePath
@@ -479,6 +481,7 @@ object ReteEngineHolder {
             it.copy(
                 defaultSaveDir = defaultSaveDirPath,
                 accentHex = savedAccentHex,
+                themeMode = savedThemeMode,
                 appLockBiometricEnabled = bioEnabled,
                 appLockTimeoutSeconds = timeoutSecs,
                 // Always restore cached lock state while engine is null to prevent cold/restart flashes.
@@ -1017,6 +1020,12 @@ object ReteEngineHolder {
         return normalized
     }
 
+    fun setThemeMode(context: Context, mode: ThemeMode): ThemeMode {
+        val saved = AppearancePrefs.setThemeMode(context, mode)
+        _uiState.update { it.copy(themeMode = saved) }
+        return saved
+    }
+
     fun dismissClipboardBanner(id: Long? = null) {
         _incomingClipboardBanner.update { current ->
             if (id == null || current?.id == id) null else current
@@ -1341,6 +1350,8 @@ object ReteEngineHolder {
                         defaultSaveDir = defaultSaveDirPath,
                         accentHex = ctx?.let { AppearancePrefs.getAccentHex(it) }
                             ?: AppearancePrefs.DEFAULT_ACCENT_HEX,
+                        themeMode = ctx?.let { AppearancePrefs.getThemeMode(it) }
+                            ?: AppearancePrefs.DEFAULT_THEME_MODE,
                         appLockEnabled = cachedLockEnabled,
                         appLockCoreLocked = cachedLockEnabled,
                         appLockBiometricEnabled = bioEnabled,

@@ -12,6 +12,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,15 +37,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentPasteGo
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lan
+import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -69,6 +73,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -99,6 +104,7 @@ import com.limes.android.core.AppearancePrefs
 import com.limes.android.core.BiometricAvailability
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
+import com.limes.android.core.ThemeMode
 import com.limes.android.ffi.FfiOwnDevice
 import com.limes.android.ffi.FfiPairingQrInfo
 import com.limes.android.ffi.FfiPresenceStatus
@@ -131,6 +137,7 @@ fun ProfileTabScreen(
 
     var showEditProfile by remember { mutableStateOf(false) }
     var showAvatarSheet by remember { mutableStateOf(false) }
+    var showThemeSheet by remember { mutableStateOf(false) }
     var showAccentSheet by remember { mutableStateOf(false) }
     var showPairingSheet by remember { mutableStateOf(false) }
     var showDevicesSheet by remember { mutableStateOf(false) }
@@ -246,9 +253,11 @@ fun ProfileTabScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable(enabled = !updatingAvatar) { showAvatarSheet = true },
+                            modifier = Modifier.clickable(
+                                enabled = !updatingAvatar,
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = ripple(bounded = false, radius = 30.dp),
+                            ) { showAvatarSheet = true },
                             contentAlignment = Alignment.Center,
                         ) {
                             AvatarBadge(
@@ -499,6 +508,17 @@ fun ProfileTabScreen(
             SectionCard {
                 Column {
                     ProfileMenuRow(
+                        icon = themeModeIcon(uiState.themeMode),
+                        title = "外观主题",
+                        subtitle = uiState.themeMode.label,
+                        onClick = { showThemeSheet = true },
+                    )
+                    HorizontalDivider(
+                        color = MaterialTheme.reteColors.subtleDivider,
+                        thickness = 0.5.dp,
+                        modifier = Modifier.padding(start = 56.dp),
+                    )
+                    ProfileMenuRow(
                         icon = Icons.Rounded.Palette,
                         title = "主题强调色",
                         subtitle = accentLabel,
@@ -597,6 +617,16 @@ fun ProfileTabScreen(
                 }
             }
         }
+    }
+
+    if (showThemeSheet) {
+        ThemeModeBottomSheet(
+            currentMode = uiState.themeMode,
+            onDismiss = { showThemeSheet = false },
+            onSelectMode = { mode ->
+                ReteEngineHolder.setThemeMode(context, mode)
+            },
+        )
     }
 
     if (showAccentSheet) {
@@ -1527,6 +1557,139 @@ private fun ProfileMenuRow(
             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
             modifier = Modifier.size(20.dp),
         )
+    }
+}
+
+private fun themeModeIcon(mode: ThemeMode): ImageVector = when (mode) {
+    ThemeMode.SYSTEM -> Icons.Rounded.BrightnessAuto
+    ThemeMode.LIGHT -> Icons.Rounded.LightMode
+    ThemeMode.DARK -> Icons.Rounded.DarkMode
+}
+
+private fun themeModeDescription(mode: ThemeMode): String = when (mode) {
+    ThemeMode.SYSTEM -> "自动同步手机系统深浅色"
+    ThemeMode.LIGHT -> "始终使用明亮浅色办公界面"
+    ThemeMode.DARK -> "始终使用柔和深炭色界面"
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ThemeModeBottomSheet(
+    currentMode: ThemeMode,
+    onDismiss: () -> Unit,
+    onSelectMode: (ThemeMode) -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "外观主题",
+                style = MaterialTheme.typography.titleLarge,
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                ThemeMode.entries.forEach { mode ->
+                    val selected = currentMode == mode
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                        },
+                        border = BorderStroke(
+                            width = if (selected) 1.5.dp else 0.5.dp,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant
+                            },
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onSelectMode(mode) },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(9.dp),
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                } else {
+                                    MaterialTheme.colorScheme.surface
+                                },
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(
+                                    imageVector = themeModeIcon(mode),
+                                    contentDescription = null,
+                                    tint = if (selected) {
+                                        MaterialTheme.reteColors.brandText
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(8.dp),
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (selected) {
+                                        MaterialTheme.reteColors.brandText
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = themeModeDescription(mode),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (selected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "已选中",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = "切换后立即生效，状态栏与导航栏图标将自动适配明暗对比度。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

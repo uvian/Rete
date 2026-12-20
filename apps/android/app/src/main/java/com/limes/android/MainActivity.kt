@@ -8,10 +8,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +24,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,6 +64,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -87,6 +91,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.limes.android.core.AppearancePrefs
 import com.limes.android.core.EnginePhase
 import com.limes.android.core.IncomingClipboardItem
 import com.limes.android.core.IncomingSharePayload
@@ -151,7 +156,29 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val uiState by ReteEngineHolder.uiState.collectAsStateWithLifecycle()
-            ReteTheme(accentHex = uiState.accentHex) {
+            val isDarkTheme = AppearancePrefs.resolveIsDark(
+                mode = uiState.themeMode,
+                systemDark = isSystemInDarkTheme(),
+            )
+            DisposableEffect(isDarkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (isDarkTheme) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (isDarkTheme) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(
+                            AndroidColor.TRANSPARENT,
+                            AndroidColor.argb(0x80, 0x1b, 0x1b, 0x1b),
+                        )
+                    },
+                )
+                onDispose {}
+            }
+            ReteTheme(darkTheme = isDarkTheme, accentHex = uiState.accentHex) {
                 ReteAppRoot(
                     pendingShareFlow = pendingShare,
                     onConsumeShare = { pendingShare.value = null },
