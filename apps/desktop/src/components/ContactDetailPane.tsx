@@ -176,9 +176,9 @@ export function ContactDetailPane({
 
     return (
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--lm-canvas-subtle)]">
-        {showBackButton && onBack ? (
-          <header className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-3">
-            <div className="flex min-w-0 items-center gap-1.5">
+        <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--lm-divider)] bg-[var(--lm-sidebar-bg)] px-3 sm:px-5">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            {showBackButton && onBack ? (
               <button
                 type="button"
                 onClick={onBack}
@@ -187,10 +187,12 @@ export function ContactDetailPane({
               >
                 <ChevronLeft size={18} strokeWidth={1.75} />
               </button>
-              <h1 className="truncate text-sm font-semibold text-[var(--lm-text-primary)]">
-                指定 IP 直连
-              </h1>
-            </div>
+            ) : null}
+            <h1 className="truncate text-sm font-semibold text-[var(--lm-text-primary)] select-none">
+              指定 IP 直连
+            </h1>
+          </div>
+          {showBackButton ? (
             <button
               type="button"
               onClick={() => void onRefreshDiscovery()}
@@ -199,8 +201,8 @@ export function ContactDetailPane({
               <RefreshCw size={14} strokeWidth={1.75} />
               刷新
             </button>
-          </header>
-        ) : null}
+          ) : null}
+        </header>
 
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
           <div className="mx-auto w-full max-w-xl space-y-5">
@@ -323,21 +325,23 @@ export function ContactDetailPane({
 
   return (
     <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--lm-canvas-subtle)]">
-      {showBackButton && onBack ? (
-        <header className="flex h-13 shrink-0 items-center gap-1.5 border-b border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-3">
-          <button
-            type="button"
-            onClick={onBack}
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-            aria-label="返回通讯录"
-          >
-            <ChevronLeft size={18} strokeWidth={1.75} />
-          </button>
-          <h1 className="truncate text-sm font-semibold text-[var(--lm-text-primary)]">
-            {peerLabel(peer)}
+      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--lm-divider)] bg-[var(--lm-sidebar-bg)] px-3 sm:px-5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          {showBackButton && onBack ? (
+            <button
+              type="button"
+              onClick={onBack}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+              aria-label="返回通讯录"
+            >
+              <ChevronLeft size={18} strokeWidth={1.75} />
+            </button>
+          ) : null}
+          <h1 className="truncate text-sm font-semibold text-[var(--lm-text-primary)] select-none">
+            {showBackButton ? peerLabel(peer) : "联系人详情"}
           </h1>
-        </header>
-      ) : null}
+        </div>
+      </header>
 
       <div className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
         <div className="mx-auto w-full max-w-xl space-y-4">

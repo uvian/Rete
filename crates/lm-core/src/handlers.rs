@@ -2775,8 +2775,13 @@ impl EphemeralStreamHandler for CoreEphemeralHandler {
                     {
                         return None;
                     }
+                    let conv_id = if typing.conv_id.starts_with("dm:") {
+                        dm_conv_id(&typing.sender_uid)
+                    } else {
+                        typing.conv_id
+                    };
                     state.emit(CoreEvent::TypingReceived {
-                        conv_id: typing.conv_id,
+                        conv_id,
                         sender_uid: typing.sender_uid,
                         is_typing: typing.is_typing,
                     });
@@ -4755,5 +4760,71 @@ mod review1_tests {
             msgs.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
             vec!["m_today", "m_hist_2d"]
         );
+    }
+
+    #[tokio::test]
+    async fn typing_indicator_normalizes_dm_conv_id_and_preserves_group_conv_id() {
+        let dir_bob = TestDir::new("typing-bob");
+        let dir_alice = TestDir::new("typing-alice");
+        let (bob_state, bob) = make_state(&dir_bob.0, "Bob");
+        let (_alice_state, alice) = make_state(&dir_alice.0, "Alice");
+
+        let mut rx = bob_state.events_tx.subscribe();
+        let handler = CoreEphemeralHandler::new(Arc::clone(&bob_state));
+        let alice_peer = PeerCertIdentity {
+            dev_pk: alice.device_keypair().public_key(),
+            device_id: alice.device_id(),
+        };
+
+        // Alice sends a DM typing indicator addressed from her viewpoint: `dm:<Bob_uid>`.
+        let _ = handler
+            .handle_frame(
+                alice_peer,
+                EphemeralFrame::Typing(lm_proto::TypingIndicator {
+                    conv_id: dm_conv_id(&bob.user_id()),
+                    sender_uid: alice.user_id(),
+                    is_typing: true,
+                }),
+            )
+            .await;
+
+        match rx.recv().await.expect("dm typing event emitted") {
+            CoreEvent::TypingReceived {
+                conv_id,
+                sender_uid,
+                is_typing,
+            } => {
+                assert_eq!(conv_id, dm_conv_id(&alice.user_id()));
+                assert_eq!(sender_uid, alice.user_id());
+                assert!(is_typing);
+            }
+            other => panic!("unexpected event for dm typing: {other:?}"),
+        }
+
+        // Group typing indicator keeps its shared `grp:*` conversation ID intact.
+        let group_cid = group_conv_id("team_sync");
+        let _ = handler
+            .handle_frame(
+                alice_peer,
+                EphemeralFrame::Typing(lm_proto::TypingIndicator {
+                    conv_id: group_cid.clone(),
+                    sender_uid: alice.user_id(),
+                    is_typing: false,
+                }),
+            )
+            .await;
+
+        match rx.recv().await.expect("group typing event emitted") {
+            CoreEvent::TypingReceived {
+                conv_id,
+                sender_uid,
+                is_typing,
+            } => {
+                assert_eq!(conv_id, group_cid);
+                assert_eq!(sender_uid, alice.user_id());
+                assert!(!is_typing);
+            }
+            other => panic!("unexpected event for group typing: {other:?}"),
+        }
     }
 }

@@ -117,6 +117,11 @@ import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
 import { EmojiGlyph, EmojiText } from "./ui/EmojiGlyph";
 import { LazyThumbImage } from "./ui/LazyThumbImage";
 import { Tooltip } from "./ui/Tooltip";
+import {
+  formatTypingLabel,
+  TypingDots,
+  type TypingUserEntry,
+} from "./ui/TypingDots";
 import type { UnifiedSearchTab } from "./UnifiedSearchModal";
 
 const COMPOSER_HEIGHT_STORAGE_KEY = "limes.desktop.composer_height";
@@ -146,6 +151,7 @@ interface ChatPaneProps {
   draft: DraftDto | undefined;
   liveProgress: Record<string, LiveTransferProgress>;
   offlineNoticeOverride: string | null;
+  typingUsers?: TypingUserEntry[];
   sendMode: "enter" | "ctrl_enter";
   onChangeSendMode: (mode: "enter" | "ctrl_enter") => void;
   isDark: boolean;
@@ -311,7 +317,75 @@ function estimateStreamItemSize(item: StreamItem | undefined): number {
 
 type StreamItem =
   | { kind: "date"; key: string; label: string }
-  | { kind: "message"; key: string; msg: MessageDto; groupedWithPrev: boolean };
+  | {
+      kind: "message";
+      key: string;
+      msg: MessageDto;
+      groupedWithPrev: boolean;
+      groupedWithNext: boolean;
+    };
+
+function TelegramBubbleTail({
+  isSelf,
+  fill,
+  stroke,
+}: {
+  isSelf: boolean;
+  fill?: string;
+  stroke?: string;
+}) {
+  const resolvedFill =
+    fill ?? (isSelf ? "var(--lm-bubble-out)" : "var(--lm-bubble-in)");
+  return (
+    <svg
+      width={9}
+      height={10}
+      viewBox="0 0 9 10"
+      aria-hidden="true"
+      className={`pointer-events-none absolute top-0 z-[2] ${
+        isSelf ? "-right-[8px] -scale-x-100" : "-left-[8px]"
+      }`}
+    >
+      <path
+        d="M9 0H1.4C0.35 0 0 0.9 0.7 1.65C4.2 4.1 6.8 6.8 8 10H9V0Z"
+        fill={resolvedFill}
+      />
+      {stroke ? (
+        <path
+          d="M9 0.5H1.4C0.45 0.5 0.25 1.15 0.75 1.68C4.15 4.05 6.72 6.72 7.95 9.85"
+          fill="none"
+          stroke={stroke}
+          strokeWidth={1}
+        />
+      ) : null}
+    </svg>
+  );
+}
+
+function getBubbleRadiusClass(
+  isSelf: boolean,
+  groupedWithPrev: boolean,
+  groupedWithNext: boolean,
+): string {
+  if (!groupedWithPrev) {
+    if (groupedWithNext) {
+      return isSelf
+        ? "rounded-xl rounded-tr-none rounded-br-[5px]"
+        : "rounded-xl rounded-tl-none rounded-bl-[5px]";
+    }
+    return isSelf
+      ? "rounded-xl rounded-tr-none"
+      : "rounded-xl rounded-tl-none";
+  }
+  if (groupedWithNext) {
+    return isSelf
+      ? "rounded-xl rounded-r-[5px]"
+      : "rounded-xl rounded-l-[5px]";
+  }
+  return isSelf
+    ? "rounded-xl rounded-tr-[5px]"
+    : "rounded-xl rounded-tl-[5px]";
+}
 
 function parseFolderSummary(content: string): {
   folderName: string;
@@ -566,6 +640,7 @@ export const ChatPane = memo(function ChatPane({
   draft,
   liveProgress,
   offlineNoticeOverride,
+  typingUsers = [],
   sendMode,
   onChangeSendMode,
   isDark,
@@ -641,6 +716,7 @@ export const ChatPane = memo(function ChatPane({
   const [nudgePopoverOpen, setNudgePopoverOpen] = useState(false);
   const [nudgeText, setNudgeText] = useState("");
   const [nudgeBusy, setNudgeBusy] = useState(false);
+  const [peerPopoverOpen, setPeerPopoverOpen] = useState(false);
   const [wallpaperPopoverOpen, setWallpaperPopoverOpen] = useState(false);
   const [wallpaperBusy, setWallpaperBusy] = useState(false);
   const [wallpaperDataCache, setWallpaperDataCache] = useState<
@@ -691,6 +767,7 @@ export const ChatPane = memo(function ChatPane({
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const peerAvatarBtnRef = useRef<HTMLButtonElement>(null);
   const wallpaperBtnRef = useRef<HTMLButtonElement>(null);
   const nudgeBtnRef = useRef<HTMLButtonElement>(null);
   const emojiBtnRef = useRef<HTMLButtonElement>(null);
@@ -705,6 +782,9 @@ export const ChatPane = memo(function ChatPane({
     replyId: string | null;
   } | null>(null);
   const pendingReplyDraftIdRef = useRef<string | null>(null);
+  const typingActiveConvRef = useRef<string | null>(null);
+  const lastTypingSentAtRef = useRef<number>(0);
+  const typingStopTimerRef = useRef<number | null>(null);
   const activeConvIdRef = useRef<string | null>(null);
   const isNearBottomRef = useRef(true);
   const pickingRef = useRef(false);
@@ -769,9 +849,67 @@ export const ChatPane = memo(function ChatPane({
     }
   }, []);
 
+  const sendTypingSignal = useCallback((convId: string, isTyping: boolean) => {
+    if (!isTauriRuntime()) return;
+    if (!convId.startsWith("dm:") && !convId.startsWith("grp:")) return;
+    void limesApi.sendTyping(convId, isTyping).catch(() => {
+      // Ephemeral typing indicator failures are intentionally silent.
+    });
+  }, []);
+
+  const stopTypingNow = useCallback(() => {
+    if (typingStopTimerRef.current !== null) {
+      window.clearTimeout(typingStopTimerRef.current);
+      typingStopTimerRef.current = null;
+    }
+    const activeTypingConv = typingActiveConvRef.current;
+    if (activeTypingConv) {
+      typingActiveConvRef.current = null;
+      lastTypingSentAtRef.current = 0;
+      sendTypingSignal(activeTypingConv, false);
+    }
+  }, [sendTypingSignal]);
+
+  const notifyTypingActivity = useCallback(
+    (convId: string, nextText: string) => {
+      if (!convId.startsWith("dm:") && !convId.startsWith("grp:")) return;
+      if (!nextText.trim()) {
+        stopTypingNow();
+        return;
+      }
+      const now = Date.now();
+      if (typingActiveConvRef.current !== convId) {
+        if (typingActiveConvRef.current) {
+          sendTypingSignal(typingActiveConvRef.current, false);
+        }
+        typingActiveConvRef.current = convId;
+        lastTypingSentAtRef.current = now;
+        sendTypingSignal(convId, true);
+      } else if (now - lastTypingSentAtRef.current >= 2500) {
+        lastTypingSentAtRef.current = now;
+        sendTypingSignal(convId, true);
+      }
+      if (typingStopTimerRef.current !== null) {
+        window.clearTimeout(typingStopTimerRef.current);
+      }
+      typingStopTimerRef.current = window.setTimeout(() => {
+        typingStopTimerRef.current = null;
+        stopTypingNow();
+      }, 3000);
+    },
+    [sendTypingSignal, stopTypingNow],
+  );
+
+  useEffect(() => {
+    const onBlur = () => stopTypingNow();
+    window.addEventListener("blur", onBlur);
+    return () => window.removeEventListener("blur", onBlur);
+  }, [stopTypingNow]);
+
   useEffect(() => {
     return () => {
       flushPendingDraft();
+      stopTypingNow();
       resizeCleanupRef.current?.();
       resizeCleanupRef.current = null;
       if (highlightTimerRef.current !== null) {
@@ -804,7 +942,9 @@ export const ChatPane = memo(function ChatPane({
     let lastDayKey: string | null = null;
     let prevMsg: MessageDto | null = null;
 
-    for (const m of messages) {
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i];
+      const nextMsg = i + 1 < messages.length ? messages[i + 1] : null;
       const dayKey = localDayKey(m.created_at);
       if (dayKey !== lastDayKey) {
         items.push({
@@ -828,11 +968,26 @@ export const ChatPane = memo(function ChatPane({
         delta >= 0 &&
         delta <= GROUP_MERGE_WINDOW_MS;
 
+      const nextIsSpecial =
+        nextMsg !== null &&
+        (nextMsg.status === "recalled" || nextMsg.msg_type === "system");
+      const nextDayKey = nextMsg ? localDayKey(nextMsg.created_at) : null;
+      const nextDelta = nextMsg ? nextMsg.created_at - m.created_at : Infinity;
+      const groupedWithNext =
+        !isSpecial &&
+        !nextIsSpecial &&
+        nextMsg !== null &&
+        nextDayKey === dayKey &&
+        nextMsg.sender_uid === m.sender_uid &&
+        nextDelta >= 0 &&
+        nextDelta <= GROUP_MERGE_WINDOW_MS;
+
       items.push({
         kind: "message",
         key: m.msg_id,
         msg: m,
         groupedWithPrev,
+        groupedWithNext,
       });
 
       lastDayKey = dayKey;
@@ -859,6 +1014,7 @@ export const ChatPane = memo(function ChatPane({
     const convId = conversation?.conv_id ?? null;
     if (activeConvIdRef.current !== convId) {
       flushPendingDraft();
+      stopTypingNow();
       activeConvIdRef.current = convId;
       setInputText(draft?.content ?? "");
       if (draft?.reply_to_id) {
@@ -873,6 +1029,7 @@ export const ChatPane = memo(function ChatPane({
       setHighlightedMsgId(null);
       setNudgePopoverOpen(false);
       setNudgeText("");
+      setPeerPopoverOpen(false);
       setWallpaperPopoverOpen(false);
       setMsgContextMenu(null);
       setContextReactionExpanded(false);
@@ -905,6 +1062,7 @@ export const ChatPane = memo(function ChatPane({
     draft?.reply_to_id,
     messagesById,
     flushPendingDraft,
+    stopTypingNow,
   ]);
 
   useEffect(() => {
@@ -1451,6 +1609,7 @@ export const ChatPane = memo(function ChatPane({
         }
         pendingDraftRef.current = null;
         pendingReplyDraftIdRef.current = null;
+        stopTypingNow();
         setInputText("");
         setReplyTo(null);
         onSaveDraftLocal(targetConvId, "", null);
@@ -2105,10 +2264,6 @@ export const ChatPane = memo(function ChatPane({
 
   const routeMeta =
     peer && peer.is_online ? CONNECTION_META[peer.connection_kind] : null;
-  const hasDesktop =
-    peer?.online_devices.some((d) => d.device_type === "desktop") ?? false;
-  const hasAndroid =
-    peer?.online_devices.some((d) => d.device_type === "android") ?? false;
   const offlineBannerText =
     conversation.conv_type === "dm" && peer && !peer.is_online
       ? offlineNoticeOverride || peer.offline_notice
@@ -2126,13 +2281,17 @@ export const ChatPane = memo(function ChatPane({
   const hasActiveWallpaper =
     effectiveWallpaper !== "none" &&
     (wallpaperPresetStyle !== null || wallpaperImageUrl !== null);
+  const headerTypingLabel = formatTypingLabel(
+    typingUsers,
+    conversation.conv_type === "group",
+  );
 
   return (
     <div className="relative flex min-w-0 flex-1 overflow-hidden bg-[var(--lm-canvas-bg)]">
       <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--lm-canvas-bg)]">
-        {/* Crisp Chat Header with restrained controls and compact padding */}
-        <header className="relative z-20 flex h-13 shrink-0 items-center justify-between gap-2 border-b border-[var(--lm-border)] bg-[var(--lm-canvas-bg)] px-3 sm:px-5">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
+        {/* Pure 48px app chat header (caption controls live in dedicated top window strip) */}
+        <header className="relative z-20 flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--lm-divider)] bg-[var(--lm-sidebar-bg)] px-3 sm:px-5">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
             {showBackButton && onBack ? (
               <Tooltip label="返回会话列表" side="bottom">
                 <button
@@ -2146,101 +2305,194 @@ export const ChatPane = memo(function ChatPane({
               </Tooltip>
             ) : null}
 
-            <Avatar
-              name={conversation.title}
-              avatarHash={peer?.avatar_hash ?? null}
-              size="sm"
-              variant={
-                conversation.conv_type === "self_chat"
-                  ? "self"
-                  : conversation.conv_type === "group"
-                    ? "group"
-                    : "user"
-              }
-              presence={peer?.presence ?? "online"}
-              online={
-                conversation.conv_type === "self_chat" ||
-                (peer?.is_online ?? false)
-              }
-              showPresenceDot={conversation.conv_type === "dm"}
-            />
+            {conversation.conv_type === "dm" && peer ? (
+              <div className="relative shrink-0">
+                <Tooltip
+                  label="查看状态与连接详情"
+                  side="bottom"
+                  disabled={peerPopoverOpen}
+                >
+                  <button
+                    ref={peerAvatarBtnRef}
+                    type="button"
+                    onClick={() => {
+                      setWallpaperPopoverOpen(false);
+                      setPeerPopoverOpen((v) => !v);
+                    }}
+                    aria-label="查看联系人状态与连接详情"
+                    aria-expanded={peerPopoverOpen}
+                    className="inline-flex rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/25 focus:outline-none"
+                  >
+                    <Avatar
+                      name={conversation.title}
+                      avatarHash={peer.avatar_hash}
+                      size="sm"
+                      variant="user"
+                      presence={peer.presence}
+                      online={peer.is_online}
+                      showPresenceDot
+                    />
+                  </button>
+                </Tooltip>
 
-            <div className="min-w-0 flex-1">
-              <div className="flex min-w-0 items-center gap-1.5">
-                <h1 className="truncate text-[14px] font-semibold text-[var(--lm-text-primary)]">
-                  {conversation.title}
-                </h1>
+                <AnchoredPopover
+                  open={peerPopoverOpen}
+                  anchorRef={peerAvatarBtnRef}
+                  onClose={() => setPeerPopoverOpen(false)}
+                  side="bottom"
+                  align="start"
+                  ariaLabel="联系人状态详情"
+                  className="w-72 max-w-[calc(100vw-24px)] rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl"
+                >
+                  <div className="flex items-start gap-3">
+                    <Avatar
+                      name={conversation.title}
+                      avatarHash={peer.avatar_hash}
+                      size="lg"
+                      variant="user"
+                      presence={peer.presence}
+                      online={peer.is_online}
+                      showPresenceDot
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-sm font-semibold text-[var(--lm-text-primary)]">
+                        {conversation.title}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--lm-text-muted)]">
+                        {peer.remark && peer.remark !== peer.display_name ? (
+                          <span className="truncate">{peer.display_name}</span>
+                        ) : null}
+                        {peer.department ? (
+                          <span className="truncate">{peer.department}</span>
+                        ) : null}
+                      </div>
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium ${
+                            peer.is_online
+                              ? PRESENCE_META[peer.presence].badgeClass
+                              : "bg-[var(--lm-surface)] text-[var(--lm-text-muted)]"
+                          }`}
+                        >
+                          {peer.is_online
+                            ? PRESENCE_META[peer.presence].label
+                            : "离线"}
+                        </span>
+                        {routeMeta ? (
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium ${routeMeta.pillClass}`}
+                          >
+                            {routeMeta.label}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
 
-                {conversation.conv_type === "group" && group ? (
-                  <span className="shrink-0 text-xs text-[var(--lm-text-muted)] tabular-nums">
-                    ({group.members.length})
-                  </span>
-                ) : null}
+                  {peer.status_text ? (
+                    <div className="mt-3 rounded-lg bg-[var(--lm-surface)] px-3 py-2 text-xs text-[var(--lm-text-secondary)]">
+                      <div className="mb-0.5 text-[10.5px] text-[var(--lm-text-muted)]">
+                        工作签名
+                      </div>
+                      <div className="[overflow-wrap:anywhere]">{peer.status_text}</div>
+                    </div>
+                  ) : null}
 
-                {conversation.conv_type === "dm" && peer ? (
-                  <>
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                        peer.is_online
-                          ? PRESENCE_META[peer.presence].badgeClass
-                          : "bg-[var(--lm-surface)] text-[var(--lm-text-muted)]"
-                      }`}
-                    >
-                      {peer.is_online
-                        ? PRESENCE_META[peer.presence].label
-                        : "离线"}
-                    </span>
-                    {routeMeta ? (
-                      <span
-                        className={`hidden shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium sm:inline-block ${routeMeta.pillClass}`}
-                      >
-                        {routeMeta.label}
-                      </span>
-                    ) : null}
-                    {hasDesktop ? (
-                      <Tooltip
-                        label="电脑端在线"
-                        side="bottom"
-                        className="hidden sm:inline-flex"
-                      >
-                        <Monitor
-                          size={13}
-                          strokeWidth={1.75}
-                          className="shrink-0 text-[var(--lm-text-muted)]"
-                        />
-                      </Tooltip>
-                    ) : null}
-                    {hasAndroid ? (
-                      <Tooltip
-                        label="手机端在线"
-                        side="bottom"
-                        className="hidden sm:inline-flex"
-                      >
-                        <Smartphone
-                          size={13}
-                          strokeWidth={1.75}
-                          className="shrink-0 text-[var(--lm-text-muted)]"
-                        />
-                      </Tooltip>
-                    ) : null}
-                  </>
-                ) : null}
+                  {!peer.is_online && offlineBannerText ? (
+                    <div className="mt-3 rounded-lg bg-[var(--lm-surface)] px-3 py-2 text-xs text-[var(--lm-text-secondary)]">
+                      <div className="mb-0.5 text-[10.5px] text-[var(--lm-text-muted)]">
+                        离线留言
+                      </div>
+                      <div className="[overflow-wrap:anywhere]">{offlineBannerText}</div>
+                    </div>
+                  ) : null}
+
+                  {peer.online_devices.length > 0 ? (
+                    <div className="mt-3 border-t border-[var(--lm-border-subtle)] pt-3">
+                      <div className="mb-1.5 text-[11px] font-medium text-[var(--lm-text-muted)]">
+                        在线设备（{peer.online_devices.length}）
+                      </div>
+                      <div className="space-y-1.5">
+                        {peer.online_devices.map((dev) => {
+                          const DevIcon =
+                            dev.device_type === "android" ? Smartphone : Monitor;
+                          const devRoute = CONNECTION_META[dev.connection_kind];
+                          return (
+                            <div
+                              key={dev.device_id}
+                              className="flex items-center justify-between gap-2 rounded-md bg-[var(--lm-surface)] px-2.5 py-1.5 text-xs"
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <DevIcon
+                                  size={13}
+                                  strokeWidth={1.75}
+                                  className="shrink-0 text-[var(--lm-text-secondary)]"
+                                />
+                                <span className="truncate font-medium text-[var(--lm-text-primary)]">
+                                  {dev.device_name}
+                                </span>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-[var(--lm-text-muted)] tabular-nums">
+                                <span>{devRoute.shortLabel}</span>
+                                {dev.rtt_ms !== null ? (
+                                  <span>{dev.rtt_ms}ms</span>
+                                ) : null}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+                </AnchoredPopover>
               </div>
+            ) : (
+              <Avatar
+                name={conversation.title}
+                avatarHash={null}
+                size="sm"
+                variant={
+                  conversation.conv_type === "self_chat" ? "self" : "group"
+                }
+                online={conversation.conv_type === "self_chat"}
+              />
+            )}
 
-              {peer?.status_text ? (
-                <p className="truncate text-[11px] text-[var(--lm-text-muted)]">
-                  {peer.status_text}
-                </p>
-              ) : conversation.conv_type === "self_chat" ? (
-                <p className="truncate text-[11px] text-[var(--lm-text-muted)]">
-                  在自己的设备间同步文件、图片与备忘
-                </p>
+            <div className="flex h-6 min-w-0 flex-1 items-center gap-2 select-none">
+              <h1 className="truncate text-[14px] leading-6 font-semibold text-[var(--lm-text-primary)]">
+                {conversation.title}
+              </h1>
+
+              {headerTypingLabel ? (
+                <span
+                  aria-live="polite"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--lm-brand-soft)] px-2 py-0.5 text-[11px] leading-4 font-medium text-[var(--lm-brand-text)]"
+                >
+                  <TypingDots />
+                  <span className="max-w-[160px] truncate">{headerTypingLabel}</span>
+                </span>
+              ) : conversation.conv_type === "group" && group ? (
+                <span className="shrink-0 text-xs text-[var(--lm-text-muted)] tabular-nums">
+                  ({group.members.length})
+                </span>
+              ) : conversation.conv_type === "dm" && peer ? (
+                <span
+                  className={`shrink-0 rounded px-1.5 py-0.5 text-[10.5px] leading-4 font-medium ${
+                    peer.is_online
+                      ? PRESENCE_META[peer.presence].badgeClass
+                      : "bg-[var(--lm-surface)] text-[var(--lm-text-muted)]"
+                  }`}
+                >
+                  {peer.is_online
+                    ? PRESENCE_META[peer.presence].label
+                    : "离线"}
+                </span>
               ) : null}
             </div>
           </div>
 
-          {/* Streamlined borderless ghost header actions (duplicates moved exclusively to composer) */}
-          <div className="flex shrink-0 items-center gap-0.5">
+          {/* Pure borderless ghost header actions (zero OS chrome mixed in) */}
+          <div className="flex h-full shrink-0 items-center gap-0.5">
             {conversation.conv_type === "group" && group ? (
               <>
                 <Tooltip label="群公告" side="bottom">
@@ -2302,6 +2554,7 @@ export const ChatPane = memo(function ChatPane({
                     setEmojiPickerOpen(false);
                     setPhrasePopoverOpen(false);
                     setNudgePopoverOpen(false);
+                    setPeerPopoverOpen(false);
                     setWallpaperPopoverOpen((v) => !v);
                   }}
                   className={`inline-flex h-8 w-8 items-center justify-center rounded-md transition ${
@@ -2605,7 +2858,7 @@ export const ChatPane = memo(function ChatPane({
                       );
                     }
 
-                    const { msg, groupedWithPrev } = item;
+                    const { msg, groupedWithPrev, groupedWithNext } = item;
                     const isSelf = msg.sender_uid === selfUserId;
                     const quotedMsg = msg.reply_to_id
                       ? messagesById.get(msg.reply_to_id)
@@ -2631,7 +2884,15 @@ export const ChatPane = memo(function ChatPane({
                           width: "100%",
                           transform: `translateY(${vRow.start}px)`,
                         }}
-                        className={groupedWithPrev ? "pb-1.5" : "pt-1.5 pb-2"}
+                        className={
+                          groupedWithPrev
+                            ? groupedWithNext
+                              ? "pb-1"
+                              : "pb-1.5"
+                            : groupedWithNext
+                              ? "pt-2 pb-1"
+                              : "pt-2 pb-1.5"
+                        }
                       >
                         {msg.status === "recalled" ? (
                           <div className="flex justify-center py-1">
@@ -2826,38 +3087,62 @@ export const ChatPane = memo(function ChatPane({
                                       />
                                     </div>
                                   ) : msg.msg_type === "text" ? (
-                                    <div
-                                      style={{
-                                        fontSize: "var(--lm-chat-font-size)",
-                                      }}
-                                      className={`min-w-0 max-w-full rounded-lg px-3.5 py-2 leading-[1.6] text-[var(--lm-text-primary)] ${
-                                        isSelf
-                                          ? "bg-[var(--lm-bubble-out)]"
-                                          : "bg-[var(--lm-bubble-in)]"
-                                      } ${
-                                        hasActiveWallpaper
-                                          ? "border border-black/[0.06] shadow-2xs dark:border-white/[0.08]"
-                                          : ""
-                                      }`}
-                                    >
-                                      {msg.reply_to_id ? (
-                                        <ReplyQuoteCard
-                                          replyToId={msg.reply_to_id}
-                                          preview={replyPreview}
-                                          onJump={() => {
-                                            if (replyPreview?.is_deleted) {
-                                              onNotify("原消息已被删除");
-                                              return;
-                                            }
-                                            jumpToMessage(msg.reply_to_id!);
-                                          }}
-                                        />
-                                      ) : null}
+                                    (() => {
+                                      const showTail = !groupedWithPrev;
+                                      const radiusClass = getBubbleRadiusClass(
+                                        isSelf,
+                                        groupedWithPrev,
+                                        groupedWithNext,
+                                      );
+                                      const bubbleFilter = hasActiveWallpaper
+                                        ? isDark
+                                          ? "drop-shadow(0 0 0.75px rgba(255,255,255,0.16)) drop-shadow(0 1px 2px rgba(0,0,0,0.28))"
+                                          : "drop-shadow(0 0 0.75px rgba(0,0,0,0.12)) drop-shadow(0 1px 2px rgba(0,0,0,0.06))"
+                                        : undefined;
 
-                                      <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
-                                        <EmojiText text={msg.content} />
-                                      </p>
-                                    </div>
+                                      return (
+                                        <div
+                                          className="relative max-w-full min-w-0"
+                                          style={
+                                            bubbleFilter
+                                              ? { filter: bubbleFilter }
+                                              : undefined
+                                          }
+                                        >
+                                          {showTail ? (
+                                            <TelegramBubbleTail isSelf={isSelf} />
+                                          ) : null}
+                                          <div
+                                            style={{
+                                              fontSize: "var(--lm-chat-font-size)",
+                                            }}
+                                            className={`relative min-w-0 max-w-full px-3.5 py-2 leading-[1.6] text-[var(--lm-text-primary)] ${radiusClass} ${
+                                              isSelf
+                                                ? "bg-[var(--lm-bubble-out)]"
+                                                : "bg-[var(--lm-bubble-in)]"
+                                            }`}
+                                          >
+                                            {msg.reply_to_id ? (
+                                              <ReplyQuoteCard
+                                                replyToId={msg.reply_to_id}
+                                                preview={replyPreview}
+                                                onJump={() => {
+                                                  if (replyPreview?.is_deleted) {
+                                                    onNotify("原消息已被删除");
+                                                    return;
+                                                  }
+                                                  jumpToMessage(msg.reply_to_id!);
+                                                }}
+                                              />
+                                            ) : null}
+
+                                            <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+                                              <EmojiText text={msg.content} />
+                                            </p>
+                                          </div>
+                                        </div>
+                                      );
+                                    })()
                                   ) : msg.sticker ? (
                                     <div
                                       className={`flex min-w-0 max-w-full flex-col ${
@@ -2901,6 +3186,13 @@ export const ChatPane = memo(function ChatPane({
                                       msg.transfers.length === 0 ? (
                                         <FolderSummaryCard
                                           content={msg.content}
+                                          isSelf={isSelf}
+                                          showTail={!groupedWithPrev}
+                                          radiusClass={getBubbleRadiusClass(
+                                            isSelf,
+                                            groupedWithPrev,
+                                            groupedWithNext,
+                                          )}
                                           onOpenFile={onOpenFile}
                                           onRevealFile={onRevealFile}
                                         />
@@ -2908,19 +3200,47 @@ export const ChatPane = memo(function ChatPane({
 
                                       {msg.transfers.length === 0 &&
                                       msg.msg_type !== "folder" ? (
-                                        <div className="flex min-w-0 max-w-full items-center gap-2.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-3.5 py-2.5 text-xs text-[var(--lm-text-primary)]">
-                                          <FileText
-                                            size={18}
-                                            strokeWidth={1.75}
-                                            className="shrink-0 text-[var(--lm-brand-text)]"
-                                          />
-                                          <span className="min-w-0 truncate font-medium">
-                                            {msg.content}
-                                          </span>
+                                        <div className="relative max-w-full min-w-0">
+                                          {!groupedWithPrev ? (
+                                            <TelegramBubbleTail
+                                              isSelf={isSelf}
+                                              fill="var(--lm-surface-elevated)"
+                                              stroke="var(--lm-border)"
+                                            />
+                                          ) : null}
+                                          <div
+                                            className={`flex min-w-0 max-w-full items-center gap-2.5 border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-3.5 py-2.5 text-xs text-[var(--lm-text-primary)] ${getBubbleRadiusClass(
+                                              isSelf,
+                                              groupedWithPrev,
+                                              groupedWithNext,
+                                            )}`}
+                                          >
+                                            <FileText
+                                              size={18}
+                                              strokeWidth={1.75}
+                                              className="shrink-0 text-[var(--lm-brand-text)]"
+                                            />
+                                            <span className="min-w-0 truncate font-medium">
+                                              {msg.content}
+                                            </span>
+                                          </div>
                                         </div>
                                       ) : null}
 
-                                      {msg.transfers.slice(0, 6).map((ft) => {
+                                      {msg.transfers.slice(0, 6).map((ft, ftIdx) => {
+                                        const visibleTransfers = msg.transfers.slice(0, 6);
+                                        const cardGroupedPrev =
+                                          groupedWithPrev || ftIdx > 0;
+                                        const cardGroupedNext =
+                                          ftIdx < visibleTransfers.length - 1
+                                            ? true
+                                            : groupedWithNext;
+                                        const showCardTail = !cardGroupedPrev;
+                                        const cardRadiusClass = getBubbleRadiusClass(
+                                          isSelf,
+                                          cardGroupedPrev,
+                                          cardGroupedNext,
+                                        );
                                         const hasLocalPath = Boolean(
                                           ft.local_path &&
                                             ft.local_path.trim().length > 0,
@@ -2987,9 +3307,19 @@ export const ChatPane = memo(function ChatPane({
                                                   ft.transfer_id,
                                                 )
                                               }
-                                              className="min-w-0 max-w-full overflow-hidden rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)]"
+                                              className="relative min-w-0 max-w-full"
                                             >
-                                              <button
+                                              {showCardTail ? (
+                                                <TelegramBubbleTail
+                                                  isSelf={isSelf}
+                                                  fill="var(--lm-surface-elevated)"
+                                                  stroke="var(--lm-border)"
+                                                />
+                                              ) : null}
+                                              <div
+                                                className={`min-w-0 max-w-full overflow-hidden border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] ${cardRadiusClass}`}
+                                              >
+                                                <button
                                                 type="button"
                                                 onClick={() => {
                                                   if (lbIdx >= 0)
@@ -3062,6 +3392,7 @@ export const ChatPane = memo(function ChatPane({
                                                   </Tooltip>
                                                 </div>
                                               </div>
+                                              </div>
                                             </div>
                                           );
                                         }
@@ -3076,8 +3407,18 @@ export const ChatPane = memo(function ChatPane({
                                                 ft.transfer_id,
                                               )
                                             }
-                                            className="w-full min-w-0 max-w-full overflow-hidden rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 sm:w-80"
+                                            className="relative w-full min-w-0 max-w-full sm:w-80"
                                           >
+                                            {showCardTail ? (
+                                              <TelegramBubbleTail
+                                                isSelf={isSelf}
+                                                fill="var(--lm-surface-elevated)"
+                                                stroke="var(--lm-border)"
+                                              />
+                                            ) : null}
+                                            <div
+                                              className={`w-full min-w-0 max-w-full overflow-hidden border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 ${cardRadiusClass}`}
+                                            >
                                             <div className="flex min-w-0 items-start gap-2.5">
                                               <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]">
                                                 {ft.rel_path ? (
@@ -3341,6 +3682,7 @@ export const ChatPane = memo(function ChatPane({
                                                 ) : null}
                                               </div>
                                             ) : null}
+                                            </div>
                                           </div>
                                         );
                                       })}
@@ -3539,7 +3881,7 @@ export const ChatPane = memo(function ChatPane({
         ) : null}
 
         {/* Resizable Borderless Full-Bleed Composer */}
-        <footer className="relative z-20 shrink-0 border-t border-[var(--lm-border)] bg-[var(--lm-canvas-bg)]">
+        <footer className="relative z-20 shrink-0 border-t border-[var(--lm-divider)] bg-[var(--lm-canvas-bg)]">
           {/* Draggable Top Resize Handle */}
           <div
             role="separator"
@@ -3880,6 +4222,7 @@ export const ChatPane = memo(function ChatPane({
                   next,
                   replyTo?.msg_id ?? null,
                 );
+                notifyTypingActivity(conversation.conv_id, next);
               }}
               onKeyDown={handleInputKeyDown}
               onPaste={(e) => void handlePaste(e)}
@@ -4193,51 +4536,68 @@ function ReplyQuoteCard({
 
 function FolderSummaryCard({
   content,
+  isSelf,
+  showTail,
+  radiusClass,
   onOpenFile,
   onRevealFile,
 }: {
   content: string;
+  isSelf: boolean;
+  showTail: boolean;
+  radiusClass: string;
   onOpenFile: (path: string) => Promise<void>;
   onRevealFile: (path: string) => Promise<void>;
 }) {
   const info = parseFolderSummary(content);
   return (
-    <div className="w-full min-w-0 max-w-full overflow-hidden rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 sm:w-80">
-      <div className="flex min-w-0 items-center gap-2.5">
-        <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[#FFF3E5] text-[#E37318] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
-          <Folder size={18} strokeWidth={1.75} />
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-[13px] font-medium text-[var(--lm-text-primary)]">
-            {info.folderName}
-          </div>
-          <div className="mt-0.5 text-[11px] text-[var(--lm-text-muted)] tabular-nums">
-            {info.totalFiles !== undefined
-              ? `共 ${info.totalFiles} 个文件 · ${formatBytes(info.totalBytes ?? 0)}`
-              : "文件夹传输"}
-          </div>
-        </div>
-      </div>
-      {info.localPath ? (
-        <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-[var(--lm-border-subtle)] pt-2">
-          <button
-            type="button"
-            onClick={() => void onOpenFile(info.localPath!)}
-            className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-          >
-            <ExternalLink size={12} strokeWidth={1.75} />
-            打开文件夹
-          </button>
-          <button
-            type="button"
-            onClick={() => void onRevealFile(info.localPath!)}
-            className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-          >
-            <FolderSearch size={12} strokeWidth={1.75} />
-            在文件夹中显示
-          </button>
-        </div>
+    <div className="relative w-full min-w-0 max-w-full sm:w-80">
+      {showTail ? (
+        <TelegramBubbleTail
+          isSelf={isSelf}
+          fill="var(--lm-surface-elevated)"
+          stroke="var(--lm-border)"
+        />
       ) : null}
+      <div
+        className={`w-full min-w-0 max-w-full overflow-hidden border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-3 ${radiusClass}`}
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[#FFF3E5] text-[#E37318] dark:bg-[#3F2E1A] dark:text-[#FFB156]">
+            <Folder size={18} strokeWidth={1.75} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[13px] font-medium text-[var(--lm-text-primary)]">
+              {info.folderName}
+            </div>
+            <div className="mt-0.5 text-[11px] text-[var(--lm-text-muted)] tabular-nums">
+              {info.totalFiles !== undefined
+                ? `共 ${info.totalFiles} 个文件 · ${formatBytes(info.totalBytes ?? 0)}`
+                : "文件夹传输"}
+            </div>
+          </div>
+        </div>
+        {info.localPath ? (
+          <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-[var(--lm-border-subtle)] pt-2">
+            <button
+              type="button"
+              onClick={() => void onOpenFile(info.localPath!)}
+              className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+            >
+              <ExternalLink size={12} strokeWidth={1.75} />
+              打开文件夹
+            </button>
+            <button
+              type="button"
+              onClick={() => void onRevealFile(info.localPath!)}
+              className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+            >
+              <FolderSearch size={12} strokeWidth={1.75} />
+              在文件夹中显示
+            </button>
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 }

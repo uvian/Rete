@@ -2891,6 +2891,57 @@ pub async fn send_nudge(
     Ok(format!("{:?}", ack.status))
 }
 
+#[tauri::command]
+pub async fn send_typing(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+    is_typing: bool,
+) -> Result<(), String> {
+    let (_, _, _, _, presence) = state.core.local_profile();
+    if presence == lm_proto::PresenceStatus::Invisible {
+        return Ok(());
+    }
+
+    if let Some(peer_hex) = conv_id.strip_prefix("dm:") {
+        let uid = parse_user_id(peer_hex)?;
+        if uid == state.core.user_id() {
+            return Ok(());
+        }
+        if let Err(err) = state.core.send_typing(conv_id, uid, is_typing).await {
+            debug!(%err, "send_typing dm skipped");
+        }
+        return Ok(());
+    }
+
+    if let Some(gid) = conv_id.strip_prefix("grp:") {
+        const MAX_GROUP_TYPING_MEMBERS: usize = 30;
+        let members = match state.core.storage().list_group_members(gid.to_string()).await {
+            Ok(list) => list,
+            Err(err) => {
+                debug!(%err, group_id = gid, "send_typing group lookup failed");
+                return Ok(());
+            }
+        };
+        if members.len() > MAX_GROUP_TYPING_MEMBERS {
+            return Ok(());
+        }
+        let self_uid = state.core.user_id();
+        for member in members {
+            let Ok(uid) = hex_to_id(&member.user_id) else {
+                continue;
+            };
+            if uid == self_uid {
+                continue;
+            }
+            if let Err(err) = state.core.send_typing(conv_id.clone(), uid, is_typing).await {
+                debug!(%err, group_id = gid, "send_typing group member skipped");
+            }
+        }
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // 6. Fix-4: Telegram-Style Reactions & Offline Custom Sticker Library
 // ---------------------------------------------------------------------------

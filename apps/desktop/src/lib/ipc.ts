@@ -186,6 +186,10 @@ export const limesApi = {
     return invoke<boolean>("delete_draft", { convId });
   },
 
+  sendTyping(convId: string, isTyping: boolean): Promise<void> {
+    return invoke<void>("send_typing", { convId, isTyping });
+  },
+
   inspectDroppedPaths(paths: string[]): Promise<DroppedItemInfoDto[]> {
     return invoke<DroppedItemInfoDto[]>("inspect_dropped_paths", { paths });
   },

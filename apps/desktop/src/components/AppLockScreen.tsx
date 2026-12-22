@@ -12,6 +12,7 @@ import {
 import { limesApi } from "../lib/ipc";
 import { copyTextSafely } from "./workbench/ClipboardHistoryPanel";
 import { BrandLogo } from "./ui/BrandLogo";
+import { WindowControls } from "./WindowControls";
 
 interface AppLockScreenProps {
   displayName: string;
@@ -115,6 +116,13 @@ export function AppLockScreen({
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[var(--lm-canvas-subtle)] p-6 select-none">
+      {/* Frameless top drag strip & caption buttons remain active even while locked */}
+      <div
+        data-tauri-drag-region
+        className="fixed top-0 right-0 left-0 z-10 flex h-8 items-center justify-end"
+      >
+        <WindowControls />
+      </div>
       <div className="w-full max-w-sm rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-6 shadow-xl">
         {/* Header */}
         <div className="flex flex-col items-center text-center">

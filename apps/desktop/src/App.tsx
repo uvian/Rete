@@ -27,10 +27,12 @@ import {
 import { ToolsPane, type WorkbenchSection } from "./components/ToolsPane";
 import { TransferCenterPane } from "./components/TransferCenterPane";
 import { BrandLogo } from "./components/ui/BrandLogo";
+import type { TypingUserEntry } from "./components/ui/TypingDots";
 import {
   UnifiedSearchModal,
   type UnifiedSearchTab,
 } from "./components/UnifiedSearchModal";
+import { WindowControls } from "./components/WindowControls";
 import {
   applyAppearanceToDocument,
   DEFAULT_ACCENT_COLOR,
@@ -38,6 +40,7 @@ import {
   resolveIsDark,
 } from "./lib/appearance";
 import { primeAvatarCache } from "./lib/avatarCache";
+import { peerLabel } from "./lib/format";
 import { isTauriRuntime, limesApi } from "./lib/ipc";
 import type {
   AppSettingsDto,
@@ -64,6 +67,14 @@ import type {
 
 const THEME_STORAGE_KEY = "limes.desktop.theme";
 const SEND_MODE_STORAGE_KEY = "limes.desktop.send_mode";
+const SIDEBAR_WIDTH_STORAGE_KEY = "limes.desktop.sidebar_width";
+const DEFAULT_SIDEBAR_WIDTH = 280;
+const MIN_SIDEBAR_WIDTH = 220;
+const MAX_SIDEBAR_WIDTH = 420;
+const NAV_RAIL_WIDTH = 64;
+const MIN_DETAIL_WIDTH = 360;
+const TYPING_EXPIRY_MS = 5500;
+const EMPTY_TYPING_USERS: TypingUserEntry[] = [];
 const CLOCK_MANUAL_REF_KEY = "limes.desktop.clock_manual_ref";
 const CLOCK_TRUSTED_DEVICES_KEY = "limes.desktop.clock_trusted_devices";
 const CLOCK_DRIFT_BADGE_THRESHOLD_MS = 30_000;
@@ -234,6 +245,154 @@ function useCompactLayout(): boolean {
   }, []);
 
   return compact;
+}
+
+function getInitialSidebarWidth(): number {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    const parsed = Number(raw);
+    if (
+      Number.isFinite(parsed) &&
+      parsed >= MIN_SIDEBAR_WIDTH &&
+      parsed <= MAX_SIDEBAR_WIDTH
+    ) {
+      return Math.round(parsed);
+    }
+  } catch {
+    // Ignore storage restriction
+  }
+  return DEFAULT_SIDEBAR_WIDTH;
+}
+
+function useWindowWidth(): number {
+  const [width, setWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1200,
+  );
+  useEffect(() => {
+    const onResize = () => setWidth(window.innerWidth);
+    onResize();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  return width;
+}
+
+function clampSidebarWidth(raw: number, viewportWidth: number): number {
+  const maxForViewport = Math.max(
+    MIN_SIDEBAR_WIDTH,
+    viewportWidth - NAV_RAIL_WIDTH - MIN_DETAIL_WIDTH,
+  );
+  return Math.round(
+    Math.min(Math.max(raw, MIN_SIDEBAR_WIDTH), MAX_SIDEBAR_WIDTH, maxForViewport),
+  );
+}
+
+function SidebarResizeHandle({
+  width,
+  onResize,
+  onCommit,
+  onReset,
+}: {
+  width: number;
+  onResize: (nextWidth: number) => void;
+  onCommit: (finalWidth: number) => void;
+  onReset: () => void;
+}) {
+  const [dragging, setDragging] = useState(false);
+  const cleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cleanupRef.current?.();
+      cleanupRef.current = null;
+    };
+  }, []);
+
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="调整列表栏宽度"
+      aria-valuemin={MIN_SIDEBAR_WIDTH}
+      aria-valuemax={MAX_SIDEBAR_WIDTH}
+      aria-valuenow={width}
+      title="拖拽调整宽度，双击恢复默认 280px"
+      onDoubleClick={(e) => {
+        e.preventDefault();
+        onReset();
+      }}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const target = e.currentTarget;
+        const pointerId = e.pointerId;
+        const startX = e.clientX;
+        const startWidth = width;
+        let latest = startWidth;
+        const prevUserSelect = document.body.style.userSelect;
+        const prevCursor = document.body.style.cursor;
+        document.body.style.userSelect = "none";
+        document.body.style.cursor = "col-resize";
+        setDragging(true);
+        try {
+          target.setPointerCapture(pointerId);
+        } catch {
+          // Ignore environments that do not support pointer capture
+        }
+
+        const finish = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+          document.body.style.userSelect = prevUserSelect;
+          document.body.style.cursor = prevCursor;
+          setDragging(false);
+          cleanupRef.current = null;
+          try {
+            if (target.hasPointerCapture(pointerId)) {
+              target.releasePointerCapture(pointerId);
+            }
+          } catch {
+            // Ignore
+          }
+          onCommit(latest);
+        };
+
+        const onMove = (ev: PointerEvent) => {
+          latest = clampSidebarWidth(
+            startWidth + (ev.clientX - startX),
+            window.innerWidth,
+          );
+          onResize(latest);
+        };
+
+        const onUp = () => finish();
+
+        cleanupRef.current = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+          document.body.style.userSelect = prevUserSelect;
+          document.body.style.cursor = prevCursor;
+        };
+
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+      }}
+      className="group/resize relative z-30 w-0 shrink-0 select-none"
+    >
+      <div className="absolute inset-y-0 -left-[4px] w-[8px] cursor-col-resize touch-none" />
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-y-0 -left-[1px] w-[2px] transition-colors duration-100 ${
+          dragging
+            ? "bg-[var(--lm-brand)]/70"
+            : "bg-transparent group-hover/resize:bg-[var(--lm-brand)]/45"
+        }`}
+      />
+    </div>
+  );
 }
 
 function getInitialTheme(): ThemeMode {
@@ -942,7 +1101,23 @@ function buildDefaultSettings(dataDir = "D:\\LimesData"): AppSettingsDto {
 
 export function App() {
   const isCompact = useCompactLayout();
+  const windowWidth = useWindowWidth();
   const [compactView, setCompactView] = useState<"list" | "detail">("list");
+  const [sidebarWidth, setSidebarWidth] = useState<number>(
+    getInitialSidebarWidth,
+  );
+  const effectiveSidebarWidth = clampSidebarWidth(sidebarWidth, windowWidth);
+  const persistSidebarWidth = useCallback((nextWidth: number) => {
+    const clamped = Math.round(
+      Math.min(Math.max(nextWidth, MIN_SIDEBAR_WIDTH), MAX_SIDEBAR_WIDTH),
+    );
+    setSidebarWidth(clamped);
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(clamped));
+    } catch {
+      // Ignore storage restriction
+    }
+  }, []);
   const [themeMode, setThemeMode] = useState<ThemeMode>(getInitialTheme);
   const [isDark, setIsDark] = useState<boolean>(() =>
     resolveIsDark(getInitialTheme()),
@@ -992,6 +1167,99 @@ export function App() {
   const [offlineNoticesByUser, setOfflineNoticesByUser] = useState<
     Record<string, string>
   >({});
+  const [typingByConv, setTypingByConv] = useState<
+    Record<string, TypingUserEntry[]>
+  >({});
+  const typingTimersRef = useRef<Map<string, number>>(new Map());
+  const peersByIdRef = useRef<Map<string, PeerDto>>(new Map());
+
+  const clearTypingEntry = useCallback((convId: string | null, uid: string) => {
+    if (convId !== null) {
+      const key = `${convId}|${uid}`;
+      const timer = typingTimersRef.current.get(key);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        typingTimersRef.current.delete(key);
+      }
+      setTypingByConv((prev) => {
+        const list = prev[convId];
+        if (!list) return prev;
+        const filtered = list.filter((entry) => entry.uid !== uid);
+        if (filtered.length === list.length) return prev;
+        if (filtered.length === 0) {
+          const copy = { ...prev };
+          delete copy[convId];
+          return copy;
+        }
+        return { ...prev, [convId]: filtered };
+      });
+      return;
+    }
+
+    const suffix = `|${uid}`;
+    for (const [key, timer] of typingTimersRef.current.entries()) {
+      if (key.endsWith(suffix)) {
+        window.clearTimeout(timer);
+        typingTimersRef.current.delete(key);
+      }
+    }
+    setTypingByConv((prev) => {
+      let changed = false;
+      const next: Record<string, TypingUserEntry[]> = {};
+      for (const [cid, list] of Object.entries(prev)) {
+        const filtered = list.filter((entry) => entry.uid !== uid);
+        if (filtered.length !== list.length) changed = true;
+        if (filtered.length > 0) next[cid] = filtered;
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const recordTypingEntry = useCallback(
+    (convId: string, uid: string, name: string) => {
+      const key = `${convId}|${uid}`;
+      const prevTimer = typingTimersRef.current.get(key);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+      }
+      const expiresAt = Date.now() + TYPING_EXPIRY_MS;
+      setTypingByConv((prev) => {
+        const list = prev[convId] ?? [];
+        const rest = list.filter((entry) => entry.uid !== uid);
+        return {
+          ...prev,
+          [convId]: [...rest, { uid, name, expiresAt }],
+        };
+      });
+      const timer = window.setTimeout(() => {
+        typingTimersRef.current.delete(key);
+        setTypingByConv((prev) => {
+          const list = prev[convId];
+          if (!list) return prev;
+          const filtered = list.filter((entry) => entry.uid !== uid);
+          if (filtered.length === list.length) return prev;
+          if (filtered.length === 0) {
+            const copy = { ...prev };
+            delete copy[convId];
+            return copy;
+          }
+          return { ...prev, [convId]: filtered };
+        });
+      }, TYPING_EXPIRY_MS);
+      typingTimersRef.current.set(key, timer);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const timers = typingTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
 
   const [selectedContactId, setSelectedContactId] = useState<string | null>(
     null,
@@ -2125,6 +2393,7 @@ export function App() {
           break;
         }
         case "message_received": {
+          clearTypingEntry(ev.message.conv_id, ev.message.sender_uid);
           void h.refreshSnapshot();
           if (ev.message.conv_id === activeConvIdRef.current) {
             const isIncoming =
@@ -2134,6 +2403,17 @@ export function App() {
             void h.loadConversationMessages(ev.message.conv_id, isIncoming, {
               specificUnreadIds: isIncoming ? [ev.message.msg_id] : undefined,
             });
+          }
+          break;
+        }
+        case "typing_received": {
+          if (ev.sender_uid === selfUidRef.current) break;
+          if (ev.is_typing) {
+            const matchedPeer = peersByIdRef.current.get(ev.sender_uid);
+            const resolvedName = matchedPeer ? peerLabel(matchedPeer) : "对方";
+            recordTypingEntry(ev.conv_id, ev.sender_uid, resolvedName);
+          } else {
+            clearTypingEntry(ev.conv_id, ev.sender_uid);
           }
           break;
         }
@@ -2506,7 +2786,11 @@ export function App() {
           void h.refreshSnapshot();
           break;
         }
-        case "peer_offline":
+        case "peer_offline": {
+          clearTypingEntry(null, ev.user_id);
+          void h.refreshSnapshot();
+          break;
+        }
         case "presence_changed":
         case "network_healed":
         case "relay_toggled":
@@ -2683,6 +2967,7 @@ export function App() {
     for (const p of snapshot?.peers ?? []) map.set(p.user_id, p);
     return map;
   }, [snapshot?.peers]);
+  peersByIdRef.current = peersById;
 
   const groupsById = useMemo(() => {
     const map = new Map<string, NonNullable<typeof snapshot>["groups"][number]>();
@@ -4040,6 +4325,12 @@ export function App() {
   if (loadError) {
     return (
       <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--lm-canvas-bg)] p-6 text-center">
+        <div
+          data-tauri-drag-region
+          className="fixed top-0 right-0 left-0 flex h-8 items-center justify-end"
+        >
+          <WindowControls />
+        </div>
         <AlertCircle
           size={28}
           strokeWidth={1.75}
@@ -4065,6 +4356,12 @@ export function App() {
   if (!snapshot) {
     return (
       <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-[var(--lm-canvas-bg)] text-xs text-[var(--lm-text-muted)]">
+        <div
+          data-tauri-drag-region
+          className="fixed top-0 right-0 left-0 flex h-8 items-center justify-end"
+        >
+          <WindowControls />
+        </div>
         <BrandLogo size="md" />
         <span>正在启动 Rete...</span>
       </div>
@@ -4082,91 +4379,8 @@ export function App() {
       : null;
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--lm-canvas-bg)] text-[var(--lm-text-primary)]">
-      {activeUpdateBanner ? (
-        <div className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--lm-border)] bg-[var(--lm-brand-soft)] px-3 py-1.5 text-xs">
-          <div className="flex min-w-0 max-w-full flex-1 items-center gap-2">
-            <ArrowUpCircle
-              size={14}
-              strokeWidth={1.75}
-              className="shrink-0 text-[var(--lm-brand-text)]"
-            />
-            <span className="min-w-0 max-w-full [overflow-wrap:anywhere] font-medium text-[var(--lm-text-primary)]">
-              {updateStatus?.download_phase === "ready_to_install"
-                ? `新版本 v${activeUpdateBanner.version} 已通过安全校验，可立即更新`
-                : updateStatus?.download_phase === "downloading"
-                  ? `正在获取新版本 v${activeUpdateBanner.version}（${
-                      updateStatus.total_bytes > 0
-                        ? Math.min(
-                            100,
-                            Math.round(
-                              (updateStatus.downloaded_bytes /
-                                updateStatus.total_bytes) *
-                                100,
-                            ),
-                          )
-                        : 0
-                    }%）`
-                  : `发现新版本 v${activeUpdateBanner.version}`}
-            </span>
-          </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-            {updateStatus?.download_phase === "ready_to_install" ? (
-              <button
-                type="button"
-                onClick={() => void handleApplyUpdate()}
-                className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)]"
-              >
-                立即重启更新
-              </button>
-            ) : updateStatus?.download_phase === "downloading" ||
-              updateStatus?.download_phase === "verifying" ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setInitialSettingsCategory("about");
-                  setActiveTab("settings");
-                }}
-                className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded bg-[var(--lm-surface-elevated)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-surface)]"
-              >
-                查看进度
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setInitialSettingsCategory("about");
-                    setActiveTab("settings");
-                  }}
-                  className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-primary)] transition hover:bg-[var(--lm-surface)]"
-                >
-                  查看详情
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleDownloadUpdate()}
-                  className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)]"
-                >
-                  获取更新
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={() =>
-                setDismissedUpdateVersion(activeUpdateBanner.version)
-              }
-              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
-              aria-label="暂时忽略更新提示"
-            >
-              <X size={13} strokeWidth={1.75} />
-            </button>
-          </div>
-        </div>
-      ) : null}
-
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+    <div className="flex h-screen w-screen flex-row overflow-hidden bg-[var(--lm-canvas-bg)] text-[var(--lm-text-primary)]">
+      {/* Full-height L1 navigation rail extending to the very top edge */}
       <NavRail
         activeTab={activeTab}
         onSelectTab={handleSelectNavTab}
@@ -4174,6 +4388,9 @@ export function App() {
         unreadTotal={unreadTotal}
         activeTransferCount={activeTransferCount}
         hasUpdateAvailable={Boolean(updateStatus?.available_update)}
+        networkStatus={snapshot.network_status}
+        onToggleRelay={handleToggleRelay}
+        onRefreshDiscovery={handleRefreshDiscovery}
         themeMode={themeMode}
         onCycleTheme={cycleTheme}
         onChangePresence={handleChangePresence}
@@ -4183,14 +4400,27 @@ export function App() {
         onClickLockPlaceholder={handleClickLockRail}
       />
 
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Dedicated 32px frameless top caption bar — keeps OS controls outside app content headers */}
+        <div
+          data-tauri-drag-region
+          className="flex h-8 shrink-0 items-center justify-end bg-[var(--lm-sidebar-bg)]"
+        >
+          <WindowControls />
+        </div>
+
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+
       {activeTab === "messages" ? (
         <>
           {!isCompact || compactView === "list" ? (
             <ConversationSidebar
               fullWidth={isCompact}
+              width={effectiveSidebarWidth}
               conversations={snapshot.conversations}
               peersById={peersById}
               activeConvId={activeConvId}
+              typingByConv={typingByConv}
               onSelectConversation={(cid) => {
                 selectConversation(cid);
               }}
@@ -4329,9 +4559,15 @@ export function App() {
             onOpenGlobalSearch={() =>
               setSearchModalState({ scope: "all", tab: "all" })
             }
-              networkStatus={snapshot.network_status}
-              onToggleRelay={handleToggleRelay}
-              onRefreshDiscovery={handleRefreshDiscovery}
+            />
+          ) : null}
+
+          {!isCompact ? (
+            <SidebarResizeHandle
+              width={effectiveSidebarWidth}
+              onResize={setSidebarWidth}
+              onCommit={persistSidebarWidth}
+              onReset={() => persistSidebarWidth(DEFAULT_SIDEBAR_WIDTH)}
             />
           ) : null}
 
@@ -4348,6 +4584,11 @@ export function App() {
               liveProgress={liveProgress}
               offlineNoticeOverride={
                 activePeer ? offlineNoticesByUser[activePeer.user_id] ?? null : null
+              }
+              typingUsers={
+                activeConvId
+                  ? (typingByConv[activeConvId] ?? EMPTY_TYPING_USERS)
+                  : EMPTY_TYPING_USERS
               }
               sendMode={sendMode}
               onChangeSendMode={handleChangeSendMode}
@@ -4582,6 +4823,7 @@ export function App() {
           {!isCompact || compactView === "list" ? (
             <ContactsSidebar
               fullWidth={isCompact}
+              width={effectiveSidebarWidth}
               peers={snapshot.peers}
               selectedUserId={selectedContactId}
               manualIpSelected={manualIpMode}
@@ -4626,9 +4868,15 @@ export function App() {
                 })();
               }}
               onRequestRemoveContact={(peer) => setRemoveContactTarget(peer)}
-              networkStatus={snapshot.network_status}
-              onToggleRelay={handleToggleRelay}
-              onRefreshDiscovery={handleRefreshDiscovery}
+            />
+          ) : null}
+
+          {!isCompact ? (
+            <SidebarResizeHandle
+              width={effectiveSidebarWidth}
+              onResize={setSidebarWidth}
+              onCommit={persistSidebarWidth}
+              onReset={() => persistSidebarWidth(DEFAULT_SIDEBAR_WIDTH)}
             />
           ) : null}
 
@@ -4692,7 +4940,6 @@ export function App() {
           liveProgress={liveProgress}
           promptedTransferIds={promptedTransferIds}
           dismissedTransferIds={dismissedTransferIds}
-          networkStatus={snapshot.network_status}
           onRefreshTransfers={refreshSnapshot}
           onAcceptTransfer={async (tid, customPath) => {
             try {
@@ -4790,8 +5037,6 @@ export function App() {
           }}
           onRevealFile={handleRevealFile}
           onOpenFile={handleOpenFile}
-          onToggleRelay={handleToggleRelay}
-          onRefreshDiscovery={handleRefreshDiscovery}
         />
       ) : activeTab === "tools" ? (
         <ToolsPane
@@ -4814,8 +5059,6 @@ export function App() {
           onOpenTransferCenter={() => setActiveTab("transfers")}
           onRevealFile={handleRevealFile}
           onOpenFile={handleOpenFile}
-          onToggleRelay={handleToggleRelay}
-          onRefreshDiscovery={handleRefreshDiscovery}
           onRefreshClipboard={refreshClipboardHistory}
           onUpdateClipboardStatus={async (patch) => {
             if (!isTauriRuntime()) {
@@ -5154,6 +5397,90 @@ export function App() {
           onNotify={notify}
         />
       )}
+        </div>
+
+        {activeUpdateBanner ? (
+          <div className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--lm-border)] bg-[var(--lm-brand-soft)] px-3 py-1.5 text-xs">
+            <div className="flex min-w-0 max-w-full flex-1 items-center gap-2">
+              <ArrowUpCircle
+                size={14}
+                strokeWidth={1.75}
+                className="shrink-0 text-[var(--lm-brand-text)]"
+              />
+              <span className="min-w-0 max-w-full [overflow-wrap:anywhere] font-medium text-[var(--lm-text-primary)]">
+                {updateStatus?.download_phase === "ready_to_install"
+                  ? `新版本 v${activeUpdateBanner.version} 已通过安全校验，可立即更新`
+                  : updateStatus?.download_phase === "downloading"
+                    ? `正在获取新版本 v${activeUpdateBanner.version}（${
+                        updateStatus.total_bytes > 0
+                          ? Math.min(
+                              100,
+                              Math.round(
+                                (updateStatus.downloaded_bytes /
+                                  updateStatus.total_bytes) *
+                                  100,
+                              ),
+                            )
+                          : 0
+                      }%）`
+                    : `发现新版本 v${activeUpdateBanner.version}`}
+              </span>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              {updateStatus?.download_phase === "ready_to_install" ? (
+                <button
+                  type="button"
+                  onClick={() => void handleApplyUpdate()}
+                  className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)]"
+                >
+                  立即重启更新
+                </button>
+              ) : updateStatus?.download_phase === "downloading" ||
+                updateStatus?.download_phase === "verifying" ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInitialSettingsCategory("about");
+                    setActiveTab("settings");
+                  }}
+                  className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded bg-[var(--lm-surface-elevated)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-surface)]"
+                >
+                  查看进度
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInitialSettingsCategory("about");
+                      setActiveTab("settings");
+                    }}
+                    className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-primary)] transition hover:bg-[var(--lm-surface)]"
+                  >
+                    查看详情
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadUpdate()}
+                    className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)]"
+                  >
+                    获取更新
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  setDismissedUpdateVersion(activeUpdateBanner.version)
+                }
+                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
+                aria-label="暂时忽略更新提示"
+              >
+                <X size={13} strokeWidth={1.75} />
+              </button>
+            </div>
+          </div>
+        ) : null}
       </div>
 
       {broadcastOpen ? (

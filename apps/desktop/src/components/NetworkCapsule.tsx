@@ -11,17 +11,20 @@ import {
 import { formatBytes, formatSpeed } from "../lib/format";
 import type { NetworkStatusDto } from "../types/limes";
 import { AnchoredPopover } from "./ui/AnchoredPopover";
+import { Tooltip } from "./ui/Tooltip";
 
 interface NetworkCapsuleProps {
   status: NetworkStatusDto;
   onToggleRelay: (enabled: boolean) => Promise<void>;
   onRefreshDiscovery: () => Promise<void>;
+  variant?: "bar" | "rail";
 }
 
 export function NetworkCapsule({
   status,
   onToggleRelay,
   onRefreshDiscovery,
+  variant = "bar",
 }: NetworkCapsuleProps) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -48,42 +51,26 @@ export function NetworkCapsule({
   const relaySummary = status.relay_enabled
     ? `中继 ${formatSpeed(status.relay_bytes_per_sec)}`
     : "中继已暂停";
+  const bridgeLabel = status.is_bridge ? "双网卡桥接" : "单网段";
+  const isRelayingNow = status.relay_enabled && status.relay_active_streams > 0;
+  const statusDotClass =
+    status.nics.length === 0
+      ? "bg-[#FF8800]"
+      : isRelayingNow
+        ? "bg-[var(--lm-brand)] animate-lm-relay-pulse"
+        : "bg-[#2EA121]";
+  const railTooltip = `在线 ${status.online_peer_count} 人 · ${bridgeLabel} · ${relaySummary}`;
 
-  return (
-    <div className="relative border-t border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)] px-2.5 py-2">
-      <button
-        ref={triggerRef}
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex h-8 w-full items-center justify-between gap-2 rounded-md bg-[var(--lm-surface)] px-2.5 text-xs text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-      >
-        <span className="flex min-w-0 items-center gap-2 truncate">
-          <span
-            className={`h-2 w-2 shrink-0 rounded-full ${
-              status.nics.length > 0 ? "bg-[#2EA121]" : "bg-[#FF8800]"
-            }`}
-          />
-          <span className="truncate font-normal tabular-nums">
-            在线 · {status.online_peer_count}人 · {relaySummary}
-          </span>
-        </span>
-        <ChevronUp
-          size={14}
-          strokeWidth={1.75}
-          className={`shrink-0 text-[var(--lm-text-muted)] transition-transform ${
-            open ? "rotate-180" : ""
-          }`}
-        />
-      </button>
-
-      <AnchoredPopover
-        open={open}
-        anchorRef={triggerRef}
-        onClose={() => setOpen(false)}
-        side="top"
-        align="start"
-        className="w-80 max-w-[calc(100vw-24px)] rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl"
-      >
+  const popoverNode = (
+    <AnchoredPopover
+      open={open}
+      anchorRef={triggerRef}
+      onClose={() => setOpen(false)}
+      side={variant === "rail" ? "right" : "top"}
+      align={variant === "rail" ? "end" : "start"}
+      ariaLabel="局域网与中继状态"
+      className="w-80 max-w-[calc(100vw-24px)] rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl"
+    >
           <div className="mb-3 flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <Network
@@ -205,6 +192,67 @@ export function NetworkCapsule({
             </button>
           </div>
       </AnchoredPopover>
+  );
+
+  if (variant === "rail") {
+    return (
+      <div className="relative flex w-full items-center justify-center">
+        <Tooltip
+          label={railTooltip}
+          side="right"
+          disabled={open}
+          className="w-full"
+        >
+          <button
+            ref={triggerRef}
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            aria-label={railTooltip}
+            aria-expanded={open}
+            className={`relative mx-auto inline-flex h-9 w-9 items-center justify-center rounded-lg transition ${
+              open
+                ? "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
+                : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+            }`}
+          >
+            <Network size={18} strokeWidth={1.75} />
+            <span
+              aria-hidden="true"
+              className={`absolute right-1 bottom-1 h-2 w-2 rounded-full ring-2 ring-[var(--lm-rail-bg)] ${statusDotClass}`}
+            />
+          </button>
+        </Tooltip>
+        {popoverNode}
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative border-t border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)] px-2.5 py-2">
+      <button
+        ref={triggerRef}
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex h-8 w-full items-center justify-between gap-2 rounded-md bg-[var(--lm-surface)] px-2.5 text-xs text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+      >
+        <span className="flex min-w-0 items-center gap-2 truncate">
+          <span
+            className={`h-2 w-2 shrink-0 rounded-full ${statusDotClass}`}
+          />
+          <span className="truncate font-normal tabular-nums">
+            在线 · {status.online_peer_count}人 · {relaySummary}
+          </span>
+        </span>
+        <ChevronUp
+          size={14}
+          strokeWidth={1.75}
+          className={`shrink-0 text-[var(--lm-text-muted)] transition-transform ${
+            open ? "rotate-180" : ""
+          }`}
+        />
+      </button>
+
+      {popoverNode}
     </div>
   );
 }

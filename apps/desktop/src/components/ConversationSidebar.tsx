@@ -15,19 +15,24 @@ import {
 import { CONNECTION_META, formatTimestamp } from "../lib/format";
 import type {
   ConversationDto,
-  NetworkStatusDto,
   PeerDto,
 } from "../types/limes";
-import { NetworkCapsule } from "./NetworkCapsule";
 import { Avatar } from "./ui/Avatar";
 import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
 import { EmojiText } from "./ui/EmojiGlyph";
 import { Tooltip } from "./ui/Tooltip";
+import {
+  formatTypingLabel,
+  TypingDots,
+  type TypingUserEntry,
+} from "./ui/TypingDots";
 
 interface ConversationSidebarProps {
   conversations: ConversationDto[];
   peersById: Map<string, PeerDto>;
   activeConvId: string | null;
+  typingByConv?: Record<string, TypingUserEntry[]>;
+  width?: number;
   onSelectConversation: (convId: string) => void;
   onTogglePin: (convId: string, pinned: boolean) => void;
   onToggleMute: (convId: string, muted: boolean) => void;
@@ -36,9 +41,6 @@ interface ConversationSidebarProps {
   onOpenCreateGroup: () => void;
   onOpenBroadcast: () => void;
   onOpenGlobalSearch: () => void;
-  networkStatus: NetworkStatusDto;
-  onToggleRelay: (enabled: boolean) => Promise<void>;
-  onRefreshDiscovery: () => Promise<void>;
   fullWidth?: boolean;
 }
 
@@ -46,6 +48,8 @@ export function ConversationSidebar({
   conversations,
   peersById,
   activeConvId,
+  typingByConv,
+  width = 280,
   onSelectConversation,
   onTogglePin,
   onToggleMute,
@@ -54,9 +58,6 @@ export function ConversationSidebar({
   onOpenCreateGroup,
   onOpenBroadcast,
   onOpenGlobalSearch,
-  networkStatus,
-  onToggleRelay,
-  onRefreshDiscovery,
   fullWidth = false,
 }: ConversationSidebarProps) {
   const [query, setQuery] = useState("");
@@ -148,14 +149,15 @@ export function ConversationSidebar({
 
   return (
     <section
+      style={fullWidth ? undefined : { width: `${width}px` }}
       className={`flex h-full flex-col bg-[var(--lm-sidebar-bg)] ${
         fullWidth
           ? "min-w-0 flex-1"
-          : "w-72 shrink-0 border-r border-[var(--lm-border)]"
+          : "shrink-0 border-r border-[var(--lm-divider)]"
       }`}
     >
-      {/* Feishu-style flat search bar + borderless ghost actions */}
-      <div className="flex h-13 shrink-0 items-center gap-1.5 border-b border-[var(--lm-border-subtle)] px-3">
+      {/* Clean 48px search bar aligned with right content header below top caption strip */}
+      <div className="flex h-12 shrink-0 items-center gap-1.5 border-b border-[var(--lm-divider)] px-3">
         <div className="relative min-w-0 flex-1">
           <Search
             size={14}
@@ -172,7 +174,7 @@ export function ConversationSidebar({
               }
             }}
             placeholder="搜索 (Ctrl+K)"
-            className="h-8 w-full rounded-md bg-[var(--lm-surface)] pr-2.5 pl-8 text-xs text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:bg-[var(--lm-canvas-bg)] focus:ring-1 focus:ring-[var(--lm-brand)] focus:outline-none"
+            className="h-8 w-full rounded-md bg-[var(--lm-search-bg)] pr-2.5 pl-8 text-xs text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:bg-[var(--lm-canvas-bg)] focus:ring-1 focus:ring-[var(--lm-brand)] focus:outline-none"
           />
         </div>
 
@@ -231,6 +233,11 @@ export function ConversationSidebar({
                 peer && peer.is_online
                   ? CONNECTION_META[peer.connection_kind]
                   : null;
+              const typingList = typingByConv?.[conv.conv_id];
+              const typingLabel =
+                typingList && typingList.length > 0
+                  ? formatTypingLabel(typingList, conv.conv_type === "group")
+                  : "";
 
               return (
                 <div
@@ -309,7 +316,19 @@ export function ConversationSidebar({
 
                     <div className="flex items-center justify-between gap-2">
                       <p className="min-w-0 flex-1 truncate text-xs text-[var(--lm-text-muted)]">
-                        {conv.draft_content ? (
+                        {typingLabel ? (
+                          <span className="inline-flex max-w-full items-center gap-1 truncate align-bottom">
+                            {conv.draft_content ? (
+                              <span className="shrink-0 font-medium text-[#F54A45]">
+                                [草稿]
+                              </span>
+                            ) : null}
+                            <span className="inline-flex min-w-0 items-center gap-1 truncate font-medium text-[var(--lm-brand-text)]">
+                              <TypingDots />
+                              <span className="truncate">{typingLabel}</span>
+                            </span>
+                          </span>
+                        ) : conv.draft_content ? (
                           <>
                             <span className="mr-1 font-medium text-[#F54A45]">
                               [草稿]
@@ -353,13 +372,6 @@ export function ConversationSidebar({
           </div>
         )}
       </div>
-
-      {/* Left-bottom restrained Network & Relay capsule */}
-      <NetworkCapsule
-        status={networkStatus}
-        onToggleRelay={onToggleRelay}
-        onRefreshDiscovery={onRefreshDiscovery}
-      />
 
       <ContextMenu
         open={contextMenu !== null && contextConv !== null}

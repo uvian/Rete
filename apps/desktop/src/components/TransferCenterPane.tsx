@@ -36,11 +36,9 @@ import { limesApi } from "../lib/ipc";
 import { useEscapeClose } from "../lib/useEscapeClose";
 import type {
   LiveTransferProgress,
-  NetworkStatusDto,
   TransferCleanupScope,
   TransferDto,
 } from "../types/limes";
-import { NetworkCapsule } from "./NetworkCapsule";
 import { Tooltip } from "./ui/Tooltip";
 
 interface TransferCenterPaneProps {
@@ -49,7 +47,6 @@ interface TransferCenterPaneProps {
   liveProgress: Record<string, LiveTransferProgress>;
   promptedTransferIds?: ReadonlySet<string>;
   dismissedTransferIds?: ReadonlySet<string>;
-  networkStatus: NetworkStatusDto;
   onRefreshTransfers: () => Promise<void>;
   onAcceptTransfer: (
     transferId: string,
@@ -62,8 +59,6 @@ interface TransferCenterPaneProps {
   onJumpToMessage: (convId: string, msgId: string) => void;
   onRevealFile: (path: string) => Promise<void>;
   onOpenFile: (path: string) => Promise<void>;
-  onToggleRelay: (enabled: boolean) => Promise<void>;
-  onRefreshDiscovery: () => Promise<void>;
 }
 
 type TransferTab = "all" | "pending" | "active" | "done" | "ended";
@@ -100,7 +95,6 @@ export function TransferCenterPane({
   liveProgress,
   promptedTransferIds,
   dismissedTransferIds,
-  networkStatus,
   onRefreshTransfers,
   onAcceptTransfer,
   onRejectTransfer,
@@ -110,8 +104,6 @@ export function TransferCenterPane({
   onJumpToMessage,
   onRevealFile,
   onOpenFile,
-  onToggleRelay,
-  onRefreshDiscovery,
 }: TransferCenterPaneProps) {
   const [tab, setTab] = useState<TransferTab>("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -794,9 +786,9 @@ export function TransferCenterPane({
   if (isCompact) {
     return (
       <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--lm-canvas-bg)]">
-        <header className="shrink-0 border-b border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)]">
-          <div className="flex h-12 items-center justify-between px-4">
-            <h1 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+        <header className="shrink-0 border-b border-[var(--lm-divider)] bg-[var(--lm-sidebar-bg)]">
+          <div className="flex h-12 items-center justify-between gap-2 px-4">
+            <h1 className="truncate text-sm font-semibold text-[var(--lm-text-primary)] select-none">
               传输中心
             </h1>
             <Tooltip label="刷新列表" side="bottom">
@@ -837,12 +829,6 @@ export function TransferCenterPane({
 
         {transferListBody}
 
-        <NetworkCapsule
-          status={networkStatus}
-          onToggleRelay={onToggleRelay}
-          onRefreshDiscovery={onRefreshDiscovery}
-        />
-
         {cleanupDropdownPortal}
         {confirmCleanupModal}
       </div>
@@ -851,9 +837,9 @@ export function TransferCenterPane({
 
   return (
     <div className="flex h-full min-w-0 flex-1 overflow-hidden">
-      <aside className="flex h-full w-60 shrink-0 flex-col border-r border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)]">
-        <div className="flex h-13 items-center justify-between border-b border-[var(--lm-border-subtle)] px-4">
-          <h1 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+      <aside className="flex h-full w-60 shrink-0 flex-col border-r border-[var(--lm-divider)] bg-[var(--lm-sidebar-bg)]">
+        <div className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--lm-divider)] px-4">
+          <h1 className="text-sm font-semibold text-[var(--lm-text-primary)] select-none">
             传输中心
           </h1>
           <Tooltip label="刷新列表" side="bottom">
@@ -892,17 +878,11 @@ export function TransferCenterPane({
             </button>
           ))}
         </div>
-
-        <NetworkCapsule
-          status={networkStatus}
-          onToggleRelay={onToggleRelay}
-          onRefreshDiscovery={onRefreshDiscovery}
-        />
       </aside>
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--lm-canvas-bg)]">
-        <header className="flex h-13 shrink-0 items-center justify-between gap-4 border-b border-[var(--lm-border)] px-5">
-          <div className="truncate text-sm font-semibold text-[var(--lm-text-primary)]">
+        <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--lm-divider)] bg-[var(--lm-sidebar-bg)] px-5">
+          <div className="truncate text-sm font-semibold text-[var(--lm-text-primary)] select-none">
             传输记录
           </div>
           {searchAndCleanupControls}

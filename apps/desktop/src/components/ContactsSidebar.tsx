@@ -11,8 +11,7 @@ import {
   UserCheck,
 } from "lucide-react";
 import { CONNECTION_META, peerLabel } from "../lib/format";
-import type { NetworkStatusDto, PeerDto } from "../types/limes";
-import { NetworkCapsule } from "./NetworkCapsule";
+import type { PeerDto } from "../types/limes";
 import { Avatar } from "./ui/Avatar";
 import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
 import { Tooltip } from "./ui/Tooltip";
@@ -21,15 +20,13 @@ interface ContactsSidebarProps {
   peers: PeerDto[];
   selectedUserId: string | null;
   manualIpSelected: boolean;
+  width?: number;
   onSelectPeer: (userId: string) => void;
   onSelectManualIp: () => void;
   onOpenBroadcast: () => void;
   onStartChat: (userId: string) => void;
   onToggleBlocked: (userId: string, blocked: boolean) => void;
   onRequestRemoveContact: (peer: PeerDto) => void;
-  networkStatus: NetworkStatusDto;
-  onToggleRelay: (enabled: boolean) => Promise<void>;
-  onRefreshDiscovery: () => Promise<void>;
   fullWidth?: boolean;
 }
 
@@ -39,15 +36,13 @@ export function ContactsSidebar({
   peers,
   selectedUserId,
   manualIpSelected,
+  width = 280,
   onSelectPeer,
   onSelectManualIp,
   onOpenBroadcast,
   onStartChat,
   onToggleBlocked,
   onRequestRemoveContact,
-  networkStatus,
-  onToggleRelay,
-  onRefreshDiscovery,
   fullWidth = false,
 }: ContactsSidebarProps) {
   const [query, setQuery] = useState("");
@@ -143,14 +138,15 @@ export function ContactsSidebar({
 
   return (
     <section
+      style={fullWidth ? undefined : { width: `${width}px` }}
       className={`flex h-full flex-col bg-[var(--lm-sidebar-bg)] ${
         fullWidth
           ? "min-w-0 flex-1"
-          : "w-72 shrink-0 border-r border-[var(--lm-border)]"
+          : "shrink-0 border-r border-[var(--lm-divider)]"
       }`}
     >
-      {/* Search & borderless actions */}
-      <div className="flex h-13 shrink-0 items-center gap-1.5 border-b border-[var(--lm-border-subtle)] px-3">
+      {/* Clean 48px search bar aligned with right content header */}
+      <div className="flex h-12 shrink-0 items-center gap-1.5 border-b border-[var(--lm-divider)] px-3">
         <div className="relative min-w-0 flex-1">
           <Search
             size={14}
@@ -161,7 +157,7 @@ export function ContactsSidebar({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="搜索同事、备注或部门"
-            className="h-8 w-full rounded-md bg-[var(--lm-surface)] pr-2.5 pl-8 text-xs text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:bg-[var(--lm-canvas-bg)] focus:ring-1 focus:ring-[var(--lm-brand)] focus:outline-none"
+            className="h-8 w-full rounded-md bg-[var(--lm-search-bg)] pr-2.5 pl-8 text-xs text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:bg-[var(--lm-canvas-bg)] focus:ring-1 focus:ring-[var(--lm-brand)] focus:outline-none"
           />
         </div>
 
@@ -193,7 +189,7 @@ export function ContactsSidebar({
       </div>
 
       {/* Clean segmented tabs */}
-      <div className="flex flex-wrap items-center gap-1 border-b border-[var(--lm-border-subtle)] px-3 py-2">
+      <div className="flex flex-wrap items-center gap-1 border-b border-[var(--lm-divider)] px-3 py-2">
         {(
           [
             { id: "all", label: "全部" },
@@ -330,12 +326,6 @@ export function ContactsSidebar({
           </div>
         )}
       </div>
-
-      <NetworkCapsule
-        status={networkStatus}
-        onToggleRelay={onToggleRelay}
-        onRefreshDiscovery={onRefreshDiscovery}
-      />
 
       <ContextMenu
         open={contextMenu !== null && contextPeer !== null}

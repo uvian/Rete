@@ -303,6 +303,8 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
             .min_inner_size(420.0, 540.0)
             .center()
             .resizable(true)
+            .decorations(false)
+            .shadow(true)
             .theme(resolve_tauri_theme(&theme_mode))
             .build();
 

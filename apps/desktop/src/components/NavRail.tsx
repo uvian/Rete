@@ -15,10 +15,12 @@ import {
 import { PRESENCE_META } from "../lib/format";
 import type {
   NavTab,
+  NetworkStatusDto,
   SelfProfileDto,
   ThemeMode,
   UiPresence,
 } from "../types/limes";
+import { NetworkCapsule } from "./NetworkCapsule";
 import { Avatar, PresenceBadge } from "./ui/Avatar";
 import { AnchoredPopover } from "./ui/AnchoredPopover";
 import { Tooltip } from "./ui/Tooltip";
@@ -30,6 +32,9 @@ interface NavRailProps {
   unreadTotal: number;
   activeTransferCount: number;
   hasUpdateAvailable?: boolean;
+  networkStatus: NetworkStatusDto;
+  onToggleRelay: (enabled: boolean) => Promise<void>;
+  onRefreshDiscovery: () => Promise<void>;
   themeMode: ThemeMode;
   onCycleTheme: () => void;
   onChangePresence: (presence: UiPresence) => Promise<void>;
@@ -59,6 +64,9 @@ export function NavRail({
   unreadTotal,
   activeTransferCount,
   hasUpdateAvailable = false,
+  networkStatus,
+  onToggleRelay,
+  onRefreshDiscovery,
   themeMode,
   onCycleTheme,
   onChangePresence,
@@ -178,10 +186,13 @@ export function NavRail({
         : "外观：跟随系统（点击切换）";
 
   return (
-    <aside className="relative z-30 flex h-full w-16 shrink-0 flex-col items-center justify-between border-r border-[var(--lm-border)] bg-[var(--lm-rail-bg)] py-3 select-none">
-      {/* Top: Self Avatar & Primary Workspace Tabs */}
+    <aside className="relative z-30 flex h-full w-16 shrink-0 flex-col items-center justify-between border-r border-[var(--lm-divider)] bg-[var(--lm-rail-bg)] pt-8 pb-3 select-none">
+      {/* Top: Draggable zone aligned to the 48px header band below the 32px caption strip */}
       <div className="flex w-full flex-col items-center">
-        <div className="relative flex w-full items-center justify-center">
+        <div
+          data-tauri-drag-region
+          className="relative flex h-12 w-full shrink-0 items-center justify-center"
+        >
           <Tooltip
             label={`${selfProfile.display_name} · ${PRESENCE_META[selfProfile.presence].label}`}
             side="right"
@@ -382,7 +393,7 @@ export function NavRail({
 
         {/* Strict center-axis primary navigation rail */}
         <nav
-          className="mt-4 flex w-full flex-col items-center gap-1.5"
+          className="mt-2 flex w-full flex-col items-center gap-1.5"
           aria-label="主导航"
         >
           {primaryNavItems.map((item) => {
@@ -423,9 +434,16 @@ export function NavRail({
         </nav>
       </div>
 
-      {/* Bottom utility actions (WeChat-inspired placement: Theme, Lock, Settings) */}
+      {/* Bottom utility actions (Relay, Theme, Lock, Settings) */}
       <div className="flex w-full flex-col items-center gap-1.5">
-        <div className="mb-1 h-px w-6 bg-[var(--lm-border)]" />
+        <div className="mb-1 h-px w-6 bg-[var(--lm-divider)]" />
+
+        <NetworkCapsule
+          variant="rail"
+          status={networkStatus}
+          onToggleRelay={onToggleRelay}
+          onRefreshDiscovery={onRefreshDiscovery}
+        />
 
         <Tooltip label={themeLabel} side="right" className="w-full">
           <button

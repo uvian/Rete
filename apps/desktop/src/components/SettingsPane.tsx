@@ -63,7 +63,6 @@ import type {
   UpdateAppSettingsPatch,
   UpdateStatusDto,
 } from "../types/limes";
-import { NetworkCapsule } from "./NetworkCapsule";
 import {
   AppLockManageModal,
   AutoReplyModal,
@@ -4144,13 +4143,16 @@ export function SettingsPane({
     </>
   );
 
+  const activeCategoryLabel =
+    CATEGORIES.find((item) => item.id === category)?.label ?? "设置";
+
   if (isCompact) {
     return (
       <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--lm-canvas-bg)]">
-        <header className="shrink-0 border-b border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)]">
+        <header className="shrink-0 border-b border-[var(--lm-divider)] bg-[var(--lm-sidebar-bg)]">
           <div className="flex h-12 items-center px-4">
-            <h1 className="text-sm font-semibold text-[var(--lm-text-primary)]">
-              设置
+            <h1 className="truncate text-sm font-semibold text-[var(--lm-text-primary)] select-none">
+              设置 · {activeCategoryLabel}
             </h1>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2.5">
@@ -4177,12 +4179,6 @@ export function SettingsPane({
         <main className="flex-1 overflow-y-auto px-4 py-5">
           {renderContent()}
         </main>
-
-        <NetworkCapsule
-          status={networkStatus}
-          onToggleRelay={onToggleRelay}
-          onRefreshDiscovery={onRefreshDiscovery}
-        />
         {modals}
       </div>
     );
@@ -4191,9 +4187,9 @@ export function SettingsPane({
   return (
     <div className="flex h-full min-w-0 flex-1 overflow-hidden">
       {/* WeChat-style clean left category menu */}
-      <aside className="flex h-full w-60 shrink-0 flex-col border-r border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)]">
-        <div className="flex h-13 shrink-0 items-center border-b border-[var(--lm-border-subtle)] px-5">
-          <h1 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+      <aside className="flex h-full w-60 shrink-0 flex-col border-r border-[var(--lm-divider)] bg-[var(--lm-sidebar-bg)]">
+        <div className="flex h-12 shrink-0 items-center border-b border-[var(--lm-divider)] px-5">
+          <h1 className="text-sm font-semibold text-[var(--lm-text-primary)] select-none">
             设置
           </h1>
         </div>
@@ -4233,18 +4229,20 @@ export function SettingsPane({
             );
           })}
         </nav>
-
-        <NetworkCapsule
-          status={networkStatus}
-          onToggleRelay={onToggleRelay}
-          onRefreshDiscovery={onRefreshDiscovery}
-        />
       </aside>
 
       {/* Clean white WeChat-style settings detail area */}
-      <main className="min-w-0 flex-1 overflow-y-auto bg-[var(--lm-canvas-bg)] px-8 py-7">
-        <div className="mx-auto max-w-xl">{renderContent()}</div>
-      </main>
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--lm-canvas-bg)]">
+        <header className="flex h-12 shrink-0 items-center border-b border-[var(--lm-divider)] bg-[var(--lm-sidebar-bg)] px-8">
+          <span className="truncate text-sm font-semibold text-[var(--lm-text-primary)] select-none">
+            {activeCategoryLabel}
+          </span>
+        </header>
+
+        <main className="min-w-0 flex-1 overflow-y-auto px-8 py-7">
+          <div className="mx-auto max-w-xl">{renderContent()}</div>
+        </main>
+      </div>
       {modals}
     </div>
   );

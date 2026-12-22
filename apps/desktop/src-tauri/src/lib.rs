@@ -235,6 +235,7 @@ pub fn run() {
             commands::trigger_discovery_burst,
             commands::notify_network_change,
             commands::send_nudge,
+            commands::send_typing,
             commands::toggle_message_reaction,
             commands::list_custom_stickers,
             commands::upload_custom_sticker,

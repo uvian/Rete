@@ -27,7 +27,6 @@ import type {
   QuickPhraseDto,
   TransferDto,
 } from "../types/limes";
-import { NetworkCapsule } from "./NetworkCapsule";
 import type { CreateRaffleSubmitPayload } from "./CollabCards";
 import { ClipboardHistoryPanel } from "./workbench/ClipboardHistoryPanel";
 import {
@@ -68,8 +67,6 @@ interface ToolsPaneProps {
   onOpenTransferCenter: () => void;
   onRevealFile: (path: string) => Promise<void>;
   onOpenFile: (path: string) => Promise<void>;
-  onToggleRelay: (enabled: boolean) => Promise<void>;
-  onRefreshDiscovery: () => Promise<void>;
   onRefreshClipboard: (
     query?: string,
     kind?: "all" | "text" | "image",
@@ -134,8 +131,6 @@ export function ToolsPane({
   onOpenTransferCenter,
   onRevealFile,
   onOpenFile,
-  onToggleRelay,
-  onRefreshDiscovery,
   onRefreshClipboard,
   onUpdateClipboardStatus,
   onCopyClipboardEntry,
@@ -398,11 +393,19 @@ export function ToolsPane({
       />
     );
 
+  const activeNavLabel =
+    navItems.find((item) => item.id === activeSection)?.label ?? "工作台";
+
   if (isCompact) {
     return (
       <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--lm-canvas-subtle)]">
-        <header className="shrink-0 border-b border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)] px-3 py-2">
-          <div className="grid grid-cols-2 gap-1.5">
+        <header className="shrink-0 border-b border-[var(--lm-divider)] bg-[var(--lm-sidebar-bg)]">
+          <div className="flex h-12 items-center px-4">
+            <h1 className="truncate text-sm font-semibold text-[var(--lm-text-primary)] select-none">
+              工作台 · {activeNavLabel}
+            </h1>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5 px-3 pb-2.5">
             {navItems.map((item, idx) => {
               const Icon = item.icon;
               const active = activeSection === item.id;
@@ -447,21 +450,15 @@ export function ToolsPane({
         >
           {activeWorkspace}
         </main>
-
-        <NetworkCapsule
-          status={networkStatus}
-          onToggleRelay={onToggleRelay}
-          onRefreshDiscovery={onRefreshDiscovery}
-        />
       </div>
     );
   }
 
   return (
     <div className="flex h-full min-w-0 flex-1 overflow-hidden">
-      <aside className="flex h-full w-56 shrink-0 flex-col border-r border-[var(--lm-border)] bg-[var(--lm-sidebar-bg)]">
-        <div className="flex h-13 shrink-0 items-center border-b border-[var(--lm-border-subtle)] px-4">
-          <h1 className="text-sm font-semibold text-[var(--lm-text-primary)]">
+      <aside className="flex h-full w-56 shrink-0 flex-col border-r border-[var(--lm-divider)] bg-[var(--lm-sidebar-bg)]">
+        <div className="flex h-12 shrink-0 items-center border-b border-[var(--lm-divider)] px-4">
+          <h1 className="text-sm font-semibold text-[var(--lm-text-primary)] select-none">
             工作台
           </h1>
         </div>
@@ -507,20 +504,22 @@ export function ToolsPane({
             );
           })}
         </nav>
-
-        <NetworkCapsule
-          status={networkStatus}
-          onToggleRelay={onToggleRelay}
-          onRefreshDiscovery={onRefreshDiscovery}
-        />
       </aside>
 
-      <main
-        ref={mainScrollRef}
-        className="min-w-0 flex-1 overflow-y-auto bg-[var(--lm-canvas-subtle)] p-6 lg:p-8"
-      >
-        {activeWorkspace}
-      </main>
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--lm-canvas-subtle)]">
+        <header className="flex h-12 shrink-0 items-center border-b border-[var(--lm-divider)] bg-[var(--lm-sidebar-bg)] px-6">
+          <span className="truncate text-sm font-semibold text-[var(--lm-text-primary)] select-none">
+            {activeNavLabel}
+          </span>
+        </header>
+
+        <main
+          ref={mainScrollRef}
+          className="min-w-0 flex-1 overflow-y-auto p-6 lg:p-8"
+        >
+          {activeWorkspace}
+        </main>
+      </div>
     </div>
   );
 }
