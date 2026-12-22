@@ -407,6 +407,15 @@ impl Storage {
     // Messages, FTS5 Search, Calendar Jump & Read Receipts (async)
     // -----------------------------------------------------------------------
 
+    pub async fn get_conversation_max_sort_ts(
+        &self,
+        conv_id: String,
+    ) -> Result<Option<i64>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_conversation_max_sort_ts(conn, &conv_id))
+            .await
+    }
+
     pub async fn insert_message(
         &self,
         msg: MessageRecord,
@@ -415,6 +424,18 @@ impl Storage {
         self.db
             .with_writer_async(move |conn| {
                 repo::insert_message(conn, &msg, searchable_override.as_deref())
+            })
+            .await
+    }
+
+    pub async fn insert_message_monotonic(
+        &self,
+        msg: MessageRecord,
+        searchable_override: Option<String>,
+    ) -> Result<Option<i64>, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::insert_message_monotonic(conn, &msg, searchable_override.as_deref())
             })
             .await
     }

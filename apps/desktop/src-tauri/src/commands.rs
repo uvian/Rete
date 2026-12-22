@@ -627,8 +627,8 @@ pub(crate) async fn hydrate_messages(
     mut records: Vec<MessageRecord>,
 ) -> Vec<MessageDto> {
     records.sort_by(|a, b| {
-        a.created_at
-            .cmp(&b.created_at)
+        a.effective_sort_ts()
+            .cmp(&b.effective_sort_ts())
             .then_with(|| a.msg_id.cmp(&b.msg_id))
     });
 
@@ -1682,7 +1682,7 @@ async fn record_local_self_file(core: &LimesCore, path: &Path) -> Result<(), Str
 
     ensure_self_conversation_exists(core).await?;
     core.storage()
-        .insert_message(
+        .insert_message_monotonic(
             MessageRecord {
                 msg_id: msg_id.clone(),
                 conv_id: SELF_CONV_ID.to_string(),
@@ -1693,6 +1693,7 @@ async fn record_local_self_file(core: &LimesCore, path: &Path) -> Result<(), Str
                 reply_to_id: None,
                 status: MessageStatus::Delivered,
                 created_at: now_ms,
+                sort_ts: now_ms,
                 extra_json: None,
             },
             Some(name.clone()),
@@ -3178,6 +3179,7 @@ mod tests {
             reply_to_id: None,
             status,
             created_at: 1000,
+            sort_ts: 1000,
             extra_json: None,
         }
     }
@@ -3286,6 +3288,7 @@ mod tests {
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: 1000,
+                    sort_ts: 1000,
                     extra_json: None,
                 },
                 Some("spec.pdf".to_string()),

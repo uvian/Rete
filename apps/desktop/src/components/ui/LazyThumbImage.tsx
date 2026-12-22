@@ -84,7 +84,6 @@ export function LazyThumbImage({
       if (resolved) {
         setSrc(resolved);
         setFailed(false);
-        onLoadedRef.current?.(resolved);
       } else if (retryAttempt < THUMB_RETRY_DELAYS_MS.length) {
         // Delay retries to avoid permanent failure placeholders during atomic file rename.
         retryTimer = window.setTimeout(() => {
@@ -116,6 +115,9 @@ export function LazyThumbImage({
           loading="lazy"
           decoding="async"
           draggable={false}
+          onLoad={() => {
+            if (src) onLoadedRef.current?.(src);
+          }}
           onError={() => setFailed(true)}
           className={imgClassName}
         />

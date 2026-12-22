@@ -1702,7 +1702,7 @@ async fn ensure_transfer_record_in_storage(
                 .await?;
         }
         storage
-            .insert_message(
+            .insert_message_monotonic(
                 MessageRecord {
                     msg_id: offer.msg_id.clone(),
                     conv_id,
@@ -1713,6 +1713,7 @@ async fn ensure_transfer_record_in_storage(
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: now_ms,
+                    sort_ts: now_ms,
                     extra_json: None,
                 },
                 Some(offer.file_name.clone()),

@@ -322,8 +322,23 @@ pub struct MessageRecord {
     pub reply_to_id: Option<String>,
     pub status: MessageStatus,
     pub created_at: i64,
+    /// Monotonic local display/ordering timestamp (UTC ms on this device, schema v4).
+    /// Falls back to `created_at` when `0`.
+    #[serde(default)]
+    pub sort_ts: i64,
     #[serde(default)]
     pub extra_json: Option<String>,
+}
+
+impl MessageRecord {
+    /// Returns `sort_ts` when positive, otherwise falls back to `created_at`.
+    pub const fn effective_sort_ts(&self) -> i64 {
+        if self.sort_ts > 0 {
+            self.sort_ts
+        } else {
+            self.created_at
+        }
+    }
 }
 
 /// Full-text search hit joining `messages_fts` and `messages`.

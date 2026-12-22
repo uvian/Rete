@@ -1157,8 +1157,8 @@ impl ReteMobileEngine {
                 .list_messages(conv_id, before_seq, capped)
                 .await?;
             list.sort_by(|a, b| {
-                a.created_at
-                    .cmp(&b.created_at)
+                a.effective_sort_ts()
+                    .cmp(&b.effective_sort_ts())
                     .then_with(|| a.msg_id.cmp(&b.msg_id))
             });
             Ok(list.into_iter().map(Into::into).collect())
@@ -2791,6 +2791,7 @@ mod tests {
                             reply_to_id: None,
                             status: MessageStatus::Delivered,
                             created_at: 1000,
+                            sort_ts: 1000,
                             extra_json: None,
                         },
                         None,
@@ -3055,6 +3056,7 @@ mod tests {
                                 reply_to_id: None,
                                 status: MessageStatus::Delivered,
                                 created_at: 1000,
+                                sort_ts: 1000,
                                 extra_json: None,
                             },
                             None,
@@ -3313,6 +3315,7 @@ mod tests {
                             reply_to_id: None,
                             status: MessageStatus::Sent,
                             created_at: day1_ts,
+                            sort_ts: day1_ts,
                             extra_json: None,
                         },
                         None,
@@ -3330,6 +3333,7 @@ mod tests {
                             reply_to_id: None,
                             status: MessageStatus::Sent,
                             created_at: day2_ts,
+                            sort_ts: day2_ts,
                             extra_json: None,
                         },
                         None,
@@ -3347,6 +3351,7 @@ mod tests {
                             reply_to_id: None,
                             status: MessageStatus::Sending,
                             created_at: day2_ts + 5_000,
+                            sort_ts: day2_ts + 5_000,
                             extra_json: None,
                         },
                         None,
@@ -3484,6 +3489,7 @@ mod tests {
                                 reply_to_id: None,
                                 status: MessageStatus::Sent,
                                 created_at: ts,
+                                sort_ts: ts,
                                 extra_json: None,
                             },
                             None,

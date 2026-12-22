@@ -98,6 +98,9 @@ fn map_group_member(row: &Row<'_>) -> Result<GroupMemberRecord, StorageError> {
 fn map_message(row: &Row<'_>) -> Result<MessageRecord, StorageError> {
     let msg_type_raw: String = row.get(4)?;
     let status_raw: String = row.get(7)?;
+    let created_at: i64 = row.get(8)?;
+    let extra_json: Option<String> = row.get(9)?;
+    let raw_sort_ts: i64 = row.get(10)?;
     Ok(MessageRecord {
         msg_id: row.get(0)?,
         conv_id: row.get(1)?,
@@ -107,8 +110,13 @@ fn map_message(row: &Row<'_>) -> Result<MessageRecord, StorageError> {
         content: row.get(5)?,
         reply_to_id: row.get(6)?,
         status: MessageStatus::from_db(&status_raw)?,
-        created_at: row.get(8)?,
-        extra_json: row.get(9)?,
+        created_at,
+        sort_ts: if raw_sort_ts > 0 {
+            raw_sort_ts
+        } else {
+            created_at
+        },
+        extra_json,
     })
 }
 
@@ -777,6 +785,22 @@ pub fn delete_group(conn: &Connection, group_id: &str) -> Result<bool, StorageEr
 // 5 & 6. Messages & FTS5 Search
 // ---------------------------------------------------------------------------
 
+/// Returns the current highest `sort_ts` stored in `messages` for `conv_id`, if any.
+pub fn get_conversation_max_sort_ts(
+    conn: &Connection,
+    conv_id: &str,
+) -> Result<Option<i64>, StorageError> {
+    let max_ts: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(sort_ts) FROM messages WHERE conv_id = ?1",
+            params![conv_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(max_ts)
+}
+
 /// Inserts a message idempotently (`INSERT OR IGNORE`), updates conversation `last_msg_*`,
 /// and indexes its CJK-tokenized text into `messages_fts`.
 ///
@@ -787,10 +811,11 @@ pub fn insert_message(
     searchable_override: Option<&str>,
 ) -> Result<bool, StorageError> {
     let tx = conn.transaction()?;
+    let effective_sort_ts = msg.effective_sort_ts();
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO messages (
-            msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             msg.msg_id,
             msg.conv_id,
@@ -802,6 +827,7 @@ pub fn insert_message(
             msg.status.as_str(),
             msg.created_at,
             msg.extra_json,
+            effective_sort_ts,
         ],
     )?;
 
@@ -809,8 +835,8 @@ pub fn insert_message(
         tx.execute(
             "UPDATE conversations
              SET last_msg_id = ?1, last_msg_at = ?2
-             WHERE conv_id = ?3 AND last_msg_at <= ?2",
-            params![msg.msg_id, msg.created_at, msg.conv_id],
+             WHERE conv_id = ?3 AND (last_msg_id IS NULL OR last_msg_at <= ?2)",
+            params![msg.msg_id, effective_sort_ts, msg.conv_id],
         )?;
 
         if msg.status != MessageStatus::Recalled && msg.conv_id != SHARE_CABINET_CONV_ID {
@@ -833,6 +859,79 @@ pub fn insert_message(
     Ok(inserted > 0)
 }
 
+/// Atomically assigns `sort_ts = max(msg.effective_sort_ts(), db_max_sort_ts + 1)` inside the
+/// SQLite write transaction and inserts the message idempotently.
+///
+/// Returns `Ok(Some(assigned_sort_ts))` if newly inserted, or `Ok(None)` if `msg_id` existed.
+pub fn insert_message_monotonic(
+    conn: &mut Connection,
+    msg: &MessageRecord,
+    searchable_override: Option<&str>,
+) -> Result<Option<i64>, StorageError> {
+    let tx = conn.transaction()?;
+    let prev_max: Option<i64> = tx
+        .query_row(
+            "SELECT MAX(sort_ts) FROM messages WHERE conv_id = ?1",
+            params![msg.conv_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let base_ts = msg.effective_sort_ts();
+    let sort_ts = match prev_max {
+        Some(prev) => base_ts.max(prev.saturating_add(1)),
+        None => base_ts,
+    };
+
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO messages (
+            msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            msg.msg_id,
+            msg.conv_id,
+            msg.sender_uid,
+            msg.sender_did,
+            msg.msg_type.as_str(),
+            msg.content,
+            msg.reply_to_id,
+            msg.status.as_str(),
+            msg.created_at,
+            msg.extra_json,
+            sort_ts,
+        ],
+    )?;
+
+    if inserted > 0 {
+        tx.execute(
+            "UPDATE conversations
+             SET last_msg_id = ?1, last_msg_at = ?2
+             WHERE conv_id = ?3 AND (last_msg_id IS NULL OR last_msg_at <= ?2)",
+            params![msg.msg_id, sort_ts, msg.conv_id],
+        )?;
+
+        if msg.status != MessageStatus::Recalled && msg.conv_id != SHARE_CABINET_CONV_ID {
+            let source = match searchable_override {
+                Some(s) => s.to_string(),
+                None => extract_searchable_source(msg.msg_type.as_str(), &msg.content),
+            };
+            let indexed = prepare_fts_text(&source);
+            if !indexed.is_empty() {
+                tx.execute(
+                    "INSERT INTO messages_fts (msg_id, conv_id, searchable_text)
+                     VALUES (?1, ?2, ?3)",
+                    params![msg.msg_id, msg.conv_id, indexed],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(sort_ts))
+    } else {
+        tx.commit()?;
+        Ok(None)
+    }
+}
+
 /// Inserts a batch of messages inside a single SQLite transaction (high throughput for sync/bulk tests).
 pub fn insert_messages_batch(
     conn: &mut Connection,
@@ -844,13 +943,13 @@ pub fn insert_messages_batch(
     {
         let mut insert_msg_stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO messages (
-                msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         let mut update_conv_stmt = tx.prepare_cached(
             "UPDATE conversations
              SET last_msg_id = ?1, last_msg_at = ?2
-             WHERE conv_id = ?3 AND last_msg_at <= ?2",
+             WHERE conv_id = ?3 AND (last_msg_id IS NULL OR last_msg_at <= ?2)",
         )?;
         let mut insert_fts_stmt = tx.prepare_cached(
             "INSERT INTO messages_fts (msg_id, conv_id, searchable_text)
@@ -858,6 +957,7 @@ pub fn insert_messages_batch(
         )?;
 
         for msg in messages {
+            let effective_sort_ts = msg.effective_sort_ts();
             let inserted = insert_msg_stmt.execute(params![
                 msg.msg_id,
                 msg.conv_id,
@@ -869,10 +969,11 @@ pub fn insert_messages_batch(
                 msg.status.as_str(),
                 msg.created_at,
                 msg.extra_json,
+                effective_sort_ts,
             ])?;
             if inserted > 0 {
                 inserted_count += 1;
-                update_conv_stmt.execute(params![msg.msg_id, msg.created_at, msg.conv_id])?;
+                update_conv_stmt.execute(params![msg.msg_id, effective_sort_ts, msg.conv_id])?;
                 if msg.status != MessageStatus::Recalled {
                     let source = extract_searchable_source(msg.msg_type.as_str(), &msg.content);
                     let indexed = prepare_fts_text(&source);
@@ -890,7 +991,7 @@ pub fn insert_messages_batch(
 
 pub fn get_message(conn: &Connection, msg_id: &str) -> Result<Option<MessageRecord>, StorageError> {
     let mut stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
          FROM messages WHERE msg_id = ?1",
     )?;
     let mut rows = stmt.query(params![msg_id])?;
@@ -910,20 +1011,20 @@ pub fn list_messages(
     match before_ts {
         Some(ts) => {
             let stmt = conn.prepare(
-                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
                  FROM messages
-                 WHERE conv_id = ?1 AND created_at < ?2
-                 ORDER BY created_at DESC, msg_id DESC
+                 WHERE conv_id = ?1 AND sort_ts < ?2
+                 ORDER BY sort_ts DESC, msg_id DESC
                  LIMIT ?3",
             )?;
             collect_rows(stmt, params![conv_id, ts, limit_i64], map_message)
         }
         None => {
             let stmt = conn.prepare(
-                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
                  FROM messages
                  WHERE conv_id = ?1
-                 ORDER BY created_at DESC, msg_id DESC
+                 ORDER BY sort_ts DESC, msg_id DESC
                  LIMIT ?2",
             )?;
             collect_rows(stmt, params![conv_id, limit_i64], map_message)
@@ -939,7 +1040,7 @@ pub fn list_messages_since(
 ) -> Result<Vec<MessageRecord>, StorageError> {
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
          FROM messages
          WHERE conv_id = ?1 AND created_at >= ?2
          ORDER BY created_at ASC, msg_id ASC
@@ -955,7 +1056,7 @@ pub fn list_all_messages_since(
 ) -> Result<Vec<MessageRecord>, StorageError> {
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
          FROM messages
          WHERE created_at >= ?1 AND conv_id != ?2
          ORDER BY created_at ASC, msg_id ASC
@@ -975,10 +1076,10 @@ pub fn list_messages_in_range(
     end_ts_ms_exclusive: i64,
 ) -> Result<Vec<MessageRecord>, StorageError> {
     let stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
          FROM messages
-         WHERE conv_id = ?1 AND created_at >= ?2 AND created_at < ?3
-         ORDER BY created_at ASC, msg_id ASC",
+         WHERE conv_id = ?1 AND sort_ts >= ?2 AND sort_ts < ?3
+         ORDER BY sort_ts ASC, msg_id ASC",
     )?;
     collect_rows(
         stmt,
@@ -988,7 +1089,7 @@ pub fn list_messages_in_range(
 }
 
 /// Loads messages surrounding `anchor_ts_ms` (`before_limit` messages `<= anchor_ts_ms` and
-/// `after_limit` messages `> anchor_ts_ms`), returned in ascending chronological order.
+/// `after_limit` messages `> anchor_ts_ms`), returned in ascending chronological display order.
 pub fn list_messages_around(
     conn: &Connection,
     conv_id: &str,
@@ -1000,10 +1101,10 @@ pub fn list_messages_around(
     let after_i64 = i64::try_from(after_limit).unwrap_or(i64::MAX);
 
     let before_stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
          FROM messages
-         WHERE conv_id = ?1 AND created_at <= ?2
-         ORDER BY created_at DESC, msg_id DESC
+         WHERE conv_id = ?1 AND sort_ts <= ?2
+         ORDER BY sort_ts DESC, msg_id DESC
          LIMIT ?3",
     )?;
     let mut before = collect_rows(
@@ -1013,10 +1114,10 @@ pub fn list_messages_around(
     )?;
 
     let after_stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
          FROM messages
-         WHERE conv_id = ?1 AND created_at > ?2
-         ORDER BY created_at ASC, msg_id ASC
+         WHERE conv_id = ?1 AND sort_ts > ?2
+         ORDER BY sort_ts ASC, msg_id ASC
          LIMIT ?3",
     )?;
     let after = collect_rows(
@@ -1034,8 +1135,8 @@ pub fn list_messages_around(
         }
     }
     combined.sort_by(|a, b| {
-        a.created_at
-            .cmp(&b.created_at)
+        a.effective_sort_ts()
+            .cmp(&b.effective_sort_ts())
             .then_with(|| a.msg_id.cmp(&b.msg_id))
     });
     Ok(combined)
@@ -1078,20 +1179,20 @@ pub fn list_messages_with_extra_json(
     match conv_id {
         Some(cid) => {
             let stmt = conn.prepare(
-                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
                  FROM messages
                  WHERE conv_id = ?1 AND extra_json IS NOT NULL AND status != 'recalled'
-                 ORDER BY created_at DESC, msg_id DESC
+                 ORDER BY sort_ts DESC, msg_id DESC
                  LIMIT ?2",
             )?;
             collect_rows(stmt, params![cid, limit_i64], map_message)
         }
         None => {
             let stmt = conn.prepare(
-                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
                  FROM messages
                  WHERE extra_json IS NOT NULL AND status != 'recalled'
-                 ORDER BY created_at DESC, msg_id DESC
+                 ORDER BY sort_ts DESC, msg_id DESC
                  LIMIT ?1",
             )?;
             collect_rows(stmt, params![limit_i64], map_message)
@@ -1145,7 +1246,7 @@ pub fn heal_placeholder_file_message(
     let tx = conn.transaction()?;
     let existing: Option<(String, String, String, String, String, String, i64)> = tx
         .query_row(
-            "SELECT conv_id, sender_uid, sender_did, msg_type, content, status, created_at
+            "SELECT conv_id, sender_uid, sender_did, msg_type, content, status, sort_ts
              FROM messages WHERE msg_id = ?1",
             params![msg_id],
             |row| {
@@ -1168,7 +1269,7 @@ pub fn heal_placeholder_file_message(
         msg_type,
         content,
         status,
-        created_at,
+        sort_ts,
     )) = existing
     else {
         return Ok(false);
@@ -1225,7 +1326,7 @@ pub fn heal_placeholder_file_message(
         "UPDATE conversations
          SET last_msg_id = ?1, last_msg_at = ?2
          WHERE conv_id = ?3 AND (last_msg_id IS NULL OR last_msg_at <= ?2)",
-        params![msg_id, created_at, target_conv_id],
+        params![msg_id, sort_ts, target_conv_id],
     )?;
 
     if current_conv_id != target_conv_id {
@@ -1244,9 +1345,9 @@ pub fn heal_placeholder_file_message(
         } else if remaining > 0 {
             let latest: Option<(String, i64)> = tx
                 .query_row(
-                    "SELECT msg_id, created_at FROM messages
+                    "SELECT msg_id, sort_ts FROM messages
                      WHERE conv_id = ?1
-                     ORDER BY created_at DESC, msg_id DESC
+                     ORDER BY sort_ts DESC, msg_id DESC
                      LIMIT 1",
                     params![current_conv_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
@@ -1336,11 +1437,11 @@ pub fn search_messages(
         Some(cid) => {
             let stmt = conn.prepare(
                 "SELECT m.msg_id, m.conv_id, m.sender_uid, m.sender_did,
-                        m.msg_type, m.content, m.reply_to_id, m.status, m.created_at, m.extra_json
+                        m.msg_type, m.content, m.reply_to_id, m.status, m.created_at, m.extra_json, m.sort_ts
                  FROM messages_fts f
                  INNER JOIN messages m ON m.msg_id = f.msg_id
                  WHERE messages_fts MATCH ?1 AND f.conv_id = ?2
-                 ORDER BY m.created_at DESC, m.msg_id DESC
+                 ORDER BY m.sort_ts DESC, m.msg_id DESC
                  LIMIT ?3 OFFSET ?4",
             )?;
             collect_rows(
@@ -1352,11 +1453,11 @@ pub fn search_messages(
         None => {
             let stmt = conn.prepare(
                 "SELECT m.msg_id, m.conv_id, m.sender_uid, m.sender_did,
-                        m.msg_type, m.content, m.reply_to_id, m.status, m.created_at, m.extra_json
+                        m.msg_type, m.content, m.reply_to_id, m.status, m.created_at, m.extra_json, m.sort_ts
                  FROM messages_fts f
                  INNER JOIN messages m ON m.msg_id = f.msg_id
                  WHERE messages_fts MATCH ?1
-                 ORDER BY m.created_at DESC, m.msg_id DESC
+                 ORDER BY m.sort_ts DESC, m.msg_id DESC
                  LIMIT ?2 OFFSET ?3",
             )?;
             collect_rows(stmt, params![fts_query, limit_i64, offset_i64], map_message)?
@@ -1399,7 +1500,7 @@ pub fn search_messages_filtered(
     if let Some(q) = fts_query {
         sql.push_str(
             "SELECT m.msg_id, m.conv_id, m.sender_uid, m.sender_did,
-                    m.msg_type, m.content, m.reply_to_id, m.status, m.created_at, m.extra_json
+                    m.msg_type, m.content, m.reply_to_id, m.status, m.created_at, m.extra_json, m.sort_ts
              FROM messages_fts f
              INNER JOIN messages m ON m.msg_id = f.msg_id",
         );
@@ -1413,7 +1514,7 @@ pub fn search_messages_filtered(
     } else {
         sql.push_str(
             "SELECT m.msg_id, m.conv_id, m.sender_uid, m.sender_did,
-                    m.msg_type, m.content, m.reply_to_id, m.status, m.created_at, m.extra_json
+                    m.msg_type, m.content, m.reply_to_id, m.status, m.created_at, m.extra_json, m.sort_ts
              FROM messages m",
         );
         conditions.push("m.status != 'recalled'".to_string());
@@ -1429,11 +1530,11 @@ pub fn search_messages_filtered(
     }
     if let Some(start) = filter.start_ts_ms {
         values.push(SqlValue::Integer(start));
-        conditions.push(format!("m.created_at >= ?{}", values.len()));
+        conditions.push(format!("m.sort_ts >= ?{}", values.len()));
     }
     if let Some(end) = filter.end_ts_ms_exclusive {
         values.push(SqlValue::Integer(end));
-        conditions.push(format!("m.created_at < ?{}", values.len()));
+        conditions.push(format!("m.sort_ts < ?{}", values.len()));
     }
 
     sql.push_str(" WHERE ");
@@ -1443,7 +1544,7 @@ pub fn search_messages_filtered(
     values.push(SqlValue::Integer(offset_i64));
     let offset_idx = values.len();
     sql.push_str(&format!(
-        " ORDER BY m.created_at DESC, m.msg_id DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        " ORDER BY m.sort_ts DESC, m.msg_id DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
     ));
 
     let stmt = conn.prepare(&sql)?;
@@ -1485,9 +1586,9 @@ pub fn list_active_dates_in_month_scope(
     match conv_id.filter(|s| !s.is_empty()) {
         Some(cid) => {
             let mut stmt = conn.prepare(
-                "SELECT created_at FROM messages
-                 WHERE conv_id = ?1 AND created_at >= ?2 AND created_at < ?3
-                 ORDER BY created_at ASC",
+                "SELECT sort_ts FROM messages
+                 WHERE conv_id = ?1 AND sort_ts >= ?2 AND sort_ts < ?3
+                 ORDER BY sort_ts ASC",
             )?;
             let mut rows = stmt.query(params![cid, start_ms, end_ms])?;
             while let Some(row) = rows.next()? {
@@ -1497,9 +1598,9 @@ pub fn list_active_dates_in_month_scope(
         }
         None => {
             let mut stmt = conn.prepare(
-                "SELECT created_at FROM messages
-                 WHERE created_at >= ?1 AND created_at < ?2 AND conv_id != ?3
-                 ORDER BY created_at ASC",
+                "SELECT sort_ts FROM messages
+                 WHERE sort_ts >= ?1 AND sort_ts < ?2 AND conv_id != ?3
+                 ORDER BY sort_ts ASC",
             )?;
             let mut rows = stmt.query(params![start_ms, end_ms, SHARE_CABINET_CONV_ID])?;
             while let Some(row) = rows.next()? {
@@ -1520,10 +1621,10 @@ pub fn find_first_message_in_range(
     day_end_ms_exclusive: i64,
 ) -> Result<Option<MessageRecord>, StorageError> {
     let mut stmt = conn.prepare(
-        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+        "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
          FROM messages
-         WHERE conv_id = ?1 AND created_at >= ?2 AND created_at < ?3
-         ORDER BY created_at ASC, msg_id ASC
+         WHERE conv_id = ?1 AND sort_ts >= ?2 AND sort_ts < ?3
+         ORDER BY sort_ts ASC, msg_id ASC
          LIMIT 1",
     )?;
     let mut rows = stmt.query(params![conv_id, day_start_ms, day_end_ms_exclusive])?;
@@ -1715,11 +1816,11 @@ pub fn list_conversation_transfers(
     let stmt = conn.prepare(
         "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
                 ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
-                ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.created_at, m.sender_uid
+                ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.sort_ts, m.sender_uid
          FROM file_transfers ft
          INNER JOIN messages m ON m.msg_id = ft.msg_id
          WHERE m.conv_id = ?1 AND m.status != 'recalled'
-         ORDER BY m.created_at DESC, ft.updated_at DESC
+         ORDER BY m.sort_ts DESC, ft.updated_at DESC
          LIMIT ?2",
     )?;
     collect_rows(stmt, params![conv_id, limit_i64], |row| {
@@ -1749,12 +1850,12 @@ pub fn search_file_transfers(
             let stmt = conn.prepare(
                 "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
                         ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
-                        ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.conv_id, m.created_at
+                        ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.conv_id, m.sort_ts
                  FROM file_transfers ft
                  INNER JOIN messages m ON m.msg_id = ft.msg_id
                  WHERE m.conv_id = ?1 AND m.status != 'recalled'
                    AND (ft.file_name LIKE ?2 OR ft.rel_path LIKE ?2)
-                 ORDER BY m.created_at DESC, ft.updated_at DESC
+                 ORDER BY m.sort_ts DESC, ft.updated_at DESC
                  LIMIT ?3",
             )?;
             collect_rows(stmt, params![cid, pattern, limit_i64], |row| {
@@ -1768,13 +1869,13 @@ pub fn search_file_transfers(
             let stmt = conn.prepare(
                 "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
                         ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
-                        ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.conv_id, m.created_at
+                        ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.conv_id, m.sort_ts
                  FROM file_transfers ft
                  INNER JOIN messages m ON m.msg_id = ft.msg_id
                  WHERE m.status != 'recalled'
                    AND m.conv_id != ?3
                    AND (ft.file_name LIKE ?1 OR ft.rel_path LIKE ?1)
-                 ORDER BY m.created_at DESC, ft.updated_at DESC
+                 ORDER BY m.sort_ts DESC, ft.updated_at DESC
                  LIMIT ?2",
             )?;
             collect_rows(
@@ -1852,12 +1953,12 @@ pub fn query_media_transfers(
 
     if let Some(start) = filter.start_ts_ms {
         values.push(SqlValue::Integer(start));
-        conditions.push(format!("m.created_at >= ?{}", values.len()));
+        conditions.push(format!("m.sort_ts >= ?{}", values.len()));
     }
 
     if let Some(end) = filter.end_ts_ms_exclusive {
         values.push(SqlValue::Integer(end));
-        conditions.push(format!("m.created_at < ?{}", values.len()));
+        conditions.push(format!("m.sort_ts < ?{}", values.len()));
     }
 
     values.push(SqlValue::Integer(limit_i64));
@@ -1868,11 +1969,11 @@ pub fn query_media_transfers(
     let sql = format!(
         "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
                 ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
-                ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.conv_id, m.created_at, m.sender_uid
+                ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.conv_id, m.sort_ts, m.sender_uid
          FROM file_transfers ft
          INNER JOIN messages m ON m.msg_id = ft.msg_id
          WHERE {}
-         ORDER BY m.created_at DESC, ft.updated_at DESC
+         ORDER BY m.sort_ts DESC, ft.updated_at DESC
          LIMIT ?{limit_idx} OFFSET ?{offset_idx}",
         conditions.join(" AND ")
     );
@@ -1906,7 +2007,7 @@ pub fn list_media_senders(
                  INNER JOIN messages m ON m.msg_id = ft.msg_id
                  WHERE m.conv_id = ?1 AND m.status != 'recalled'
                  GROUP BY m.sender_uid
-                 ORDER BY MAX(m.created_at) DESC",
+                 ORDER BY MAX(m.sort_ts) DESC",
             )?;
             collect_rows(stmt, params![cid], |row| Ok(row.get(0)?))
         }
@@ -1917,7 +2018,7 @@ pub fn list_media_senders(
                  INNER JOIN messages m ON m.msg_id = ft.msg_id
                  WHERE m.status != 'recalled' AND m.conv_id != ?1
                  GROUP BY m.sender_uid
-                 ORDER BY MAX(m.created_at) DESC",
+                 ORDER BY MAX(m.sort_ts) DESC",
             )?;
             collect_rows(stmt, params![SHARE_CABINET_CONV_ID], |row| Ok(row.get(0)?))
         }

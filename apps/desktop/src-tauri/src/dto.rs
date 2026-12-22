@@ -606,7 +606,10 @@ pub struct MessageDto {
     pub reply_to_id: Option<String>,
     pub reply_preview: Option<ReplyPreviewDto>,
     pub status: MessageStatus,
+    /// Display & monotonic local sorting timestamp (UTC ms on this device).
     pub created_at: i64,
+    /// Original sender timestamp carried on the wire (preserved for diagnostics/sync).
+    pub origin_created_at: i64,
     pub read_count: usize,
     pub transfers: Vec<TransferDto>,
     pub reactions: Vec<MessageReactionDto>,
@@ -643,6 +646,8 @@ impl MessageDto {
                     local_path,
                 }
             });
+        let created_at = rec.effective_sort_ts();
+        let origin_created_at = rec.created_at;
         Self {
             msg_id: rec.msg_id,
             conv_id: rec.conv_id,
@@ -659,7 +664,8 @@ impl MessageDto {
             reply_to_id: rec.reply_to_id,
             reply_preview,
             status: rec.status,
-            created_at: rec.created_at,
+            created_at,
+            origin_created_at,
             read_count,
             transfers,
             reactions,

@@ -981,6 +981,8 @@ export function App() {
   const [messagesByConv, setMessagesByConv] = useState<
     Record<string, MessageDto[]>
   >({});
+  const messagesByConvRef = useRef(messagesByConv);
+  messagesByConvRef.current = messagesByConv;
   const [draftsByConv, setDraftsByConv] = useState<Record<string, DraftDto>>(
     {},
   );
@@ -2135,11 +2137,71 @@ export function App() {
           }
           break;
         }
-        case "message_status_updated":
-        case "message_recalled":
-        case "read_receipt_received": {
+        case "message_status_updated": {
+          void h.refreshSnapshot();
+          const curList = messagesByConvRef.current[ev.conv_id];
+          const hit = curList?.some((m) => m.msg_id === ev.msg_id) ?? false;
+          if (hit) {
+            setMessagesByConv((prev) => {
+              const list = prev[ev.conv_id];
+              if (!list) return prev;
+              let changed = false;
+              const next = list.map((m) => {
+                if (m.msg_id !== ev.msg_id) return m;
+                if (m.status === ev.status) return m;
+                changed = true;
+                return { ...m, status: ev.status };
+              });
+              return changed ? { ...prev, [ev.conv_id]: next } : prev;
+            });
+          } else if (ev.conv_id === activeConvIdRef.current) {
+            void h.loadConversationMessages(ev.conv_id, false);
+          }
+          break;
+        }
+        case "message_recalled": {
           void h.refreshSnapshot();
           if (ev.conv_id === activeConvIdRef.current) {
+            void h.loadConversationMessages(ev.conv_id, false);
+          }
+          break;
+        }
+        case "read_receipt_received": {
+          void h.refreshSnapshot();
+          const curList = messagesByConvRef.current[ev.conv_id];
+          const isGroupConv = ev.conv_id.startsWith("grp:");
+          const idSet = new Set(ev.msg_ids);
+          const allHit =
+            Boolean(curList) &&
+            ev.msg_ids.length > 0 &&
+            ev.msg_ids.every((id) => curList!.some((m) => m.msg_id === id));
+          if (!isGroupConv && allHit) {
+            setMessagesByConv((prev) => {
+              const list = prev[ev.conv_id];
+              if (!list) return prev;
+              let changed = false;
+              const next = list.map((m) => {
+                if (!idSet.has(m.msg_id) || m.sender_uid === ev.reader_uid) {
+                  return m;
+                }
+                const nextStatus =
+                  m.status === "recalled" ? m.status : ("read" as const);
+                const nextReadCount = Math.max(m.read_count, 1);
+                if (
+                  m.status === nextStatus &&
+                  m.read_count === nextReadCount
+                ) {
+                  return m;
+                }
+                changed = true;
+                return { ...m, status: nextStatus, read_count: nextReadCount };
+              });
+              return changed ? { ...prev, [ev.conv_id]: next } : prev;
+            });
+          } else if (isGroupConv && ev.reader_uid === selfUidRef.current) {
+            // Own read receipts do not alter peers' read counts in group conversations.
+            break;
+          } else if (ev.conv_id === activeConvIdRef.current) {
             void h.loadConversationMessages(ev.conv_id, false);
           }
           break;

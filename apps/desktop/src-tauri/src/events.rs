@@ -836,7 +836,7 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                     preview,
                     is_file_offer: false,
                     is_muted,
-                    timestamp_ms: message.created_at,
+                    timestamp_ms: message.effective_sort_ts(),
                     thumb_data_url: None,
                 },
             );
@@ -1059,7 +1059,7 @@ async fn handle_received_file_completed_notification(
     // Pulling an older historical file must not trigger a fresh "new message" desktop popup.
     if linked_msg
         .as_ref()
-        .is_some_and(|m| is_stale_message_for_file_notification(now_ms, m.created_at))
+        .is_some_and(|m| is_stale_message_for_file_notification(now_ms, m.effective_sort_ts()))
     {
         return;
     }

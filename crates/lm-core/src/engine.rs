@@ -287,6 +287,7 @@ impl LimesCore {
             multi_device_file_policy: RwLock::new(initial_multi_device_policy),
             effective_primary_device: RwLock::new(None),
             claimed_transfers: Mutex::new(HashMap::new()),
+            max_sort_ts_by_conv: Mutex::new(HashMap::new()),
             allow_nudge: AtomicBool::new(config.allow_nudge),
             send_read_receipts: AtomicBool::new(config.send_read_receipts),
             network_id: RwLock::new(config.network_id.clone()),
@@ -1056,6 +1057,7 @@ impl LimesCore {
         let local_uid = self.user_id();
         let local_did = self.device_id();
         let conv_id = self.state.ensure_self_conversation(now_ms as i64).await?;
+        let sort_ts = self.state.next_sort_ts(&conv_id, now_ms as i64).await;
         let msg_id = ulid::Ulid::new().to_string();
 
         let rec = MessageRecord {
@@ -1068,6 +1070,7 @@ impl LimesCore {
             reply_to_id: reply_to_id.clone(),
             status: MessageStatus::Sent,
             created_at: now_ms as i64,
+            sort_ts,
             extra_json: None,
         };
         self.state.storage.insert_message(rec, None).await?;
@@ -1184,6 +1187,7 @@ impl LimesCore {
                 .await?
         };
 
+        let sort_ts = self.state.next_sort_ts(&conv_id, now_ms as i64).await;
         let msg_id = ulid::Ulid::new().to_string();
         let rec = MessageRecord {
             msg_id: msg_id.clone(),
@@ -1195,6 +1199,7 @@ impl LimesCore {
             reply_to_id: reply_to_id.clone(),
             status: MessageStatus::Sending,
             created_at: now_ms as i64,
+            sort_ts,
             extra_json: None,
         };
         self.state.storage.insert_message(rec, None).await?;
@@ -1716,6 +1721,7 @@ impl LimesCore {
         let now_ms = now_unix_ms();
         let local_uid = self.user_id();
         let local_did = self.device_id();
+        let sort_ts = self.state.next_sort_ts(&group.conv_id, now_ms as i64).await;
         let msg_id = ulid::Ulid::new().to_string();
 
         let rec = MessageRecord {
@@ -1728,6 +1734,7 @@ impl LimesCore {
             reply_to_id: reply_to_id.clone(),
             status: MessageStatus::Sent,
             created_at: now_ms as i64,
+            sort_ts,
             extra_json: None,
         };
         self.state.storage.insert_message(rec, None).await?;
@@ -1819,6 +1826,7 @@ impl LimesCore {
             .await?;
 
         // Insert linked announcement message locally so `get_group_message_read_status(group_id, msg_id)` works!
+        let sort_ts = self.state.next_sort_ts(&group.conv_id, now_ms as i64).await;
         self.state
             .storage
             .insert_message(
@@ -1832,6 +1840,7 @@ impl LimesCore {
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: now_ms as i64,
+                    sort_ts,
                     extra_json: None,
                 },
                 None,
@@ -2045,6 +2054,7 @@ impl LimesCore {
         let clamped_chunk_size = chunk_size.clamp(1, lm_proto::MAX_CHUNK_SIZE);
         let total_size = meta.len();
 
+        let sort_ts = self.state.next_sort_ts(&conv_id, now_ms).await;
         self.state
             .storage
             .insert_message(
@@ -2058,6 +2068,7 @@ impl LimesCore {
                     reply_to_id: None,
                     status: MessageStatus::Sent,
                     created_at: now_ms,
+                    sort_ts,
                     extra_json: None,
                 },
                 Some(file_name.clone()),
@@ -2226,6 +2237,7 @@ impl LimesCore {
         let local_uid = self.user_id();
         let local_did = self.device_id();
 
+        let sort_ts = self.state.next_sort_ts(&conv_id, now_ms).await;
         let chunk_size = self.state.config.file_policy.chunk_size;
         self.state
             .storage
@@ -2240,6 +2252,7 @@ impl LimesCore {
                     reply_to_id: None,
                     status: MessageStatus::Sending,
                     created_at: now_ms,
+                    sort_ts,
                     extra_json: None,
                 },
                 Some(file_name.clone()),
@@ -2418,6 +2431,7 @@ impl LimesCore {
         })
         .to_string();
 
+        let sort_ts = self.state.next_sort_ts(&conv_id, now_ms).await;
         self.state
             .storage
             .insert_message(
@@ -2431,6 +2445,7 @@ impl LimesCore {
                     reply_to_id: None,
                     status: MessageStatus::Sent,
                     created_at: now_ms,
+                    sort_ts,
                     extra_json: None,
                 },
                 Some(folder_name.clone()),
@@ -2626,6 +2641,7 @@ impl LimesCore {
         })
         .to_string();
 
+        let sort_ts = self.state.next_sort_ts(&conv_id, now_ms).await;
         self.state
             .storage
             .insert_message(
@@ -2639,6 +2655,7 @@ impl LimesCore {
                     reply_to_id: None,
                     status: MessageStatus::Sending,
                     created_at: now_ms,
+                    sort_ts,
                     extra_json: None,
                 },
                 Some(folder_name.clone()),
@@ -3338,6 +3355,7 @@ impl LimesCore {
 
         if conv_id == SELF_CONV_ID {
             let cid = self.state.ensure_self_conversation(now_ms as i64).await?;
+            let sort_ts = self.state.next_sort_ts(&cid, now_ms as i64).await;
             let rec = MessageRecord {
                 msg_id: msg_id.clone(),
                 conv_id: cid.clone(),
@@ -3348,6 +3366,7 @@ impl LimesCore {
                 reply_to_id: reply_to_id.clone(),
                 status: MessageStatus::Delivered,
                 created_at: now_ms as i64,
+                sort_ts,
                 extra_json: Some(extra_json),
             };
             self.state.storage.insert_message(rec, None).await?;
@@ -3392,6 +3411,7 @@ impl LimesCore {
                 .state
                 .ensure_dm_conversation(&target_uid, None, now_ms as i64)
                 .await?;
+            let sort_ts = self.state.next_sort_ts(&cid, now_ms as i64).await;
             let rec = MessageRecord {
                 msg_id: msg_id.clone(),
                 conv_id: cid.clone(),
@@ -3402,6 +3422,7 @@ impl LimesCore {
                 reply_to_id: reply_to_id.clone(),
                 status: MessageStatus::Sending,
                 created_at: now_ms as i64,
+                sort_ts,
                 extra_json: Some(extra_json),
             };
             self.state.storage.insert_message(rec, None).await?;
@@ -3495,6 +3516,7 @@ impl LimesCore {
                 .storage
                 .list_group_members(group_id.clone())
                 .await?;
+            let sort_ts = self.state.next_sort_ts(&group.conv_id, now_ms as i64).await;
             let rec = MessageRecord {
                 msg_id: msg_id.clone(),
                 conv_id: group.conv_id.clone(),
@@ -3505,6 +3527,7 @@ impl LimesCore {
                 reply_to_id: reply_to_id.clone(),
                 status: MessageStatus::Sent,
                 created_at: now_ms as i64,
+                sort_ts,
                 extra_json: Some(extra_json),
             };
             self.state.storage.insert_message(rec, None).await?;
@@ -3584,6 +3607,7 @@ impl LimesCore {
 
         if conv_id == SELF_CONV_ID {
             let cid = self.state.ensure_self_conversation(now_ms as i64).await?;
+            let sort_ts = self.state.next_sort_ts(&cid, now_ms as i64).await;
             let rec = MessageRecord {
                 msg_id: msg_id.clone(),
                 conv_id: cid.clone(),
@@ -3594,6 +3618,7 @@ impl LimesCore {
                 reply_to_id: reply_to_id.clone(),
                 status: MessageStatus::Delivered,
                 created_at: now_ms as i64,
+                sort_ts,
                 extra_json: Some(extra_json),
             };
             self.state.storage.insert_message(rec, None).await?;
@@ -3638,6 +3663,7 @@ impl LimesCore {
                 .state
                 .ensure_dm_conversation(&target_uid, None, now_ms as i64)
                 .await?;
+            let sort_ts = self.state.next_sort_ts(&cid, now_ms as i64).await;
             let rec = MessageRecord {
                 msg_id: msg_id.clone(),
                 conv_id: cid.clone(),
@@ -3648,6 +3674,7 @@ impl LimesCore {
                 reply_to_id: reply_to_id.clone(),
                 status: MessageStatus::Sending,
                 created_at: now_ms as i64,
+                sort_ts,
                 extra_json: Some(extra_json),
             };
             self.state.storage.insert_message(rec, None).await?;
@@ -3741,6 +3768,7 @@ impl LimesCore {
                 .storage
                 .list_group_members(group_id.clone())
                 .await?;
+            let sort_ts = self.state.next_sort_ts(&group.conv_id, now_ms as i64).await;
             let rec = MessageRecord {
                 msg_id: msg_id.clone(),
                 conv_id: group.conv_id.clone(),
@@ -3751,6 +3779,7 @@ impl LimesCore {
                 reply_to_id: reply_to_id.clone(),
                 status: MessageStatus::Sent,
                 created_at: now_ms as i64,
+                sort_ts,
                 extra_json: Some(extra_json),
             };
             self.state.storage.insert_message(rec, None).await?;
@@ -6173,6 +6202,7 @@ impl LimesCore {
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: now_ms,
+                    sort_ts: now_ms,
                     extra_json: None,
                 },
                 Some(String::new()),

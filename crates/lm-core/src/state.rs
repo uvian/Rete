@@ -156,6 +156,8 @@ pub struct SharedCoreState {
     pub multi_device_file_policy: RwLock<MultiDeviceFileSettingsConfig>,
     pub effective_primary_device: RwLock<Option<DeviceId>>,
     pub claimed_transfers: Mutex<HashMap<String, ClaimedTransferEntry>>,
+    /// Per-conversation monotonic high-water mark for local display/sort timestamps (`messages.sort_ts`).
+    pub max_sort_ts_by_conv: Mutex<HashMap<String, i64>>,
     pub allow_nudge: AtomicBool,
     pub send_read_receipts: AtomicBool,
     pub auto_reply_cooldown: Mutex<HashMap<UserId, Instant>>,
@@ -425,6 +427,47 @@ impl SharedCoreState {
                 Err(p) => p.into_inner(),
             };
             canceled.clear();
+        }
+    }
+
+    /// Allocates a strictly monotonic local `sort_ts` for `conv_id`:
+    /// `max(now_local_ms, prev_conv_max_sort_ts + 1)`, reconciling the in-memory cache with
+    /// SQLite's `MAX(sort_ts)` so concurrent tasks and direct `lm-net` inserts never tie or invert.
+    pub async fn next_sort_ts(&self, conv_id: &str, now_local_ms: i64) -> i64 {
+        let db_max = self
+            .storage
+            .get_conversation_max_sort_ts(conv_id.to_string())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        let mut guard = match self.max_sort_ts_by_conv.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let prev = guard.get(conv_id).copied().unwrap_or(0).max(db_max);
+        let next = if prev > 0 {
+            now_local_ms.max(prev.saturating_add(1))
+        } else {
+            now_local_ms
+        };
+        guard.insert(conv_id.to_string(), next);
+        next
+    }
+
+    /// Advances the cached `max_sort_ts_by_conv` high-water mark when a message (e.g. from
+    /// `SyncBatch`) is persisted with a larger `sort_ts`.
+    pub fn observe_conv_sort_ts(&self, conv_id: &str, sort_ts: i64) {
+        if sort_ts <= 0 {
+            return;
+        }
+        let mut guard = match self.max_sort_ts_by_conv.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let entry = guard.entry(conv_id.to_string()).or_insert(0);
+        if sort_ts > *entry {
+            *entry = sort_ts;
         }
     }
 
@@ -1502,6 +1545,7 @@ impl SharedCoreState {
             SyncScope::SelfAccount => None,
             SyncScope::Group { group_id } => Some(group_conv_id(group_id)),
         };
+        const FUTURE_CLOCK_CLAMP_MS: i64 = 30_000;
         let mut max_ts: i64 = 0;
         let mut records = Vec::with_capacity(batch.messages.len());
 
@@ -1511,13 +1555,22 @@ impl SharedCoreState {
                 Some(gconv) => gconv.clone(),
             };
             let created_at = i64::try_from(msg.created_at_ms).unwrap_or(i64::MAX);
-            self.ensure_conversation_for_id(&conv_id, created_at)
+            // Preserve raw `created_at` for sync cursors, while clamping implausibly far-future
+            // remote timestamps on `sort_ts` so a skewed peer cannot pin old messages to the bottom.
+            let clamped_sort_ts = if created_at > now_ms.saturating_add(FUTURE_CLOCK_CLAMP_MS) {
+                now_ms
+            } else if created_at > 0 {
+                created_at
+            } else {
+                now_ms
+            };
+            self.ensure_conversation_for_id(&conv_id, clamped_sort_ts)
                 .await?;
             if created_at < i64::MAX && created_at > max_ts {
                 max_ts = created_at;
             }
             let rec = self
-                .hydrate_incoming_chat_record(msg, conv_id, now_ms)
+                .hydrate_incoming_chat_record(msg, conv_id, now_ms, clamped_sort_ts)
                 .await;
             records.push(rec);
         }
@@ -1525,7 +1578,11 @@ impl SharedCoreState {
         let messages_inserted = if records.is_empty() {
             0
         } else {
-            self.storage.insert_messages_batch(records.clone()).await?
+            let count = self.storage.insert_messages_batch(records.clone()).await?;
+            for rec in &records {
+                self.observe_conv_sort_ts(&rec.conv_id, rec.effective_sort_ts());
+            }
+            count
         };
 
         // For already-existing collaborative card messages, merge any newer acks/votes/entries/raffle states from `batch.messages`.
@@ -1790,6 +1847,7 @@ impl SharedCoreState {
         msg: &ChatMessage,
         conv_id: String,
         now_ms: i64,
+        sort_ts: i64,
     ) -> MessageRecord {
         let mut content = msg.content.clone();
         let mut extra_json: Option<String> = None;
@@ -1901,6 +1959,7 @@ impl SharedCoreState {
             reply_to_id: msg.reply_to_id.clone(),
             status: MessageStatus::Delivered,
             created_at: i64::try_from(msg.created_at_ms).unwrap_or(i64::MAX),
+            sort_ts,
             extra_json,
         }
     }

@@ -309,6 +309,7 @@ pub async fn global_search(
                 .get(&m.sender_uid)
                 .cloned()
                 .unwrap_or_else(|| m.sender_uid.chars().take(10).collect());
+            let created_at = m.effective_sort_ts();
             SearchMessageHitDto {
                 msg_id: m.msg_id,
                 conv_id: m.conv_id,
@@ -317,7 +318,7 @@ pub async fn global_search(
                 sender_name,
                 msg_type: m.msg_type,
                 content: m.content,
-                created_at: m.created_at,
+                created_at,
             }
         })
         .collect();
@@ -568,7 +569,7 @@ pub async fn jump_to_date(
     let surrounding = state
         .core
         .storage()
-        .list_messages_around(conv_id, target.created_at, 60, 140)
+        .list_messages_around(conv_id, target.effective_sort_ts(), 60, 140)
         .await
         .map_err(err_str)?;
     let messages = hydrate_messages(&state.core, surrounding).await;
@@ -597,7 +598,7 @@ pub async fn list_messages_around(
     let surrounding = state
         .core
         .storage()
-        .list_messages_around(conv_id, target.created_at, 80, 120)
+        .list_messages_around(conv_id, target.effective_sort_ts(), 80, 120)
         .await
         .map_err(err_str)?;
     let messages = hydrate_messages(&state.core, surrounding).await;

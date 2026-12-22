@@ -319,6 +319,7 @@ pub struct FfiMessage {
 
 impl From<MessageRecord> for FfiMessage {
     fn from(r: MessageRecord) -> Self {
+        let created_at_ms = r.effective_sort_ts();
         Self {
             msg_id: r.msg_id,
             conv_id: r.conv_id,
@@ -328,7 +329,7 @@ impl From<MessageRecord> for FfiMessage {
             content: r.content,
             reply_to_id: r.reply_to_id,
             status: r.status.into(),
-            created_at_ms: r.created_at,
+            created_at_ms,
             extra_json: r.extra_json,
         }
     }

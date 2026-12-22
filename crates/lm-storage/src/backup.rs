@@ -547,9 +547,10 @@ pub fn merge_backup_sync(
 
             let merged_messages = tx.execute(
                 "INSERT OR IGNORE INTO main.messages (
-                    msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+                    msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
                  )
-                 SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json
+                 SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json,
+                        CASE WHEN sort_ts > 0 THEN sort_ts ELSE created_at END
                  FROM src.messages",
                 [],
             )?;
@@ -650,13 +651,13 @@ pub fn merge_backup_sync(
                  SET last_msg_id = COALESCE(
                         (SELECT m.msg_id FROM main.messages m
                          WHERE m.conv_id = main.conversations.conv_id
-                         ORDER BY m.created_at DESC, m.msg_id DESC LIMIT 1),
+                         ORDER BY m.sort_ts DESC, m.msg_id DESC LIMIT 1),
                         last_msg_id
                      ),
                      last_msg_at = COALESCE(
-                        (SELECT m.created_at FROM main.messages m
+                        (SELECT m.sort_ts FROM main.messages m
                          WHERE m.conv_id = main.conversations.conv_id
-                         ORDER BY m.created_at DESC, m.msg_id DESC LIMIT 1),
+                         ORDER BY m.sort_ts DESC, m.msg_id DESC LIMIT 1),
                         last_msg_at
                      )",
                 [],
@@ -730,7 +731,7 @@ pub fn export_conversation_readable_sync(
                 messages.len()
             ));
             for msg in &messages {
-                let ts = format_timestamp_local(msg.created_at, tz_offset_minutes);
+                let ts = format_timestamp_local(msg.effective_sort_ts(), tz_offset_minutes);
                 let sender = peer_names
                     .get(&msg.sender_uid)
                     .map(String::as_str)
@@ -743,7 +744,7 @@ pub fn export_conversation_readable_sync(
             out.push_str(&format!("=== {} ({}) ===\n", conv.title, conv.conv_id));
             out.push_str(&format!("Messages: {}\n\n", messages.len()));
             for msg in &messages {
-                let ts = format_timestamp_local(msg.created_at, tz_offset_minutes);
+                let ts = format_timestamp_local(msg.effective_sort_ts(), tz_offset_minutes);
                 let sender = peer_names
                     .get(&msg.sender_uid)
                     .map(String::as_str)

@@ -92,6 +92,7 @@ fn make_text_msg(
         reply_to_id: None,
         status: MessageStatus::Delivered,
         created_at,
+        sort_ts: created_at,
         extra_json: None,
     }
 }
@@ -411,6 +412,7 @@ async fn fts5_1000_bilingual_messages_and_calendar_date_jump() {
         reply_to_id: None,
         status: MessageStatus::Delivered,
         created_at: dec18_start + 998_000,
+        sort_ts: dec18_start + 998_000,
         extra_json: None,
     });
 
@@ -667,6 +669,7 @@ async fn resumable_part_transfer_50pct_restart_atomic_rename_and_instant_match()
         reply_to_id: None,
         status: MessageStatus::Delivered,
         created_at: 1_766_000_000_000,
+        sort_ts: 1_766_000_000_000,
         extra_json: None,
     };
     storage
@@ -1445,6 +1448,7 @@ async fn extended_limes_config_and_search_media_jump_queries() {
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: ts,
+                    sort_ts: ts,
                     extra_json: None,
                 },
                 None,
@@ -1584,6 +1588,7 @@ async fn fix3_filtered_search_and_media_wall_queries() {
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: *ts,
+                    sort_ts: *ts,
                     extra_json: None,
                 },
                 None,
@@ -1834,7 +1839,7 @@ async fn schema_v1_to_v2_lossless_upgrade_with_auto_backup_and_v1_backup_merge()
         })
         .expect("v3 version");
     assert_eq!(ver, LATEST_SCHEMA_VERSION);
-    assert_eq!(ver, 3);
+    assert_eq!(ver, 4);
 
     let msgs = upgraded
         .list_messages("dm:u_alice".into(), None, 50)
@@ -1874,6 +1879,7 @@ async fn schema_v1_to_v2_lossless_upgrade_with_auto_backup_and_v1_backup_merge()
                 reply_to_id: None,
                 status: MessageStatus::Delivered,
                 created_at: 1_765_000_010_000,
+                sort_ts: 1_765_000_010_000,
                 extra_json: Some(r#"{"kind":"sticker","cas_hash":"deadbeef"}"#.into()),
             },
             None,
@@ -2492,6 +2498,7 @@ async fn heal_placeholder_file_message_moves_fts_updates_last_msg_and_cleans_gho
         reply_to_id: None,
         status: MessageStatus::Delivered,
         created_at: 2_000,
+        sort_ts: 2_000,
         extra_json: None,
     };
     let msg2 = MessageRecord {
@@ -2504,6 +2511,7 @@ async fn heal_placeholder_file_message_moves_fts_updates_last_msg_and_cleans_gho
         reply_to_id: None,
         status: MessageStatus::Delivered,
         created_at: 1_500,
+        sort_ts: 1_500,
         extra_json: None,
     };
     let msg_normal = MessageRecord {
@@ -2516,6 +2524,7 @@ async fn heal_placeholder_file_message_moves_fts_updates_last_msg_and_cleans_gho
         reply_to_id: None,
         status: MessageStatus::Delivered,
         created_at: 3_000,
+        sort_ts: 3_000,
         extra_json: None,
     };
     storage
@@ -2763,7 +2772,7 @@ async fn schema_v2_to_v3_upgrade_backup_and_has_remote_copy_mappings() {
             )
         })
         .expect("cur version");
-    assert_eq!(cur_ver, 3);
+    assert_eq!(cur_ver, 4);
     assert_eq!(cur_ver, LATEST_SCHEMA_VERSION);
 
     let send_before = upgraded
@@ -2937,5 +2946,242 @@ async fn schema_v2_to_v3_upgrade_backup_and_has_remote_copy_mappings() {
             .unwrap()
             .unwrap()
             .has_remote_copy
+    );
+}
+
+#[tokio::test]
+async fn schema_v3_to_v4_migration_and_sort_ts_ordering() {
+    let tmp_v3 = TestDir::new("migrate-v3-v4");
+    let db_path = tmp_v3.path().join("limes.db");
+    let base_ts = 1_766_000_000_000i64;
+
+    // 1. Construct a genuine schema v3 database with historical messages and no `sort_ts` column.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("create v3 db");
+        lm_storage::db::apply_writer_pragmas(&conn).expect("pragmas");
+        conn.execute_batch(lm_storage::MIGRATIONS[0].1)
+            .expect("apply 0001_init.sql");
+        conn.execute_batch(lm_storage::MIGRATIONS[1].1)
+            .expect("apply 0002_social_and_workbench.sql");
+        conn.execute_batch(lm_storage::MIGRATIONS[2].1)
+            .expect("apply 0003_file_transfer_remote_copy.sql");
+        for ver in 1..=3i64 {
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                rusqlite::params![ver, base_ts + ver],
+            )
+            .expect("record migration");
+        }
+        conn.execute(
+            "INSERT INTO conversations (conv_id, conv_type, title, last_msg_id, last_msg_at)
+             VALUES ('dm:u_peer', 'dm', 'Peer', 'm_hist_2', ?1)",
+            rusqlite::params![base_ts + 2_000],
+        )
+        .expect("insert conv");
+        conn.execute(
+            "INSERT INTO messages (msg_id, conv_id, sender_uid, sender_did, msg_type, content, status, created_at)
+             VALUES ('m_hist_1', 'dm:u_peer', 'u_me', 'd_me', 'text', '历史消息 1', 'delivered', ?1)",
+            rusqlite::params![base_ts + 1_000],
+        )
+        .expect("insert hist 1");
+        conn.execute(
+            "INSERT INTO messages (msg_id, conv_id, sender_uid, sender_did, msg_type, content, status, created_at)
+             VALUES ('m_hist_2', 'dm:u_peer', 'u_peer', 'd_peer', 'text', '历史消息 2', 'delivered', ?1)",
+            rusqlite::params![base_ts + 2_000],
+        )
+        .expect("insert hist 2");
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("checkpoint v3");
+    }
+
+    // 2. Opening with Storage::open creates `limes.db.v3.bak` and migrates losslessly to v4.
+    let storage = Storage::open(tmp_v3.path()).expect("upgrade v3 -> v4");
+    let bak_v3 = lm_storage::pre_migration_backup_path(&db_path, 3);
+    assert!(bak_v3.is_file(), "expected pre-migration backup v3.bak");
+
+    let (ver, has_sort_idx): (i64, bool) = storage
+        .db()
+        .with_reader(|conn| {
+            let ver: i64 =
+                conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })?;
+            let idx_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_msg_conv_sort'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((ver, idx_count == 1))
+        })
+        .expect("verify schema v4");
+    assert_eq!(ver, 4);
+    assert_eq!(ver, LATEST_SCHEMA_VERSION);
+    assert!(has_sort_idx, "idx_msg_conv_sort index must exist");
+
+    // Historical rows must keep original timestamps as both `created_at` and backfilled `sort_ts`.
+    let mut hist = storage
+        .list_messages("dm:u_peer".into(), None, 50)
+        .await
+        .expect("list hist");
+    hist.reverse();
+    assert_eq!(
+        hist.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+        vec!["m_hist_1", "m_hist_2"]
+    );
+    assert_eq!(hist[0].sort_ts, base_ts + 1_000);
+    assert_eq!(hist[1].sort_ts, base_ts + 2_000);
+
+    // 3. Simulate peer clock running 5 minutes (300_000 ms) behind local clock while alternating:
+    //    M1 (self, T+10s) -> M2 (peer, T-290s) -> M3 (self, T+20s) -> M4 (peer, T-280s).
+    let now_base = base_ts + 600_000;
+    let m1 = MessageRecord {
+        msg_id: "m1_self".into(),
+        conv_id: "dm:u_peer".into(),
+        sender_uid: "u_me".into(),
+        sender_did: "d_me".into(),
+        msg_type: MessageType::Text,
+        content: "M1 我方".into(),
+        reply_to_id: None,
+        status: MessageStatus::Sent,
+        created_at: now_base + 10_000,
+        sort_ts: now_base + 10_000,
+        extra_json: None,
+    };
+    let m2 = MessageRecord {
+        msg_id: "m2_peer".into(),
+        conv_id: "dm:u_peer".into(),
+        sender_uid: "u_peer".into(),
+        sender_did: "d_peer".into(),
+        msg_type: MessageType::Text,
+        content: "M2 对方(慢5分钟)".into(),
+        reply_to_id: None,
+        status: MessageStatus::Delivered,
+        created_at: now_base - 290_000,
+        sort_ts: now_base - 290_000,
+        extra_json: None,
+    };
+    let m3 = MessageRecord {
+        msg_id: "m3_self".into(),
+        conv_id: "dm:u_peer".into(),
+        sender_uid: "u_me".into(),
+        sender_did: "d_me".into(),
+        msg_type: MessageType::Text,
+        content: "M3 我方".into(),
+        reply_to_id: None,
+        status: MessageStatus::Sent,
+        created_at: now_base + 20_000,
+        sort_ts: now_base + 20_000,
+        extra_json: None,
+    };
+    let m4 = MessageRecord {
+        msg_id: "m4_peer".into(),
+        conv_id: "dm:u_peer".into(),
+        sender_uid: "u_peer".into(),
+        sender_did: "d_peer".into(),
+        msg_type: MessageType::Text,
+        content: "M4 对方(慢5分钟)".into(),
+        reply_to_id: None,
+        status: MessageStatus::Delivered,
+        created_at: now_base - 280_000,
+        sort_ts: now_base - 280_000,
+        extra_json: None,
+    };
+
+    let s1 = storage
+        .insert_message_monotonic(m1, None)
+        .await
+        .expect("insert m1")
+        .expect("m1 inserted");
+    let s2 = storage
+        .insert_message_monotonic(m2, None)
+        .await
+        .expect("insert m2")
+        .expect("m2 inserted");
+    let s3 = storage
+        .insert_message_monotonic(m3, None)
+        .await
+        .expect("insert m3")
+        .expect("m3 inserted");
+    let s4 = storage
+        .insert_message_monotonic(m4, None)
+        .await
+        .expect("insert m4")
+        .expect("m4 inserted");
+
+    assert!(
+        s1 < s2 && s2 < s3 && s3 < s4,
+        "sort_ts must strictly increase"
+    );
+
+    let mut ordered = storage
+        .list_messages("dm:u_peer".into(), None, 4)
+        .await
+        .expect("list latest 4");
+    ordered.reverse();
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|m| m.msg_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m1_self", "m2_peer", "m3_self", "m4_peer"]
+    );
+    // Raw origin timestamps remain untouched for SyncBatch compatibility.
+    assert_eq!(ordered[1].created_at, now_base - 290_000);
+    assert_eq!(ordered[3].created_at, now_base - 280_000);
+
+    // Conversation preview & ordering must advance to M4 even though M4.created_at is 5 minutes behind.
+    let conv = storage
+        .get_conversation("dm:u_peer".into())
+        .await
+        .expect("get conv")
+        .expect("conv exists");
+    assert_eq!(conv.last_msg_id.as_deref(), Some("m4_peer"));
+    assert_eq!(conv.last_msg_at, s4);
+
+    // Pagination `before_ts` compares `sort_ts`.
+    let page_before_m3 = storage
+        .list_messages("dm:u_peer".into(), Some(s3), 2)
+        .await
+        .expect("page before m3");
+    assert_eq!(
+        page_before_m3
+            .iter()
+            .map(|m| m.msg_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m2_peer", "m1_self"]
+    );
+
+    // `list_messages_around` returns ascending `sort_ts` order.
+    let around_m2 = storage
+        .list_messages_around("dm:u_peer".into(), s2, 2, 2)
+        .await
+        .expect("around m2");
+    assert_eq!(
+        around_m2
+            .iter()
+            .map(|m| m.msg_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m1_self", "m2_peer", "m3_self", "m4_peer"]
+    );
+
+    // `list_messages_since` continues using raw `created_at` so SyncBatch cursors stay compatible.
+    let since_raw = storage
+        .list_messages_since("dm:u_peer".into(), now_base - 295_000, 50)
+        .await
+        .expect("since raw");
+    assert_eq!(
+        since_raw
+            .iter()
+            .map(|m| m.msg_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m2_peer", "m4_peer", "m1_self", "m3_self"]
+    );
+
+    assert_eq!(
+        storage
+            .get_conversation_max_sort_ts("dm:u_peer".into())
+            .await
+            .expect("max sort_ts"),
+        Some(s4)
     );
 }

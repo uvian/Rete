@@ -250,7 +250,12 @@ async fn handle_incoming_chat(
     }
 
     let record = state
-        .hydrate_incoming_chat_record(&msg, conv_id.clone(), now_ms)
+        .hydrate_incoming_chat_record(
+            &msg,
+            conv_id.clone(),
+            now_ms,
+            state.next_sort_ts(&conv_id, now_ms).await,
+        )
         .await;
 
     let inserted = match state.storage.insert_message(record.clone(), None).await {
@@ -330,6 +335,7 @@ async fn send_auto_reply_bg(
         created_at_ms: now_ms,
     };
 
+    let sort_ts = state.next_sort_ts(&conv_id, now_ms as i64).await;
     let rec = MessageRecord {
         msg_id: msg_id.clone(),
         conv_id: conv_id.clone(),
@@ -340,6 +346,7 @@ async fn send_auto_reply_bg(
         reply_to_id: None,
         status: MessageStatus::Sent,
         created_at: now_ms as i64,
+        sort_ts,
         extra_json: None,
     };
     let _ = state.storage.insert_message(rec, None).await;
@@ -1117,17 +1124,27 @@ async fn handle_incoming_file_transfer_meta_sync(
         return;
     }
 
+    const RECENT_FILE_META_WINDOW_MS: i64 = 10 * 60_000;
+
     for item in sync.items {
         if is_system_transfer_msg_id(&item.msg_id) {
             continue;
         }
+        let now_ms = now_unix_ms() as i64;
         let created_at = if item.created_at_ms > 0 {
             i64::try_from(item.created_at_ms).unwrap_or(i64::MAX)
         } else {
-            now_unix_ms() as i64
+            now_ms
+        };
+        let is_historical_meta = item.created_at_ms > 0
+            && now_ms.saturating_sub(created_at) > RECENT_FILE_META_WINDOW_MS;
+        let ensure_ts = if is_historical_meta {
+            created_at
+        } else {
+            now_ms
         };
         if let Err(err) = state
-            .ensure_conversation_for_id(&item.conv_id, created_at)
+            .ensure_conversation_for_id(&item.conv_id, ensure_ts)
             .await
         {
             warn!(%err, conv_id = %item.conv_id, "failed ensuring conversation for FileTransferMetaSync");
@@ -1151,6 +1168,11 @@ async fn handle_incoming_file_transfer_meta_sync(
                 } else {
                     MessageType::Folder
                 };
+                let sort_ts = if is_historical_meta {
+                    created_at
+                } else {
+                    state.next_sort_ts(&item.conv_id, now_ms).await
+                };
                 let msg_record = MessageRecord {
                     msg_id: item.msg_id.clone(),
                     conv_id: item.conv_id.clone(),
@@ -1161,6 +1183,7 @@ async fn handle_incoming_file_transfer_meta_sync(
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at,
+                    sort_ts,
                     extra_json: None,
                 };
                 match state
@@ -1169,6 +1192,9 @@ async fn handle_incoming_file_transfer_meta_sync(
                     .await
                 {
                     Ok(true) => {
+                        if is_historical_meta {
+                            state.observe_conv_sort_ts(&item.conv_id, sort_ts);
+                        }
                         newly_inserted_msg = Some(msg_record);
                     }
                     Ok(false) => {
@@ -1959,7 +1985,8 @@ async fn handle_incoming_group_announcement(
 
     // Persist linked announcement message so members can send ReadReceipts and track read/unread lists.
     let conv_id = group_conv_id(&ann.group_id);
-    let _ = state.ensure_conversation_for_id(&conv_id, ann_at).await;
+    let _ = state.ensure_conversation_for_id(&conv_id, now_ms).await;
+    let sort_ts = state.next_sort_ts(&conv_id, now_ms).await;
     let linked_msg = MessageRecord {
         msg_id: ann.msg_id.clone(),
         conv_id: conv_id.clone(),
@@ -1970,6 +1997,7 @@ async fn handle_incoming_group_announcement(
         reply_to_id: None,
         status: MessageStatus::Delivered,
         created_at: ann_at,
+        sort_ts,
         extra_json: None,
     };
     let _ = state.storage.insert_message(linked_msg, None).await;
@@ -3023,6 +3051,7 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                 .flatten()
                 .is_none()
             {
+                let sort_ts = state.next_sort_ts(&conv_id, now_ms).await;
                 let _ = state
                     .storage
                     .insert_message(
@@ -3040,6 +3069,7 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                             reply_to_id: None,
                             status: MessageStatus::Delivered,
                             created_at: now_ms,
+                            sort_ts,
                             extra_json: None,
                         },
                         Some(offer.file_name.clone()),
@@ -3256,6 +3286,7 @@ mod review1_tests {
             ),
             effective_primary_device: RwLock::new(None),
             claimed_transfers: Mutex::new(HashMap::new()),
+            max_sort_ts_by_conv: Mutex::new(HashMap::new()),
             allow_nudge: AtomicBool::new(cfg.allow_nudge),
             send_read_receipts: AtomicBool::new(cfg.send_read_receipts),
             config: cfg.clone(),
@@ -3470,6 +3501,7 @@ mod review1_tests {
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: 100,
+                    sort_ts: 100,
                     extra_json: None,
                 },
                 MessageRecord {
@@ -3482,6 +3514,7 @@ mod review1_tests {
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: 100,
+                    sort_ts: 100,
                     extra_json: None,
                 },
             ])
@@ -3602,6 +3635,7 @@ mod review1_tests {
                     reply_to_id: None,
                     status: MessageStatus::Sent,
                     created_at: 100,
+                    sort_ts: 100,
                     extra_json: None,
                 },
                 None,
@@ -3621,6 +3655,7 @@ mod review1_tests {
                     reply_to_id: None,
                     status: MessageStatus::Sent,
                     created_at: 101,
+                    sort_ts: 101,
                     extra_json: None,
                 },
                 None,
@@ -3849,6 +3884,7 @@ mod review1_tests {
             ),
             effective_primary_device: RwLock::new(None),
             claimed_transfers: Mutex::new(HashMap::new()),
+            max_sort_ts_by_conv: Mutex::new(HashMap::new()),
             allow_nudge: AtomicBool::new(cfg.allow_nudge),
             send_read_receipts: AtomicBool::new(cfg.send_read_receipts),
             config: cfg.clone(),
@@ -3983,6 +4019,7 @@ mod review1_tests {
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: 2_000,
+                    sort_ts: 2_000,
                     extra_json: None,
                 },
                 Some("notes.txt".to_string()),
@@ -4136,6 +4173,7 @@ mod review1_tests {
                     reply_to_id: None,
                     status: MessageStatus::Delivered,
                     created_at: 4_000,
+                    sort_ts: 4_000,
                     extra_json: None,
                 },
                 Some("archive.zip".to_string()),
@@ -4205,6 +4243,7 @@ mod review1_tests {
                     reply_to_id: None,
                     status: MessageStatus::Sent,
                     created_at: 1_000,
+                    sort_ts: 1_000,
                     extra_json: None,
                 },
                 None,
@@ -4224,6 +4263,7 @@ mod review1_tests {
                     reply_to_id: None,
                     status: MessageStatus::Sent,
                     created_at: 1_001,
+                    sort_ts: 1_001,
                     extra_json: None,
                 },
                 None,
@@ -4340,6 +4380,7 @@ mod review1_tests {
                     reply_to_id: None,
                     status: MessageStatus::Sending,
                     created_at: 1_000,
+                    sort_ts: 1_000,
                     extra_json: None,
                 },
                 None,
@@ -4422,5 +4463,297 @@ mod review1_tests {
             "primary stop_key must remain intact"
         );
         state.unregister_transfer_stop("tf_conc", &main_tok);
+    }
+
+    #[tokio::test]
+    async fn clock_skew_5min_preserves_causal_order_and_clamps_future_sync() {
+        let dir = TestDir::new("clock-skew-5min");
+        let (state, alice) = make_state(&dir.0, "Alice");
+        let bob_dir = TestDir::new("clock-skew-5min-bob");
+        let (_, bob) = make_state(&bob_dir.0, "Bob");
+        state
+            .record_verified_peer_cert(&bob.device_cert(), Some("Bob"), 1_000)
+            .await
+            .expect("record bob cert");
+
+        let now_ms = now_unix_ms();
+        let now_i64 = now_ms as i64;
+        let conv_id = state
+            .ensure_dm_conversation(&bob.user_id(), Some("Bob"), now_i64)
+            .await
+            .expect("ensure dm");
+        let bob_peer = ControlHandshakeInfo {
+            peer_user_id: bob.user_id(),
+            peer_device_id: bob.device_id(),
+            peer_cert: bob.device_cert(),
+            app_version: "0.1.1".to_string(),
+            capability_flags: lm_proto::CAP_DEFAULT_DESKTOP,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+
+        // M1: Alice sends at local T
+        let m1_sort = state.next_sort_ts(&conv_id, now_i64).await;
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m1_alice".to_string(),
+                    conv_id: conv_id.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Text,
+                    content: "M1 from Alice".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: now_i64,
+                    sort_ts: m1_sort,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert m1");
+
+        // M2: Bob replies while Bob's clock is 5 minutes (300_000 ms) behind Alice.
+        let m2_origin = now_ms.saturating_sub(300_000);
+        let _ = handle_incoming_chat(
+            &state,
+            &bob_peer,
+            ChatMessage {
+                msg_id: "m2_bob".to_string(),
+                conv_id: conv_id.clone(),
+                group_id: None,
+                sender_uid: bob.user_id(),
+                sender_did: bob.device_id(),
+                msg_type: MessageKind::Text,
+                content: "M2 from Bob (-5m)".to_string(),
+                reply_to_id: None,
+                mentions: Vec::new(),
+                mention_all: false,
+                is_auto_reply: false,
+                created_at_ms: m2_origin,
+            },
+        )
+        .await;
+
+        // M3: Alice sends again at T + 5ms.
+        let m3_origin = now_i64 + 5;
+        let m3_sort = state.next_sort_ts(&conv_id, m3_origin).await;
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m3_alice".to_string(),
+                    conv_id: conv_id.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Text,
+                    content: "M3 from Alice".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: m3_origin,
+                    sort_ts: m3_sort,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert m3");
+
+        // M4: Bob replies again at -5m + 10s (still far behind Alice's clock).
+        let m4_origin = now_ms.saturating_sub(290_000);
+        let _ = handle_incoming_chat(
+            &state,
+            &bob_peer,
+            ChatMessage {
+                msg_id: "m4_bob".to_string(),
+                conv_id: conv_id.clone(),
+                group_id: None,
+                sender_uid: bob.user_id(),
+                sender_did: bob.device_id(),
+                msg_type: MessageKind::Text,
+                content: "M4 from Bob (-4m50s)".to_string(),
+                reply_to_id: None,
+                mentions: Vec::new(),
+                mention_all: false,
+                is_auto_reply: false,
+                created_at_ms: m4_origin,
+            },
+        )
+        .await;
+
+        let mut msgs = state
+            .storage
+            .list_messages(conv_id.clone(), None, 20)
+            .await
+            .expect("list messages");
+        msgs.reverse();
+        assert_eq!(
+            msgs.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["m1_alice", "m2_bob", "m3_alice", "m4_bob"]
+        );
+        assert!(msgs[0].sort_ts < msgs[1].sort_ts);
+        assert!(msgs[1].sort_ts < msgs[2].sort_ts);
+        assert!(msgs[2].sort_ts < msgs[3].sort_ts);
+        assert_eq!(msgs[1].created_at, m2_origin as i64);
+        assert_eq!(msgs[3].created_at, m4_origin as i64);
+
+        let conv = state
+            .storage
+            .get_conversation(conv_id.clone())
+            .await
+            .expect("get conv")
+            .expect("conv exists");
+        assert_eq!(conv.last_msg_id.as_deref(), Some("m4_bob"));
+        assert_eq!(conv.last_msg_at, msgs[3].sort_ts);
+
+        // Historical SyncBatch with a far-future clock (+1 hour) must clamp sort_ts to <= local now
+        // while keeping raw `created_at` intact.
+        let future_origin = now_unix_ms() + 3_600_000;
+        let _ = state
+            .apply_sync_batch(
+                SyncBatch {
+                    scope: SyncScope::SelfAccount,
+                    messages: vec![ChatMessage {
+                        msg_id: "m_future_sync".to_string(),
+                        conv_id: conv_id.clone(),
+                        group_id: None,
+                        sender_uid: bob.user_id(),
+                        sender_did: bob.device_id(),
+                        msg_type: MessageKind::Text,
+                        content: "future skewed sync msg".to_string(),
+                        reply_to_id: None,
+                        mentions: Vec::new(),
+                        mention_all: false,
+                        is_auto_reply: false,
+                        created_at_ms: future_origin,
+                    }],
+                    read_receipts: Vec::new(),
+                    recalls: Vec::new(),
+                    has_more: false,
+                    next_since_ts_ms: future_origin,
+                    reactions: Vec::new(),
+                    card_actions: Vec::new(),
+                    raffle_actions: Vec::new(),
+                },
+                "self:bob",
+                bob.device_id(),
+            )
+            .await
+            .expect("apply future sync batch");
+        let future_rec = state
+            .storage
+            .get_message("m_future_sync".to_string())
+            .await
+            .expect("get future rec")
+            .expect("future rec exists");
+        assert_eq!(future_rec.created_at, future_origin as i64);
+        assert!(
+            future_rec.sort_ts <= (now_unix_ms() as i64) + 5_000,
+            "far-future SyncBatch message sort_ts must be clamped near local now"
+        );
+    }
+
+    #[tokio::test]
+    async fn historical_file_transfer_meta_sync_preserves_sort_ts_and_latest_conv_msg() {
+        let dir = TestDir::new("hist-file-meta-sync");
+        let (state, alice) = make_state(&dir.0, "Alice");
+        let alice_uid = alice.user_id();
+        let own_phone_did: DeviceId = [0x55u8; 32];
+
+        let now_ms = now_unix_ms();
+        let now_i64 = now_ms as i64;
+        state
+            .ensure_conversation_for_id(SELF_CONV_ID, now_i64)
+            .await
+            .expect("ensure self conv");
+
+        // Today's latest message already sits at the bottom of `self`.
+        let today_sort = state.next_sort_ts(SELF_CONV_ID, now_i64).await;
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_today".to_string(),
+                    conv_id: SELF_CONV_ID.to_string(),
+                    sender_uid: id_to_hex(&alice_uid),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Text,
+                    content: "今天最新消息".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: now_i64,
+                    sort_ts: today_sort,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert today msg");
+
+        // A historical 2-day-old file card arrives via FileTransferMetaSync before SyncBatch.
+        let two_days_ago_ms = now_ms.saturating_sub(2 * 86_400_000);
+        let own_peer = ControlHandshakeInfo {
+            peer_user_id: alice_uid,
+            peer_device_id: own_phone_did,
+            peer_cert: alice.device_cert(),
+            app_version: "0.1.1".to_string(),
+            capability_flags: lm_proto::CAP_MULTI_DEVICE_FILE_PULL,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+        handle_incoming_file_transfer_meta_sync(
+            &state,
+            &own_peer,
+            FileTransferMetaSync {
+                items: vec![lm_proto::FileTransferMetaItem {
+                    transfer_id: "tf_hist_2d".to_string(),
+                    msg_id: "m_hist_2d".to_string(),
+                    conv_id: SELF_CONV_ID.to_string(),
+                    sender_uid: alice_uid,
+                    sender_did: own_phone_did,
+                    origin_peer_did: own_phone_did,
+                    file_name: "两天前归档.pdf".to_string(),
+                    rel_path: String::new(),
+                    total_size: 4096,
+                    chunk_size: DEFAULT_CHUNK_SIZE,
+                    blake3_hash: Some([0xAB; 32]),
+                    created_at_ms: two_days_ago_ms,
+                }],
+            },
+        )
+        .await;
+
+        let hist_rec = state
+            .storage
+            .get_message("m_hist_2d".to_string())
+            .await
+            .expect("get hist rec")
+            .expect("hist rec exists");
+        assert_eq!(hist_rec.created_at, two_days_ago_ms as i64);
+        assert_eq!(
+            hist_rec.sort_ts, two_days_ago_ms as i64,
+            "historical FileTransferMetaSync must preserve historical sort_ts"
+        );
+
+        let conv = state
+            .storage
+            .get_conversation(SELF_CONV_ID.to_string())
+            .await
+            .expect("get self conv")
+            .expect("self conv exists");
+        assert_eq!(conv.last_msg_id.as_deref(), Some("m_today"));
+        assert_eq!(conv.last_msg_at, today_sort);
+
+        let msgs = state
+            .storage
+            .list_messages(SELF_CONV_ID.to_string(), None, 10)
+            .await
+            .expect("list self msgs");
+        assert_eq!(
+            msgs.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["m_today", "m_hist_2d"]
+        );
     }
 }

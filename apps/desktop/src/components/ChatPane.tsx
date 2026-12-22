@@ -261,6 +261,54 @@ interface PendingPasteImage {
   sizeBytes: number;
 }
 
+function estimateTextLines(text: string): number {
+  if (!text) return 1;
+  const paragraphs = text.split("\n");
+  let lines = 0;
+  for (const p of paragraphs) {
+    let weighted = 0;
+    for (let i = 0; i < p.length; i += 1) {
+      weighted += p.charCodeAt(i) > 0xff ? 1.85 : 1;
+    }
+    lines += Math.max(1, Math.ceil(weighted / 36));
+  }
+  return Math.min(lines, 24);
+}
+
+function estimateStreamItemSize(item: StreamItem | undefined): number {
+  if (!item) return 72;
+  if (item.kind === "date") return 36;
+  const { msg, groupedWithPrev } = item;
+  if (msg.status === "recalled" || msg.msg_type === "system") return 40;
+
+  let height: number;
+  const hasImageTransfer = msg.transfers.some(
+    (ft) =>
+      ft.state !== "pending_manual" &&
+      (msg.msg_type === "image" || isImageName(ft.file_name)),
+  );
+  if (msg.sticker) {
+    height = 156;
+  } else if (hasImageTransfer || msg.msg_type === "image") {
+    height = 268;
+  } else if (msg.ack_card || msg.poll_card || msg.raffle_card) {
+    height = 180;
+  } else if (
+    msg.msg_type === "file" ||
+    msg.msg_type === "folder" ||
+    msg.transfers.length > 0
+  ) {
+    height = 124;
+  } else {
+    const base = groupedWithPrev ? 26 : 50;
+    height = base + estimateTextLines(msg.content) * 22;
+  }
+
+  if (msg.reply_to_id) height += 44;
+  if (msg.reactions.length > 0) height += 30;
+  return height;
+}
+
 type StreamItem =
   | { kind: "date"; key: string; label: string }
   | { kind: "message"; key: string; msg: MessageDto; groupedWithPrev: boolean };
@@ -641,6 +689,8 @@ export const ChatPane = memo(function ChatPane({
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
   const scrollParentRef = useRef<HTMLDivElement>(null);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   const wallpaperBtnRef = useRef<HTMLButtonElement>(null);
   const nudgeBtnRef = useRef<HTMLButtonElement>(null);
   const emojiBtnRef = useRef<HTMLButtonElement>(null);
@@ -969,12 +1019,7 @@ export const ChatPane = memo(function ChatPane({
   const virtualizer = useVirtualizer({
     count: streamItems.length,
     getScrollElement: () => scrollParentRef.current,
-    estimateSize: (index) => {
-      const item = streamItems[index];
-      if (!item) return 72;
-      if (item.kind === "date") return 36;
-      return item.groupedWithPrev ? 52 : 76;
-    },
+    estimateSize: (index) => estimateStreamItemSize(streamItems[index]),
     measureElement: (el, entry) => {
       if (entry?.borderBoxSize?.[0]) {
         return Math.ceil(entry.borderBoxSize[0].blockSize);
@@ -984,6 +1029,51 @@ export const ChatPane = memo(function ChatPane({
     overscan: 10,
     getItemKey: (index) => streamItems[index]?.key ?? index,
   });
+
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (
+    item,
+    delta,
+    instance,
+  ) => {
+    if (delta === 0) return false;
+    if (isNearBottomRef.current && !prependAnchorRef.current) return false;
+    const scrollOffset = instance.scrollOffset ?? 0;
+    return item.start < scrollOffset;
+  };
+
+  const handleMediaLoaded = useCallback(
+    (msgId: string) => {
+      const targetConvId = activeConvIdRef.current;
+      requestAnimationFrame(() => {
+        if (activeConvIdRef.current !== targetConvId) return;
+        const container = scrollParentRef.current;
+        if (!container) return;
+        const node = Array.from(
+          container.querySelectorAll<HTMLElement>("[data-msg-id]"),
+        ).find((el) => el.getAttribute("data-msg-id") === msgId);
+        if (node) {
+          const idx = Number(node.getAttribute("data-index"));
+          const h = Math.ceil(node.getBoundingClientRect().height);
+          if (Number.isInteger(idx) && idx >= 0 && h > 0) {
+            virtualizer.resizeItem(idx, h);
+          }
+        }
+        requestAnimationFrame(() => {
+          if (activeConvIdRef.current !== targetConvId) return;
+          const el = scrollParentRef.current;
+          if (
+            el &&
+            isNearBottomRef.current &&
+            !prependAnchorRef.current &&
+            !isHistoryWindow
+          ) {
+            el.scrollTop = el.scrollHeight;
+          }
+        });
+      });
+    },
+    [virtualizer, isHistoryWindow],
+  );
 
   const remeasureVisibleRows = useCallback(() => {
     const syncMounted = () => {
@@ -1102,6 +1192,15 @@ export const ChatPane = memo(function ChatPane({
       prependAnchorRef.current = null;
     }
   }, [messages, streamItems.length]);
+
+  const prevLoadingOlderRef = useRef(loadingOlder);
+  useEffect(() => {
+    const wasLoadingOlder = prevLoadingOlderRef.current;
+    prevLoadingOlderRef.current = loadingOlder;
+    if (wasLoadingOlder && !loadingOlder && prependAnchorRef.current) {
+      prependAnchorRef.current = null;
+    }
+  }, [loadingOlder]);
 
   const scrollToBottom = useCallback(() => {
     if (streamItems.length === 0) return;
@@ -1222,25 +1321,22 @@ export const ChatPane = memo(function ChatPane({
       hasMoreOlder &&
       !loadingOlder &&
       !isHistoryWindow &&
-      messages.length > 0
+      !prependAnchorRef.current &&
+      messagesRef.current.length > 0
     ) {
+      const anchorFirstMsgId = messagesRef.current[0]?.msg_id ?? null;
       prependAnchorRef.current = {
         scrollHeight: el.scrollHeight,
         scrollTop: el.scrollTop,
-        firstMsgId: messages[0]?.msg_id ?? null,
+        firstMsgId: anchorFirstMsgId,
       };
-      void onLoadOlderMessages(conversation.conv_id).finally(() => {
-        if (prependAnchorRef.current?.firstMsgId === (messages[0]?.msg_id ?? null)) {
-          prependAnchorRef.current = null;
-        }
-      });
+      void onLoadOlderMessages(conversation.conv_id);
     }
   }, [
     conversation,
     hasMoreOlder,
     loadingOlder,
     isHistoryWindow,
-    messages,
     onLoadOlderMessages,
   ]);
 
@@ -2526,6 +2622,7 @@ export const ChatPane = memo(function ChatPane({
                       <div
                         key={item.key}
                         data-index={vRow.index}
+                        data-msg-id={item.msg.msg_id}
                         ref={virtualizer.measureElement}
                         style={{
                           position: "absolute",
@@ -2784,6 +2881,9 @@ export const ChatPane = memo(function ChatPane({
                                       ) : null}
                                       <StickerBubble
                                         sticker={msg.sticker}
+                                        onLoaded={() =>
+                                          handleMediaLoaded(msg.msg_id)
+                                        }
                                         onOpenPreview={() => {
                                           const idx =
                                             conversationImages.findIndex(
@@ -2901,8 +3001,13 @@ export const ChatPane = memo(function ChatPane({
                                                   localPath={ft.local_path}
                                                   alt={ft.file_name}
                                                   maxDim={480}
-                                                  className="min-h-24 min-w-36 max-w-full bg-[var(--lm-surface)]"
+                                                  className="min-h-40 min-w-48 max-w-full bg-[var(--lm-surface)]"
                                                   imgClassName="max-h-60 max-w-full w-auto object-cover transition hover:opacity-95"
+                                                  onLoaded={() =>
+                                                    handleMediaLoaded(
+                                                      msg.msg_id,
+                                                    )
+                                                  }
                                                 />
                                               </button>
                                               <div className="flex min-w-0 items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] text-[var(--lm-text-muted)]">
@@ -3992,9 +4097,11 @@ export const ChatPane = memo(function ChatPane({
 function StickerBubble({
   sticker,
   onOpenPreview,
+  onLoaded,
 }: {
   sticker: StickerMetaDto;
   onOpenPreview?: () => void;
+  onLoaded?: () => void;
 }) {
   const src = useCasMediaSrc(sticker.cas_hash);
 
@@ -4010,10 +4117,11 @@ function StickerBubble({
           src={src}
           alt={sticker.name || "自定义表情"}
           draggable={false}
+          onLoad={() => onLoaded?.()}
           className="max-h-[136px] max-w-[136px] rounded-md object-contain"
         />
       ) : (
-        <div className="flex h-24 w-24 items-center justify-center rounded-md bg-[var(--lm-surface)] text-[11px] text-[var(--lm-text-muted)]">
+        <div className="flex h-32 w-32 items-center justify-center rounded-md bg-[var(--lm-surface)] text-[11px] text-[var(--lm-text-muted)]">
           加载表情...
         </div>
       )}

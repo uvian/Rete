@@ -367,6 +367,7 @@ export interface MessageDto {
   reply_preview: ReplyPreviewDto | null;
   status: MessageStatus;
   created_at: number;
+  origin_created_at?: number;
   read_count: number;
   transfers: TransferDto[];
   reactions: MessageReactionDto[];
