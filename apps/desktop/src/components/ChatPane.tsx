@@ -153,7 +153,6 @@ interface ChatPaneProps {
   offlineNoticeOverride: string | null;
   typingUsers?: TypingUserEntry[];
   sendMode: "enter" | "ctrl_enter";
-  onChangeSendMode: (mode: "enter" | "ctrl_enter") => void;
   isDark: boolean;
   fontSize: FontSizePreset;
   fontFamily: string;
@@ -642,7 +641,6 @@ export const ChatPane = memo(function ChatPane({
   offlineNoticeOverride,
   typingUsers = [],
   sendMode,
-  onChangeSendMode,
   isDark,
   fontSize,
   fontFamily,
@@ -4240,23 +4238,7 @@ export const ChatPane = memo(function ChatPane({
           </div>
 
           {/* Quiet footer bar */}
-          <div className="flex h-10 items-center justify-end gap-3 px-4 pb-1">
-            <button
-              type="button"
-              onClick={() =>
-                onChangeSendMode(sendMode === "enter" ? "ctrl_enter" : "enter")
-              }
-              className="truncate text-[11px] whitespace-nowrap text-[var(--lm-text-muted)] transition hover:text-[var(--lm-text-secondary)]"
-            >
-              {showBackButton
-                ? sendMode === "enter"
-                  ? "Enter 发送"
-                  : "Ctrl+Enter 发送"
-                : sendMode === "enter"
-                  ? "Enter 发送 / Shift+Enter 换行"
-                  : "Ctrl+Enter 发送 / Enter 换行"}
-            </button>
-
+          <div className="flex h-10 items-center justify-end px-4 pb-1">
             <button
               type="button"
               disabled={sending || !inputText.trim()}

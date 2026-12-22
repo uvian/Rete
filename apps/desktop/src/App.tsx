@@ -4422,7 +4422,9 @@ export function App() {
               activeConvId={activeConvId}
               typingByConv={typingByConv}
               onSelectConversation={(cid) => {
-                selectConversation(cid);
+                selectConversation(
+                  !isCompact && cid === activeConvId ? null : cid,
+                );
               }}
             onTogglePin={(cid, pinned) => {
               if (!isTauriRuntime()) {
@@ -4591,7 +4593,6 @@ export function App() {
                   : EMPTY_TYPING_USERS
               }
               sendMode={sendMode}
-              onChangeSendMode={handleChangeSendMode}
               isDark={isDark}
               fontSize={appSettings.font_size}
               fontFamily={appSettings.font_family}
