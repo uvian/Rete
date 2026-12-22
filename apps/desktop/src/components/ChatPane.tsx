@@ -3307,13 +3307,6 @@ export const ChatPane = memo(function ChatPane({
                                               }
                                               className="relative min-w-0 max-w-full"
                                             >
-                                              {showCardTail ? (
-                                                <TelegramBubbleTail
-                                                  isSelf={isSelf}
-                                                  fill="var(--lm-surface-elevated)"
-                                                  stroke="var(--lm-border)"
-                                                />
-                                              ) : null}
                                               <div
                                                 className={`min-w-0 max-w-full overflow-hidden border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] ${cardRadiusClass}`}
                                               >

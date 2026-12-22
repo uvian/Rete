@@ -186,9 +186,13 @@ export function NavRail({
         : "外观：跟随系统（点击切换）";
 
   return (
-    <aside className="relative z-30 flex h-full w-16 shrink-0 flex-col items-center justify-between border-r border-[var(--lm-divider)] bg-[var(--lm-rail-bg)] pt-8 pb-3 select-none">
-      {/* Top: Draggable zone aligned to the 48px header band below the 32px caption strip */}
+    <aside className="relative z-30 flex h-full w-16 shrink-0 flex-col items-center justify-between border-r border-[var(--lm-divider)] bg-[var(--lm-rail-bg)] pb-3 select-none">
+      {/* Top: Draggable zone aligned to the 32px caption strip + 48px header band */}
       <div className="flex w-full flex-col items-center">
+        <div
+          data-tauri-drag-region
+          className="h-8 w-full shrink-0"
+        />
         <div
           data-tauri-drag-region
           className="relative flex h-12 w-full shrink-0 items-center justify-center"

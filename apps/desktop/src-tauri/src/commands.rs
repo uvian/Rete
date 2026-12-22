@@ -2907,36 +2907,43 @@ pub async fn send_typing(
         if uid == state.core.user_id() {
             return Ok(());
         }
-        if let Err(err) = state.core.send_typing(conv_id, uid, is_typing).await {
-            debug!(%err, "send_typing dm skipped");
-        }
+        let core = std::sync::Arc::clone(&state.core);
+        tokio::spawn(async move {
+            if let Err(err) = core.send_typing(conv_id, uid, is_typing).await {
+                debug!(%err, "send_typing dm skipped");
+            }
+        });
         return Ok(());
     }
 
     if let Some(gid) = conv_id.strip_prefix("grp:") {
         const MAX_GROUP_TYPING_MEMBERS: usize = 30;
-        let members = match state.core.storage().list_group_members(gid.to_string()).await {
-            Ok(list) => list,
-            Err(err) => {
-                debug!(%err, group_id = gid, "send_typing group lookup failed");
-                return Ok(());
-            }
-        };
-        if members.len() > MAX_GROUP_TYPING_MEMBERS {
-            return Ok(());
-        }
-        let self_uid = state.core.user_id();
-        for member in members {
-            let Ok(uid) = hex_to_id(&member.user_id) else {
-                continue;
+        let core = std::sync::Arc::clone(&state.core);
+        let group_id = gid.to_string();
+        tokio::spawn(async move {
+            let members = match core.storage().list_group_members(group_id.clone()).await {
+                Ok(list) => list,
+                Err(err) => {
+                    debug!(%err, group_id = %group_id, "send_typing group lookup failed");
+                    return;
+                }
             };
-            if uid == self_uid {
-                continue;
+            if members.len() > MAX_GROUP_TYPING_MEMBERS {
+                return;
             }
-            if let Err(err) = state.core.send_typing(conv_id.clone(), uid, is_typing).await {
-                debug!(%err, group_id = gid, "send_typing group member skipped");
+            let self_uid = core.user_id();
+            for member in members {
+                let Ok(uid) = hex_to_id(&member.user_id) else {
+                    continue;
+                };
+                if uid == self_uid {
+                    continue;
+                }
+                if let Err(err) = core.send_typing(conv_id.clone(), uid, is_typing).await {
+                    debug!(%err, group_id = %group_id, "send_typing group member skipped");
+                }
             }
-        }
+        });
     }
 
     Ok(())
