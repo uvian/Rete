@@ -5,6 +5,8 @@
 //! bottom-right reminder card (`label = "nudge"`). Clicking 「立即查看」 destroys the card,
 //! rebuilds/focuses `main`, and jumps straight to the target conversation.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tracing::{info, warn};
@@ -134,21 +136,30 @@ pub fn dismiss_nudge_popup_inner(app: &AppHandle) {
     }
 }
 
-/// Dismisses the Nudge popup, rebuilds/focuses the main workbench window, and navigates directly
-/// to the conversation that sent the nudge.
-pub fn open_conversation_from_nudge(app: &AppHandle, conv_id: String) -> Result<(), String> {
-    dismiss_nudge_popup_inner(app);
+/// Restores/focuses the main workbench window, navigates directly to the conversation that sent
+/// the nudge, briefly yields, and then destroys the Nudge popup window (avoiding WebView2 STA
+/// self-destroy reentrancy deadlocks).
+pub async fn open_conversation_from_nudge(app: &AppHandle, conv_id: String) -> Result<(), String> {
     let state = app.state::<DesktopAppState>();
+    let expected_nudge_id = state.get_active_nudge().map(|n| n.nudge_id);
     state.set_pending_navigation(Some(conv_id.clone()));
 
     let main_already_open = app
         .get_webview_window(crate::tray::MAIN_WINDOW_LABEL)
         .is_some();
-    let main_win = ensure_main_window(app)?;
-    if main_already_open && let Err(err) = main_win.emit(NAVIGATE_CONV_EVENT, conv_id) {
+    let main_res = ensure_main_window(app);
+    if let Ok(main_win) = &main_res
+        && main_already_open
+        && let Err(err) = main_win.emit(NAVIGATE_CONV_EVENT, conv_id)
+    {
         warn!(%err, "failed emitting navigate-conv from nudge popup");
     }
-    Ok(())
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    if state.get_active_nudge().map(|n| n.nudge_id) == expected_nudge_id {
+        dismiss_nudge_popup_inner(app);
+    }
+    main_res.map(|_| ())
 }
 
 #[cfg(test)]

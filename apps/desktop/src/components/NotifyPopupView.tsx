@@ -32,31 +32,58 @@ export function NotifyPopupView() {
   const [item, setItem] = useState<DesktopNotificationDto | null>(null);
   const [fadingOut, setFadingOut] = useState(false);
   const [hovered, setHovered] = useState(false);
+  const [thumbFailed, setThumbFailed] = useState(false);
   const [updateTick, setUpdateTick] = useState(0);
 
   const dismissTimerRef = useRef<number | null>(null);
   const fadeTimerRef = useRef<number | null>(null);
+  const activeItemIdRef = useRef<string | null>(null);
+  const openingRef = useRef(false);
+  const dismissingRef = useRef(false);
 
-  const clearTimers = useCallback(() => {
+  const clearDismissTimer = useCallback(() => {
     if (dismissTimerRef.current !== null) {
       window.clearTimeout(dismissTimerRef.current);
       dismissTimerRef.current = null;
     }
+  }, []);
+
+  const clearFadeTimer = useCallback(() => {
     if (fadeTimerRef.current !== null) {
       window.clearTimeout(fadeTimerRef.current);
       fadeTimerRef.current = null;
     }
   }, []);
 
+  const applyIncomingNotification = useCallback(
+    (payload: DesktopNotificationDto) => {
+      clearDismissTimer();
+      clearFadeTimer();
+      activeItemIdRef.current = payload.id;
+      openingRef.current = false;
+      dismissingRef.current = false;
+      setFadingOut(false);
+      setThumbFailed(false);
+      setItem(payload);
+      setUpdateTick((t) => t + 1);
+    },
+    [clearDismissTimer, clearFadeTimer],
+  );
+
   const triggerDismiss = useCallback(() => {
-    clearTimers();
+    if (dismissingRef.current || openingRef.current) return;
+    dismissingRef.current = true;
+    const expectedId = activeItemIdRef.current;
+    clearDismissTimer();
+    clearFadeTimer();
     setFadingOut(true);
     fadeTimerRef.current = window.setTimeout(() => {
+      fadeTimerRef.current = null;
       if (isTauriRuntime()) {
-        void limesApi.dismissNotifyPopup().catch(() => {});
+        void limesApi.dismissNotifyPopup(expectedId).catch(() => {});
       }
     }, 220);
-  }, [clearTimers]);
+  }, [clearDismissTimer, clearFadeTimer]);
 
   useEffect(() => {
     const cached = loadCachedAppearance();
@@ -77,7 +104,7 @@ export function NotifyPopupView() {
     );
 
     if (!isTauriRuntime()) {
-      setItem({
+      applyIncomingNotification({
         id: "preview",
         conv_id: "self",
         conv_type: "dm",
@@ -90,6 +117,7 @@ export function NotifyPopupView() {
         merged_count: 1,
         timestamp_ms: Date.now(),
         auto_dismiss_ms: 5000,
+        thumb_data_url: null,
       });
       return;
     }
@@ -116,9 +144,7 @@ export function NotifyPopupView() {
       .getActiveNotification()
       .then((payload) => {
         if (active && payload) {
-          setFadingOut(false);
-          setItem(payload);
-          setUpdateTick((t) => t + 1);
+          applyIncomingNotification(payload);
         }
       })
       .catch(() => {});
@@ -126,9 +152,7 @@ export function NotifyPopupView() {
     void limesApi
       .subscribeNotifyUpdated((payload) => {
         if (!active) return;
-        setFadingOut(false);
-        setItem(payload);
-        setUpdateTick((t) => t + 1);
+        applyIncomingNotification(payload);
       })
       .then((fn) => {
         if (!active) {
@@ -160,30 +184,66 @@ export function NotifyPopupView() {
 
     return () => {
       active = false;
-      clearTimers();
+      clearDismissTimer();
+      clearFadeTimer();
       unlistenNotify?.();
       unlistenSettings?.();
     };
-  }, [clearTimers]);
+  }, [applyIncomingNotification, clearDismissTimer, clearFadeTimer]);
 
-  // Auto-dismiss countdown (resets when coalesced messages arrive, pauses on hover)
+  // Reveal the hidden window after valid content is committed to DOM.
+  // Race `requestAnimationFrame` with a 50ms timeout because Edge WebView2 on Windows
+  // suspends rAF callbacks on `.visible(false)` windows.
   useEffect(() => {
+    if (!item || fadingOut || !isTauriRuntime()) return;
+    let cancelled = false;
+    let revealed = false;
+    const revealOnce = () => {
+      if (cancelled || revealed) return;
+      revealed = true;
+      void limesApi.showNotifyPopupIfReady().catch(() => {});
+    };
+    const rafId = window.requestAnimationFrame(revealOnce);
+    const fallbackTimer = window.setTimeout(revealOnce, 50);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(fallbackTimer);
+    };
+  }, [item, fadingOut, updateTick]);
+
+  // Self-destruct hidden empty popup if no active notification arrives within 1.5s.
+  useEffect(() => {
+    if (!isTauriRuntime() || item) return;
+    const emptyTimer = window.setTimeout(() => {
+      void limesApi.dismissNotifyPopup(null).catch(() => {});
+    }, 1500);
+    return () => window.clearTimeout(emptyTimer);
+  }, [item]);
+
+  // Auto-dismiss countdown manages ONLY `dismissTimerRef`, never canceling `fadeTimerRef`.
+  useEffect(() => {
+    clearDismissTimer();
     if (!item || hovered || fadingOut) {
-      clearTimers();
       return;
     }
     const ms = Math.max(2500, item.auto_dismiss_ms || 5000);
     dismissTimerRef.current = window.setTimeout(() => {
+      dismissTimerRef.current = null;
       triggerDismiss();
     }, ms);
-    return () => clearTimers();
-  }, [item, hovered, fadingOut, updateTick, clearTimers, triggerDismiss]);
+    return () => clearDismissTimer();
+  }, [item, hovered, fadingOut, updateTick, clearDismissTimer, triggerDismiss]);
 
   const handleOpen = () => {
-    if (!item) return;
-    clearTimers();
+    if (!item || openingRef.current) return;
+    openingRef.current = true;
+    clearDismissTimer();
+    clearFadeTimer();
     if (isTauriRuntime()) {
-      void limesApi.notifyOpenConversation(item.conv_id).catch(() => {});
+      void limesApi.notifyOpenConversation(item.conv_id).catch(() => {
+        openingRef.current = false;
+      });
     }
   };
 
@@ -192,6 +252,8 @@ export function NotifyPopupView() {
       <div className="h-screen w-screen bg-[var(--lm-surface-elevated)]" />
     );
   }
+
+  const showThumb = Boolean(item.thumb_data_url && !item.masked && !thumbFailed);
 
   return (
     <div
@@ -220,7 +282,7 @@ export function NotifyPopupView() {
       {/* Subtle brand top accent line */}
       <div className="h-0.5 w-full shrink-0 bg-[var(--lm-brand)]" />
 
-      <div className="flex flex-1 items-center gap-3 px-3.5 py-2.5">
+      <div className="flex flex-1 items-center gap-2.5 px-3.5 py-2">
         <Avatar
           name={item.title}
           avatarHash={item.avatar_hash}
@@ -245,17 +307,19 @@ export function NotifyPopupView() {
               <span className="text-[11px] text-[var(--lm-text-muted)] tabular-nums">
                 {formatShortTime(item.timestamp_ms)}
               </span>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  triggerDismiss();
-                }}
-                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                aria-label="关闭通知"
-              >
-                <X size={13} strokeWidth={1.75} />
-              </button>
+              {!showThumb ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    triggerDismiss();
+                  }}
+                  className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                  aria-label="关闭通知"
+                >
+                  <X size={13} strokeWidth={1.75} />
+                </button>
+              ) : null}
             </div>
           </div>
 
@@ -270,6 +334,29 @@ export function NotifyPopupView() {
             )}
           </p>
         </div>
+
+        {showThumb ? (
+          <div className="flex shrink-0 items-center gap-1.5 self-stretch">
+            <img
+              src={item.thumb_data_url ?? undefined}
+              alt=""
+              draggable={false}
+              onError={() => setThumbFailed(true)}
+              className="h-10 w-10 shrink-0 rounded-md border border-[var(--lm-border)] object-cover"
+            />
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                triggerDismiss();
+              }}
+              className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center self-start rounded text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+              aria-label="关闭通知"
+            >
+              <X size={13} strokeWidth={1.75} />
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );

@@ -46,6 +46,8 @@ pub struct DesktopNotificationDto {
     pub merged_count: usize,
     pub timestamp_ms: i64,
     pub auto_dismiss_ms: u64,
+    #[serde(default)]
+    pub thumb_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +62,7 @@ pub struct NotificationDispatchInput {
     pub is_file_offer: bool,
     pub is_muted: bool,
     pub timestamp_ms: i64,
+    pub thumb_data_url: Option<String>,
 }
 
 /// Normalizes a configured `notify_style` string to one of the four canonical modes.
@@ -130,6 +133,7 @@ pub fn mask_notification_if_needed(
 ) {
     if locked || hide_preview {
         dto.masked = true;
+        dto.thumb_data_url = None;
         dto.preview = if dto.is_file_offer {
             "发来一个文件传输请求".to_string()
         } else {
@@ -177,6 +181,7 @@ pub fn dispatch_desktop_notification(app: &AppHandle, input: NotificationDispatc
         merged_count: 1,
         timestamp_ms: input.timestamp_ms,
         auto_dismiss_ms: DEFAULT_AUTO_DISMISS_MS,
+        thumb_data_url: input.thumb_data_url,
     };
     mask_notification_if_needed(&mut dto, lock_status.locked, cfg.notifications.hide_preview);
 
@@ -242,9 +247,6 @@ pub fn show_desktop_notification_popup(app: &AppHandle, mut payload: DesktopNoti
         if let Err(err) = existing.emit(NOTIFY_UPDATED_EVENT, payload) {
             warn!(%err, "failed emitting update to notify popup");
         }
-        if let Err(err) = existing.show() {
-            warn!(%err, "failed showing existing notify popup");
-        }
     } else {
         let width = 340.0;
         let height = 92.0;
@@ -261,6 +263,7 @@ pub fn show_desktop_notification_popup(app: &AppHandle, mut payload: DesktopNoti
         .always_on_top(true)
         .skip_taskbar(true)
         .focused(false)
+        .visible(false)
         .theme(resolve_tauri_theme(&theme_mode));
 
         if let Ok(Some(monitor)) = app.primary_monitor() {
@@ -288,10 +291,7 @@ pub fn show_desktop_notification_popup(app: &AppHandle, mut payload: DesktopNoti
             Ok(win) => {
                 apply_theme_to_window(&win, &theme_mode);
                 apply_window_icon(&win);
-                debug!(conv_id = %payload.conv_id, "Spawned desktop notification popup");
-                if let Err(err) = win.show() {
-                    warn!(%err, "failed showing new desktop notification popup");
-                }
+                debug!(conv_id = %payload.conv_id, "Spawned hidden desktop notification popup awaiting first render");
             }
             Err(err) => {
                 warn!(%err, "failed to build desktop notification popup window");
@@ -312,6 +312,31 @@ pub fn show_desktop_notification_popup(app: &AppHandle, mut payload: DesktopNoti
     });
 }
 
+/// Reveals the hidden notification popup window once the frontend has rendered a valid item.
+pub fn show_notify_popup_if_ready_inner(app: &AppHandle) -> bool {
+    let state = app.state::<DesktopAppState>();
+    if state.get_active_notification().is_none() {
+        return false;
+    }
+    if let Some(win) = app.get_webview_window(NOTIFY_WINDOW_LABEL) {
+        if let Err(err) = win.show() {
+            warn!(%err, "failed showing ready desktop notification popup");
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when dismissing with `expected_id` should tear down the current popup.
+/// `expected_id == None` forces dismissal (e.g., empty-state watchdog).
+pub fn should_dismiss_notify_popup(current_id: Option<&str>, expected_id: Option<&str>) -> bool {
+    match expected_id {
+        None => true,
+        Some(expected) => current_id == Some(expected),
+    }
+}
+
 /// Destroys the notification popup window completely so zero WebView2 RAM remains resident.
 pub fn dismiss_notify_popup_inner(app: &AppHandle) {
     let state = app.state::<DesktopAppState>();
@@ -326,20 +351,62 @@ pub fn dismiss_notify_popup_inner(app: &AppHandle) {
     }
 }
 
-/// Dismisses the notification card, restores/focuses `main`, and jumps straight to `conv_id`.
-pub fn open_conversation_from_notify(app: &AppHandle, conv_id: String) -> Result<(), String> {
-    dismiss_notify_popup_inner(app);
+/// Atomically verifies `expected_id` against the active notification before destroying the popup,
+/// preventing a delayed fade-out dismiss from closing a newer coalesced/incoming message.
+pub fn dismiss_notify_popup_if_matches(app: &AppHandle, expected_id: Option<&str>) -> bool {
+    let state = app.state::<DesktopAppState>();
+    let should_destroy = match state.active_notification.lock() {
+        Ok(mut guard) => {
+            let current_id = guard.as_ref().map(|n| n.id.as_str());
+            if should_dismiss_notify_popup(current_id, expected_id) {
+                *guard = None;
+                true
+            } else {
+                debug!(
+                    ?expected_id,
+                    ?current_id,
+                    "Skipping stale dismiss_notify_popup for superseded notification"
+                );
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    if !should_destroy {
+        return false;
+    }
+    state.notify_generation.fetch_add(1, Ordering::AcqRel);
+    state.notify_hovered.store(false, Ordering::Release);
+    if let Some(win) = app.get_webview_window(NOTIFY_WINDOW_LABEL)
+        && let Err(err) = win.destroy()
+    {
+        warn!(%err, "failed destroying desktop notification popup window");
+    }
+    true
+}
+
+/// Restores/focuses `main`, jumps straight to `conv_id`, briefly yields, and then destroys the
+/// notification popup window (avoiding WebView2 STA self-destroy reentrancy deadlocks).
+pub async fn open_conversation_from_notify(app: &AppHandle, conv_id: String) -> Result<(), String> {
+    let state = app.state::<DesktopAppState>();
+    let expected_gen = state.notify_generation.load(Ordering::Acquire);
+    state.set_pending_navigation(Some(conv_id.clone()));
     stop_tray_blink(app);
 
-    let state = app.state::<DesktopAppState>();
-    state.set_pending_navigation(Some(conv_id.clone()));
-
     let main_already_open = app.get_webview_window(MAIN_WINDOW_LABEL).is_some();
-    let main_win = ensure_main_window(app)?;
-    if main_already_open && let Err(err) = main_win.emit(NAVIGATE_CONV_EVENT, conv_id) {
+    let main_res = ensure_main_window(app);
+    if let Ok(main_win) = &main_res
+        && main_already_open
+        && let Err(err) = main_win.emit(NAVIGATE_CONV_EVENT, conv_id)
+    {
         warn!(%err, "failed emitting navigate-conv from notify popup");
     }
-    Ok(())
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    if state.notify_generation.load(Ordering::Acquire) == expected_gen {
+        dismiss_notify_popup_inner(app);
+    }
+    main_res.map(|_| ())
 }
 
 #[cfg(test)]
@@ -384,7 +451,20 @@ mod tests {
     }
 
     #[test]
-    fn mask_notification_hides_body_and_file_name_when_locked_or_anti_peep() {
+    fn dismiss_notify_popup_respects_expected_id_guard() {
+        // Unconditional dismiss (empty-state watchdog / lock screen / legacy caller)
+        assert!(should_dismiss_notify_popup(Some("n1"), None));
+        assert!(should_dismiss_notify_popup(None, None));
+        // Matching expected_id dismisses normally
+        assert!(should_dismiss_notify_popup(Some("n1"), Some("n1")));
+        // Superseded notification must NOT be dismissed by stale fade-out timer
+        assert!(!should_dismiss_notify_popup(Some("n2"), Some("n1")));
+        // Already-cleared notification skips redundant destroy
+        assert!(!should_dismiss_notify_popup(None, Some("n1")));
+    }
+
+    #[test]
+    fn mask_notification_hides_body_file_name_and_thumbnail_when_locked_or_anti_peep() {
         let mut msg = DesktopNotificationDto {
             id: "m1".to_string(),
             conv_id: "dm:a".to_string(),
@@ -398,21 +478,44 @@ mod tests {
             merged_count: 1,
             timestamp_ms: 1000,
             auto_dismiss_ms: 5000,
+            thumb_data_url: Some("data:image/jpeg;base64,AAAA".to_string()),
         };
+        mask_notification_if_needed(&mut msg, false, false);
+        assert!(!msg.masked);
+        assert_eq!(
+            msg.thumb_data_url.as_deref(),
+            Some("data:image/jpeg;base64,AAAA")
+        );
+
         mask_notification_if_needed(&mut msg, true, false);
         assert!(msg.masked);
         assert!(!msg.preview.contains("380"));
         assert_eq!(msg.preview, "发来一条新消息");
+        assert!(msg.thumb_data_url.is_none());
+
+        let mut img_anti_peep = DesktopNotificationDto {
+            preview: "[图片] 机密图纸.png".to_string(),
+            masked: false,
+            thumb_data_url: Some("data:image/png;base64,BBBB".to_string()),
+            ..msg.clone()
+        };
+        mask_notification_if_needed(&mut img_anti_peep, false, true);
+        assert!(img_anti_peep.masked);
+        assert!(!img_anti_peep.preview.contains("机密图纸"));
+        assert_eq!(img_anti_peep.preview, "发来一条新消息");
+        assert!(img_anti_peep.thumb_data_url.is_none());
 
         let mut file_offer = DesktopNotificationDto {
             preview: "[文件] 标书底价.pdf（待确认接收）".to_string(),
             masked: false,
             is_file_offer: true,
+            thumb_data_url: Some("data:image/jpeg;base64,CCCC".to_string()),
             ..msg.clone()
         };
         mask_notification_if_needed(&mut file_offer, false, true);
         assert!(file_offer.masked);
         assert!(!file_offer.preview.contains("标书底价"));
         assert_eq!(file_offer.preview, "发来一个文件传输请求");
+        assert!(file_offer.thumb_data_url.is_none());
     }
 }

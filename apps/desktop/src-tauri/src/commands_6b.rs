@@ -46,8 +46,9 @@ use crate::dto::{
 };
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::notify::{
-    DesktopNotificationDto, SETTINGS_UPDATED_EVENT, dismiss_notify_popup_inner,
-    execute_notification_style, normalize_notify_style, open_conversation_from_notify,
+    DesktopNotificationDto, SETTINGS_UPDATED_EVENT, dismiss_notify_popup_if_matches,
+    dismiss_notify_popup_inner, execute_notification_style, normalize_notify_style,
+    open_conversation_from_notify, show_notify_popup_if_ready_inner,
 };
 use crate::nudge::{
     ActiveNudgeDto, dismiss_nudge_popup_inner, open_conversation_from_nudge, show_nudge_popup,
@@ -616,13 +617,25 @@ pub fn get_active_nudge(state: State<'_, DesktopAppState>) -> Option<ActiveNudge
 }
 
 #[tauri::command]
-pub fn nudge_open_conversation(app: AppHandle, conv_id: String) -> Result<(), String> {
-    open_conversation_from_nudge(&app, conv_id)
+pub async fn nudge_open_conversation(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+) -> Result<(), String> {
+    state.set_pending_navigation(Some(conv_id.clone()));
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = open_conversation_from_nudge(&app, conv_id).await {
+            warn!(%err, "failed opening conversation from nudge popup");
+        }
+    });
+    Ok(())
 }
 
 #[tauri::command]
-pub fn dismiss_nudge_popup(app: AppHandle) -> Result<(), String> {
-    dismiss_nudge_popup_inner(&app);
+pub async fn dismiss_nudge_popup(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn(async move {
+        dismiss_nudge_popup_inner(&app);
+    });
     Ok(())
 }
 
@@ -644,14 +657,34 @@ pub fn get_active_notification(
 }
 
 #[tauri::command]
-pub fn notify_open_conversation(app: AppHandle, conv_id: String) -> Result<(), String> {
-    open_conversation_from_notify(&app, conv_id)
+pub async fn notify_open_conversation(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+) -> Result<(), String> {
+    state.set_pending_navigation(Some(conv_id.clone()));
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = open_conversation_from_notify(&app, conv_id).await {
+            warn!(%err, "failed opening conversation from notify popup");
+        }
+    });
+    Ok(())
 }
 
 #[tauri::command]
-pub fn dismiss_notify_popup(app: AppHandle) -> Result<(), String> {
-    dismiss_notify_popup_inner(&app);
+pub async fn dismiss_notify_popup(
+    app: AppHandle,
+    expected_id: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn(async move {
+        dismiss_notify_popup_if_matches(&app, expected_id.as_deref());
+    });
     Ok(())
+}
+
+#[tauri::command]
+pub async fn show_notify_popup_if_ready(app: AppHandle) -> Result<bool, String> {
+    Ok(show_notify_popup_if_ready_inner(&app))
 }
 
 #[tauri::command]
@@ -660,7 +693,7 @@ pub fn set_notify_hover(state: State<'_, DesktopAppState>, hovered: bool) {
 }
 
 #[tauri::command]
-pub fn preview_desktop_notification(
+pub async fn preview_desktop_notification(
     app: AppHandle,
     state: State<'_, DesktopAppState>,
     style_override: Option<String>,
@@ -709,13 +742,14 @@ pub fn preview_desktop_notification(
             merged_count: 1,
             timestamp_ms: now_ms,
             auto_dismiss_ms: 5_000,
+            thumb_data_url: None,
         },
     );
     Ok(())
 }
 
 #[tauri::command]
-pub fn preview_nudge_popup(
+pub async fn preview_nudge_popup(
     app: AppHandle,
     state: State<'_, DesktopAppState>,
     message: Option<String>,

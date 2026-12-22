@@ -2310,19 +2310,18 @@ pub async fn read_image_preview(path: String) -> Result<String, String> {
     .map_err(err_str)?
 }
 
-#[tauri::command]
-pub async fn read_image_thumbnail(
-    state: State<'_, DesktopAppState>,
-    path: String,
-    max_dim: Option<u32>,
+pub(crate) async fn load_image_thumbnail_data_url(
+    state: &DesktopAppState,
+    p: PathBuf,
+    max_dim: u32,
 ) -> Result<String, String> {
-    let dim = max_dim.unwrap_or(360).clamp(64, 1024);
-    let p = PathBuf::from(&path);
+    let dim = max_dim.clamp(64, 1024);
+    let path_display = p.to_string_lossy().into_owned();
     let meta = tokio::fs::metadata(&p)
         .await
-        .map_err(|_| format!("图片文件不存在: {path}"))?;
+        .map_err(|_| format!("图片文件不存在: {path_display}"))?;
     if !meta.is_file() {
-        return Err(format!("图片文件不存在: {path}"));
+        return Err(format!("图片文件不存在: {path_display}"));
     }
     let name = p
         .file_name()
@@ -2342,7 +2341,7 @@ pub async fn read_image_thumbnail(
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let key_material = format!("{path}|{mtime_ms}|{}|{dim}", meta.len());
+    let key_material = format!("{path_display}|{mtime_ms}|{}|{dim}", meta.len());
     let key_hash = blake3::hash(key_material.as_bytes()).to_hex().to_string();
 
     if let Some(cached) = state.get_cached_thumbnail(&key_hash) {
@@ -2437,6 +2436,15 @@ pub async fn read_image_thumbnail(
 
     state.put_cached_thumbnail(key_hash, data_url.clone());
     Ok(data_url)
+}
+
+#[tauri::command]
+pub async fn read_image_thumbnail(
+    state: State<'_, DesktopAppState>,
+    path: String,
+    max_dim: Option<u32>,
+) -> Result<String, String> {
+    load_image_thumbnail_data_url(&state, PathBuf::from(&path), max_dim.unwrap_or(360)).await
 }
 
 #[tauri::command]

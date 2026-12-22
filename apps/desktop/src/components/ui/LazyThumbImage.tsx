@@ -17,6 +17,8 @@ interface LazyThumbImageProps {
  * Viewport-aware lazy thumbnail image backed by `IntersectionObserver`,
  * frontend bounded LRU cache, and backend disk/memory downscaled thumbnail cache.
  */
+const THUMB_RETRY_DELAYS_MS = [250, 800] as const;
+
 export function LazyThumbImage({
   localPath,
   alt,
@@ -28,15 +30,20 @@ export function LazyThumbImage({
   onLoaded,
 }: LazyThumbImageProps) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const onLoadedRef = useRef(onLoaded);
+  onLoadedRef.current = onLoaded;
+
   const [src, setSrc] = useState<string | null>(() => {
     if (previewSrc) return previewSrc;
     return getCachedThumbnail(localPath, maxDim);
   });
   const [failed, setFailed] = useState(false);
   const [visible, setVisible] = useState(false);
+  const [retryAttempt, setRetryAttempt] = useState(0);
 
   useEffect(() => {
     setFailed(false);
+    setRetryAttempt(0);
     if (previewSrc) {
       setSrc(previewSrc);
       return;
@@ -71,19 +78,31 @@ export function LazyThumbImage({
   useEffect(() => {
     if (!visible || src || !localPath) return;
     let active = true;
+    let retryTimer: number | null = null;
     void loadImageThumbnail(localPath, maxDim).then((resolved) => {
       if (!active) return;
       if (resolved) {
         setSrc(resolved);
-        onLoaded?.(resolved);
+        setFailed(false);
+        onLoadedRef.current?.(resolved);
+      } else if (retryAttempt < THUMB_RETRY_DELAYS_MS.length) {
+        // Delay retries to avoid permanent failure placeholders during atomic file rename.
+        retryTimer = window.setTimeout(() => {
+          if (active) {
+            setRetryAttempt((n) => n + 1);
+          }
+        }, THUMB_RETRY_DELAYS_MS[retryAttempt]);
       } else {
         setFailed(true);
       }
     });
     return () => {
       active = false;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
     };
-  }, [visible, src, localPath, maxDim, onLoaded]);
+  }, [visible, src, localPath, maxDim, retryAttempt]);
 
   return (
     <div

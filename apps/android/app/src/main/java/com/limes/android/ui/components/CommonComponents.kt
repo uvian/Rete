@@ -28,6 +28,8 @@ import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SwitchColors
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -423,6 +425,44 @@ fun SectionCard(
     ) {
         content()
     }
+}
+
+/**
+ * High-contrast warm neutral switch palette for Rete cards in both light and dark themes.
+ * Avoids Material 3's default `outline` / `surfaceContainerHighest` pairing, which blends into
+ * `WarmSurface` / `DarkSurface` when `outline` is tuned as a delicate hairline border.
+ */
+object ReteSwitchTokens {
+    val LightUncheckedTrack = Color(0xFFDDD9D2)
+    val LightUncheckedBorder = Color(0xFF948E84)
+    val LightUncheckedThumb = Color(0xFF6B665F)
+
+    val DarkUncheckedTrack = Color(0xFF363430)
+    val DarkUncheckedBorder = Color(0xFF736D64)
+    val DarkUncheckedThumb = Color(0xFFC8C2B8)
+}
+
+@Composable
+fun reteSwitchColors(): SwitchColors {
+    val cs = MaterialTheme.colorScheme
+    val isDark = cs.surface.luminance() < 0.5f
+    val uncheckedTrack = if (isDark) ReteSwitchTokens.DarkUncheckedTrack else ReteSwitchTokens.LightUncheckedTrack
+    val uncheckedBorder = if (isDark) ReteSwitchTokens.DarkUncheckedBorder else ReteSwitchTokens.LightUncheckedBorder
+    val uncheckedThumb = if (isDark) ReteSwitchTokens.DarkUncheckedThumb else ReteSwitchTokens.LightUncheckedThumb
+    return SwitchDefaults.colors(
+        checkedThumbColor = cs.onPrimary,
+        checkedTrackColor = cs.primary,
+        checkedBorderColor = cs.primary,
+        uncheckedThumbColor = uncheckedThumb,
+        uncheckedTrackColor = uncheckedTrack,
+        uncheckedBorderColor = uncheckedBorder,
+        disabledCheckedThumbColor = cs.onPrimary.copy(alpha = 0.72f),
+        disabledCheckedTrackColor = cs.primary.copy(alpha = 0.42f),
+        disabledCheckedBorderColor = Color.Transparent,
+        disabledUncheckedThumbColor = uncheckedThumb.copy(alpha = 0.5f),
+        disabledUncheckedTrackColor = uncheckedTrack.copy(alpha = 0.5f),
+        disabledUncheckedBorderColor = uncheckedBorder.copy(alpha = 0.5f),
+    )
 }
 
 @Composable

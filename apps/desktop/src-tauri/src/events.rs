@@ -1,9 +1,11 @@
+use std::path::Path;
+
 use lm_core::{CoreEvent, SELF_CONV_ID, id_to_hex};
 use lm_net::Route;
 use lm_proto::MultiDeviceFileMode;
 use lm_storage::{
     ConversationType, DataDirLayout, MessageRecord, MessageStatus, MessageType, ProfileConfig,
-    TransferDirection,
+    SHARE_CABINET_CONV_ID, TransferDirection,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -798,6 +800,26 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                 raw_preview
             };
 
+            if matches!(message.msg_type, MessageType::Image | MessageType::File) {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                // Guard against duplicate popup when FileTransferCompleted follows MessageReceived
+                // (e.g. secondary devices auto-receiving synced media/files).
+                state.mark_transfer_notified(&format!("msg:{}", message.msg_id), now_ms);
+                if let Ok(transfers) = state
+                    .core
+                    .storage()
+                    .list_file_transfers_for_message(message.msg_id.clone())
+                    .await
+                {
+                    for ft in transfers {
+                        state.mark_transfer_notified(&ft.transfer_id, now_ms);
+                    }
+                }
+            }
+
             dispatch_desktop_notification(
                 app,
                 NotificationDispatchInput {
@@ -815,6 +837,7 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                     is_file_offer: false,
                     is_muted,
                     timestamp_ms: message.created_at,
+                    thumb_data_url: None,
                 },
             );
         }
@@ -901,6 +924,9 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
+            // Record transfer_id so the subsequent FileTransferCompleted after manual accept
+            // does not emit a duplicate desktop popup.
+            state.mark_transfer_notified(transfer_id, now_ms);
 
             dispatch_desktop_notification(
                 app,
@@ -919,8 +945,32 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                     is_file_offer: true,
                     is_muted,
                     timestamp_ms: now_ms,
+                    thumb_data_url: None,
                 },
             );
+        }
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            direction: TransferDirection::Recv,
+            file_name,
+            local_path,
+            ..
+        } => {
+            // Offload DB lookup, thumbnail decoding, and popup dispatch so large images never
+            // stall `spawn_core_event_bridge` forwarding `UiCoreEvent` to the main window.
+            let app_clone = app.clone();
+            let transfer_id = transfer_id.clone();
+            let file_name = file_name.clone();
+            let local_path = local_path.clone();
+            tauri::async_runtime::spawn(async move {
+                handle_received_file_completed_notification(
+                    &app_clone,
+                    transfer_id,
+                    file_name,
+                    local_path,
+                )
+                .await;
+            });
         }
         CoreEvent::FileOfferDismissed { transfer_id, .. } => {
             if state
@@ -954,6 +1004,212 @@ async fn resolve_peer_name_and_avatar(
         return (name, p.avatar_hash);
     }
     (user_id_hex.chars().take(10).collect(), None)
+}
+
+const MAX_FILE_NOTIFY_AGE_MS: i64 = 60_000;
+
+async fn handle_received_file_completed_notification(
+    app: &AppHandle,
+    transfer_id: String,
+    file_name: String,
+    local_path: std::path::PathBuf,
+) {
+    let state = app.state::<DesktopAppState>();
+    let cfg = state.config_snapshot();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let updates_dir = DataDirLayout::new(&state.data_dir).updates_dir();
+
+    let Some(ft) = state
+        .core
+        .storage()
+        .get_file_transfer(transfer_id.clone())
+        .await
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+
+    let local_uid_hex = id_to_hex(&state.core.user_id());
+    let local_did_hex = id_to_hex(&state.core.device_id());
+    if ft.peer_did == local_did_hex {
+        return;
+    }
+
+    let linked_msg = state
+        .core
+        .storage()
+        .get_message(ft.msg_id.clone())
+        .await
+        .ok()
+        .flatten();
+
+    if is_excluded_transfer_notification(
+        &ft.msg_id,
+        linked_msg.as_ref().map(|m| m.conv_id.as_str()),
+        &local_path,
+        &updates_dir,
+    ) {
+        return;
+    }
+
+    // Pulling an older historical file must not trigger a fresh "new message" desktop popup.
+    if linked_msg
+        .as_ref()
+        .is_some_and(|m| is_stale_message_for_file_notification(now_ms, m.created_at))
+    {
+        return;
+    }
+
+    let sender_uid_hex = match linked_msg.as_ref().map(|m| m.sender_uid.clone()) {
+        Some(uid) if !uid.is_empty() => uid,
+        _ => state
+            .core
+            .storage()
+            .get_device(ft.peer_did.clone())
+            .await
+            .ok()
+            .flatten()
+            .map(|d| d.user_id)
+            .unwrap_or_default(),
+    };
+
+    let conv_id = if let Some(msg) = linked_msg.as_ref() {
+        msg.conv_id.clone()
+    } else if sender_uid_hex == local_uid_hex {
+        SELF_CONV_ID.to_string()
+    } else if !sender_uid_hex.is_empty() {
+        format!("dm:{sender_uid_hex}")
+    } else {
+        return;
+    };
+
+    if is_self_non_self_chat_echo(&sender_uid_hex, &local_uid_hex, &conv_id) {
+        return;
+    }
+
+    if !state.mark_transfer_notified(&transfer_id, now_ms) {
+        return;
+    }
+    if !ft.msg_id.trim().is_empty()
+        && !state.mark_transfer_notified(&format!("msg:{}", ft.msg_id), now_ms)
+    {
+        return;
+    }
+
+    let conv = state
+        .core
+        .storage()
+        .get_conversation(conv_id.clone())
+        .await
+        .ok()
+        .flatten();
+    let is_muted = conv.as_ref().is_some_and(|c| c.is_muted);
+    let conv_type = if conv_id.starts_with("grp:") {
+        "group".to_string()
+    } else if conv_id == SELF_CONV_ID {
+        "self_chat".to_string()
+    } else {
+        "dm".to_string()
+    };
+
+    let (sender_name, sender_avatar) = if conv_type == "self_chat" {
+        ("文件传输助手".to_string(), None)
+    } else if sender_uid_hex.is_empty() {
+        ("同事".to_string(), None)
+    } else {
+        resolve_peer_name_and_avatar(&state, &sender_uid_hex).await
+    };
+    let title = if conv_type == "group" {
+        conv.as_ref()
+            .map(|c| c.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| sender_name.clone())
+    } else {
+        sender_name.clone()
+    };
+
+    let is_image = is_image_file_name(&file_name);
+    let base_preview = format_received_file_notification_preview(&file_name, is_image);
+    let preview = if conv_type == "group" {
+        format!("{sender_name}: {base_preview}")
+    } else {
+        base_preview
+    };
+
+    let lock_status = state.core.app_lock_status();
+    let thumb_data_url = if is_image
+        && !is_muted
+        && !lock_status.locked
+        && !cfg.notifications.hide_preview
+        && !crate::notify::is_actively_viewing_conversation(app, &conv_id)
+    {
+        crate::commands::load_image_thumbnail_data_url(&state, local_path, 96)
+            .await
+            .ok()
+    } else {
+        None
+    };
+
+    dispatch_desktop_notification(
+        app,
+        NotificationDispatchInput {
+            id: transfer_id,
+            conv_id,
+            conv_type: conv_type.clone(),
+            title,
+            sender_name,
+            avatar_hash: if conv_type == "group" {
+                None
+            } else {
+                sender_avatar
+            },
+            preview,
+            is_file_offer: false,
+            is_muted,
+            timestamp_ms: now_ms,
+            thumb_data_url,
+        },
+    );
+}
+
+fn is_stale_message_for_file_notification(now_ms: i64, msg_created_at_ms: i64) -> bool {
+    msg_created_at_ms > 0 && now_ms.saturating_sub(msg_created_at_ms) > MAX_FILE_NOTIFY_AGE_MS
+}
+
+fn is_excluded_transfer_notification(
+    msg_id: &str,
+    conv_id: Option<&str>,
+    local_path: &Path,
+    updates_dir: &Path,
+) -> bool {
+    let trimmed = msg_id.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("__limes_update__:")
+        || trimmed.starts_with("__limes_share__:")
+    {
+        return true;
+    }
+    if conv_id == Some(SHARE_CABINET_CONV_ID) {
+        return true;
+    }
+    local_path.starts_with(updates_dir)
+}
+
+fn is_self_non_self_chat_echo(sender_uid_hex: &str, local_uid_hex: &str, conv_id: &str) -> bool {
+    sender_uid_hex == local_uid_hex && conv_id != SELF_CONV_ID
+}
+
+fn format_received_file_notification_preview(file_name: &str, is_image: bool) -> String {
+    let short_name = truncate_single_line(file_name, 36);
+    if is_image {
+        format!("[图片] {short_name}")
+    } else {
+        format!("[文件] {short_name}")
+    }
 }
 
 fn truncate_single_line(raw: &str, max_chars: usize) -> String {
@@ -1033,5 +1289,123 @@ fn format_notification_message_preview(msg: &MessageRecord) -> String {
             }
             format!("[文件夹] {}", truncate_single_line(&msg.content, 34))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::state::RecentTransferDeduper;
+
+    #[test]
+    fn recent_transfer_deduper_suppresses_duplicates_and_expires() {
+        let mut deduper = RecentTransferDeduper::default();
+        assert!(deduper.mark_if_new("tf-1", 1_000));
+        // Simulates FileOfferPending followed by FileTransferCompleted for the same transfer_id.
+        assert!(!deduper.mark_if_new("tf-1", 5_000));
+        // Empty IDs are rejected safely.
+        assert!(!deduper.mark_if_new("   ", 6_000));
+        // Distinct transfer notifies normally.
+        assert!(deduper.mark_if_new("tf-2", 6_000));
+        // After TTL (> 10 min), transfer_id may be recorded again.
+        assert!(deduper.mark_if_new("tf-1", 1_000 + 10 * 60 * 1000 + 1));
+    }
+
+    #[test]
+    fn recent_transfer_deduper_evicts_oldest_when_bounded() {
+        let mut deduper = RecentTransferDeduper::default();
+        let base_ts = 10_000;
+        for idx in 0..256 {
+            assert!(deduper.mark_if_new(&format!("tf-{idx}"), base_ts + idx));
+        }
+        // Still within capacity window: tf-0 is suppressed.
+        assert!(!deduper.mark_if_new("tf-0", base_ts + 300));
+        // Inserting tf-256 evicts tf-0, so tf-0 becomes accepted again.
+        assert!(deduper.mark_if_new("tf-256", base_ts + 301));
+        assert!(deduper.mark_if_new("tf-0", base_ts + 302));
+    }
+
+    #[test]
+    fn excluded_transfer_filters_share_cabinet_updates_and_echo() {
+        let updates_dir = PathBuf::from(r"D:\LimesData\updates");
+        assert!(is_excluded_transfer_notification(
+            "",
+            Some("dm:abc"),
+            Path::new(r"D:\LimesData\recv\photo.png"),
+            &updates_dir
+        ));
+        assert!(is_excluded_transfer_notification(
+            "__limes_update__:1.2.0",
+            Some("dm:abc"),
+            Path::new(r"D:\LimesData\recv\setup.exe"),
+            &updates_dir
+        ));
+        assert!(is_excluded_transfer_notification(
+            "__limes_share__:cab1",
+            Some("dm:abc"),
+            Path::new(r"D:\LimesData\recv\doc.pdf"),
+            &updates_dir
+        ));
+        assert!(is_excluded_transfer_notification(
+            "msg-1",
+            Some(SHARE_CABINET_CONV_ID),
+            Path::new(r"D:\LimesData\recv\doc.pdf"),
+            &updates_dir
+        ));
+        assert!(is_excluded_transfer_notification(
+            "msg-1",
+            Some("dm:abc"),
+            Path::new(r"D:\LimesData\updates\downloads\1.2.0\rete.exe"),
+            &updates_dir
+        ));
+        assert!(!is_excluded_transfer_notification(
+            "msg-1",
+            Some("dm:abc"),
+            Path::new(r"D:\LimesData\recv\image.png"),
+            &updates_dir
+        ));
+
+        assert!(is_self_non_self_chat_echo("me", "me", "dm:peer"));
+        assert!(is_self_non_self_chat_echo("me", "me", "grp:team"));
+        assert!(!is_self_non_self_chat_echo("me", "me", SELF_CONV_ID));
+        assert!(!is_self_non_self_chat_echo("peer", "me", "dm:peer"));
+    }
+
+    #[test]
+    fn received_file_preview_formats_image_and_regular_file() {
+        assert_eq!(
+            format_received_file_notification_preview("screenshot.png", true),
+            "[图片] screenshot.png"
+        );
+        assert_eq!(
+            format_received_file_notification_preview("report.pdf", false),
+            "[文件] report.pdf"
+        );
+    }
+
+    #[test]
+    fn stale_message_file_pull_is_suppressed_and_msg_key_dedupes() {
+        let now_ms = 200_000;
+        assert!(!is_stale_message_for_file_notification(
+            now_ms,
+            now_ms - 5_000
+        ));
+        assert!(!is_stale_message_for_file_notification(
+            now_ms,
+            now_ms - 60_000
+        ));
+        assert!(is_stale_message_for_file_notification(
+            now_ms,
+            now_ms - 60_001
+        ));
+        assert!(!is_stale_message_for_file_notification(now_ms, 0));
+
+        // Simulates MessageReceived marking msg:<id>, followed by FileTransferCompleted.
+        let mut deduper = RecentTransferDeduper::default();
+        assert!(deduper.mark_if_new("msg:m-image-1", now_ms));
+        assert!(deduper.mark_if_new("tf-image-1", now_ms + 50));
+        assert!(!deduper.mark_if_new("msg:m-image-1", now_ms + 50));
     }
 }

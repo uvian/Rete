@@ -831,8 +831,14 @@ export const limesApi = {
     return invoke<void>("notify_open_conversation", { convId });
   },
 
-  dismissNotifyPopup(): Promise<void> {
-    return invoke<void>("dismiss_notify_popup");
+  dismissNotifyPopup(expectedId?: string | null): Promise<void> {
+    return invoke<void>("dismiss_notify_popup", {
+      expectedId: expectedId ?? null,
+    });
+  },
+
+  showNotifyPopupIfReady(): Promise<boolean> {
+    return invoke<boolean>("show_notify_popup_if_ready");
   },
 
   setNotifyHover(hovered: boolean): Promise<void> {

@@ -39,6 +39,7 @@ pub struct DesktopAppState {
     pub active_notification: Mutex<Option<DesktopNotificationDto>>,
     pub notify_generation: Arc<AtomicU64>,
     pub notify_hovered: Arc<AtomicBool>,
+    pub recent_notified_transfers: Mutex<RecentTransferDeduper>,
     pub active_conv_id: Mutex<Option<String>>,
     pub tray_blinking: Arc<AtomicBool>,
     pub tray_blink_running: Arc<AtomicBool>,
@@ -54,6 +55,57 @@ pub struct DesktopAppState {
 }
 
 const MAX_MEMORY_THUMB_ENTRIES: usize = 256;
+const MAX_RECENT_NOTIFIED_TRANSFERS: usize = 256;
+const RECENT_NOTIFIED_TRANSFER_TTL_MS: i64 = 10 * 60 * 1000;
+
+/// Bounded TTL deduplicator preventing duplicate desktop notifications when both
+/// `FileOfferPending` and `FileTransferCompleted` (or duplicate events) arrive for
+/// the same `transfer_id`.
+#[derive(Default)]
+pub struct RecentTransferDeduper {
+    entries: HashMap<String, i64>,
+    order: VecDeque<String>,
+}
+
+impl RecentTransferDeduper {
+    /// Marks `transfer_id` as notified at `now_ms`.
+    /// Returns `true` if newly recorded (caller should notify), or `false` if duplicate/empty.
+    pub fn mark_if_new(&mut self, transfer_id: &str, now_ms: i64) -> bool {
+        let key = transfer_id.trim();
+        if key.is_empty() {
+            return false;
+        }
+        self.prune_expired(now_ms);
+        if let Some(&seen_at) = self.entries.get(key)
+            && now_ms.saturating_sub(seen_at) <= RECENT_NOTIFIED_TRANSFER_TTL_MS
+        {
+            return false;
+        }
+        while self.order.len() >= MAX_RECENT_NOTIFIED_TRANSFERS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.to_string());
+        self.entries.insert(key.to_string(), now_ms);
+        true
+    }
+
+    fn prune_expired(&mut self, now_ms: i64) {
+        while let Some(front) = self.order.front() {
+            let expired = self
+                .entries
+                .get(front)
+                .is_none_or(|&ts| now_ms.saturating_sub(ts) > RECENT_NOTIFIED_TRANSFER_TTL_MS);
+            if !expired {
+                break;
+            }
+            if let Some(removed) = self.order.pop_front() {
+                self.entries.remove(&removed);
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct BoundedThumbCache {
@@ -114,6 +166,7 @@ impl DesktopAppState {
             active_notification: Mutex::new(None),
             notify_generation: Arc::new(AtomicU64::new(0)),
             notify_hovered: Arc::new(AtomicBool::new(false)),
+            recent_notified_transfers: Mutex::new(RecentTransferDeduper::default()),
             active_conv_id: Mutex::new(None),
             tray_blinking: Arc::new(AtomicBool::new(false)),
             tray_blink_running: Arc::new(AtomicBool::new(false)),
@@ -285,5 +338,12 @@ impl DesktopAppState {
         if let Ok(mut c) = self.thumb_cache.lock() {
             c.insert(key, data_url);
         }
+    }
+
+    pub fn mark_transfer_notified(&self, transfer_id: &str, now_ms: i64) -> bool {
+        self.recent_notified_transfers
+            .lock()
+            .map(|mut d| d.mark_if_new(transfer_id, now_ms))
+            .unwrap_or(true)
     }
 }

@@ -911,6 +911,7 @@ export interface DesktopNotificationDto {
   merged_count: number;
   timestamp_ms: number;
   auto_dismiss_ms: number;
+  thumb_data_url?: string | null;
 }
 
 export interface AppLockResetDto {

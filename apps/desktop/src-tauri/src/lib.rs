@@ -258,6 +258,7 @@ pub fn run() {
             commands_6b::get_active_notification,
             commands_6b::notify_open_conversation,
             commands_6b::dismiss_notify_popup,
+            commands_6b::show_notify_popup_if_ready,
             commands_6b::set_notify_hover,
             commands_6b::preview_desktop_notification,
             commands_6b::preview_nudge_popup,

@@ -125,6 +125,7 @@ import com.limes.android.ui.components.RecoveryCodeSavedCard
 import com.limes.android.ui.components.SafeBitmapLoader
 import com.limes.android.ui.components.SectionCard
 import com.limes.android.ui.components.presenceLabel
+import com.limes.android.ui.components.reteSwitchColors
 import com.limes.android.ui.components.shortHexId
 import com.limes.android.ui.theme.reteColors
 import kotlinx.coroutines.CancellationException
@@ -1364,6 +1365,7 @@ fun ProfileTabScreen(
                                                 Switch(
                                                     checked = enabled,
                                                     enabled = !savingPolicy,
+                                                    colors = reteSwitchColors(),
                                                     onCheckedChange = { next ->
                                                         val nextOverrides = currentOverrides
                                                             .filterNot { it.deviceId.equals(dev.deviceId, ignoreCase = true) } +
@@ -1891,6 +1893,7 @@ private fun AppLockSettingsSheet(
                             Switch(
                                 checked = uiState.appLockBiometricEnabled && biometricAvailability == BiometricAvailability.Available,
                                 enabled = biometricAvailability == BiometricAvailability.Available,
+                                colors = reteSwitchColors(),
                                 onCheckedChange = { enabled ->
                                     ReteEngineHolder.setBiometricEnabled(context, enabled)
                                     Toast.makeText(
