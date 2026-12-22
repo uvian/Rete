@@ -1,5 +1,3 @@
-//! V1.1-A Thin Tauri IPC commands for LAN P2P signed auto-update and safe installer handoff.
-
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::Ordering;

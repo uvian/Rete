@@ -1,0 +1,1627 @@
+#[cfg(test)]
+mod review1_tests {
+    use super::super::chat::*;
+    use super::super::file_sync::*;
+    use super::super::group::*;
+    use super::super::sync::*;
+    use super::super::*;
+    use crate::identity::{
+        SELF_CONV_ID, dm_conv_id, group_conv_id, hex_to_id, id_to_hex, now_unix_ms,
+    };
+    use crate::state::{AuthorizedPullMatch, SharedCoreState};
+    use lm_net::{EphemeralStreamHandler, FileOfferDecision, FileOfferPolicy, PeerCertIdentity};
+    use lm_proto::{
+        ChatMessage, DEFAULT_CHUNK_SIZE, EphemeralFrame, FileOffer, FilePullRequest,
+        FilePullResponse, FileRejectReason, FileTransferMetaSync, MessageKind,
+    };
+    use lm_proto::{
+        DeviceType, GroupMetaSync, MessageReaction, MessageRecall, PresenceStatus, ProfileSync,
+        ReadReceipt, SyncBatch, SyncScope,
+    };
+    use lm_storage::{
+        ConversationRecord, ConversationType, FileTransferRecord, TransferDirection, TransferState,
+    };
+    use lm_storage::{MessageRecord, MessageStatus, MessageType};
+    use std::collections::{HashMap, HashSet};
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Mutex, RwLock};
+    use tokio::sync::{broadcast, mpsc};
+
+    use crate::config::CoreConfig;
+    use crate::identity::CoreIdentity;
+    use crate::share::ShareManagerState;
+    use crate::state::LocalProfileState;
+    use crate::update::UpdateManagerState;
+
+    struct TestDir(std::path::PathBuf);
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let base = if Path::new("D:\\").exists() {
+                std::path::PathBuf::from("D:\\Cache\\limes\\test-tmp")
+            } else {
+                std::env::temp_dir().join("limes-test-tmp")
+            };
+            let path = base.join(format!("{label}-{}", ulid::Ulid::new()));
+            std::fs::create_dir_all(&path).expect("create test temp dir");
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_state(dir: &Path, name: &str) -> (Arc<SharedCoreState>, CoreIdentity) {
+        let storage = lm_storage::Storage::open(dir).expect("open storage");
+        let id = CoreIdentity::load_or_create(
+            &storage.layout().identity_key_path(),
+            name,
+            "Dept",
+            "PC",
+            DeviceType::Desktop,
+        )
+        .expect("create identity");
+        let cfg = CoreConfig::desktop(dir, name, "PC");
+        let (events_tx, _) = broadcast::channel(64);
+        let (outbox_wake_tx, _) = mpsc::channel(8);
+        let (send_queue_tx, _) = mpsc::channel(8);
+        let local_uid = id.user_id();
+        let local_did = id.device_id();
+        let profile = LocalProfileState {
+            display_name: name.to_string(),
+            department: "Dept".to_string(),
+            avatar_hash: None,
+            presence: PresenceStatus::Online,
+            status_text: String::new(),
+            offline_notice: String::new(),
+            profile_version: 1,
+            updated_at_ms: 1000,
+        };
+        let state = Arc::new(SharedCoreState {
+            auto_reply_cfg: RwLock::new(cfg.auto_reply.clone()),
+            file_policy: RwLock::new(cfg.file_policy.clone()),
+            multi_device_file_policy: RwLock::new(
+                lm_storage::MultiDeviceFileSettingsConfig::default(),
+            ),
+            effective_primary_device: RwLock::new(None),
+            claimed_transfers: Mutex::new(HashMap::new()),
+            max_sort_ts_by_conv: Mutex::new(HashMap::new()),
+            allow_nudge: AtomicBool::new(cfg.allow_nudge),
+            send_read_receipts: AtomicBool::new(cfg.send_read_receipts),
+            config: cfg.clone(),
+            storage,
+            identity: RwLock::new(
+                CoreIdentity::load_or_create(
+                    &dir.join("identity.key"),
+                    name,
+                    "Dept",
+                    "PC",
+                    DeviceType::Desktop,
+                )
+                .expect("reload identity"),
+            ),
+            profile: RwLock::new(profile),
+            network_id: RwLock::new(String::new()),
+            network_hash: RwLock::new(lm_crypto::derive_network_hash("")),
+            blocked_users: RwLock::new(HashSet::new()),
+            revoked_devices: RwLock::new(HashSet::new()),
+            pending_revocations: RwLock::new(HashSet::new()),
+            device_to_user: RwLock::new(HashMap::new()),
+            verified_device_to_user: RwLock::new(HashMap::new()),
+            peer_user_pks: RwLock::new(HashMap::new()),
+            group_meta_cache: RwLock::new(HashMap::new()),
+            active_pairing: Mutex::new(None),
+            nudge_sent_cooldown: Mutex::new(HashMap::new()),
+            nudge_recv_cooldown: Mutex::new(HashMap::new()),
+            auto_reply_cooldown: Mutex::new(HashMap::new()),
+            pending_transfers: Mutex::new(HashMap::new()),
+            authorized_pulls: Mutex::new(HashMap::new()),
+            active_transfer_stops: Mutex::new(HashMap::new()),
+            canceled_transfers: Mutex::new(HashSet::new()),
+            raffle_lock: tokio::sync::Mutex::new(()),
+            update_manager: Mutex::new(UpdateManagerState::new(cfg.app_version.clone(), None, &[])),
+            share_manager: Mutex::new(ShareManagerState::default()),
+            clock_authority: RwLock::new(crate::clock::LocalClockAuthority::new_for_device(
+                DeviceType::Desktop,
+            )),
+            app_locked: AtomicBool::new(false),
+            events_tx,
+            outbox_wake_tx,
+            send_queue_tx,
+            net: RwLock::new(None),
+        });
+        state.register_verified_device_user(local_did, local_uid);
+        (state, id)
+    }
+
+    fn peer_info(id: &CoreIdentity) -> ControlHandshakeInfo {
+        ControlHandshakeInfo {
+            peer_user_id: id.user_id(),
+            peer_device_id: id.device_id(),
+            peer_cert: id.device_cert(),
+            app_version: "0.1.0".to_string(),
+            capability_flags: 0,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn review1_panic_and_security_boundary_regressions() {
+        // 1. Non-ASCII 64-byte UTF-8 hex string must not panic.
+        let non_ascii = format!("{}aa", "测".repeat(20) + "ab");
+        assert_eq!(non_ascii.len(), 64);
+        assert!(hex_to_id(&non_ascii).is_err());
+
+        let dir_a = TestDir::new("rev1-alice");
+        let dir_b = TestDir::new("rev1-bob");
+        let dir_e = TestDir::new("rev1-eve");
+        let (state_a, alice) = make_state(&dir_a.0, "Alice");
+        let (_state_b, bob) = make_state(&dir_b.0, "Bob");
+        let (_state_e, eve) = make_state(&dir_e.0, "Eve");
+
+        // 2. Multi-byte UTF-8 group_id prefix must not panic.
+        state_a
+            .ensure_conversation_for_id("grp:测试群聊名称超过八字节", 100)
+            .await
+            .expect("utf8 group conv");
+
+        // 3. Cross-account clipboard spoofing via unverified UDP `device_to_user` hint is rejected.
+        state_a.register_device_user(eve.device_id(), alice.user_id());
+        assert!(
+            !state_a
+                .is_verified_same_account_device(&eve.device_id(), &alice.user_id())
+                .await
+        );
+
+        // 4. Cross-account DeviceRevocation cannot revoke local or Bob's verified device;
+        // unknown device revocations are scoped to `(issuer_uid, device_id)`.
+        state_a
+            .record_verified_peer_cert(&bob.device_cert(), Some("Bob"), 100)
+            .await
+            .expect("record bob cert");
+        let eve_peer = peer_info(&eve);
+        let eve_rev_alice = eve
+            .user_keypair()
+            .expect("eve master")
+            .sign_device_revocation(alice.device_id(), 200)
+            .expect("sign rev");
+        handle_incoming_device_revocation(&state_a, &eve_peer, eve_rev_alice).await;
+        assert!(!state_a.is_device_revoked_for_user(&alice.user_id(), &alice.device_id()));
+
+        let eve_rev_bob = eve
+            .user_keypair()
+            .expect("eve master")
+            .sign_device_revocation(bob.device_id(), 201)
+            .expect("sign rev");
+        handle_incoming_device_revocation(&state_a, &eve_peer, eve_rev_bob).await;
+        assert!(!state_a.is_device_revoked_for_user(&bob.user_id(), &bob.device_id()));
+
+        let unseen_did = [42u8; 32];
+        let eve_rev_unseen = eve
+            .user_keypair()
+            .expect("eve master")
+            .sign_device_revocation(unseen_did, 202)
+            .expect("sign rev");
+        handle_incoming_device_revocation(&state_a, &eve_peer, eve_rev_unseen).await;
+        assert!(!state_a.is_device_revoked_for_user(&bob.user_id(), &unseen_did));
+        assert!(state_a.is_device_revoked_for_user(&eve.user_id(), &unseen_did));
+
+        // 5. GroupMetaSync ownership hijack with higher member_version is rejected.
+        let mut alice_meta = GroupMetaSync {
+            group_id: "g_owner_test".to_string(),
+            group_name: "Core".to_string(),
+            owner_uid: alice.user_id(),
+            member_version: 1,
+            members: vec![alice.user_id(), bob.user_id()],
+            announcement: "hello".to_string(),
+            announcement_at_ms: 100,
+            updated_at_ms: 100,
+            owner_signature: [0u8; 64],
+        };
+        alice
+            .user_keypair()
+            .expect("alice master")
+            .sign_group_meta(&mut alice_meta)
+            .expect("sign alice meta");
+        handle_incoming_group_meta(&state_a, &peer_info(&alice), alice_meta).await;
+
+        let mut eve_hijack = GroupMetaSync {
+            group_id: "g_owner_test".to_string(),
+            group_name: "Hijacked".to_string(),
+            owner_uid: eve.user_id(),
+            member_version: 99,
+            members: vec![eve.user_id()],
+            announcement: "owned".to_string(),
+            announcement_at_ms: 500,
+            updated_at_ms: 500,
+            owner_signature: [0u8; 64],
+        };
+        eve.user_keypair()
+            .expect("eve master")
+            .sign_group_meta(&mut eve_hijack)
+            .expect("sign eve meta");
+        handle_incoming_group_meta(&state_a, &eve_peer, eve_hijack).await;
+        let stored_group = state_a
+            .storage
+            .get_group("g_owner_test".to_string())
+            .await
+            .expect("get group")
+            .expect("group exists");
+        assert_eq!(stored_group.owner_uid, id_to_hex(&alice.user_id()));
+        assert_eq!(stored_group.member_version, 1);
+
+        // 6. ProfileSync with mismatched avatar_bytes must not pin garbage into CAS.
+        let bad_bytes = b"\x89PNG\r\n\x1a\ngarbage".to_vec();
+        let bad_hash = lm_crypto::blake3_hash(&bad_bytes);
+        let claimed_hash = [0xABu8; 32];
+        let profile_update = ProfileSync {
+            user_id: bob.user_id(),
+            profile_version: 2,
+            display_name: "Bob".to_string(),
+            department: "Dept".to_string(),
+            avatar_hash: Some(claimed_hash),
+            avatar_bytes: Some(bad_bytes),
+            presence: PresenceStatus::Online,
+            status_text: String::new(),
+            offline_notice: String::new(),
+            updated_at_ms: 2000,
+        };
+        let _ = state_a
+            .apply_incoming_profile_sync(&profile_update)
+            .await
+            .expect("apply profile");
+        assert!(
+            state_a
+                .storage
+                .get_cas_object_meta(id_to_hex(&bad_hash))
+                .await
+                .expect("cas meta")
+                .is_none()
+        );
+
+        // 7. SyncBatch(SyncScope::Group) cannot recall another user's message or touch a DM.
+        let dm_conv = dm_conv_id(&bob.user_id());
+        let grp_conv = group_conv_id("g_owner_test");
+        state_a
+            .ensure_conversation_for_id(&dm_conv, 100)
+            .await
+            .expect("dm conv");
+        state_a
+            .storage
+            .insert_messages_batch(vec![
+                MessageRecord {
+                    msg_id: "dm_msg_1".to_string(),
+                    conv_id: dm_conv.clone(),
+                    sender_uid: id_to_hex(&bob.user_id()),
+                    sender_did: id_to_hex(&bob.device_id()),
+                    msg_type: MessageType::Text,
+                    content: "secret dm".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: 100,
+                    sort_ts: 100,
+                    extra_json: None,
+                },
+                MessageRecord {
+                    msg_id: "grp_msg_1".to_string(),
+                    conv_id: grp_conv.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Text,
+                    content: "alice group msg".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: 100,
+                    sort_ts: 100,
+                    extra_json: None,
+                },
+            ])
+            .await
+            .expect("insert messages");
+
+        let hostile_batch = SyncBatch {
+            scope: SyncScope::Group {
+                group_id: "g_owner_test".to_string(),
+            },
+            messages: Vec::new(),
+            read_receipts: vec![ReadReceipt {
+                conv_id: dm_conv.clone(),
+                msg_ids: vec!["dm_msg_1".to_string()],
+                reader_uid: eve.user_id(),
+                read_at_ms: 500,
+            }],
+            recalls: vec![
+                MessageRecall {
+                    msg_id: "dm_msg_1".to_string(),
+                    conv_id: dm_conv.clone(),
+                    sender_uid: bob.user_id(),
+                    recalled_at_ms: 500,
+                },
+                MessageRecall {
+                    msg_id: "grp_msg_1".to_string(),
+                    conv_id: grp_conv.clone(),
+                    sender_uid: eve.user_id(),
+                    recalled_at_ms: 500,
+                },
+            ],
+            has_more: false,
+            next_since_ts_ms: 500,
+            reactions: vec![MessageReaction {
+                msg_id: "dm_msg_1".to_string(),
+                conv_id: dm_conv.clone(),
+                user_id: eve.user_id(),
+                emoji: "👍".to_string(),
+                removed: false,
+                updated_at_ms: 500,
+            }],
+            card_actions: Vec::new(),
+            raffle_actions: Vec::new(),
+        };
+        let (_, recalls_applied, receipts_recorded) = state_a
+            .apply_sync_batch(hostile_batch, "grp:g_owner_test", eve.device_id())
+            .await
+            .expect("apply hostile batch");
+        assert_eq!(recalls_applied, 0);
+        assert_eq!(receipts_recorded, 0);
+        assert_eq!(
+            state_a
+                .storage
+                .get_message("dm_msg_1".to_string())
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MessageStatus::Delivered
+        );
+        assert_eq!(
+            state_a
+                .storage
+                .get_message("grp_msg_1".to_string())
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MessageStatus::Delivered
+        );
+        assert!(
+            state_a
+                .storage
+                .list_read_receipts("dm_msg_1".to_string())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            state_a
+                .storage
+                .list_reactions_for_messages(vec!["dm_msg_1".to_string()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn review_android_1_file_pull_and_stop_token_guards() {
+        let dir_a = TestDir::new("android-rev1-sender");
+        let dir_b = TestDir::new("android-rev1-recv");
+        let (state_a, alice) = make_state(&dir_a.0, "Alice");
+        let (_state_b, bob) = make_state(&dir_b.0, "Bob");
+        state_a
+            .record_verified_peer_cert(&bob.device_cert(), Some("Bob"), 100)
+            .await
+            .expect("record bob cert");
+
+        let src_file = dir_a.0.join("report.pdf");
+        std::fs::write(&src_file, b"hello pull bytes").expect("write source");
+        let src_path = src_file.to_string_lossy().into_owned();
+        let dm = dm_conv_id(&bob.user_id());
+        state_a
+            .ensure_conversation_for_id(&dm, 100)
+            .await
+            .expect("ensure dm");
+        state_a
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_ok".to_string(),
+                    conv_id: dm.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::File,
+                    content: "report.pdf".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: 100,
+                    sort_ts: 100,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert msg");
+        state_a
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "__limes_share__:t_sys".to_string(),
+                    conv_id: dm,
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::File,
+                    content: "report.pdf".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: 101,
+                    sort_ts: 101,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert sys msg");
+
+        // 1. Canceled Send record must reject FilePullRequest.
+        state_a
+            .storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: "t_canceled".to_string(),
+                msg_id: "m_ok".to_string(),
+                direction: TransferDirection::Send,
+                peer_did: id_to_hex(&bob.device_id()),
+                file_name: "report.pdf".to_string(),
+                rel_path: String::new(),
+                total_size: 16,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                blake3_hash: None,
+                local_path: src_path.clone(),
+                chunk_bitmap: Vec::new(),
+                transferred: 0,
+                state: TransferState::Canceled,
+                updated_at: 100,
+                has_remote_copy: false,
+            })
+            .await
+            .expect("upsert canceled");
+        let bob_peer = peer_info(&bob);
+        let canceled_resp = handle_incoming_file_pull_request(
+            &state_a,
+            &bob_peer,
+            FilePullRequest {
+                transfer_id: "t_canceled".to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(canceled_resp, FilePullResponse::Rejected { ref reason, .. } if reason.contains("取消")),
+            "expected canceled pull rejection, got {canceled_resp:?}"
+        );
+
+        // 2. System transfer (__limes_share__:) must reject FilePullRequest.
+        state_a
+            .storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: "t_sys".to_string(),
+                msg_id: "__limes_share__:t_sys".to_string(),
+                direction: TransferDirection::Send,
+                peer_did: id_to_hex(&bob.device_id()),
+                file_name: "report.pdf".to_string(),
+                rel_path: String::new(),
+                total_size: 16,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                blake3_hash: None,
+                local_path: src_path.clone(),
+                chunk_bitmap: Vec::new(),
+                transferred: 0,
+                state: TransferState::Done,
+                updated_at: 101,
+                has_remote_copy: false,
+            })
+            .await
+            .expect("upsert sys");
+        let sys_resp = handle_incoming_file_pull_request(
+            &state_a,
+            &bob_peer,
+            FilePullRequest {
+                transfer_id: "t_sys".to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(sys_resp, FilePullResponse::Rejected { .. }),
+            "expected system transfer pull rejection, got {sys_resp:?}"
+        );
+
+        // 3. Untrimmed transfer_id must reject FilePullRequest.
+        let untrimmed_resp = handle_incoming_file_pull_request(
+            &state_a,
+            &bob_peer,
+            FilePullRequest {
+                transfer_id: " t_ok ".to_string(),
+            },
+        )
+        .await;
+        assert!(matches!(untrimmed_resp, FilePullResponse::Rejected { .. }));
+
+        // 4. Duplicate concurrent FilePullRequest must not overwrite active stop token.
+        state_a
+            .storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: "t_active".to_string(),
+                msg_id: "m_ok".to_string(),
+                direction: TransferDirection::Send,
+                peer_did: id_to_hex(&bob.device_id()),
+                file_name: "report.pdf".to_string(),
+                rel_path: String::new(),
+                total_size: 16,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                blake3_hash: None,
+                local_path: src_path,
+                chunk_bitmap: Vec::new(),
+                transferred: 0,
+                state: TransferState::Transferring,
+                updated_at: 102,
+                has_remote_copy: false,
+            })
+            .await
+            .expect("upsert active");
+        let existing_tok = state_a.register_transfer_stop("t_active".to_string());
+        let dup_resp = handle_incoming_file_pull_request(
+            &state_a,
+            &bob_peer,
+            FilePullRequest {
+                transfer_id: "t_active".to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(dup_resp, FilePullResponse::Rejected { ref reason, .. } if reason.contains("正在传输")),
+            "expected duplicate pull rejection, got {dup_resp:?}"
+        );
+        // Existing token must stay intact until explicitly unregistered.
+        assert!(state_a.is_transfer_active("t_active"));
+        state_a.unregister_transfer_stop("t_active", &existing_tok);
+        assert!(!state_a.is_transfer_active("t_active"));
+
+        // 5. authorized_pulls bait-and-switch protection and capacity cap.
+        let expected_hash = id_to_hex(&[0x11u8; 32]);
+        let wrong_hash = id_to_hex(&[0x22u8; 32]);
+        let stranger_did = [0x99u8; 32];
+        state_a.register_authorized_pull_expected(
+            "t_pin".to_string(),
+            bob.device_id(),
+            Some(dir_b.0.join("report.pdf")),
+            Some(25 * 1024 * 1024),
+            Some(expected_hash.clone()),
+        );
+        // Stranger cannot consume or match bob's authorization.
+        assert_eq!(
+            state_a.take_authorized_pull_for_offer(
+                "t_pin",
+                stranger_did,
+                25 * 1024 * 1024,
+                &expected_hash,
+            ),
+            AuthorizedPullMatch::NotAuthorized
+        );
+        // Compromised sender substituting a smaller file or wrong digest returns Mismatch and consumes entry.
+        assert_eq!(
+            state_a.take_authorized_pull_for_offer("t_pin", bob.device_id(), 1024, &wrong_hash,),
+            AuthorizedPullMatch::Mismatch
+        );
+        assert_eq!(
+            state_a.take_authorized_pull_for_offer(
+                "t_pin",
+                bob.device_id(),
+                25 * 1024 * 1024,
+                &expected_hash,
+            ),
+            AuthorizedPullMatch::NotAuthorized
+        );
+
+        // Matching identity + size + hash succeeds and consumes the one-shot authorization.
+        state_a.register_authorized_pull_expected(
+            "t_pin_ok".to_string(),
+            bob.device_id(),
+            Some(dir_b.0.join("report.pdf")),
+            Some(25 * 1024 * 1024),
+            Some(expected_hash.clone()),
+        );
+        assert_eq!(
+            state_a.take_authorized_pull_for_offer(
+                "t_pin_ok",
+                bob.device_id(),
+                25 * 1024 * 1024,
+                &expected_hash,
+            ),
+            AuthorizedPullMatch::Matched(Some(dir_b.0.join("report.pdf")))
+        );
+
+        // Cap enforcement keeps authorized_pulls bounded.
+        for i in 0..(crate::state::MAX_AUTHORIZED_PULLS + 20) {
+            state_a.register_authorized_pull(format!("t_cap_{i}"), bob.device_id(), None);
+        }
+        let len = state_a.authorized_pulls.lock().unwrap().len();
+        assert!(len <= crate::state::MAX_AUTHORIZED_PULLS);
+        state_a.clear_transient_transfer_state();
+        assert_eq!(state_a.authorized_pulls.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn same_account_oversized_offer_and_meta_sync_heal_placeholder_into_self_conv() {
+        use lm_proto::FileTransferMetaItem;
+        use std::time::Duration;
+
+        let dir_a = TestDir::new("self-offer-and-heal");
+        let storage = lm_storage::Storage::open(&dir_a.0).expect("open storage");
+        let alice = CoreIdentity::load_or_create(
+            &storage.layout().identity_key_path(),
+            "Alice",
+            "Dept",
+            "PC",
+            DeviceType::Desktop,
+        )
+        .expect("create alice");
+        let mut cfg = CoreConfig::desktop(&dir_a.0, "Alice", "PC");
+        cfg.file_policy.auto_accept_max_bytes_override = Some(64);
+        cfg.file_policy.manual_confirm_wait_timeout = Duration::ZERO;
+        let (events_tx, mut events_rx) = broadcast::channel(64);
+        let (outbox_wake_tx, _) = mpsc::channel(8);
+        let (send_queue_tx, _) = mpsc::channel(8);
+        let alice_uid = alice.user_id();
+        let alice_did = alice.device_id();
+        let alice_uid_hex = id_to_hex(&alice_uid);
+        let own_phone_did: DeviceId = [0x42u8; 32];
+        let own_phone_did_hex = id_to_hex(&own_phone_did);
+
+        let state = Arc::new(SharedCoreState {
+            auto_reply_cfg: RwLock::new(cfg.auto_reply.clone()),
+            file_policy: RwLock::new(cfg.file_policy.clone()),
+            multi_device_file_policy: RwLock::new(
+                lm_storage::MultiDeviceFileSettingsConfig::default(),
+            ),
+            effective_primary_device: RwLock::new(None),
+            claimed_transfers: Mutex::new(HashMap::new()),
+            max_sort_ts_by_conv: Mutex::new(HashMap::new()),
+            allow_nudge: AtomicBool::new(cfg.allow_nudge),
+            send_read_receipts: AtomicBool::new(cfg.send_read_receipts),
+            config: cfg.clone(),
+            storage,
+            identity: RwLock::new(
+                CoreIdentity::load_or_create(
+                    &dir_a.0.join("identity.key"),
+                    "Alice",
+                    "Dept",
+                    "PC",
+                    DeviceType::Desktop,
+                )
+                .expect("reload alice"),
+            ),
+            profile: RwLock::new(LocalProfileState {
+                display_name: "Alice".to_string(),
+                department: "Dept".to_string(),
+                avatar_hash: None,
+                presence: PresenceStatus::Online,
+                status_text: String::new(),
+                offline_notice: String::new(),
+                profile_version: 1,
+                updated_at_ms: 1000,
+            }),
+            network_id: RwLock::new(String::new()),
+            network_hash: RwLock::new(lm_crypto::derive_network_hash("")),
+            blocked_users: RwLock::new(HashSet::new()),
+            revoked_devices: RwLock::new(HashSet::new()),
+            pending_revocations: RwLock::new(HashSet::new()),
+            device_to_user: RwLock::new(HashMap::new()),
+            verified_device_to_user: RwLock::new(HashMap::new()),
+            peer_user_pks: RwLock::new(HashMap::new()),
+            group_meta_cache: RwLock::new(HashMap::new()),
+            active_pairing: Mutex::new(None),
+            nudge_sent_cooldown: Mutex::new(HashMap::new()),
+            nudge_recv_cooldown: Mutex::new(HashMap::new()),
+            auto_reply_cooldown: Mutex::new(HashMap::new()),
+            pending_transfers: Mutex::new(HashMap::new()),
+            authorized_pulls: Mutex::new(HashMap::new()),
+            active_transfer_stops: Mutex::new(HashMap::new()),
+            canceled_transfers: Mutex::new(HashSet::new()),
+            raffle_lock: tokio::sync::Mutex::new(()),
+            update_manager: Mutex::new(UpdateManagerState::new(cfg.app_version.clone(), None, &[])),
+            share_manager: Mutex::new(ShareManagerState::default()),
+            clock_authority: RwLock::new(crate::clock::LocalClockAuthority::new_for_device(
+                DeviceType::Desktop,
+            )),
+            app_locked: AtomicBool::new(false),
+            events_tx,
+            outbox_wake_tx,
+            send_queue_tx,
+            net: RwLock::new(None),
+        });
+        state.register_device_user(alice_did, alice_uid);
+        state.register_device_user(own_phone_did, alice_uid);
+
+        // 1. CoreFileOfferPolicy oversized offer from own other device must land in SELF_CONV_ID.
+        let policy = CoreFileOfferPolicy::new(Arc::clone(&state));
+        let offer = FileOffer {
+            transfer_id: "tf_self_big".to_string(),
+            msg_id: "msg_self_big".to_string(),
+            file_id: "tf_self_big".to_string(),
+            file_name: "big_video.mp4".to_string(),
+            rel_path: String::new(),
+            size: 1024,
+            blake3_file_hash: [0xAB; 32],
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            is_cas_media: false,
+            mime_type: "video/mp4".to_string(),
+        };
+        let decision = policy
+            .decide_offer(own_phone_did, &offer, &dir_a.0.join("big_video.mp4"), false)
+            .await;
+        assert!(matches!(
+            decision,
+            FileOfferDecision::Reject {
+                reason: FileRejectReason::TooLargeForAutoAccept,
+                ..
+            }
+        ));
+        let big_msg = state
+            .storage
+            .get_message("msg_self_big".to_string())
+            .await
+            .expect("query big msg")
+            .expect("big msg persisted");
+        assert_eq!(big_msg.conv_id, SELF_CONV_ID);
+        assert_eq!(big_msg.sender_uid, alice_uid_hex);
+        assert!(
+            state
+                .storage
+                .get_conversation(dm_conv_id(&alice_uid))
+                .await
+                .expect("query dm:<local_uid>")
+                .is_none(),
+            "must NOT create dm:<local_uid> for same-account oversized offer"
+        );
+        let big_ft = state
+            .storage
+            .get_file_transfer("tf_self_big".to_string())
+            .await
+            .expect("query big ft")
+            .expect("big ft persisted");
+        assert_eq!(big_ft.state, TransferState::PendingManual);
+
+        // 2. Placeholder created by Stream 0x02 before FileTransferMetaSync heals into SELF_CONV_ID.
+        let ghost_conv = format!("dm:{own_phone_did_hex}");
+        state
+            .storage
+            .upsert_conversation(ConversationRecord {
+                conv_id: ghost_conv.clone(),
+                conv_type: ConversationType::Dm,
+                title: own_phone_did_hex[..12].to_string(),
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: 2_000,
+            })
+            .await
+            .expect("upsert ghost conv");
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "msg_race".to_string(),
+                    conv_id: ghost_conv.clone(),
+                    sender_uid: own_phone_did_hex.clone(),
+                    sender_did: own_phone_did_hex.clone(),
+                    msg_type: MessageType::File,
+                    content: "notes.txt".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: 2_000,
+                    sort_ts: 2_000,
+                    extra_json: None,
+                },
+                Some("notes.txt".to_string()),
+            )
+            .await
+            .expect("insert placeholder");
+        state
+            .storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: "tf_race".to_string(),
+                msg_id: "msg_race".to_string(),
+                direction: TransferDirection::Recv,
+                peer_did: own_phone_did_hex.clone(),
+                file_name: "notes.txt".to_string(),
+                rel_path: String::new(),
+                total_size: 42,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                blake3_hash: Some(id_to_hex(&[0xCD; 32])),
+                local_path: dir_a.0.join("notes.txt").to_string_lossy().into_owned(),
+                chunk_bitmap: Vec::new(),
+                transferred: 42,
+                state: TransferState::Done,
+                updated_at: 2_000,
+                has_remote_copy: false,
+            })
+            .await
+            .expect("upsert race ft");
+
+        // Drain earlier events before invoking meta sync.
+        while events_rx.try_recv().is_ok() {}
+
+        let own_peer_info = ControlHandshakeInfo {
+            peer_user_id: alice_uid,
+            peer_device_id: own_phone_did,
+            peer_cert: alice.device_cert(),
+            app_version: "0.1.0".to_string(),
+            capability_flags: lm_proto::CAP_MULTI_DEVICE_FILE_PULL,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+        handle_incoming_file_transfer_meta_sync(
+            &state,
+            &own_peer_info,
+            FileTransferMetaSync {
+                items: vec![
+                    FileTransferMetaItem {
+                        transfer_id: "tf_race".to_string(),
+                        msg_id: "msg_race".to_string(),
+                        conv_id: SELF_CONV_ID.to_string(),
+                        sender_uid: alice_uid,
+                        sender_did: own_phone_did,
+                        origin_peer_did: own_phone_did,
+                        file_name: "notes.txt".to_string(),
+                        rel_path: String::new(),
+                        total_size: 42,
+                        chunk_size: DEFAULT_CHUNK_SIZE,
+                        blake3_hash: Some([0xCD; 32]),
+                        created_at_ms: 2_000,
+                    },
+                    FileTransferMetaItem {
+                        transfer_id: "tf_meta_new".to_string(),
+                        msg_id: "msg_meta_new".to_string(),
+                        conv_id: SELF_CONV_ID.to_string(),
+                        sender_uid: alice_uid,
+                        sender_did: own_phone_did,
+                        origin_peer_did: own_phone_did,
+                        file_name: "deck.pptx".to_string(),
+                        rel_path: String::new(),
+                        total_size: 8192,
+                        chunk_size: DEFAULT_CHUNK_SIZE,
+                        blake3_hash: Some([0xEF; 32]),
+                        created_at_ms: 3_000,
+                    },
+                ],
+            },
+        )
+        .await;
+
+        let healed = state
+            .storage
+            .get_message("msg_race".to_string())
+            .await
+            .expect("query healed")
+            .expect("healed msg exists");
+        assert_eq!(healed.conv_id, SELF_CONV_ID);
+        assert_eq!(healed.sender_uid, alice_uid_hex);
+        assert!(
+            state
+                .storage
+                .get_conversation(ghost_conv)
+                .await
+                .expect("query ghost")
+                .is_none(),
+            "ghost dm:<peer_did> conversation must be removed after healing"
+        );
+
+        let mut saw_msg_race = false;
+        let mut saw_msg_new = false;
+        let mut saw_pending_new = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            match ev {
+                CoreEvent::MessageReceived { message, .. } if message.msg_id == "msg_race" => {
+                    assert_eq!(message.conv_id, SELF_CONV_ID);
+                    saw_msg_race = true;
+                }
+                CoreEvent::MessageReceived { message, .. } if message.msg_id == "msg_meta_new" => {
+                    saw_msg_new = true;
+                }
+                CoreEvent::FileOfferPending { transfer_id, .. } if transfer_id == "tf_meta_new" => {
+                    saw_pending_new = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_msg_race, "expected MessageReceived for healed msg_race");
+        assert!(
+            !saw_msg_new,
+            "must NOT emit duplicate MessageReceived when FileOfferPending is already emitted"
+        );
+        assert!(
+            saw_pending_new,
+            "expected FileOfferPending for newly inserted tf_meta_new"
+        );
+
+        // 3. Also verify CoreFileOfferPolicy::decide_offer heals a pre-existing placeholder message.
+        let ghost_conv_2 = format!("dm:{own_phone_did_hex}");
+        state
+            .storage
+            .upsert_conversation(ConversationRecord {
+                conv_id: ghost_conv_2.clone(),
+                conv_type: ConversationType::Dm,
+                title: own_phone_did_hex[..12].to_string(),
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: 4_000,
+            })
+            .await
+            .expect("upsert ghost conv 2");
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "msg_policy_heal".to_string(),
+                    conv_id: ghost_conv_2.clone(),
+                    sender_uid: own_phone_did_hex.clone(),
+                    sender_did: own_phone_did_hex.clone(),
+                    msg_type: MessageType::File,
+                    content: "archive.zip".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: 4_000,
+                    sort_ts: 4_000,
+                    extra_json: None,
+                },
+                Some("archive.zip".to_string()),
+            )
+            .await
+            .expect("insert policy placeholder");
+        let policy_offer = FileOffer {
+            transfer_id: "tf_policy_heal".to_string(),
+            msg_id: "msg_policy_heal".to_string(),
+            file_id: "tf_policy_heal".to_string(),
+            file_name: "archive.zip".to_string(),
+            rel_path: String::new(),
+            size: 2048,
+            blake3_file_hash: [0x12; 32],
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            is_cas_media: false,
+            mime_type: "application/zip".to_string(),
+        };
+        let _ = policy
+            .decide_offer(
+                own_phone_did,
+                &policy_offer,
+                &dir_a.0.join("archive.zip"),
+                false,
+            )
+            .await;
+        let healed_by_policy = state
+            .storage
+            .get_message("msg_policy_heal".to_string())
+            .await
+            .expect("query policy healed")
+            .expect("policy healed msg exists");
+        assert_eq!(healed_by_policy.conv_id, SELF_CONV_ID);
+        assert_eq!(healed_by_policy.sender_uid, alice_uid_hex);
+        assert!(
+            state
+                .storage
+                .get_conversation(ghost_conv_2)
+                .await
+                .expect("query ghost 2")
+                .is_none(),
+            "ghost dm:<peer_did> must be removed after decide_offer heals placeholder"
+        );
+    }
+
+    #[tokio::test]
+    async fn step3_cancel_during_local_only_hash_does_not_overwrite_done() {
+        let dir = TestDir::new("step3-cancel-hash");
+        let (state, alice) = make_state(&dir.0, "Alice");
+        let alice_uid_hex = id_to_hex(&alice.user_id());
+        let alice_did_hex = id_to_hex(&alice.device_id());
+
+        state
+            .ensure_conversation_for_id(SELF_CONV_ID, 1_000)
+            .await
+            .expect("ensure self conv");
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_cancel_db".to_string(),
+                    conv_id: SELF_CONV_ID.to_string(),
+                    sender_uid: alice_uid_hex.clone(),
+                    sender_did: alice_did_hex.clone(),
+                    msg_type: MessageType::File,
+                    content: "a.bin".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: 1_000,
+                    sort_ts: 1_000,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert m_cancel_db");
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_cancel_mem".to_string(),
+                    conv_id: SELF_CONV_ID.to_string(),
+                    sender_uid: alice_uid_hex,
+                    sender_did: alice_did_hex.clone(),
+                    msg_type: MessageType::File,
+                    content: "b.bin".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: 1_001,
+                    sort_ts: 1_001,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert m_cancel_mem");
+
+        // Case 1: DB row was already transitioned to Canceled before hash finished.
+        let ft_db = FileTransferRecord {
+            transfer_id: "tf_cancel_db".to_string(),
+            msg_id: "m_cancel_db".to_string(),
+            direction: TransferDirection::Send,
+            peer_did: alice_did_hex.clone(),
+            file_name: "a.bin".to_string(),
+            rel_path: String::new(),
+            total_size: 128,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            blake3_hash: None,
+            local_path: dir.0.join("a.bin").to_string_lossy().into_owned(),
+            chunk_bitmap: Vec::new(),
+            transferred: 128,
+            state: TransferState::Canceled,
+            updated_at: 1_000,
+            has_remote_copy: false,
+        };
+        state
+            .storage
+            .upsert_file_transfer(ft_db.clone())
+            .await
+            .expect("upsert ft_db");
+        assert!(
+            crate::engine::finalize_local_only_self_transfer(&state, ft_db, 128, [0xAA; 32], 2_000)
+                .await
+                .is_none(),
+            "canceled DB record must not be finalized to Done"
+        );
+        let after_db = state
+            .storage
+            .get_file_transfer("tf_cancel_db".to_string())
+            .await
+            .expect("query after_db")
+            .expect("after_db exists");
+        assert_eq!(after_db.state, TransferState::Canceled);
+        assert!(after_db.blake3_hash.is_none());
+
+        // Case 2: Cancel recorded in-memory (`canceled_transfers`) before DB update landed.
+        let ft_mem = FileTransferRecord {
+            transfer_id: "tf_cancel_mem".to_string(),
+            msg_id: "m_cancel_mem".to_string(),
+            direction: TransferDirection::Send,
+            peer_did: alice_did_hex,
+            file_name: "b.bin".to_string(),
+            rel_path: String::new(),
+            total_size: 64,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            blake3_hash: None,
+            local_path: dir.0.join("b.bin").to_string_lossy().into_owned(),
+            chunk_bitmap: Vec::new(),
+            transferred: 64,
+            state: TransferState::Queued,
+            updated_at: 1_001,
+            has_remote_copy: false,
+        };
+        state
+            .storage
+            .upsert_file_transfer(ft_mem.clone())
+            .await
+            .expect("upsert ft_mem");
+        state
+            .canceled_transfers
+            .lock()
+            .expect("lock canceled")
+            .insert("tf_cancel_mem".to_string());
+        assert!(
+            crate::engine::finalize_local_only_self_transfer(&state, ft_mem, 64, [0xBB; 32], 2_001)
+                .await
+                .is_none(),
+            "in-memory canceled record must not be finalized to Done"
+        );
+        let after_mem = state
+            .storage
+            .get_file_transfer("tf_cancel_mem".to_string())
+            .await
+            .expect("query after_mem")
+            .expect("after_mem exists");
+        assert_ne!(after_mem.state, TransferState::Done);
+    }
+
+    #[tokio::test]
+    async fn step3_concurrent_sibling_pull_bypasses_primary_stop_key() {
+        let dir = TestDir::new("step3-sibling-pull");
+        let (state, alice) = make_state(&dir.0, "Alice");
+        let alice_uid = alice.user_id();
+        let primary_a_did: DeviceId = [0x11u8; 32];
+        let secondary_b_did: DeviceId = [0x22u8; 32];
+
+        let src_file = dir.0.join("concurrent.bin");
+        std::fs::write(&src_file, b"concurrent read-only serve").expect("write src");
+
+        state
+            .ensure_conversation_for_id(SELF_CONV_ID, 1_000)
+            .await
+            .expect("ensure self conv");
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_conc".to_string(),
+                    conv_id: SELF_CONV_ID.to_string(),
+                    sender_uid: id_to_hex(&alice_uid),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::File,
+                    content: "concurrent.bin".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sending,
+                    created_at: 1_000,
+                    sort_ts: 1_000,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert m_conc");
+        state
+            .storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: "tf_conc".to_string(),
+                msg_id: "m_conc".to_string(),
+                direction: TransferDirection::Send,
+                peer_did: id_to_hex(&primary_a_did),
+                file_name: "concurrent.bin".to_string(),
+                rel_path: String::new(),
+                total_size: 26,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                blake3_hash: None,
+                local_path: src_file.to_string_lossy().into_owned(),
+                chunk_bitmap: Vec::new(),
+                transferred: 0,
+                state: TransferState::Transferring,
+                updated_at: 1_000,
+                has_remote_copy: false,
+            })
+            .await
+            .expect("upsert tf_conc");
+
+        // Primary A's active Stream 0x02 holds the main stop_key `tf_conc`.
+        let main_tok = state.register_transfer_stop("tf_conc".to_string());
+
+        // Original target A retrying while active still hits the main stop_key guard.
+        let target_a_peer = ControlHandshakeInfo {
+            peer_user_id: alice_uid,
+            peer_device_id: primary_a_did,
+            peer_cert: alice.device_cert(),
+            app_version: "0.1.0".to_string(),
+            capability_flags: lm_proto::CAP_DEFAULT_DESKTOP,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+        let a_resp = handle_incoming_file_pull_request(
+            &state,
+            &target_a_peer,
+            FilePullRequest {
+                transfer_id: "tf_conc".to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(a_resp, FilePullResponse::Rejected { ref reason, .. } if reason.contains("正在传输")),
+            "same target_did must remain blocked by main stop_key, got {a_resp:?}"
+        );
+
+        // Sibling own device B uses `serve:tf_conc:<b_did>` instead of conflicting with `tf_conc`.
+        // Because `make_state` has no `net`, reaching `网络引擎未就绪` proves it passed the stop_key guard!
+        let sibling_b_peer = ControlHandshakeInfo {
+            peer_user_id: alice_uid,
+            peer_device_id: secondary_b_did,
+            peer_cert: alice.device_cert(),
+            app_version: "0.1.0".to_string(),
+            capability_flags: lm_proto::CAP_DEFAULT_DESKTOP,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+        let b_resp = handle_incoming_file_pull_request(
+            &state,
+            &sibling_b_peer,
+            FilePullRequest {
+                transfer_id: "tf_conc".to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(b_resp, FilePullResponse::Rejected { ref reason, .. } if reason.contains("网络引擎未就绪")),
+            "sibling device must use independent serve stop_key and not hit 正在传输, got {b_resp:?}"
+        );
+        assert!(
+            state.is_transfer_active("tf_conc"),
+            "primary stop_key must remain intact"
+        );
+        state.unregister_transfer_stop("tf_conc", &main_tok);
+    }
+
+    #[tokio::test]
+    async fn clock_skew_5min_preserves_causal_order_and_clamps_future_sync() {
+        let dir = TestDir::new("clock-skew-5min");
+        let (state, alice) = make_state(&dir.0, "Alice");
+        let bob_dir = TestDir::new("clock-skew-5min-bob");
+        let (_, bob) = make_state(&bob_dir.0, "Bob");
+        state
+            .record_verified_peer_cert(&bob.device_cert(), Some("Bob"), 1_000)
+            .await
+            .expect("record bob cert");
+
+        let now_ms = now_unix_ms();
+        let now_i64 = now_ms as i64;
+        let conv_id = state
+            .ensure_dm_conversation(&bob.user_id(), Some("Bob"), now_i64)
+            .await
+            .expect("ensure dm");
+        let bob_peer = ControlHandshakeInfo {
+            peer_user_id: bob.user_id(),
+            peer_device_id: bob.device_id(),
+            peer_cert: bob.device_cert(),
+            app_version: "0.1.1".to_string(),
+            capability_flags: lm_proto::CAP_DEFAULT_DESKTOP,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+
+        // M1: Alice sends at local T
+        let m1_sort = state.next_sort_ts(&conv_id, now_i64).await;
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m1_alice".to_string(),
+                    conv_id: conv_id.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Text,
+                    content: "M1 from Alice".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: now_i64,
+                    sort_ts: m1_sort,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert m1");
+
+        // M2: Bob replies while Bob's clock is 5 minutes (300_000 ms) behind Alice.
+        let m2_origin = now_ms.saturating_sub(300_000);
+        let _ = handle_incoming_chat(
+            &state,
+            &bob_peer,
+            ChatMessage {
+                msg_id: "m2_bob".to_string(),
+                conv_id: conv_id.clone(),
+                group_id: None,
+                sender_uid: bob.user_id(),
+                sender_did: bob.device_id(),
+                msg_type: MessageKind::Text,
+                content: "M2 from Bob (-5m)".to_string(),
+                reply_to_id: None,
+                mentions: Vec::new(),
+                mention_all: false,
+                is_auto_reply: false,
+                created_at_ms: m2_origin,
+            },
+        )
+        .await;
+
+        // M3: Alice sends again at T + 5ms.
+        let m3_origin = now_i64 + 5;
+        let m3_sort = state.next_sort_ts(&conv_id, m3_origin).await;
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m3_alice".to_string(),
+                    conv_id: conv_id.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Text,
+                    content: "M3 from Alice".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: m3_origin,
+                    sort_ts: m3_sort,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert m3");
+
+        // M4: Bob replies again at -5m + 10s (still far behind Alice's clock).
+        let m4_origin = now_ms.saturating_sub(290_000);
+        let _ = handle_incoming_chat(
+            &state,
+            &bob_peer,
+            ChatMessage {
+                msg_id: "m4_bob".to_string(),
+                conv_id: conv_id.clone(),
+                group_id: None,
+                sender_uid: bob.user_id(),
+                sender_did: bob.device_id(),
+                msg_type: MessageKind::Text,
+                content: "M4 from Bob (-4m50s)".to_string(),
+                reply_to_id: None,
+                mentions: Vec::new(),
+                mention_all: false,
+                is_auto_reply: false,
+                created_at_ms: m4_origin,
+            },
+        )
+        .await;
+
+        let mut msgs = state
+            .storage
+            .list_messages(conv_id.clone(), None, 20)
+            .await
+            .expect("list messages");
+        msgs.reverse();
+        assert_eq!(
+            msgs.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["m1_alice", "m2_bob", "m3_alice", "m4_bob"]
+        );
+        assert!(msgs[0].sort_ts < msgs[1].sort_ts);
+        assert!(msgs[1].sort_ts < msgs[2].sort_ts);
+        assert!(msgs[2].sort_ts < msgs[3].sort_ts);
+        assert_eq!(msgs[1].created_at, m2_origin as i64);
+        assert_eq!(msgs[3].created_at, m4_origin as i64);
+
+        let conv = state
+            .storage
+            .get_conversation(conv_id.clone())
+            .await
+            .expect("get conv")
+            .expect("conv exists");
+        assert_eq!(conv.last_msg_id.as_deref(), Some("m4_bob"));
+        assert_eq!(conv.last_msg_at, msgs[3].sort_ts);
+
+        // Historical SyncBatch with a far-future clock (+1 hour) must clamp sort_ts to <= local now
+        // while keeping raw `created_at` intact.
+        let future_origin = now_unix_ms() + 3_600_000;
+        let _ = state
+            .apply_sync_batch(
+                SyncBatch {
+                    scope: SyncScope::SelfAccount,
+                    messages: vec![ChatMessage {
+                        msg_id: "m_future_sync".to_string(),
+                        conv_id: conv_id.clone(),
+                        group_id: None,
+                        sender_uid: bob.user_id(),
+                        sender_did: bob.device_id(),
+                        msg_type: MessageKind::Text,
+                        content: "future skewed sync msg".to_string(),
+                        reply_to_id: None,
+                        mentions: Vec::new(),
+                        mention_all: false,
+                        is_auto_reply: false,
+                        created_at_ms: future_origin,
+                    }],
+                    read_receipts: Vec::new(),
+                    recalls: Vec::new(),
+                    has_more: false,
+                    next_since_ts_ms: future_origin,
+                    reactions: Vec::new(),
+                    card_actions: Vec::new(),
+                    raffle_actions: Vec::new(),
+                },
+                "self:bob",
+                bob.device_id(),
+            )
+            .await
+            .expect("apply future sync batch");
+        let future_rec = state
+            .storage
+            .get_message("m_future_sync".to_string())
+            .await
+            .expect("get future rec")
+            .expect("future rec exists");
+        assert_eq!(future_rec.created_at, future_origin as i64);
+        assert!(
+            future_rec.sort_ts <= (now_unix_ms() as i64) + 5_000,
+            "far-future SyncBatch message sort_ts must be clamped near local now"
+        );
+    }
+
+    #[tokio::test]
+    async fn historical_file_transfer_meta_sync_preserves_sort_ts_and_latest_conv_msg() {
+        let dir = TestDir::new("hist-file-meta-sync");
+        let (state, alice) = make_state(&dir.0, "Alice");
+        let alice_uid = alice.user_id();
+        let own_phone_did: DeviceId = [0x55u8; 32];
+
+        let now_ms = now_unix_ms();
+        let now_i64 = now_ms as i64;
+        state
+            .ensure_conversation_for_id(SELF_CONV_ID, now_i64)
+            .await
+            .expect("ensure self conv");
+
+        // Today's latest message already sits at the bottom of `self`.
+        let today_sort = state.next_sort_ts(SELF_CONV_ID, now_i64).await;
+        state
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_today".to_string(),
+                    conv_id: SELF_CONV_ID.to_string(),
+                    sender_uid: id_to_hex(&alice_uid),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Text,
+                    content: "今天最新消息".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Sent,
+                    created_at: now_i64,
+                    sort_ts: today_sort,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert today msg");
+
+        // A historical 2-day-old file card arrives via FileTransferMetaSync before SyncBatch.
+        let two_days_ago_ms = now_ms.saturating_sub(2 * 86_400_000);
+        let own_peer = ControlHandshakeInfo {
+            peer_user_id: alice_uid,
+            peer_device_id: own_phone_did,
+            peer_cert: alice.device_cert(),
+            app_version: "0.1.1".to_string(),
+            capability_flags: lm_proto::CAP_MULTI_DEVICE_FILE_PULL,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+        handle_incoming_file_transfer_meta_sync(
+            &state,
+            &own_peer,
+            FileTransferMetaSync {
+                items: vec![lm_proto::FileTransferMetaItem {
+                    transfer_id: "tf_hist_2d".to_string(),
+                    msg_id: "m_hist_2d".to_string(),
+                    conv_id: SELF_CONV_ID.to_string(),
+                    sender_uid: alice_uid,
+                    sender_did: own_phone_did,
+                    origin_peer_did: own_phone_did,
+                    file_name: "两天前归档.pdf".to_string(),
+                    rel_path: String::new(),
+                    total_size: 4096,
+                    chunk_size: DEFAULT_CHUNK_SIZE,
+                    blake3_hash: Some([0xAB; 32]),
+                    created_at_ms: two_days_ago_ms,
+                }],
+            },
+        )
+        .await;
+
+        let hist_rec = state
+            .storage
+            .get_message("m_hist_2d".to_string())
+            .await
+            .expect("get hist rec")
+            .expect("hist rec exists");
+        assert_eq!(hist_rec.created_at, two_days_ago_ms as i64);
+        assert_eq!(
+            hist_rec.sort_ts, two_days_ago_ms as i64,
+            "historical FileTransferMetaSync must preserve historical sort_ts"
+        );
+
+        let conv = state
+            .storage
+            .get_conversation(SELF_CONV_ID.to_string())
+            .await
+            .expect("get self conv")
+            .expect("self conv exists");
+        assert_eq!(conv.last_msg_id.as_deref(), Some("m_today"));
+        assert_eq!(conv.last_msg_at, today_sort);
+
+        let msgs = state
+            .storage
+            .list_messages(SELF_CONV_ID.to_string(), None, 10)
+            .await
+            .expect("list self msgs");
+        assert_eq!(
+            msgs.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            vec!["m_today", "m_hist_2d"]
+        );
+    }
+
+    #[tokio::test]
+    async fn typing_indicator_normalizes_dm_conv_id_and_preserves_group_conv_id() {
+        let dir_bob = TestDir::new("typing-bob");
+        let dir_alice = TestDir::new("typing-alice");
+        let (bob_state, bob) = make_state(&dir_bob.0, "Bob");
+        let (_alice_state, alice) = make_state(&dir_alice.0, "Alice");
+
+        let mut rx = bob_state.events_tx.subscribe();
+        let handler = CoreEphemeralHandler::new(Arc::clone(&bob_state));
+        let alice_peer = PeerCertIdentity {
+            dev_pk: alice.device_keypair().public_key(),
+            device_id: alice.device_id(),
+        };
+
+        // Alice sends a DM typing indicator addressed from her viewpoint: `dm:<Bob_uid>`.
+        let _ = handler
+            .handle_frame(
+                alice_peer,
+                EphemeralFrame::Typing(lm_proto::TypingIndicator {
+                    conv_id: dm_conv_id(&bob.user_id()),
+                    sender_uid: alice.user_id(),
+                    is_typing: true,
+                }),
+            )
+            .await;
+
+        match rx.recv().await.expect("dm typing event emitted") {
+            CoreEvent::TypingReceived {
+                conv_id,
+                sender_uid,
+                is_typing,
+            } => {
+                assert_eq!(conv_id, dm_conv_id(&alice.user_id()));
+                assert_eq!(sender_uid, alice.user_id());
+                assert!(is_typing);
+            }
+            other => panic!("unexpected event for dm typing: {other:?}"),
+        }
+
+        // Group typing indicator keeps its shared `grp:*` conversation ID intact.
+        let group_cid = group_conv_id("team_sync");
+        let _ = handler
+            .handle_frame(
+                alice_peer,
+                EphemeralFrame::Typing(lm_proto::TypingIndicator {
+                    conv_id: group_cid.clone(),
+                    sender_uid: alice.user_id(),
+                    is_typing: false,
+                }),
+            )
+            .await;
+
+        match rx.recv().await.expect("group typing event emitted") {
+            CoreEvent::TypingReceived {
+                conv_id,
+                sender_uid,
+                is_typing,
+            } => {
+                assert_eq!(conv_id, group_cid);
+                assert_eq!(sender_uid, alice.user_id());
+                assert!(!is_typing);
+            }
+            other => panic!("unexpected event for group typing: {other:?}"),
+        }
+    }
+}

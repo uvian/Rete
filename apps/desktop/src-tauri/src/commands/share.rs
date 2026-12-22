@@ -1,10 +1,9 @@
-//! V1.1-B Thin Tauri IPC commands for LAN read-only Shared Cabinet (`临时共享柜`).
-//!
-//! Strictly follows Headless Core + Thin UI: all path sandboxing, passcode verification,
-//! rate limiting, capability signaling, and Stream `0x02`/`0x03` transfers execute in `lm-core`.
-
 use std::path::PathBuf;
 
+use lm_core::web_share::{
+    DEFAULT_WEB_SHARE_MAX_UPLOAD_BYTES, DEFAULT_WEB_SHARE_TTL_SECS, ReceivedWebFile,
+    SharedDownloadFile, WebShareLanIp, WebShareStartConfig, WebShareStatus, lan_ips_from_nics,
+};
 use lm_core::{
     LocalShareCabinetSnapshot, PasscodeUpdate, RemoteShareCabinetInfo, ShareBatchPullItemResult,
     SharePullStartResult, UpsertShareCabinetInput, hex_to_id, humanize_share_error, id_to_hex,
@@ -14,8 +13,10 @@ use lm_proto::{ShareEntry, ShareErrorCode};
 use lm_storage::ShareVisibility;
 use serde::{Deserialize, Serialize};
 use tauri::State;
+use tracing::info;
 
 use crate::dto::UiConnectionKind;
+use crate::qr::encode_qr_svg;
 use crate::state::DesktopAppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -385,4 +386,196 @@ pub async fn pull_remote_share_files_batch(
         .pull_remote_share_files_batch(did, share_id, rel_paths, passcode)
         .await
         .map_err(err_str)
+}
+
+// ---------------------------------------------------------------------------
+// 2. On-Demand LAN Temporary Web File Share Commands
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WebShareStatusDto {
+    pub active: bool,
+    pub url: Option<String>,
+    pub qr_svg: Option<String>,
+    pub selected_ip: Option<String>,
+    pub available_ips: Vec<WebShareLanIp>,
+    pub port: Option<u16>,
+    pub expires_at_ms: Option<i64>,
+    pub remaining_secs: u64,
+    pub ttl_secs: u64,
+    pub max_upload_bytes: u64,
+    pub recv_dir: String,
+    pub shared_files: Vec<SharedDownloadFile>,
+    pub received_files: Vec<ReceivedWebFile>,
+}
+
+fn enrich_web_share_status(
+    status: WebShareStatus,
+    fallback_ips: Vec<WebShareLanIp>,
+    recv_dir: String,
+) -> WebShareStatusDto {
+    let qr_svg = status.url.as_deref().and_then(|u| encode_qr_svg(u).ok());
+    let available_ips = if status.available_ips.is_empty() {
+        fallback_ips
+    } else {
+        status.available_ips
+    };
+    WebShareStatusDto {
+        active: status.active,
+        url: status.url,
+        qr_svg,
+        selected_ip: status.selected_ip,
+        available_ips,
+        port: status.port,
+        expires_at_ms: status.expires_at_ms,
+        remaining_secs: status.remaining_secs,
+        ttl_secs: status.ttl_secs,
+        max_upload_bytes: status.max_upload_bytes,
+        recv_dir,
+        shared_files: status.shared_files,
+        received_files: status.received_files,
+    }
+}
+
+fn resolve_effective_recv_dir(state: &DesktopAppState) -> PathBuf {
+    let cfg = state.config_snapshot();
+    state
+        .core
+        .storage()
+        .layout()
+        .recv_files_dir(cfg.storage.recv_dir.as_deref())
+}
+
+#[tauri::command]
+pub async fn get_web_share_status(
+    state: State<'_, DesktopAppState>,
+) -> Result<WebShareStatusDto, String> {
+    let nic_snap = state.core.nic_snapshot();
+    let fallback_ips = lan_ips_from_nics(&nic_snap.nics);
+    let recv_dir = resolve_effective_recv_dir(&state)
+        .to_string_lossy()
+        .into_owned();
+    Ok(enrich_web_share_status(
+        state.web_share.status(),
+        fallback_ips,
+        recv_dir,
+    ))
+}
+
+#[tauri::command]
+pub async fn start_web_share(
+    state: State<'_, DesktopAppState>,
+    ttl_minutes: Option<u64>,
+    max_upload_mb: Option<u64>,
+    preferred_ip: Option<String>,
+) -> Result<WebShareStatusDto, String> {
+    let nic_snap = state.core.nic_snapshot();
+    let available_ips = lan_ips_from_nics(&nic_snap.nics);
+    if available_ips.is_empty() {
+        return Err("未检测到可用的局域网物理网卡，请检查有线或无线网络连接后重试".to_string());
+    }
+
+    let cfg_snap = state.config_snapshot();
+    let recv_dir = resolve_effective_recv_dir(&state);
+    let host_name = state.core.device_name().to_string();
+
+    let mut start_cfg =
+        WebShareStartConfig::new(host_name, recv_dir.clone(), available_ips.clone());
+    start_cfg.preferred_ip = preferred_ip;
+    start_cfg.ttl_secs = ttl_minutes
+        .map(|m| m.clamp(1, 120).saturating_mul(60))
+        .unwrap_or(DEFAULT_WEB_SHARE_TTL_SECS);
+    start_cfg.max_upload_bytes = max_upload_mb
+        .map(|mb| mb.clamp(10, 4096).saturating_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_WEB_SHARE_MAX_UPLOAD_BYTES);
+    start_cfg.disk_free_reserve_mb = cfg_snap.storage.disk_free_reserve_mb;
+    start_cfg.tz_offset_minutes = cfg_snap.general.tz_offset_minutes;
+
+    let status = state
+        .web_share
+        .start(start_cfg)
+        .await
+        .map_err(|e| format!("启动扫码传文件失败：{e}"))?;
+
+    info!(
+        port = ?status.port,
+        selected_ip = ?status.selected_ip,
+        ttl_secs = status.ttl_secs,
+        "Desktop started temporary LAN web share"
+    );
+
+    Ok(enrich_web_share_status(
+        status,
+        available_ips,
+        recv_dir.to_string_lossy().into_owned(),
+    ))
+}
+
+#[tauri::command]
+pub async fn stop_web_share(
+    state: State<'_, DesktopAppState>,
+) -> Result<WebShareStatusDto, String> {
+    let _ = state.web_share.stop();
+    get_web_share_status(state).await
+}
+
+#[tauri::command]
+pub async fn web_share_select_ip(
+    state: State<'_, DesktopAppState>,
+    ip: String,
+) -> Result<WebShareStatusDto, String> {
+    let status = state
+        .web_share
+        .select_ip(&ip)
+        .map_err(|e| format!("切换局域网地址失败：{e}"))?;
+    let nic_snap = state.core.nic_snapshot();
+    let recv_dir = resolve_effective_recv_dir(&state)
+        .to_string_lossy()
+        .into_owned();
+    Ok(enrich_web_share_status(
+        status,
+        lan_ips_from_nics(&nic_snap.nics),
+        recv_dir,
+    ))
+}
+
+#[tauri::command]
+pub async fn web_share_add_files(
+    state: State<'_, DesktopAppState>,
+    paths: Vec<String>,
+) -> Result<WebShareStatusDto, String> {
+    let file_paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let status = state
+        .web_share
+        .add_shared_files(file_paths)
+        .map_err(|e| format!("添加分享文件失败：{e}"))?;
+    let nic_snap = state.core.nic_snapshot();
+    let recv_dir = resolve_effective_recv_dir(&state)
+        .to_string_lossy()
+        .into_owned();
+    Ok(enrich_web_share_status(
+        status,
+        lan_ips_from_nics(&nic_snap.nics),
+        recv_dir,
+    ))
+}
+
+#[tauri::command]
+pub async fn web_share_remove_file(
+    state: State<'_, DesktopAppState>,
+    file_id: String,
+) -> Result<WebShareStatusDto, String> {
+    let status = state
+        .web_share
+        .remove_shared_file(&file_id)
+        .map_err(|e| format!("移除分享文件失败：{e}"))?;
+    let nic_snap = state.core.nic_snapshot();
+    let recv_dir = resolve_effective_recv_dir(&state)
+        .to_string_lossy()
+        .into_owned();
+    Ok(enrich_web_share_status(
+        status,
+        lan_ips_from_nics(&nic_snap.nics),
+        recv_dir,
+    ))
 }

@@ -1,36 +1,285 @@
-//! Fix-5 Tauri IPC commands:
-//! - Local Clipboard History (FTS5 search, pin, delete, clear, OS clipboard write-back, monitor toggle)
-//! - Quick Phrases Library (CRUD, categories, usage counter, starter templates)
-//! - Collaborative Micro-App Cards (Strong-Ack Notice, Poll, Jielong)
-
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use lm_core::{BlindBoxRevealMode, PollMode, RaffleSubMode, SendMessageReport};
+use lm_core::{BlindBoxRevealMode, LimesCore, PollMode, RaffleSubMode, SendMessageReport};
 use lm_proto::CardActionKind;
-use lm_storage::{ClipboardContentKind, ClipboardHistoryRecord, QuickPhraseRecord};
+use lm_storage::{
+    ClipboardContentKind, ClipboardHistoryRecord, CustomStickerRecord, QuickPhraseRecord,
+};
 use tauri::{AppHandle, Emitter, State};
 use tracing::debug;
 
+use super::{err_str, files::read_avatar_by_hash, now_unix_ms, send_single_path_to_conv};
 use crate::clipboard::{
     write_png_to_system_clipboard_with_seq, write_text_to_system_clipboard_with_seq,
 };
-use crate::commands::send_single_path_to_conv;
-use crate::dto::{ClipboardEntryDto, ClipboardMonitorStatusDto, QuickPhraseDto};
+use crate::dto::{
+    ClipboardEntryDto, ClipboardMonitorStatusDto, CustomStickerDto, QuickPhraseDto,
+};
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::state::DesktopAppState;
 
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+// ---------------------------------------------------------------------------
+// 6. Fix-4: Telegram-Style Reactions & Offline Custom Sticker Library
+// ---------------------------------------------------------------------------
+
+fn detect_sticker_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else {
+        None
+    }
 }
 
-fn err_str(err: impl std::fmt::Display) -> String {
-    crate::errors::humanize_error_msg(err)
+fn sticker_record_to_dto(rec: CustomStickerRecord) -> CustomStickerDto {
+    CustomStickerDto {
+        sticker_id: rec.sticker_id,
+        cas_hash: rec.cas_hash,
+        name: rec.name,
+        mime_type: rec.mime_type,
+        width: rec.width,
+        height: rec.height,
+        sort_order: rec.sort_order,
+        created_at: rec.created_at,
+    }
 }
+
+async fn store_sticker_bytes_inner(
+    core: &LimesCore,
+    mut raw_bytes: Vec<u8>,
+    name: String,
+) -> Result<CustomStickerDto, String> {
+    if raw_bytes.is_empty() {
+        return Err("表情图片内容为空".to_string());
+    }
+    let Some(mut mime) = detect_sticker_mime(&raw_bytes) else {
+        return Err("仅支持 PNG、JPG、WebP 或 GIF 格式的图片".to_string());
+    };
+
+    // If a regular static image exceeds the 2 MiB sticker cap (e.g., saving a large chat photo
+    // to the sticker library), automatically downscale it to <= 320px PNG.
+    if raw_bytes.len() > lm_core::MAX_STICKER_BYTES {
+        if mime == "image/gif" {
+            return Err("动图表情体积不能超过 2 MB".to_string());
+        }
+        let converted = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            let img =
+                image::load_from_memory(&raw_bytes).map_err(|e| format!("解析图片失败: {e}"))?;
+            let resized = img.resize(320, 320, image::imageops::FilterType::Triangle);
+            let mut out = Vec::new();
+            let encoder = image::codecs::png::PngEncoder::new(&mut out);
+            let rgba = resized.to_rgba8();
+            image::ImageEncoder::write_image(
+                encoder,
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| format!("压缩表情失败: {e}"))?;
+            Ok(out)
+        })
+        .await
+        .map_err(err_str)??;
+        raw_bytes = converted;
+        mime = "image/png";
+    }
+
+    if raw_bytes.len() > lm_core::MAX_STICKER_BYTES {
+        return Err("表情图片超过 2 MB 限制".to_string());
+    }
+
+    let bytes_for_dim = raw_bytes.clone();
+    let (width, height) = tokio::task::spawn_blocking(move || {
+        image::ImageReader::new(std::io::Cursor::new(&bytes_for_dim))
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.into_dimensions().ok())
+            .unwrap_or((128, 128))
+    })
+    .await
+    .unwrap_or((128, 128));
+
+    let now_ms = now_unix_ms();
+    let (cas_rec, _) = core
+        .storage()
+        .put_cas_object(raw_bytes, mime.to_string(), true, now_ms)
+        .await
+        .map_err(err_str)?;
+
+    let clean_name: String = name.trim().chars().take(24).collect();
+    let saved = core
+        .storage()
+        .upsert_custom_sticker(CustomStickerRecord {
+            sticker_id: ulid::Ulid::new().to_string(),
+            cas_hash: cas_rec.hash,
+            name: clean_name,
+            mime_type: mime.to_string(),
+            width,
+            height,
+            sort_order: 0,
+            created_at: now_ms,
+        })
+        .await
+        .map_err(err_str)?;
+
+    Ok(sticker_record_to_dto(saved))
+}
+
+
+#[tauri::command]
+pub async fn list_custom_stickers(
+    state: State<'_, DesktopAppState>,
+) -> Result<Vec<CustomStickerDto>, String> {
+    let rows = state
+        .core
+        .storage()
+        .list_custom_stickers()
+        .await
+        .map_err(err_str)?;
+    Ok(rows.into_iter().map(sticker_record_to_dto).collect())
+}
+
+#[tauri::command]
+pub async fn upload_custom_sticker(
+    state: State<'_, DesktopAppState>,
+    path: Option<String>,
+    bytes: Option<Vec<u8>>,
+    name: Option<String>,
+) -> Result<CustomStickerDto, String> {
+    let (raw_bytes, inferred_name) = if let Some(b) = bytes {
+        (b, name.unwrap_or_default())
+    } else if let Some(p_str) = path {
+        let p = PathBuf::from(&p_str);
+        if !p.is_file() {
+            return Err(format!("表情文件不存在: {p_str}"));
+        }
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let data = tokio::fs::read(&p).await.map_err(err_str)?;
+        (data, name.unwrap_or(stem))
+    } else {
+        return Err("请提供本地表情图片".to_string());
+    };
+
+    store_sticker_bytes_inner(&state.core, raw_bytes, inferred_name).await
+}
+
+#[tauri::command]
+pub async fn save_message_image_as_sticker(
+    state: State<'_, DesktopAppState>,
+    cas_hash: Option<String>,
+    local_path: Option<String>,
+    name: Option<String>,
+) -> Result<CustomStickerDto, String> {
+    let core = &state.core;
+    if let Some(hash) = cas_hash.filter(|h| !h.trim().is_empty()) {
+        let trimmed = hash.trim().to_string();
+        let found = core
+            .storage()
+            .get_cas_object(trimmed, now_unix_ms())
+            .await
+            .map_err(err_str)?;
+        if let Some((_, bytes)) = found {
+            return store_sticker_bytes_inner(core, bytes, name.unwrap_or_default()).await;
+        }
+    }
+
+    if let Some(p_str) = local_path.filter(|p| !p.trim().is_empty()) {
+        let p = PathBuf::from(&p_str);
+        if !p.is_file() {
+            return Err("原图片文件已不存在，无法保存到表情库".to_string());
+        }
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let data = tokio::fs::read(&p).await.map_err(err_str)?;
+        return store_sticker_bytes_inner(core, data, name.unwrap_or(stem)).await;
+    }
+
+    Err("未找到可保存的图片内容".to_string())
+}
+
+#[tauri::command]
+pub async fn delete_custom_sticker(
+    state: State<'_, DesktopAppState>,
+    sticker_id: String,
+) -> Result<bool, String> {
+    state
+        .core
+        .storage()
+        .delete_custom_sticker(sticker_id)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn reorder_custom_stickers(
+    state: State<'_, DesktopAppState>,
+    ordered_ids: Vec<String>,
+) -> Result<(), String> {
+    state
+        .core
+        .storage()
+        .reorder_custom_stickers(ordered_ids)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn send_custom_sticker(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+    sticker_id: String,
+    reply_to_id: Option<String>,
+) -> Result<SendMessageReport, String> {
+    let core = &state.core;
+    let Some(sticker) = core
+        .storage()
+        .get_custom_sticker(sticker_id.clone())
+        .await
+        .map_err(err_str)?
+    else {
+        return Err("所选表情不存在或已被删除".to_string());
+    };
+    let report = core
+        .send_sticker_message(
+            conv_id,
+            sticker.cas_hash,
+            sticker.name,
+            sticker.mime_type,
+            sticker.width,
+            sticker.height,
+            reply_to_id,
+        )
+        .await
+        .map_err(err_str)?;
+    if let Err(err) = core.storage().delete_draft(report.conv_id.clone()).await {
+        debug!(%err, "failed clearing draft after send_custom_sticker");
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn read_cas_media_by_hash(
+    state: State<'_, DesktopAppState>,
+    hash: String,
+) -> Result<Option<String>, String> {
+    read_avatar_by_hash(state, hash).await
+}
+
 
 fn clip_record_to_dto(rec: ClipboardHistoryRecord) -> ClipboardEntryDto {
     ClipboardEntryDto {
