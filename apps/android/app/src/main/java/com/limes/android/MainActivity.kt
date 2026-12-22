@@ -312,6 +312,7 @@ private fun ReteAppRoot(
 
     var openPastePairingSignal by remember { mutableIntStateOf(0) }
     var refreshDevicesSignal by remember { mutableIntStateOf(0) }
+    var seenPendingTransferIds by remember { mutableStateOf(emptySet<String>()) }
     var rotatedRecoveryCode by remember { mutableStateOf<String?>(null) }
     var rotatedRecoveryAck by remember { mutableStateOf(false) }
     // Do not compose chat/contact UI on cold start until App Lock has been unlocked at least once.
@@ -401,6 +402,12 @@ private fun ReteAppRoot(
                 composable("tabs") {
                     ReteTabsHost(
                         uiState = uiState,
+                        seenPendingTransferIds = seenPendingTransferIds,
+                        onMarkPendingTransfersSeen = { ids ->
+                            if (!seenPendingTransferIds.containsAll(ids)) {
+                                seenPendingTransferIds = seenPendingTransferIds + ids
+                            }
+                        },
                         onOpenChat = ::openChat,
                         onOpenSharedCabinets = { navController.navigate(ROUTE_SHARED_CABINETS) },
                         onOpenQrScanner = { navController.navigate(ROUTE_QR_SCANNER) },
@@ -538,6 +545,8 @@ private fun ReteAppRoot(
 @Composable
 private fun ReteTabsHost(
     uiState: ReteUiState,
+    seenPendingTransferIds: Set<String>,
+    onMarkPendingTransfersSeen: (Set<String>) -> Unit,
     onOpenChat: (convId: String, title: String) -> Unit,
     onOpenSharedCabinets: () -> Unit,
     onOpenQrScanner: () -> Unit,
@@ -549,13 +558,22 @@ private fun ReteTabsHost(
     val currentRoute = backStack?.destination?.route ?: ReteTab.Messages.route
     val currentTab = ReteTab.entries.firstOrNull { it.route == currentRoute } ?: ReteTab.Messages
 
+    LaunchedEffect(currentTab, uiState.promptedTransferIds) {
+        if (currentTab == ReteTab.Transfers && uiState.promptedTransferIds.isNotEmpty()) {
+            onMarkPendingTransfersSeen(uiState.promptedTransferIds)
+        }
+    }
+
     val unreadTotal = uiState.conversations
         .filter { !it.isMuted }
         .sumOf { it.unreadCount.coerceAtLeast(0L) }
     val activeTransfers = uiState.transfers.count {
-        it.state == FfiTransferState.PENDING_MANUAL ||
-            it.state == FfiTransferState.QUEUED ||
-            it.state == FfiTransferState.TRANSFERRING
+        it.state == FfiTransferState.QUEUED ||
+            it.state == FfiTransferState.TRANSFERRING ||
+            (it.state == FfiTransferState.PENDING_MANUAL &&
+                it.transferId in uiState.promptedTransferIds &&
+                it.transferId !in uiState.dismissedTransferIds &&
+                it.transferId !in seenPendingTransferIds)
     }
 
     Scaffold(

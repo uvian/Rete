@@ -23,6 +23,7 @@ import com.limes.android.ffi.FfiMediaItem
 import com.limes.android.ffi.FfiMediaKindFilter
 import com.limes.android.ffi.FfiMessage
 import com.limes.android.ffi.FfiMessageReaction
+import com.limes.android.ffi.FfiMessageType
 import com.limes.android.ffi.FfiMultiDeviceFileMode
 import com.limes.android.ffi.FfiMultiDeviceFilePolicy
 import com.limes.android.ffi.FfiNetworkStatus
@@ -190,12 +191,27 @@ object ReteEngineHolder {
                 is FfiCoreEvent.ShareCabinetsUpdated,
                 -> refreshCoordinator.requestSnapshot(immediate = false)
 
-                is FfiCoreEvent.MessageReceived,
-                is FfiCoreEvent.MessageStatusUpdated,
+                is FfiCoreEvent.MessageReceived -> {
+                    refreshCoordinator.requestConversations(immediate = false)
+                    when (event.message.msgType) {
+                        FfiMessageType.FILE,
+                        FfiMessageType.IMAGE,
+                        FfiMessageType.FOLDER,
+                        -> refreshCoordinator.requestTransfers(immediate = false)
+                        else -> Unit
+                    }
+                }
+
                 is FfiCoreEvent.MessageRecalled,
+                is FfiCoreEvent.SyncCompleted,
+                -> {
+                    refreshCoordinator.requestConversations(immediate = false)
+                    refreshCoordinator.requestTransfers(immediate = false)
+                }
+
+                is FfiCoreEvent.MessageStatusUpdated,
                 is FfiCoreEvent.ReadReceiptReceived,
                 is FfiCoreEvent.CardUpdated,
-                is FfiCoreEvent.SyncCompleted,
                 -> refreshCoordinator.requestConversations(immediate = false)
 
                 is FfiCoreEvent.FileOfferPending,

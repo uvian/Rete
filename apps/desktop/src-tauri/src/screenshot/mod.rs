@@ -59,9 +59,10 @@ pub fn close_all_pins() {
 
 /// Starts a native Win32 screenshot capture session on a dedicated OS thread.
 ///
-/// When `hide_main` is true (`Ctrl+Alt+Shift+A`), temporarily hides the Limes main window and
-/// waits `120ms` for Windows DWM composition refresh before capturing so there is zero ghosting,
-/// then restores the main window automatically when the capture finishes or cancels.
+/// When `hide_main` is true (`Ctrl+Alt+Shift+A`), disables DWM transitions on the Limes main window,
+/// hides it, polls until it is no longer visible, flushes DWM composition frames before capturing
+/// so there is zero ghosting, then restores the main window and DWM transitions automatically when
+/// the capture finishes or cancels.
 pub fn start_screenshot_session(app: AppHandle, hide_main: bool) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -71,6 +72,10 @@ pub fn start_screenshot_session(app: AppHandle, hide_main: bool) -> Result<(), S
 
     #[cfg(target_os = "windows")]
     {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
         if CAPTURE_IN_PROGRESS
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -85,6 +90,7 @@ pub fn start_screenshot_session(app: AppHandle, hide_main: bool) -> Result<(), S
                 struct ActiveGuard<'a> {
                     app: &'a AppHandle,
                     restore_main: bool,
+                    transitions_disabled: bool,
                 }
                 impl Drop for ActiveGuard<'_> {
                     fn drop(&mut self) {
@@ -93,22 +99,56 @@ pub fn start_screenshot_session(app: AppHandle, hide_main: bool) -> Result<(), S
                         {
                             let _ = main_win.show();
                         }
+                        if self.transitions_disabled {
+                            self.transitions_disabled = false;
+                            if let Some(main_win) = self.app.get_webview_window(MAIN_WINDOW_LABEL)
+                                && let Ok(hwnd) = main_win.hwnd()
+                            {
+                                set_dwm_transitions_disabled(hwnd.0 as HWND, false);
+                            }
+                        }
                         CAPTURE_IN_PROGRESS.store(false, Ordering::Release);
                     }
                 }
                 let mut guard = ActiveGuard {
                     app: &app,
                     restore_main: false,
+                    transitions_disabled: false,
                 };
 
-                // Optionally hide main window and wait 120ms for DWM refresh so Limes doesn't occlude the desktop.
+                // Optionally disable DWM fade-out transitions, hide the main window, poll visibility,
+                // and flush DWM composition so Limes leaves zero ghosting in the captured frame.
                 if hide_main
                     && let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL)
                     && main_win.is_visible().unwrap_or(false)
-                    && main_win.hide().is_ok()
                 {
-                    guard.restore_main = true;
-                    std::thread::sleep(Duration::from_millis(120));
+                    let hwnd = main_win.hwnd().ok().map(|h| h.0 as HWND);
+                    if let Some(h) = hwnd {
+                        set_dwm_transitions_disabled(h, true);
+                        guard.transitions_disabled = true;
+                    }
+                    if main_win.hide().is_ok() {
+                        guard.restore_main = true;
+                        if let Some(h) = hwnd {
+                            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+                            // SAFETY: `h` is the live main window handle obtained from `WebviewWindow::hwnd()`.
+                            while unsafe { IsWindowVisible(h) } != 0
+                                && std::time::Instant::now() < deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        for _ in 0..3 {
+                            // SAFETY: `DwmFlush` synchronizes with DWM composition updates.
+                            unsafe {
+                                let _ = DwmFlush();
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(60));
+                    } else if let Some(h) = hwnd {
+                        guard.transitions_disabled = false;
+                        set_dwm_transitions_disabled(h, false);
+                    }
                 }
 
                 let capture = match capture_win::capture_virtual_desktop() {
@@ -172,6 +212,12 @@ pub fn start_screenshot_session(app: AppHandle, hide_main: bool) -> Result<(), S
                     guard.restore_main = false;
                     if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
                         let _ = main_win.show();
+                        if guard.transitions_disabled {
+                            guard.transitions_disabled = false;
+                            if let Ok(hwnd) = main_win.hwnd() {
+                                set_dwm_transitions_disabled(hwnd.0 as HWND, false);
+                            }
+                        }
                     }
                 } else if outcome_wants_main {
                     guard.restore_main = false;
@@ -221,6 +267,26 @@ pub fn pin_rgba_to_screen(
             screen_y: y,
             callback,
         })
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn set_dwm_transitions_disabled(hwnd: windows_sys::Win32::Foundation::HWND, disabled: bool) {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::BOOL;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+    };
+    let val: BOOL = if disabled { 1 } else { 0 };
+    // SAFETY: `hwnd` is a live window handle obtained from `WebviewWindow::hwnd()` and `val`
+    // outlives the synchronous `DwmSetWindowAttribute` call with exact byte size.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            (&val as *const BOOL).cast::<c_void>(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
     }
 }
 

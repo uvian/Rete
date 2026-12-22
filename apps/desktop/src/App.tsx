@@ -100,6 +100,9 @@ export function App() {
   const [dismissedTransferIds, setDismissedTransferIds] = useState<Set<string>>(
     () => new Set(),
   );
+  const [seenPendingTransferIds, setSeenPendingTransferIds] = useState<
+    Set<string>
+  >(() => new Set());
   const [multiDeviceEventTick, setMultiDeviceEventTick] = useState(0);
   const [openAppLockOnSettings, setOpenAppLockOnSettings] = useState(false);
   const [jumpTargetMsgId, setJumpTargetMsgId] = useState<string | null>(null);
@@ -482,6 +485,23 @@ export function App() {
     };
   }, [activeTab, activeConvId]);
 
+  useEffect(() => {
+    if (activeTab !== "transfers" || promptedTransferIds.size === 0) return;
+    setSeenPendingTransferIds((prev) => {
+      let changed = false;
+      for (const id of promptedTransferIds) {
+        if (!prev.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set(prev);
+      for (const id of promptedTransferIds) next.add(id);
+      return next;
+    });
+  }, [activeTab, promptedTransferIds]);
+
   const coreHandlersRef = useRef<CoreEventHandlers>({
     loadConversationMessages: convData.loadConversationMessages,
     notify,
@@ -615,11 +635,19 @@ export function App() {
     () =>
       (snapshot?.transfers ?? []).filter(
         (t) =>
-          t.state === "pending_manual" ||
           t.state === "queued" ||
-          t.state === "transferring",
+          t.state === "transferring" ||
+          (t.state === "pending_manual" &&
+            promptedTransferIds.has(t.transfer_id) &&
+            !dismissedTransferIds.has(t.transfer_id) &&
+            !seenPendingTransferIds.has(t.transfer_id)),
       ).length,
-    [snapshot?.transfers],
+    [
+      snapshot?.transfers,
+      promptedTransferIds,
+      dismissedTransferIds,
+      seenPendingTransferIds,
+    ],
   );
 
   if (loadError) {
