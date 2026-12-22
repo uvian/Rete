@@ -29,7 +29,7 @@ use lm_storage::{
     verify_app_lock_password,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::{info, warn};
 
 use crate::commands::{build_peer_name_map, hydrate_messages};
@@ -1279,11 +1279,12 @@ pub fn get_app_settings(state: State<'_, DesktopAppState>) -> Result<AppSettings
 }
 
 #[tauri::command]
-pub fn update_app_settings(
+pub async fn update_app_settings(
     app: AppHandle,
     state: State<'_, DesktopAppState>,
     patch: UpdateAppSettingsPatch,
 ) -> Result<AppSettingsDto, String> {
+    let _settings_guard = state.settings_write_lock.lock().await;
     let mut cfg = state.config_snapshot();
     let mut theme_changed = false;
     let mut appearance_changed = false;
@@ -1482,24 +1483,34 @@ pub fn update_app_settings(
     let hide_preview_enabled_now =
         patch.hide_preview == Some(true) && !prev_cfg.notifications.hide_preview;
 
-    // Apply HKCU autostart BEFORE persisting `limes.toml` so a policy/registry denial never
-    // leaves app config out of sync with actual OS startup state.
-    if autostart_changed {
-        set_windows_autostart(cfg.general.auto_start, cfg.general.silent_start_to_tray)?;
-    }
-
     // Preserve latest synced multi-device file policy so saving unrelated settings never clobbers it.
     cfg.multi_device_file = state.core.get_multi_device_file_policy();
 
-    // Persist atomically to `<DataDir>/limes.toml`
-    if let Err(err) = state.core.storage().save_config(&cfg) {
-        if autostart_changed
-            && let Err(rb_err) = set_windows_autostart(prev_auto_start, prev_silent)
-        {
-            warn!(%rb_err, "failed rolling back autostart registry after config save error");
+    // Offload HKCU autostart registry mutations and atomic `limes.toml` persistence to blocking pool.
+    let storage = state.core.storage().clone();
+    let cfg_to_save = cfg.clone();
+    let next_auto_start = cfg.general.auto_start;
+    let next_silent = cfg.general.silent_start_to_tray;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        // Apply HKCU autostart BEFORE persisting `limes.toml` so a policy/registry denial never
+        // leaves app config out of sync with actual OS startup state.
+        if autostart_changed {
+            set_windows_autostart(next_auto_start, next_silent)?;
         }
-        return Err(err_str(err));
-    }
+
+        // Persist atomically to `<DataDir>/limes.toml`
+        if let Err(err) = storage.save_config(&cfg_to_save) {
+            if autostart_changed
+                && let Err(rb_err) = set_windows_autostart(prev_auto_start, prev_silent)
+            {
+                warn!(%rb_err, "failed rolling back autostart registry after config save error");
+            }
+            return Err(err_str(err));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(err_str)??;
     state.replace_config(cfg.clone());
 
     if hide_preview_enabled_now {
@@ -1549,10 +1560,19 @@ pub fn update_app_settings(
     }
     if shortcuts_changed {
         state.sync_shortcut_menu_labels();
-        if let Ok(guard) = state.hotkeys.lock()
-            && let Some(mgr) = guard.as_ref()
+        let app_for_hotkeys = app.clone();
+        let next_shortcuts = cfg.shortcuts.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            let st = app_for_hotkeys.state::<DesktopAppState>();
+            if let Ok(guard) = st.hotkeys.lock()
+                && let Some(mgr) = guard.as_ref()
+            {
+                mgr.update(next_shortcuts);
+            }
+        })
+        .await
         {
-            mgr.update(cfg.shortcuts.clone());
+            warn!(%err, "failed updating global hotkeys in blocking worker");
         }
     }
 

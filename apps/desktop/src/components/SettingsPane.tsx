@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -63,15 +63,30 @@ import type {
   UpdateAppSettingsPatch,
   UpdateStatusDto,
 } from "../types/limes";
-import {
-  AppLockManageModal,
-  AutoReplyModal,
-  DevicesAndPairingModal,
-  StorageAndBackupModal,
-  StorageLocationModal,
-} from "./SettingsModals";
 import { Avatar } from "./ui/Avatar";
 import { BrandLogo } from "./ui/BrandLogo";
+
+const AppLockManageModal = lazy(() =>
+  import("./SettingsModals").then((m) => ({ default: m.AppLockManageModal })),
+);
+const AutoReplyModal = lazy(() =>
+  import("./SettingsModals").then((m) => ({ default: m.AutoReplyModal })),
+);
+const DevicesAndPairingModal = lazy(() =>
+  import("./SettingsModals").then((m) => ({
+    default: m.DevicesAndPairingModal,
+  })),
+);
+const StorageAndBackupModal = lazy(() =>
+  import("./SettingsModals").then((m) => ({
+    default: m.StorageAndBackupModal,
+  })),
+);
+const StorageLocationModal = lazy(() =>
+  import("./SettingsModals").then((m) => ({
+    default: m.StorageLocationModal,
+  })),
+);
 
 export type SettingsCategory =
   | "account"
@@ -4090,7 +4105,7 @@ export function SettingsPane({
   };
 
   const modals = (
-    <>
+    <Suspense fallback={null}>
       {devicesModalOpen ? (
         <DevicesAndPairingModal
           hasMasterUserKey={selfProfile.has_master_user_key}
@@ -4140,7 +4155,7 @@ export function SettingsPane({
           onNotify={onNotify}
         />
       ) : null}
-    </>
+    </Suspense>
   );
 
   const activeCategoryLabel =

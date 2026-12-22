@@ -30,6 +30,9 @@ pub struct DesktopAppState {
     pub core: Arc<LimesCore>,
     pub data_dir: PathBuf,
     pub config: RwLock<LimesConfig>,
+    /// Serializes async read-modify-save-replace cycles in `update_app_settings` to prevent
+    /// lost updates and concurrent atomic `limes.toml` rename collisions on Windows.
+    pub settings_write_lock: tokio::sync::Mutex<()>,
     pub allow_exit: Arc<AtomicBool>,
     pub exiting: Arc<AtomicBool>,
     pub relay_menu_item: Mutex<Option<MenuItem<Wry>>>,
@@ -157,6 +160,7 @@ impl DesktopAppState {
             core,
             data_dir,
             config: RwLock::new(config),
+            settings_write_lock: tokio::sync::Mutex::new(()),
             allow_exit: Arc::new(AtomicBool::new(false)),
             exiting: Arc::new(AtomicBool::new(false)),
             relay_menu_item: Mutex::new(None),

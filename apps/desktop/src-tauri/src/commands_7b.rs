@@ -16,7 +16,7 @@ const MAX_PIN_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_PIN_INIT_DIM: u32 = 1600;
 
 #[tauri::command]
-pub fn start_screenshot(app: AppHandle, hide_main: Option<bool>) -> Result<(), String> {
+pub async fn start_screenshot(app: AppHandle, hide_main: Option<bool>) -> Result<(), String> {
     start_screenshot_session(app, hide_main.unwrap_or(false))
 }
 

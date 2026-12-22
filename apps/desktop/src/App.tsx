@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AlertCircle, ArrowUpCircle, CheckCircle2, X } from "lucide-react";
 import { AppLockScreen } from "./components/AppLockScreen";
 import { AvatarCropModal } from "./components/AvatarCropModal";
@@ -20,19 +28,31 @@ import {
   OcrResultModal,
   type OcrTargetRequest,
 } from "./components/OcrResultModal";
-import {
-  SettingsPane,
-  type SettingsCategory,
-} from "./components/SettingsPane";
-import { ToolsPane, type WorkbenchSection } from "./components/ToolsPane";
-import { TransferCenterPane } from "./components/TransferCenterPane";
+import type { SettingsCategory } from "./components/SettingsPane";
+import type { WorkbenchSection } from "./components/ToolsPane";
 import { BrandLogo } from "./components/ui/BrandLogo";
 import type { TypingUserEntry } from "./components/ui/TypingDots";
-import {
-  UnifiedSearchModal,
-  type UnifiedSearchTab,
-} from "./components/UnifiedSearchModal";
+import type { UnifiedSearchTab } from "./components/UnifiedSearchModal";
 import { WindowControls } from "./components/WindowControls";
+
+const SettingsPane = lazy(() =>
+  import("./components/SettingsPane").then((m) => ({
+    default: m.SettingsPane,
+  })),
+);
+const ToolsPane = lazy(() =>
+  import("./components/ToolsPane").then((m) => ({ default: m.ToolsPane })),
+);
+const TransferCenterPane = lazy(() =>
+  import("./components/TransferCenterPane").then((m) => ({
+    default: m.TransferCenterPane,
+  })),
+);
+const UnifiedSearchModal = lazy(() =>
+  import("./components/UnifiedSearchModal").then((m) => ({
+    default: m.UnifiedSearchModal,
+  })),
+);
 import {
   applyAppearanceToDocument,
   DEFAULT_ACCENT_COLOR,
@@ -80,6 +100,7 @@ const CLOCK_TRUSTED_DEVICES_KEY = "limes.desktop.clock_trusted_devices";
 const CLOCK_DRIFT_BADGE_THRESHOLD_MS = 30_000;
 const CLOCK_INITIAL_DELAY_MS = 15_000;
 const CLOCK_POLL_INTERVAL_MS = 15 * 60_000;
+const SNAPSHOT_REFRESH_DEBOUNCE_MS = 80;
 const COMPACT_MEDIA_QUERY = "(max-width: 759px)";
 
 function getInitialClockManualRef(): boolean {
@@ -1374,6 +1395,7 @@ export function App() {
   const draftLocalEditAtRef = useRef<Map<string, number>>(new Map());
   const refreshSnapshotInFlightRef = useRef<Promise<void> | null>(null);
   const refreshSnapshotDirtyRef = useRef(false);
+  const refreshSnapshotTimerRef = useRef<number | null>(null);
   const jumpReqSeqRef = useRef(0);
   const groupReadSeqRef = useRef(0);
   const inFlightActionsRef = useRef<Set<string>>(new Set());
@@ -1415,6 +1437,10 @@ export function App() {
       if (updateProgressFlushTimerRef.current !== null) {
         window.clearTimeout(updateProgressFlushTimerRef.current);
         updateProgressFlushTimerRef.current = null;
+      }
+      if (refreshSnapshotTimerRef.current !== null) {
+        window.clearTimeout(refreshSnapshotTimerRef.current);
+        refreshSnapshotTimerRef.current = null;
       }
     };
   }, []);
@@ -1784,7 +1810,15 @@ export function App() {
     void refreshQuickPhrases();
   }, [refreshClipboardHistory, refreshQuickPhrases]);
 
+  const clearScheduledSnapshotRefresh = useCallback(() => {
+    if (refreshSnapshotTimerRef.current !== null) {
+      window.clearTimeout(refreshSnapshotTimerRef.current);
+      refreshSnapshotTimerRef.current = null;
+    }
+  }, []);
+
   const refreshSnapshot = useCallback(async () => {
+    clearScheduledSnapshotRefresh();
     if (!isTauriRuntime()) {
       const preview = buildBrowserPreviewData();
       setSnapshot((prev) => prev ?? preview.snapshot);
@@ -1850,7 +1884,23 @@ export function App() {
     const promise = run();
     refreshSnapshotInFlightRef.current = promise;
     return promise;
-  }, [notify]);
+  }, [clearScheduledSnapshotRefresh, notify]);
+
+  const scheduleSnapshotRefresh = useCallback(() => {
+    if (!isTauriRuntime()) {
+      void refreshSnapshot();
+      return;
+    }
+    if (refreshSnapshotInFlightRef.current) {
+      refreshSnapshotDirtyRef.current = true;
+      return;
+    }
+    if (refreshSnapshotTimerRef.current !== null) return;
+    refreshSnapshotTimerRef.current = window.setTimeout(() => {
+      refreshSnapshotTimerRef.current = null;
+      void refreshSnapshot();
+    }, SNAPSHOT_REFRESH_DEBOUNCE_MS);
+  }, [refreshSnapshot]);
 
   const handleUpdateConvWallpaper = useCallback(
     async (convId: string, wallpaperRef: string | null): Promise<boolean> => {
@@ -2301,6 +2351,7 @@ export function App() {
     notify,
     refreshClipboardHistory,
     refreshSnapshot,
+    scheduleSnapshotRefresh,
     refreshUpdateStatus,
   });
   coreHandlersRef.current = {
@@ -2308,6 +2359,7 @@ export function App() {
     notify,
     refreshClipboardHistory,
     refreshSnapshot,
+    scheduleSnapshotRefresh,
     refreshUpdateStatus,
   };
 
@@ -2394,7 +2446,7 @@ export function App() {
         }
         case "message_received": {
           clearTypingEntry(ev.message.conv_id, ev.message.sender_uid);
-          void h.refreshSnapshot();
+          h.scheduleSnapshotRefresh();
           if (ev.message.conv_id === activeConvIdRef.current) {
             const isIncoming =
               ev.message.sender_uid !== selfUidRef.current &&
@@ -2418,7 +2470,7 @@ export function App() {
           break;
         }
         case "message_status_updated": {
-          void h.refreshSnapshot();
+          h.scheduleSnapshotRefresh();
           const curList = messagesByConvRef.current[ev.conv_id];
           const hit = curList?.some((m) => m.msg_id === ev.msg_id) ?? false;
           if (hit) {
@@ -2440,14 +2492,14 @@ export function App() {
           break;
         }
         case "message_recalled": {
-          void h.refreshSnapshot();
+          h.scheduleSnapshotRefresh();
           if (ev.conv_id === activeConvIdRef.current) {
             void h.loadConversationMessages(ev.conv_id, false);
           }
           break;
         }
         case "read_receipt_received": {
-          void h.refreshSnapshot();
+          h.scheduleSnapshotRefresh();
           const curList = messagesByConvRef.current[ev.conv_id];
           const isGroupConv = ev.conv_id.startsWith("grp:");
           const idSet = new Set(ev.msg_ids);
@@ -2519,7 +2571,7 @@ export function App() {
               ev.transfer_id,
             );
           }
-          void h.refreshSnapshot();
+          h.scheduleSnapshotRefresh();
           if (activeConvIdRef.current) {
             void h.loadConversationMessages(activeConvIdRef.current, false);
           }
@@ -2541,7 +2593,7 @@ export function App() {
           setToasts((prev) =>
             prev.filter((t) => t.transferId !== ev.transfer_id),
           );
-          void h.refreshSnapshot();
+          h.scheduleSnapshotRefresh();
           if (activeConvIdRef.current) {
             void h.loadConversationMessages(activeConvIdRef.current, false);
           }
@@ -2549,7 +2601,7 @@ export function App() {
         }
         case "multi_device_file_policy_updated": {
           setMultiDeviceEventTick((t) => t + 1);
-          void h.refreshSnapshot();
+          h.scheduleSnapshotRefresh();
           break;
         }
         case "file_transfer_completed": {
@@ -2572,7 +2624,7 @@ export function App() {
           h.notify(
             `${ev.direction === "send" ? "发送完成" : "接收完成"}：${ev.file_name}`,
           );
-          void h.refreshSnapshot();
+          h.scheduleSnapshotRefresh();
           if (activeConvIdRef.current) {
             void h.loadConversationMessages(activeConvIdRef.current, false);
           }
@@ -2591,7 +2643,7 @@ export function App() {
             setToasts((prev) => prev.filter((t) => t.transferId !== tid));
           }
           h.notify(`文件「${ev.file_name}」已被拒收：${ev.detail}`, "error");
-          void h.refreshSnapshot();
+          h.scheduleSnapshotRefresh();
           break;
         }
         case "file_transfer_failed": {
@@ -2607,7 +2659,7 @@ export function App() {
             setToasts((prev) => prev.filter((t) => t.transferId !== tid));
           }
           h.notify(`文件传输失败：${ev.reason}`, "error");
-          void h.refreshSnapshot();
+          h.scheduleSnapshotRefresh();
           break;
         }
         case "nudge_received": {
@@ -2724,13 +2776,13 @@ export function App() {
             delete copy[ev.user_id];
             return copy;
           });
-          void h.refreshSnapshot();
+          h.scheduleSnapshotRefresh();
           break;
         }
         case "group_updated":
         case "group_announcement_updated":
         case "sync_completed": {
-          void h.refreshSnapshot();
+          h.scheduleSnapshotRefresh();
           if (activeConvIdRef.current) {
             void h.loadConversationMessages(activeConvIdRef.current, false);
           }
@@ -2788,11 +2840,14 @@ export function App() {
         }
         case "peer_offline": {
           clearTypingEntry(null, ev.user_id);
-          void h.refreshSnapshot();
+          h.scheduleSnapshotRefresh();
           break;
         }
         case "presence_changed":
-        case "network_healed":
+        case "network_healed": {
+          h.scheduleSnapshotRefresh();
+          break;
+        }
         case "relay_toggled":
         case "app_lock_changed": {
           void h.refreshSnapshot();
@@ -4935,7 +4990,8 @@ export function App() {
           ) : null}
         </>
       ) : activeTab === "transfers" ? (
-        <TransferCenterPane
+        <Suspense fallback={null}>
+          <TransferCenterPane
           isCompact={isCompact}
           transfers={snapshot.transfers}
           liveProgress={liveProgress}
@@ -5039,8 +5095,10 @@ export function App() {
           onRevealFile={handleRevealFile}
           onOpenFile={handleOpenFile}
         />
+        </Suspense>
       ) : activeTab === "tools" ? (
-        <ToolsPane
+        <Suspense fallback={null}>
+          <ToolsPane
           isCompact={isCompact}
           activeSection={workbenchSection}
           onChangeSection={setWorkbenchSection}
@@ -5362,8 +5420,10 @@ export function App() {
           onToggleClockTrustDevice={handleToggleClockTrustDevice}
           onApplyClockOffset={handleApplyClockOffset}
         />
+        </Suspense>
       ) : (
-        <SettingsPane
+        <Suspense fallback={null}>
+          <SettingsPane
           isCompact={isCompact}
           isDark={isDark}
           selfProfile={snapshot.self_profile}
@@ -5397,6 +5457,7 @@ export function App() {
           multiDeviceEventTick={multiDeviceEventTick}
           onNotify={notify}
         />
+        </Suspense>
       )}
         </div>
 
@@ -5546,24 +5607,26 @@ export function App() {
       ) : null}
 
       {searchModalState ? (
-        <UnifiedSearchModal
-          conversations={snapshot.conversations}
-          peers={snapshot.peers}
-          selfProfile={snapshot.self_profile}
-          groups={snapshot.groups}
-          messagesByConv={messagesByConv}
-          activeConvId={activeConvId}
-          initialScope={searchModalState.scope}
-          initialTab={searchModalState.tab}
-          onJumpToConversation={(cid, mid) => {
-            void handleJumpToConversation(cid, mid);
-          }}
-          onJumpToDate={handleJumpToDate}
-          onOpenFile={handleOpenFile}
-          onRevealFile={handleRevealFile}
-          onNotify={notify}
-          onClose={() => setSearchModalState(null)}
-        />
+        <Suspense fallback={null}>
+          <UnifiedSearchModal
+            conversations={snapshot.conversations}
+            peers={snapshot.peers}
+            selfProfile={snapshot.self_profile}
+            groups={snapshot.groups}
+            messagesByConv={messagesByConv}
+            activeConvId={activeConvId}
+            initialScope={searchModalState.scope}
+            initialTab={searchModalState.tab}
+            onJumpToConversation={(cid, mid) => {
+              void handleJumpToConversation(cid, mid);
+            }}
+            onJumpToDate={handleJumpToDate}
+            onOpenFile={handleOpenFile}
+            onRevealFile={handleRevealFile}
+            onNotify={notify}
+            onClose={() => setSearchModalState(null)}
+          />
+        </Suspense>
       ) : null}
 
       {removeContactTarget ? (
