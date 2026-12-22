@@ -17,7 +17,6 @@ import com.limes.android.ffi.FfiConversation
 import com.limes.android.ffi.FfiCoreEvent
 import com.limes.android.ffi.FfiDeviceAutoReceiveRule
 import com.limes.android.ffi.FfiDraft
-import com.limes.android.ffi.FfiException
 import com.limes.android.ffi.FfiGroupDetail
 import com.limes.android.ffi.FfiGroupReadStatus
 import com.limes.android.ffi.FfiMediaItem
@@ -42,15 +41,11 @@ import com.limes.android.ffi.FfiShareListResponse
 import com.limes.android.ffi.FfiSharePullStart
 import com.limes.android.ffi.FfiTransfer
 import com.limes.android.ffi.FfiTransferCleanupScope
-import com.limes.android.ffi.FfiTransferDirection
-import com.limes.android.ffi.FfiTransferState
 import com.limes.android.ffi.ReteMobileEngine
 import com.limes.android.ffi.startEngine
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -62,9 +57,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
-import java.net.Inet4Address
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -115,208 +108,6 @@ data class ReteUiState(
     /** True when the UI must stay shielded and notifications must hide message previews. */
     val isAppLocked: Boolean
         get() = appLockEnabled && appLockCoreLocked && !appLockBiometricUnlocked
-}
-
-/**
- * Serializes and coalesces bursty state refreshes so concurrent UniFFI calls never pile up or
- * overwrite `_uiState` with older snapshots, while preserving immediate execution for terminal
- * events and explicit user actions.
- */
-internal class CoalescedRefreshCoordinator(
-    private val scope: CoroutineScope,
-    private val snapshotDebounceMs: Long = 80L,
-    private val conversationsDebounceMs: Long = 60L,
-    private val transfersDebounceMs: Long = 150L,
-    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
-    private val runSnapshot: suspend () -> Unit,
-    private val runConversations: suspend () -> Unit,
-    private val runTransfers: suspend () -> Unit,
-) {
-    private val lock = Any()
-    private val wake = Channel<Unit>(Channel.CONFLATED)
-
-    private var workerActive = false
-    private var snapshotDueMs = NO_DUE
-    private var conversationsDueMs = NO_DUE
-    private var transfersDueMs = NO_DUE
-    private val snapshotWaiters = ArrayList<CompletableDeferred<Unit>>()
-    private val conversationsWaiters = ArrayList<CompletableDeferred<Unit>>()
-    private val transfersWaiters = ArrayList<CompletableDeferred<Unit>>()
-
-    fun requestSnapshot(immediate: Boolean = false) {
-        synchronized(lock) {
-            snapshotDueMs = earlierDue(snapshotDueMs, clockMs() + if (immediate) 0L else snapshotDebounceMs)
-            ensureWorkerLocked()
-        }
-        wake.trySend(Unit)
-    }
-
-    fun requestConversations(immediate: Boolean = false) {
-        synchronized(lock) {
-            conversationsDueMs = earlierDue(
-                conversationsDueMs,
-                clockMs() + if (immediate) 0L else conversationsDebounceMs,
-            )
-            ensureWorkerLocked()
-        }
-        wake.trySend(Unit)
-    }
-
-    fun requestTransfers(immediate: Boolean = false) {
-        synchronized(lock) {
-            transfersDueMs = earlierDue(transfersDueMs, clockMs() + if (immediate) 0L else transfersDebounceMs)
-            ensureWorkerLocked()
-        }
-        wake.trySend(Unit)
-    }
-
-    suspend fun awaitSnapshotNow() {
-        val waiter = CompletableDeferred<Unit>()
-        synchronized(lock) {
-            snapshotDueMs = earlierDue(snapshotDueMs, clockMs())
-            snapshotWaiters.add(waiter)
-            ensureWorkerLocked()
-        }
-        wake.trySend(Unit)
-        waiter.await()
-    }
-
-    suspend fun awaitConversationsNow() {
-        val waiter = CompletableDeferred<Unit>()
-        synchronized(lock) {
-            conversationsDueMs = earlierDue(conversationsDueMs, clockMs())
-            conversationsWaiters.add(waiter)
-            ensureWorkerLocked()
-        }
-        wake.trySend(Unit)
-        waiter.await()
-    }
-
-    suspend fun awaitTransfersNow() {
-        val waiter = CompletableDeferred<Unit>()
-        synchronized(lock) {
-            transfersDueMs = earlierDue(transfersDueMs, clockMs())
-            transfersWaiters.add(waiter)
-            ensureWorkerLocked()
-        }
-        wake.trySend(Unit)
-        waiter.await()
-    }
-
-    fun reset() {
-        val toComplete = synchronized(lock) {
-            snapshotDueMs = NO_DUE
-            conversationsDueMs = NO_DUE
-            transfersDueMs = NO_DUE
-            drainAllWaitersLocked()
-        }
-        toComplete.forEach { it.complete(Unit) }
-    }
-
-    private fun ensureWorkerLocked() {
-        if (workerActive) return
-        workerActive = true
-        scope.launch { runLoop() }
-    }
-
-    private suspend fun runLoop() {
-        while (true) {
-            val task = synchronized(lock) {
-                val now = clockMs()
-                when {
-                    snapshotDueMs != NO_DUE && snapshotDueMs <= now -> {
-                        snapshotDueMs = NO_DUE
-                        val waiters = ArrayList<CompletableDeferred<Unit>>(snapshotWaiters)
-                        snapshotWaiters.clear()
-                        // A full snapshot also refreshes conversations and transfers.
-                        if (conversationsDueMs != NO_DUE && conversationsDueMs <= now) {
-                            conversationsDueMs = NO_DUE
-                            waiters.addAll(conversationsWaiters)
-                            conversationsWaiters.clear()
-                        }
-                        if (transfersDueMs != NO_DUE && transfersDueMs <= now) {
-                            transfersDueMs = NO_DUE
-                            waiters.addAll(transfersWaiters)
-                            transfersWaiters.clear()
-                        }
-                        ScheduledTask.Run(TaskKind.SNAPSHOT, waiters)
-                    }
-
-                    transfersDueMs != NO_DUE && transfersDueMs <= now -> {
-                        transfersDueMs = NO_DUE
-                        val waiters = ArrayList<CompletableDeferred<Unit>>(transfersWaiters)
-                        transfersWaiters.clear()
-                        ScheduledTask.Run(TaskKind.TRANSFERS, waiters)
-                    }
-
-                    conversationsDueMs != NO_DUE && conversationsDueMs <= now -> {
-                        conversationsDueMs = NO_DUE
-                        val waiters = ArrayList<CompletableDeferred<Unit>>(conversationsWaiters)
-                        conversationsWaiters.clear()
-                        ScheduledTask.Run(TaskKind.CONVERSATIONS, waiters)
-                    }
-
-                    else -> {
-                        val nextDue = minOf(snapshotDueMs, conversationsDueMs, transfersDueMs)
-                        if (nextDue == NO_DUE) {
-                            workerActive = false
-                            ScheduledTask.Stop
-                        } else {
-                            ScheduledTask.Wait((nextDue - now).coerceAtLeast(1L))
-                        }
-                    }
-                }
-            }
-
-            when (task) {
-                ScheduledTask.Stop -> return
-                is ScheduledTask.Wait -> withTimeoutOrNull(task.delayMs) { wake.receive() }
-                is ScheduledTask.Run -> {
-                    try {
-                        when (task.kind) {
-                            TaskKind.SNAPSHOT -> runSnapshot()
-                            TaskKind.CONVERSATIONS -> runConversations()
-                            TaskKind.TRANSFERS -> runTransfers()
-                        }
-                    } finally {
-                        task.waiters.forEach { it.complete(Unit) }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun drainAllWaitersLocked(): List<CompletableDeferred<Unit>> {
-        val all = ArrayList<CompletableDeferred<Unit>>(
-            snapshotWaiters.size + conversationsWaiters.size + transfersWaiters.size,
-        )
-        all.addAll(snapshotWaiters)
-        all.addAll(conversationsWaiters)
-        all.addAll(transfersWaiters)
-        snapshotWaiters.clear()
-        conversationsWaiters.clear()
-        transfersWaiters.clear()
-        return all
-    }
-
-    private fun earlierDue(existing: Long, candidate: Long): Long =
-        if (existing == NO_DUE || candidate < existing) candidate else existing
-
-    private enum class TaskKind {
-        SNAPSHOT,
-        CONVERSATIONS,
-        TRANSFERS,
-    }
-
-    private sealed interface ScheduledTask {
-        data object Stop : ScheduledTask
-        data class Wait(val delayMs: Long) : ScheduledTask
-        data class Run(val kind: TaskKind, val waiters: List<CompletableDeferred<Unit>>) : ScheduledTask
-    }
-
-    private companion object {
-        const val NO_DUE = Long.MAX_VALUE
-    }
 }
 
 /**
@@ -770,24 +561,19 @@ object ReteEngineHolder {
         replyToId: String?,
         rev: Long,
     ) {
-        val cleanReply = replyToId?.trim()?.takeIf { it.isNotEmpty() }
-        val isEmpty = content.trim().isEmpty() && cleanReply == null
+        val cleanReply = normalizeReplyToId(replyToId)
         val nowMs = System.currentTimeMillis()
         _uiState.update { st ->
             if (currentDraftRevision(convId) != rev) return@update st
-            val next = if (isEmpty) {
-                st.draftsByConv - convId
-            } else {
-                st.draftsByConv + (
-                    convId to FfiDraft(
-                        convId = convId,
-                        content = content,
-                        replyToId = cleanReply,
-                        updatedAtMs = nowMs,
-                    )
-                    )
-            }
-            st.copy(draftsByConv = next)
+            st.copy(
+                draftsByConv = buildUpdatedDraftsMap(
+                    current = st.draftsByConv,
+                    convId = convId,
+                    content = content,
+                    cleanReply = cleanReply,
+                    nowMs = nowMs,
+                ),
+            )
         }
     }
 
@@ -796,7 +582,7 @@ object ReteEngineHolder {
         content: String,
         replyToId: String?,
     ): Result<Unit> {
-        val cleanReply = replyToId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanReply = normalizeReplyToId(replyToId)
         val rev = nextDraftRevision(convId)
         val hadConvRow = _uiState.value.conversations.any { it.convId == convId }
         val isNonEmpty = content.trim().isNotEmpty() || cleanReply != null
@@ -819,7 +605,7 @@ object ReteEngineHolder {
         content: String,
         replyToId: String?,
     ) {
-        val cleanReply = replyToId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanReply = normalizeReplyToId(replyToId)
         val rev = nextDraftRevision(convId)
         val hadConvRow = _uiState.value.conversations.any { it.convId == convId }
         val isNonEmpty = content.trim().isNotEmpty() || cleanReply != null
@@ -1104,11 +890,7 @@ object ReteEngineHolder {
 
     private fun recordIncomingClipboard(senderDid: String, text: String, sentAtMs: Long) {
         val id = clipboardIdSeq.getAndIncrement()
-        val initialName = _uiState.value.peerRoutes
-            .firstOrNull { it.deviceId == senderDid }
-            ?.deviceName
-            ?.takeIf { it.isNotBlank() }
-            ?: "我的电脑"
+        val initialName = resolveInitialClipboardSenderName(_uiState.value.peerRoutes, senderDid)
         val item = IncomingClipboardItem(
             id = id,
             senderDid = senderDid,
@@ -1393,22 +1175,7 @@ object ReteEngineHolder {
             )
         }
 
-    fun humanizeError(t: Throwable): String {
-        val raw = t.message?.takeIf { it.isNotBlank() } ?: return "操作失败，请重试"
-        return when (t) {
-            is FfiException.NotRunning -> "后台引擎已停止"
-            is FfiException.PeerUnavailable -> "对方当前不在线或已被屏蔽"
-            is FfiException.RateLimited -> "操作过于频繁，请稍后再试"
-            is FfiException.InvalidArgument -> raw.removePrefix("invalid argument: ").trim()
-            is FfiException.Transfer -> raw.removePrefix("transfer error: ").trim()
-            is FfiException.Pairing -> raw.removePrefix("pairing error: ").trim()
-            is FfiException.Network -> raw.removePrefix("network error: ").trim()
-            is FfiException.Storage -> raw.removePrefix("storage error: ").trim()
-            is FfiException.AppLock -> raw.removePrefix("app lock error: ").trim()
-            is FfiException.Internal -> raw.removePrefix("internal error: ").trim()
-            else -> raw
-        }.ifBlank { "操作失败，请重试" }
-    }
+    fun humanizeError(t: Throwable): String = humanizeFfiError(t)
 
     fun shutdown() {
         scope.launch {
@@ -1448,25 +1215,8 @@ object ReteEngineHolder {
     }
 
     private fun pruneOutgoingCacheSafely(appContext: Context) {
-        val snapshots = _uiState.value.transfers.map { tr ->
-            OutgoingTransferSnapshot(
-                isSend = tr.direction == FfiTransferDirection.SEND,
-                localPath = tr.localPath,
-                state = when (tr.state) {
-                    FfiTransferState.PENDING_MANUAL -> OutgoingCacheTransferState.PENDING_MANUAL
-                    FfiTransferState.QUEUED -> OutgoingCacheTransferState.QUEUED
-                    FfiTransferState.TRANSFERRING -> OutgoingCacheTransferState.TRANSFERRING
-                    FfiTransferState.PAUSED -> OutgoingCacheTransferState.PAUSED
-                    FfiTransferState.DONE -> OutgoingCacheTransferState.DONE
-                    FfiTransferState.FAILED -> OutgoingCacheTransferState.FAILED
-                    FfiTransferState.CANCELED -> OutgoingCacheTransferState.CANCELED
-                },
-                hasRemoteCopy = tr.hasRemoteCopy,
-                updatedAtMs = tr.updatedAtMs,
-            )
-        }
-        val protectedPaths = FileUriHelper.collectProtectedOutgoingPaths(
-            transfers = snapshots,
+        val protectedPaths = collectProtectedPathsForTransfers(
+            transfers = _uiState.value.transfers,
             nowMs = System.currentTimeMillis(),
         )
         val removed = FileUriHelper.pruneOutgoingCache(appContext, protectedPaths)
@@ -1487,9 +1237,7 @@ object ReteEngineHolder {
             val draftRevSnapshot = draftRevisions.mapValues { (_, v) -> v.get() }
             val drafts = active.listDrafts().associateBy { it.convId }
             val transfers = active.listTransfers()
-            val localExistsMap = transfers.associate { tr ->
-                tr.transferId to FileUriHelper.localFileExists(tr.localPath)
-            }
+            val localExistsMap = buildTransferLocalExistsMap(transfers)
             val ownDevices = runCatching { active.listOwnDevices() }.getOrElse { _uiState.value.ownDevices }
             val multiDevicePolicy = runCatching { active.getMultiDeviceFilePolicy() }.getOrElse {
                 _uiState.value.multiDevicePolicy
@@ -1508,7 +1256,7 @@ object ReteEngineHolder {
                     peers = peers,
                     peerRoutes = routes,
                     conversations = convs,
-                    draftsByConv = mergeDraftMaps(it.draftsByConv, drafts, draftRevSnapshot),
+                    draftsByConv = mergeDraftMapsByRevision(it.draftsByConv, drafts, draftRevSnapshot, draftRevisions),
                     transfers = transfers,
                     transferLocalExists = localExistsMap,
                     ownDevices = ownDevices,
@@ -1528,27 +1276,6 @@ object ReteEngineHolder {
         }
     }
 
-    private fun mergeDraftMaps(
-        current: Map<String, FfiDraft>,
-        loaded: Map<String, FfiDraft>,
-        revSnapshot: Map<String, Long>,
-    ): Map<String, FfiDraft> {
-        val merged = HashMap<String, FfiDraft>(loaded)
-        for ((cid, revRef) in draftRevisions) {
-            val snap = revSnapshot[cid] ?: 0L
-            if (revRef.get() != snap) {
-                // Keep optimistic in-memory entry when a newer local edit raced this DB read.
-                val local = current[cid]
-                if (local != null) {
-                    merged[cid] = local
-                } else {
-                    merged.remove(cid)
-                }
-            }
-        }
-        return merged
-    }
-
     private fun refreshConversations() {
         val active = engine ?: return
         runCatching {
@@ -1561,7 +1288,7 @@ object ReteEngineHolder {
             _uiState.update {
                 it.copy(
                     conversations = convs,
-                    draftsByConv = mergeDraftMaps(it.draftsByConv, drafts, revSnapshot),
+                    draftsByConv = mergeDraftMapsByRevision(it.draftsByConv, drafts, revSnapshot, draftRevisions),
                 )
             }
         }
@@ -1571,9 +1298,7 @@ object ReteEngineHolder {
         val active = engine ?: return
         runCatching {
             val list = active.listTransfers()
-            val localExistsMap = list.associate { tr ->
-                tr.transferId to FileUriHelper.localFileExists(tr.localPath)
-            }
+            val localExistsMap = buildTransferLocalExistsMap(list)
             list to localExistsMap
         }.onSuccess { (list, localExistsMap) ->
             transfersLoadedFromCore.set(true)
@@ -1589,23 +1314,14 @@ object ReteEngineHolder {
     private fun patchTransferProgress(transferId: String, transferred: ULong, total: ULong) {
         var found = false
         _uiState.update { state ->
-            val updated = state.transfers.map { tr ->
-                if (tr.transferId == transferId) {
-                    found = true
-                    tr.copy(
-                        transferred = transferred,
-                        totalSize = if (total > 0uL) total else tr.totalSize,
-                        state = if (tr.state == FfiTransferState.QUEUED) {
-                            FfiTransferState.TRANSFERRING
-                        } else {
-                            tr.state
-                        },
-                    )
-                } else {
-                    tr
-                }
-            }
-            state.copy(transfers = updated)
+            val patched = applyTransferProgressPatch(
+                transfers = state.transfers,
+                transferId = transferId,
+                transferred = transferred,
+                total = total,
+            )
+            found = patched.found
+            state.copy(transfers = patched.transfers)
         }
         if (!found) {
             refreshCoordinator.requestTransfers(immediate = false)
@@ -1639,22 +1355,7 @@ object ReteEngineHolder {
 
     private fun pushActiveWifiHint() {
         val cm = connectivityManager ?: return
-        val lp = activeLanNetworks.entries.firstOrNull { (net, _) ->
-            val caps = cm.getNetworkCapabilities(net) ?: return@firstOrNull false
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-        }?.value ?: cm.activeNetwork?.let { active ->
-            val caps = cm.getNetworkCapabilities(active)
-            if (caps != null && (
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-                    )
-            ) {
-                cm.getLinkProperties(active)
-            } else {
-                null
-            }
-        }
+        val lp = selectActiveLanLinkProperties(cm, activeLanNetworks)
         if (lp == null) {
             val active = engine
             if (active != null) {
@@ -1668,33 +1369,22 @@ object ReteEngineHolder {
     }
 
     private fun applyLinkPropertiesHint(lp: LinkProperties) {
-        val ipv4 = lp.linkAddresses.firstOrNull { addr ->
-            val ip = addr.address
-            ip is Inet4Address && !ip.isLoopbackAddress && !ip.isLinkLocalAddress
-        }
+        val ipv4 = findLanIpv4LinkAddress(lp)
         val active = engine ?: return
         if (ipv4 == null) {
             runCatching { active.updateAndroidWifiHint("", "", "") }
             _uiState.update { it.copy(wifiHintIp = null, wifiHintInterface = null) }
             return
         }
-        val ipStr = ipv4.address.hostAddress ?: return
-        val netmaskStr = prefixLengthToNetmask(ipv4.prefixLength)
-        val ifaceName = lp.interfaceName ?: "wlan0"
+        val hint = buildLanIpv4Hint(lp.interfaceName, ipv4) ?: return
         runCatching {
-            active.updateAndroidWifiHint(ifaceName, ipStr, netmaskStr)
+            active.updateAndroidWifiHint(hint.ifaceName, hint.ip, hint.netmask)
             active.notifyNetworkChanged()
         }.onFailure { err ->
-            Log.w(TAG, "Failed injecting Wi-Fi hint ($ifaceName $ipStr/$netmaskStr)", err)
+            Log.w(TAG, "Failed injecting Wi-Fi hint (${hint.ifaceName} ${hint.ip}/${hint.netmask})", err)
         }
         _uiState.update {
-            it.copy(wifiHintIp = ipStr, wifiHintInterface = ifaceName)
+            it.copy(wifiHintIp = hint.ip, wifiHintInterface = hint.ifaceName)
         }
-    }
-
-    private fun prefixLengthToNetmask(prefixLength: Int): String {
-        val clamped = prefixLength.coerceIn(1, 32)
-        val mask = (-1L shl (32 - clamped)) and 0xFFFFFFFFL
-        return "${(mask shr 24) and 0xFF}.${(mask shr 16) and 0xFF}.${(mask shr 8) and 0xFF}.${mask and 0xFF}"
     }
 }
