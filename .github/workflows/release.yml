@@ -15,6 +15,11 @@ on:
         required: false
         type: boolean
         default: false
+      prerelease:
+        description: "Mark as GitHub pre-release (auto-enabled when tag contains '-')"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -34,6 +39,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       draft: ${{ steps.meta.outputs.draft }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -47,15 +53,26 @@ jobs:
           if [ "${{ github.event_name }}" = "push" ]; then
             TAG="${GITHUB_REF_NAME}"
             DRAFT="false"
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
           else
             INPUT_TAG="${{ inputs.tag }}"
             TAG="${INPUT_TAG:-v${APP_VER}}"
             DRAFT="${{ inputs.draft }}"
+            if [ "${{ inputs.prerelease }}" = "true" ] || [[ "$TAG" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
           fi
           echo "version=${APP_VER}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "draft=${DRAFT}" >> "$GITHUB_OUTPUT"
-          echo "Resolved version=${APP_VER}, tag=${TAG}, draft=${DRAFT}"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${APP_VER}, tag=${TAG}, draft=${DRAFT}, prerelease=${PRERELEASE}"
 
   build-windows:
     name: Build Windows x64 Installer
@@ -253,6 +270,7 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: Rete ${{ needs.prepare.outputs.tag }}
           draft: ${{ needs.prepare.outputs.draft == 'true' }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           generate_release_notes: true
           files: |
             dist/Rete_*

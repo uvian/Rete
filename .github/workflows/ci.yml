@@ -39,7 +39,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace unit & integration tests
-        run: cargo test --workspace
+        run: cargo test --workspace -- --test-threads=2
 
   desktop-check:
     name: Desktop (Frontend + Tauri Rust)

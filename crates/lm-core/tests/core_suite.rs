@@ -5462,11 +5462,11 @@ async fn multi_device_desktop_first_own_seed_fallback_and_isolation() {
     wait_for_peer(&pc_b, pc_a.device_id(), Duration::from_secs(5)).await;
 
     // Pair Phone C and Secondary PC B onto Alice's account (retry transient 4s handshake timeouts
-    // caused by heavy parallel multi-node test bursts).
+    // caused by heavy parallel multi-node test bursts on low-core CI runners).
     for joiner in [&phone_c, &pc_b] {
         let mut paired = false;
         let mut last_err = None;
-        for _ in 0..3 {
+        for attempt in 0..5u64 {
             if joiner.user_id() == pc_a.user_id() {
                 paired = true;
                 break;
@@ -5479,7 +5479,7 @@ async fn multi_device_desktop_first_own_seed_fallback_and_isolation() {
                 }
                 Err(err) => {
                     last_err = Some(err);
-                    sleep(Duration::from_millis(100)).await;
+                    sleep(Duration::from_millis(250 * (attempt + 1))).await;
                 }
             }
         }
