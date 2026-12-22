@@ -287,6 +287,9 @@ pub struct ConversationRecord {
     pub unread_count: i64,
     pub last_msg_id: Option<String>,
     pub last_msg_at: i64,
+    /// Schema v5: hidden from the visible conversation list without deleting history or group metadata.
+    #[serde(default)]
+    pub is_hidden: bool,
 }
 
 /// Group metadata record (`groups` table).

@@ -1106,6 +1106,7 @@ pub(super) async fn ensure_share_cabinet_hidden_conv(
                 unread_count: 0,
                 last_msg_id: None,
                 last_msg_at: now_ms,
+                is_hidden: false,
             })
             .await?;
     }

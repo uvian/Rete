@@ -519,9 +519,34 @@ export function useConversationData({
     }
   };
 
+  const ensureConversationVisible = useCallback(
+    async (convId: string) => {
+      if (!isTauriRuntime() || !convId) return;
+      if (snapshotRef.current?.conversations.some((c) => c.conv_id === convId)) {
+        return;
+      }
+      try {
+        if (convId.startsWith("grp:")) {
+          await limesApi.openGroupConversation(convId.slice(4));
+          await refreshSnapshot();
+        } else if (convId.startsWith("dm:")) {
+          await limesApi.openDmConversation(convId.slice(3));
+          await refreshSnapshot();
+        }
+      } catch (err) {
+        notify(`打开会话失败：${String(err)}`, "error");
+      }
+    },
+    [notify, refreshSnapshot, snapshotRef],
+  );
+
   const handleJumpToConversation = useCallback(
     async (convId: string, targetMsgId?: string | null) => {
       const reqId = ++jumpReqSeqRef.current;
+      await ensureConversationVisible(convId);
+      if (reqId !== jumpReqSeqRef.current) {
+        return;
+      }
       setActiveTab("messages");
       setActiveConvId(convId);
       setCompactView("detail");
@@ -558,6 +583,7 @@ export function useConversationData({
     },
     [
       activeConvIdRef,
+      ensureConversationVisible,
       notify,
       setActiveConvId,
       setActiveTab,
@@ -660,6 +686,7 @@ export function useConversationData({
   return {
     refreshSnapshot,
     scheduleSnapshotRefresh,
+    ensureConversationVisible,
     loadConversationMessages,
     loadOlderMessages,
     handleToggleRelay,

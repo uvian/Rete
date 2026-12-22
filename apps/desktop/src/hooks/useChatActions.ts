@@ -1,6 +1,7 @@
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { isTauriRuntime, limesApi } from "../lib/ipc";
 import type {
+  ConversationDto,
   DraftDto,
   GroupReadStatusDto,
   LiveTransferProgress,
@@ -524,34 +525,41 @@ export function useChatActions({
     })();
   };
 
-  const handleDeleteConversation = (cid: string) => {
-    const purgeConvState = () => {
-      setMessagesByConv((prev) => {
-        if (!(cid in prev)) return prev;
-        const copy = { ...prev };
-        delete copy[cid];
-        return copy;
-      });
-      setDraftsByConv((prev) => {
-        if (!(cid in prev)) return prev;
-        const copy = { ...prev };
-        delete copy[cid];
-        return copy;
-      });
-      setHasMoreOlderByConv((prev) => {
-        if (!(cid in prev)) return prev;
-        const copy = { ...prev };
-        delete copy[cid];
-        return copy;
-      });
-      setLoadingOlderByConv((prev) => {
-        if (!(cid in prev)) return prev;
-        const copy = { ...prev };
-        delete copy[cid];
-        return copy;
-      });
-      markedReadIdsRef.current.delete(cid);
-      draftLocalEditAtRef.current.delete(cid);
+  const purgeConvCache = (cid: string) => {
+    setMessagesByConv((prev) => {
+      if (!(cid in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[cid];
+      return copy;
+    });
+    setDraftsByConv((prev) => {
+      if (!(cid in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[cid];
+      return copy;
+    });
+    setHasMoreOlderByConv((prev) => {
+      if (!(cid in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[cid];
+      return copy;
+    });
+    setLoadingOlderByConv((prev) => {
+      if (!(cid in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[cid];
+      return copy;
+    });
+    markedReadIdsRef.current.delete(cid);
+    draftLocalEditAtRef.current.delete(cid);
+    if (historyWindowConvIdRef.current === cid) {
+      setHistoryWindowConvId(null);
+      setJumpTargetMsgId(null);
+    }
+  };
+
+  const handleHideConversation = (cid: string) => {
+    const closeIfActive = () => {
       if (historyWindowConvIdRef.current === cid) {
         setHistoryWindowConvId(null);
         setJumpTargetMsgId(null);
@@ -570,16 +578,62 @@ export function useChatActions({
             }
           : prev,
       );
-      purgeConvState();
+      closeIfActive();
+      notify("已从列表收起该会话（聊天记录与群聊信息已保留）");
       return;
     }
     void limesApi
-      .deleteConversation(cid)
+      .hideConversation(cid)
       .then(() => {
-        purgeConvState();
+        closeIfActive();
+        notify("已从列表收起该会话（聊天记录与群聊信息已保留）");
         return refreshSnapshot();
       })
-      .catch((err) => notify(String(err), "error"));
+      .catch((err) => notify(`收起会话失败：${String(err)}`, "error"));
+  };
+
+  const handleClearConversationConfirm = async (conv: ConversationDto) => {
+    const cid = conv.conv_id;
+    if (!isTauriRuntime()) {
+      purgeConvCache(cid);
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              conversations: prev.conversations.map((c) =>
+                c.conv_id === cid
+                  ? {
+                      ...c,
+                      last_msg_id: null,
+                      last_msg_preview: "",
+                      last_msg_at: 0,
+                      unread_count: 0,
+                      draft_content: null,
+                    }
+                  : c,
+              ),
+            }
+          : prev,
+      );
+      notify("已清空聊天记录（硬盘文件与群聊信息未受影响）");
+      return;
+    }
+    try {
+      const deleted = await limesApi.clearConversationMessages(cid);
+      purgeConvCache(cid);
+      await refreshSnapshot();
+      if (activeConvIdRef.current === cid) {
+        await loadConversationMessages(cid, false);
+      }
+      notify(
+        deleted > 0
+          ? `已清空 ${deleted} 条聊天记录（硬盘文件与群聊信息未受影响）`
+          : "已清空聊天记录（硬盘文件与群聊信息未受影响）",
+      );
+    } catch (err) {
+      notify(`清空聊天记录失败：${String(err)}`, "error");
+      throw err;
+    }
   };
 
   const handleSaveDraftLocal = (
@@ -635,7 +689,8 @@ export function useChatActions({
     handleTogglePin,
     handleToggleMute,
     handleMarkAsRead,
-    handleDeleteConversation,
+    handleHideConversation,
+    handleClearConversationConfirm,
     handleSaveDraftLocal,
   };
 }

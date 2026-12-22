@@ -289,6 +289,22 @@ impl Storage {
         self.db.with_reader_async(repo::list_conversations).await
     }
 
+    pub async fn list_all_conversations(&self) -> Result<Vec<ConversationRecord>, StorageError> {
+        self.db
+            .with_reader_async(repo::list_all_conversations)
+            .await
+    }
+
+    pub async fn set_conversation_hidden(
+        &self,
+        conv_id: String,
+        hidden: bool,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::set_conversation_hidden(conn, &conv_id, hidden))
+            .await
+    }
+
     pub async fn set_conversation_pinned(
         &self,
         conv_id: String,
@@ -572,6 +588,15 @@ impl Storage {
     pub async fn delete_message(&self, msg_id: String) -> Result<bool, StorageError> {
         self.db
             .with_writer_async(move |conn| repo::delete_message(conn, &msg_id))
+            .await
+    }
+
+    pub async fn clear_conversation_messages(
+        &self,
+        conv_id: String,
+    ) -> Result<usize, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::clear_conversation_messages(conn, &conv_id))
             .await
     }
 

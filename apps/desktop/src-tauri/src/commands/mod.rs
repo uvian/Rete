@@ -215,6 +215,7 @@ pub(super) async fn ensure_self_conversation_exists(core: &LimesCore) -> Result<
                 unread_count: 0,
                 last_msg_id: None,
                 last_msg_at: now_unix_ms(),
+                is_hidden: false,
             })
             .await
             .map_err(err_str)?;

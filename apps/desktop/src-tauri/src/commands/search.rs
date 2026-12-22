@@ -22,7 +22,7 @@ async fn build_conv_title_map(
         SELF_CONV_ID.to_string(),
         "我的设备（文件传输助手）".to_string(),
     );
-    if let Ok(convs) = core.storage().list_conversations().await {
+    if let Ok(convs) = core.storage().list_all_conversations().await {
         for c in convs {
             let resolved = if let Some(uid_hex) = c.conv_id.strip_prefix("dm:") {
                 peer_names.get(uid_hex).cloned().unwrap_or(c.title)

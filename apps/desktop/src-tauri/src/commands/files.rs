@@ -1084,6 +1084,7 @@ mod tests {
                 unread_count: 0,
                 last_msg_id: None,
                 last_msg_at: 1000,
+                is_hidden: false,
             })
             .await
             .expect("upsert self conv");

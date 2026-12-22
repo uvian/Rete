@@ -21,10 +21,14 @@ pub const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/0003_file_transfer_remote_copy.sql"),
     ),
     (4, include_str!("../migrations/0004_message_sort_ts.sql")),
+    (
+        5,
+        include_str!("../migrations/0005_conversation_hidden.sql"),
+    ),
 ];
 
 /// Current highest schema version bundled in `lm-storage`.
-pub const LATEST_SCHEMA_VERSION: i64 = 4;
+pub const LATEST_SCHEMA_VERSION: i64 = 5;
 
 /// Computes the automatic pre-migration backup file path (e.g. `limes.db` -> `limes.db.v1.bak`).
 pub fn pre_migration_backup_path(db_path: &Path, from_version: i64) -> PathBuf {

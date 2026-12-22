@@ -91,6 +91,7 @@ pub(super) async fn handle_incoming_group_meta(
             unread_count: existing_conv.as_ref().map_or(0, |c| c.unread_count),
             last_msg_id: existing_conv.as_ref().and_then(|c| c.last_msg_id.clone()),
             last_msg_at: existing_conv.as_ref().map_or(now_ms, |c| c.last_msg_at),
+            is_hidden: existing_conv.as_ref().is_some_and(|c| c.is_hidden),
         })
         .await;
 

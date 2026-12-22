@@ -1,6 +1,9 @@
 import { useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
   Ban,
+  ChevronDown,
+  ChevronRight,
+  Crown,
   Globe,
   MessageSquare,
   Monitor,
@@ -11,17 +14,20 @@ import {
   UserCheck,
 } from "lucide-react";
 import { CONNECTION_META, peerLabel } from "../lib/format";
-import type { PeerDto } from "../types/limes";
+import type { GroupDto, PeerDto } from "../types/limes";
 import { Avatar } from "./ui/Avatar";
 import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
 import { Tooltip } from "./ui/Tooltip";
 
 interface ContactsSidebarProps {
   peers: PeerDto[];
+  groups: GroupDto[];
+  selfUserId: string;
   selectedUserId: string | null;
   manualIpSelected: boolean;
   width?: number;
   onSelectPeer: (userId: string) => void;
+  onOpenGroup: (groupId: string) => void;
   onSelectManualIp: () => void;
   onOpenBroadcast: () => void;
   onStartChat: (userId: string) => void;
@@ -34,10 +40,13 @@ type ContactFilter = "all" | "online" | "blocked";
 
 export function ContactsSidebar({
   peers,
+  groups,
+  selfUserId,
   selectedUserId,
   manualIpSelected,
   width = 280,
   onSelectPeer,
+  onOpenGroup,
   onSelectManualIp,
   onOpenBroadcast,
   onStartChat,
@@ -47,11 +56,37 @@ export function ContactsSidebar({
 }: ContactsSidebarProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ContactFilter>("all");
+  const [groupsExpanded, setGroupsExpanded] = useState(true);
   const [contextMenu, setContextMenu] = useState<{
     userId: string;
     x: number;
     y: number;
   } | null>(null);
+
+  const peerNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of peers) {
+      map.set(p.user_id, peerLabel(p));
+    }
+    return map;
+  }, [peers]);
+
+  const filteredGroups = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return groups
+      .filter((g) => {
+        if (!q) return true;
+        return (
+          g.name.toLowerCase().includes(q) ||
+          g.announcement.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => b.updated_at - a.updated_at);
+  }, [groups, query]);
+
+  const showGroupsSection =
+    filter === "all" || (query.trim().length > 0 && filteredGroups.length > 0);
+  const isGroupsOpen = query.trim().length > 0 ? true : groupsExpanded;
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -156,7 +191,7 @@ export function ContactsSidebar({
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索同事、备注或部门"
+            placeholder="搜索同事/群"
             className="h-8 w-full rounded-md bg-[var(--lm-search-bg)] pr-2.5 pl-8 text-xs text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:bg-[var(--lm-canvas-bg)] focus:ring-1 focus:ring-[var(--lm-brand)] focus:outline-none"
           />
         </div>
@@ -237,6 +272,92 @@ export function ContactsSidebar({
         </button>
 
         <div className="mx-2 my-1.5 h-px bg-[var(--lm-border-subtle)]" />
+
+        {showGroupsSection ? (
+          <>
+            <button
+              type="button"
+              onClick={() => setGroupsExpanded((prev) => !prev)}
+              aria-expanded={isGroupsOpen}
+              className="flex h-7 w-full items-center justify-between rounded-md px-2 text-left text-[11px] font-medium text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-surface)] hover:text-[var(--lm-text-primary)]"
+            >
+              <span className="flex min-w-0 items-center gap-1">
+                {isGroupsOpen ? (
+                  <ChevronDown size={13} strokeWidth={1.75} className="shrink-0" />
+                ) : (
+                  <ChevronRight size={13} strokeWidth={1.75} className="shrink-0" />
+                )}
+                <span className="truncate tabular-nums">
+                  群聊 ({filteredGroups.length})
+                </span>
+              </span>
+            </button>
+
+            {isGroupsOpen ? (
+              filteredGroups.length === 0 ? (
+                <div className="px-3 py-3 text-center text-[11px] text-[var(--lm-text-muted)]">
+                  {query.trim() ? "未找到匹配的群聊" : "暂无已加入的群聊"}
+                </div>
+              ) : (
+                <div className="mt-0.5 space-y-0.5">
+                  {filteredGroups.map((group) => {
+                    const isOwner = group.owner_uid === selfUserId;
+                    const ownerName =
+                      group.members.find((m) => m.user_id === group.owner_uid)
+                        ?.display_name ??
+                      peerNameById.get(group.owner_uid) ??
+                      "";
+
+                    return (
+                      <button
+                        key={group.group_id}
+                        type="button"
+                        onClick={() => onOpenGroup(group.group_id)}
+                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--lm-surface)]"
+                      >
+                        <Avatar
+                          name={group.name}
+                          size="md"
+                          variant="group"
+                        />
+
+                        <div className="min-w-0 flex-1">
+                          <div className="mb-0.5 flex items-center justify-between gap-2">
+                            <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--lm-text-primary)]">
+                              {group.name}
+                            </span>
+
+                            <span className="shrink-0 text-[11px] text-[var(--lm-text-muted)] tabular-nums">
+                              {group.members.length} 人
+                            </span>
+                          </div>
+
+                          <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-[var(--lm-text-muted)]">
+                            {isOwner ? (
+                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[var(--lm-brand-soft)] px-1 py-0 text-[10px] leading-4 font-medium text-[var(--lm-brand-text)]">
+                                <Crown size={10} strokeWidth={1.75} />
+                                群主
+                              </span>
+                            ) : null}
+                            <span className="min-w-0 flex-1 truncate">
+                              {group.announcement
+                                ? group.announcement
+                                : !isOwner && ownerName
+                                  ? `群主：${ownerName}`
+                                  : "点击打开群聊"}
+                            </span>
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )
+            ) : null}
+
+            <div className="mx-2 my-1.5 h-px bg-[var(--lm-border-subtle)]" />
+          </>
+        ) : null}
 
         {filtered.length === 0 ? (
           <div className="px-4 py-10 text-center text-xs text-[var(--lm-text-muted)]">

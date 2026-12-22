@@ -72,6 +72,7 @@ fn make_conv(conv_id: &str, conv_type: ConversationType, title: &str) -> Convers
         unread_count: 0,
         last_msg_id: None,
         last_msg_at: 0,
+        is_hidden: false,
     }
 }
 
@@ -1399,6 +1400,7 @@ async fn extended_limes_config_and_search_media_jump_queries() {
             unread_count: 0,
             last_msg_id: None,
             last_msg_at: 1_766_000_000_000,
+            is_hidden: false,
         })
         .await
         .expect("upsert conv");
@@ -1523,6 +1525,7 @@ async fn fix3_filtered_search_and_media_wall_queries() {
                 unread_count: 0,
                 last_msg_id: None,
                 last_msg_at: 0,
+                is_hidden: false,
             })
             .await
             .expect("upsert conv");
@@ -1839,7 +1842,7 @@ async fn schema_v1_to_v2_lossless_upgrade_with_auto_backup_and_v1_backup_merge()
         })
         .expect("v3 version");
     assert_eq!(ver, LATEST_SCHEMA_VERSION);
-    assert_eq!(ver, 4);
+    assert_eq!(ver, 5);
 
     let msgs = upgraded
         .list_messages("dm:u_alice".into(), None, 50)
@@ -2457,6 +2460,7 @@ async fn heal_placeholder_file_message_moves_fts_updates_last_msg_and_cleans_gho
             unread_count: 0,
             last_msg_id: None,
             last_msg_at: 9_000,
+            is_hidden: false,
         })
         .await
         .expect("upsert self");
@@ -2470,6 +2474,7 @@ async fn heal_placeholder_file_message_moves_fts_updates_last_msg_and_cleans_gho
             unread_count: 0,
             last_msg_id: None,
             last_msg_at: 0,
+            is_hidden: false,
         })
         .await
         .expect("upsert colleague conv");
@@ -2483,6 +2488,7 @@ async fn heal_placeholder_file_message_moves_fts_updates_last_msg_and_cleans_gho
             unread_count: 0,
             last_msg_id: None,
             last_msg_at: 0,
+            is_hidden: false,
         })
         .await
         .expect("upsert ghost conv");
@@ -2772,7 +2778,7 @@ async fn schema_v2_to_v3_upgrade_backup_and_has_remote_copy_mappings() {
             )
         })
         .expect("cur version");
-    assert_eq!(cur_ver, 4);
+    assert_eq!(cur_ver, 5);
     assert_eq!(cur_ver, LATEST_SCHEMA_VERSION);
 
     let send_before = upgraded
@@ -3014,7 +3020,7 @@ async fn schema_v3_to_v4_migration_and_sort_ts_ordering() {
             Ok((ver, idx_count == 1))
         })
         .expect("verify schema v4");
-    assert_eq!(ver, 4);
+    assert_eq!(ver, 5);
     assert_eq!(ver, LATEST_SCHEMA_VERSION);
     assert!(has_sort_idx, "idx_msg_conv_sort index must exist");
 
@@ -3183,5 +3189,364 @@ async fn schema_v3_to_v4_migration_and_sort_ts_ordering() {
             .await
             .expect("max sort_ts"),
         Some(s4)
+    );
+}
+
+#[tokio::test]
+async fn schema_v4_to_v5_hidden_conversations_auto_unhide_and_clear_keeps_group() {
+    let tmp_v4 = TestDir::new("migrate-v4-v5");
+    let db_path = tmp_v4.path().join("limes.db");
+    let base_ts = 1_766_100_000_000i64;
+    let downloaded_file = tmp_v4.path().join("keep_me.pdf");
+    std::fs::write(&downloaded_file, b"keep-local-file-bytes").expect("write downloaded file");
+
+    // 1. Construct an authentic Schema v4 DB (without `conversations.is_hidden`).
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("create v4 db");
+        lm_storage::db::apply_writer_pragmas(&conn).expect("pragmas");
+        for i in 0..4usize {
+            conn.execute_batch(lm_storage::MIGRATIONS[i].1)
+                .expect("apply v1..v4 migration");
+        }
+        for ver in 1..=4i64 {
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                rusqlite::params![ver, base_ts + ver],
+            )
+            .expect("record v4 migration");
+        }
+        conn.execute(
+            "INSERT INTO conversations (conv_id, conv_type, title, unread_count, last_msg_id, last_msg_at)
+             VALUES ('grp:g_keep', 'group', '工程评审群', 3, 'm_grp_1', ?1)",
+            rusqlite::params![base_ts + 10_000],
+        )
+        .expect("insert v4 group conv");
+        conn.execute(
+            "INSERT INTO groups (group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at)
+             VALUES ('g_keep', 'grp:g_keep', 'u_owner', 2, '周五提交终稿', ?1, ?1)",
+            rusqlite::params![base_ts + 5_000],
+        )
+        .expect("insert v4 group");
+        conn.execute(
+            "INSERT INTO group_members (group_id, user_id, role, joined_at)
+             VALUES ('g_keep', 'u_owner', 'owner', ?1), ('g_keep', 'u_member', 'member', ?1)",
+            rusqlite::params![base_ts + 5_000],
+        )
+        .expect("insert v4 group members");
+        conn.execute(
+            "INSERT INTO messages (msg_id, conv_id, sender_uid, sender_did, msg_type, content, status, created_at, sort_ts)
+             VALUES ('m_grp_1', 'grp:g_keep', 'u_owner', 'd_owner', 'text', '欢迎进入工程评审群', 'delivered', ?1, ?1)",
+            rusqlite::params![base_ts + 10_000],
+        )
+        .expect("insert v4 message");
+        conn.execute(
+            "INSERT INTO drafts (conv_id, content, updated_at)
+             VALUES ('grp:g_keep', '草稿待发送', ?1)",
+            rusqlite::params![base_ts + 11_000],
+        )
+        .expect("insert v4 draft");
+        conn.execute(
+            "INSERT INTO file_transfers (
+                transfer_id, msg_id, direction, peer_did, file_name, rel_path,
+                total_size, chunk_size, blake3_hash, local_path, transferred, state, updated_at, has_remote_copy
+             ) VALUES (
+                'tr_grp_1', 'm_grp_1', 'recv', 'd_owner', 'keep_me.pdf', '',
+                21, 1048576, 'aa', ?1, 21, 'done', ?2, 0
+             )",
+            rusqlite::params![downloaded_file.to_string_lossy().into_owned(), base_ts + 10_000],
+        )
+        .expect("insert v4 transfer");
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("checkpoint v4");
+    }
+
+    // 2. Open with Storage::open -> creates `limes.db.v4.bak` and migrates losslessly to v5.
+    let storage = Storage::open(tmp_v4.path()).expect("upgrade v4 -> v5");
+    assert!(lm_storage::pre_migration_backup_path(&db_path, 4).is_file());
+    let ver: i64 = storage
+        .db()
+        .with_reader(|conn| {
+            Ok(
+                conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .expect("read schema version");
+    assert_eq!(ver, 5);
+    assert_eq!(ver, LATEST_SCHEMA_VERSION);
+
+    let conv_initial = storage
+        .get_conversation("grp:g_keep".into())
+        .await
+        .expect("get conv")
+        .expect("exists");
+    assert!(!conv_initial.is_hidden);
+    assert_eq!(conv_initial.unread_count, 3);
+
+    // 3. Hide conversation: zeroes unread, omits from list_conversations, keeps messages/group/members/draft.
+    assert!(
+        storage
+            .set_conversation_hidden("grp:g_keep".into(), true)
+            .await
+            .expect("hide group")
+    );
+    let hidden = storage
+        .get_conversation("grp:g_keep".into())
+        .await
+        .expect("get hidden")
+        .expect("still exists");
+    assert!(hidden.is_hidden);
+    assert_eq!(hidden.unread_count, 0);
+    assert!(
+        storage
+            .list_conversations()
+            .await
+            .expect("visible list")
+            .is_empty()
+    );
+    assert_eq!(
+        storage
+            .list_all_conversations()
+            .await
+            .expect("all list")
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage
+            .list_messages("grp:g_keep".into(), None, 10)
+            .await
+            .expect("msgs preserved")
+            .len(),
+        1
+    );
+    assert!(storage.get_group("g_keep".into()).await.unwrap().is_some());
+    assert_eq!(
+        storage
+            .list_group_members("g_keep".into())
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Duplicate msg_id must NOT unhide the conversation.
+    assert!(
+        !storage
+            .insert_message(
+                make_text_msg("m_grp_1", "grp:g_keep", "u_owner", "dup", base_ts + 10_000),
+                None,
+            )
+            .await
+            .expect("dup insert")
+    );
+    assert!(
+        storage
+            .get_conversation("grp:g_keep".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_hidden
+    );
+
+    // 4. Backup export & merge must preserve `is_hidden = true`.
+    let backup_path = tmp_v4.path().join("v5_hidden.limes-backup");
+    storage
+        .export_backup(
+            backup_path.clone(),
+            BackupExportOptions {
+                include_identity_key: false,
+                passphrase: None,
+            },
+        )
+        .await
+        .expect("export v5 backup");
+    let tmp_merge = TestDir::new("v5-merge-target");
+    let target = Storage::open(tmp_merge.path()).expect("open merge target");
+    target
+        .merge_backup(backup_path, None)
+        .await
+        .expect("merge v5 backup");
+    let merged_conv = target
+        .get_conversation("grp:g_keep".into())
+        .await
+        .expect("get merged conv")
+        .expect("merged conv exists");
+    assert!(merged_conv.is_hidden);
+    assert!(target.list_conversations().await.unwrap().is_empty());
+    assert_eq!(target.list_all_conversations().await.unwrap().len(), 1);
+
+    // 5. Auto-unhide on insert_message (even with older sort_ts than last_msg_at),
+    //    insert_message_monotonic, and insert_messages_batch.
+    assert!(
+        storage
+            .insert_message(
+                make_text_msg(
+                    "m_grp_old",
+                    "grp:g_keep",
+                    "u_member",
+                    "补发旧消息",
+                    base_ts + 1_000
+                ),
+                None,
+            )
+            .await
+            .expect("insert older msg")
+    );
+    let after_old = storage
+        .get_conversation("grp:g_keep".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!after_old.is_hidden);
+    assert_eq!(after_old.last_msg_id.as_deref(), Some("m_grp_1"));
+
+    storage
+        .set_conversation_hidden("grp:g_keep".into(), true)
+        .await
+        .unwrap();
+    assert!(
+        storage
+            .insert_message_monotonic(
+                make_text_msg(
+                    "m_grp_mono",
+                    "grp:g_keep",
+                    "u_member",
+                    "新单调消息",
+                    base_ts + 12_000
+                ),
+                None,
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !storage
+            .get_conversation("grp:g_keep".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_hidden
+    );
+
+    storage
+        .set_conversation_hidden("grp:g_keep".into(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .insert_messages_batch(vec![make_text_msg(
+                "m_grp_batch",
+                "grp:g_keep",
+                "u_member",
+                "批量同步消息",
+                base_ts + 13_000,
+            )])
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        !storage
+            .get_conversation("grp:g_keep".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_hidden
+    );
+
+    // 6. Add read receipt & reaction, then clear_conversation_messages:
+    //    must wipe messages, FTS, transfers, drafts, receipts, reactions — NEVER groups, members, or disk files!
+    storage
+        .record_read_receipts(vec!["m_grp_1".into()], "u_member".into(), base_ts + 15_000)
+        .await
+        .unwrap();
+    storage
+        .upsert_message_reaction(lm_storage::MessageReactionRecord {
+            msg_id: "m_grp_1".into(),
+            user_id: "u_member".into(),
+            emoji: "👍".into(),
+            removed: false,
+            updated_at: base_ts + 15_000,
+        })
+        .await
+        .unwrap();
+
+    let deleted = storage
+        .clear_conversation_messages("grp:g_keep".into())
+        .await
+        .expect("clear messages");
+    assert_eq!(deleted, 4);
+    assert!(
+        storage
+            .list_messages("grp:g_keep".into(), None, 50)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        storage
+            .search_messages("批量同步".into(), Some("grp:g_keep".into()), 10, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        storage
+            .get_file_transfer("tr_grp_1".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        storage
+            .get_draft("grp:g_keep".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        storage
+            .list_read_receipts("m_grp_1".into())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        storage
+            .list_reactions_for_messages(vec!["m_grp_1".into()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let conv_after_clear = storage
+        .get_conversation("grp:g_keep".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv_after_clear.last_msg_id, None);
+    assert_eq!(conv_after_clear.last_msg_at, 0);
+    assert_eq!(conv_after_clear.unread_count, 0);
+
+    // Group metadata, members, announcement, and downloaded disk file MUST remain intact!
+    let grp_after_clear = storage
+        .get_group("g_keep".into())
+        .await
+        .unwrap()
+        .expect("group must survive clear");
+    assert_eq!(grp_after_clear.announcement, "周五提交终稿");
+    assert_eq!(
+        storage
+            .list_group_members("g_keep".into())
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        std::fs::read(&downloaded_file).expect("disk file must survive clear"),
+        b"keep-local-file-bytes"
     );
 }

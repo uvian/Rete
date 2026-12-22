@@ -1698,6 +1698,7 @@ async fn ensure_transfer_record_in_storage(
                     unread_count: 0,
                     last_msg_id: None,
                     last_msg_at: now_ms,
+                    is_hidden: false,
                 })
                 .await?;
         }

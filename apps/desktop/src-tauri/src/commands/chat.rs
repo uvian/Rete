@@ -70,12 +70,16 @@ pub async fn get_workbench_snapshot(
         peers.push(PeerDto::from_record_and_routes(rec, user_routes));
     }
 
-    let conv_records = core.storage().list_conversations().await.map_err(err_str)?;
-    let mut conversations = Vec::with_capacity(conv_records.len());
+    let all_conv_records = core
+        .storage()
+        .list_all_conversations()
+        .await
+        .map_err(err_str)?;
+    let mut conversations = Vec::with_capacity(all_conv_records.len());
     let mut drafts = Vec::new();
     let mut conv_titles: HashMap<String, String> = HashMap::new();
 
-    for mut conv in conv_records {
+    for mut conv in all_conv_records {
         // Resolve human-friendly DM title from peer remark / display_name.
         if let Some(uid_hex) = conv.conv_id.strip_prefix("dm:")
             && let Some(name) = peer_names.get(uid_hex)
@@ -85,6 +89,10 @@ pub async fn get_workbench_snapshot(
             conv.title = "我的设备（文件传输助手）".to_string();
         }
         conv_titles.insert(conv.conv_id.clone(), conv.title.clone());
+
+        if conv.is_hidden {
+            continue;
+        }
 
         let last_msg_preview = if let Some(mid) = &conv.last_msg_id {
             core.storage()
@@ -202,37 +210,101 @@ pub async fn open_dm_conversation(
         return Ok(SELF_CONV_ID.to_string());
     }
     let conv_id = dm_conv_id(&uid);
-    if core
+    match core
         .storage()
         .get_conversation(conv_id.clone())
         .await
         .map_err(err_str)?
-        .is_none()
     {
-        let title = core
-            .storage()
-            .get_peer(user_id.clone())
+        None => {
+            let title = core
+                .storage()
+                .get_peer(user_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|p| best_peer_display_name(&p))
+                .unwrap_or_else(|| user_id.chars().take(10).collect());
+
+            core.storage()
+                .upsert_conversation(ConversationRecord {
+                    conv_id: conv_id.clone(),
+                    conv_type: ConversationType::Dm,
+                    title,
+                    is_pinned: false,
+                    is_muted: false,
+                    unread_count: 0,
+                    last_msg_id: None,
+                    last_msg_at: now_unix_ms(),
+                    is_hidden: false,
+                })
+                .await
+                .map_err(err_str)?;
+        }
+        Some(existing) if existing.is_hidden => {
+            core.storage()
+                .set_conversation_hidden(conv_id.clone(), false)
+                .await
+                .map_err(err_str)?;
+        }
+        Some(_) => {}
+    }
+    Ok(conv_id)
+}
+
+#[tauri::command]
+pub async fn open_group_conversation(
+    state: State<'_, DesktopAppState>,
+    group_id: String,
+) -> Result<ConversationDto, String> {
+    let core = &state.core;
+    core.storage()
+        .get_group(group_id.clone())
+        .await
+        .map_err(err_str)?
+        .ok_or_else(|| "未找到该群聊，可能已被移除".to_string())?;
+
+    let conv_id = format!("grp:{group_id}");
+    let mut conv = core
+        .storage()
+        .get_conversation(conv_id.clone())
+        .await
+        .map_err(err_str)?
+        .ok_or_else(|| "未找到对应的群会话".to_string())?;
+
+    if conv.is_hidden {
+        core.storage()
+            .set_conversation_hidden(conv_id.clone(), false)
+            .await
+            .map_err(err_str)?;
+        conv.is_hidden = false;
+    }
+
+    let last_msg_preview = if let Some(mid) = &conv.last_msg_id {
+        core.storage()
+            .get_message(mid.clone())
             .await
             .ok()
             .flatten()
-            .map(|p| best_peer_display_name(&p))
-            .unwrap_or_else(|| user_id.chars().take(10).collect());
+            .map(|m| message_preview_text(&m))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
-        core.storage()
-            .upsert_conversation(ConversationRecord {
-                conv_id: conv_id.clone(),
-                conv_type: ConversationType::Dm,
-                title,
-                is_pinned: false,
-                is_muted: false,
-                unread_count: 0,
-                last_msg_id: None,
-                last_msg_at: now_unix_ms(),
-            })
-            .await
-            .map_err(err_str)?;
-    }
-    Ok(conv_id)
+    let draft_content = core
+        .storage()
+        .get_draft(conv.conv_id.clone())
+        .await
+        .ok()
+        .flatten()
+        .map(|d| d.content);
+
+    Ok(ConversationDto::from_record(
+        conv,
+        last_msg_preview,
+        draft_content,
+    ))
 }
 
 #[tauri::command]
@@ -548,6 +620,35 @@ pub async fn set_conversation_muted(
         .core
         .storage()
         .set_conversation_muted(conv_id, muted)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn hide_conversation(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+) -> Result<bool, String> {
+    if conv_id == SELF_CONV_ID {
+        return Err("文件传输助手会话不可隐藏".to_string());
+    }
+    state
+        .core
+        .storage()
+        .set_conversation_hidden(conv_id, true)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn clear_conversation_messages(
+    state: State<'_, DesktopAppState>,
+    conv_id: String,
+) -> Result<usize, String> {
+    state
+        .core
+        .storage()
+        .clear_conversation_messages(conv_id)
         .await
         .map_err(err_str)
 }

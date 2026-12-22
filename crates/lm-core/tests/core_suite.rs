@@ -2576,6 +2576,7 @@ async fn fix6_core_transfer_record_delete_and_clear_scopes() {
             unread_count: 0,
             last_msg_id: None,
             last_msg_at: 1000,
+            is_hidden: false,
         })
         .await
         .expect("conv");
@@ -3982,6 +3983,7 @@ async fn session_8b_pause_and_resume_with_part_checkpoint_and_file_pull() {
             unread_count: 0,
             last_msg_id: None,
             last_msg_at: now_ms,
+            is_hidden: false,
         })
         .await
         .unwrap();
@@ -4051,6 +4053,7 @@ async fn session_8b_pause_and_resume_with_part_checkpoint_and_file_pull() {
             unread_count: 0,
             last_msg_id: None,
             last_msg_at: now_ms,
+            is_hidden: false,
         })
         .await
         .unwrap();
@@ -4371,6 +4374,7 @@ async fn review_android_1_self_manual_peer_and_recv_cancel_cleanup() {
             unread_count: 0,
             last_msg_id: None,
             last_msg_at: 1000,
+            is_hidden: false,
         })
         .await
         .unwrap();
@@ -6219,6 +6223,7 @@ async fn same_account_custom_path_pull_and_stream02_first_self_conv_healing() {
             unread_count: 0,
             last_msg_id: None,
             last_msg_at: 10_000,
+            is_hidden: false,
         })
         .await
         .expect("upsert pc_a self conv");
@@ -7183,6 +7188,7 @@ async fn step3_concurrent_sibling_pull_while_send_transferring_succeeds_read_onl
             unread_count: 0,
             last_msg_id: None,
             last_msg_at: 10_000,
+            is_hidden: false,
         })
         .await
         .expect("ensure c self conv");
@@ -7242,6 +7248,7 @@ async fn step3_concurrent_sibling_pull_while_send_transferring_succeeds_read_onl
             unread_count: 0,
             last_msg_id: None,
             last_msg_at: 10_000,
+            is_hidden: false,
         })
         .await
         .expect("ensure b self conv");

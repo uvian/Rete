@@ -97,6 +97,23 @@ export function useContactAndToolActions({
     [notify, refreshSnapshot, selectConversation],
   );
 
+  const handleOpenGroupConversation = useCallback(
+    async (groupId: string) => {
+      if (!isTauriRuntime()) {
+        selectConversation(`grp:${groupId}`, { switchToMessages: true });
+        return;
+      }
+      try {
+        const conv = await limesApi.openGroupConversation(groupId);
+        await refreshSnapshot();
+        selectConversation(conv.conv_id, { switchToMessages: true });
+      } catch (err) {
+        notify(`打开群聊失败：${String(err)}`, "error");
+      }
+    },
+    [notify, refreshSnapshot, selectConversation],
+  );
+
   const handleSavePeerRemark = useCallback(
     async (uid: string, remark: string) => {
       if (!isTauriRuntime()) {
@@ -280,6 +297,7 @@ export function useContactAndToolActions({
   return {
     handleStartScreenshot,
     handleStartChatWithPeer,
+    handleOpenGroupConversation,
     handleSavePeerRemark,
     handleTogglePeerBlocked,
     handleRemoveContactConfirm,

@@ -1,5 +1,6 @@
 import { lazy, Suspense } from "react";
 import type {
+  ConversationDto,
   GroupDto,
   GroupReadStatusDto,
   MessageDto,
@@ -7,6 +8,7 @@ import type {
   WorkbenchSnapshotDto,
 } from "../types/limes";
 import { AvatarCropModal } from "./AvatarCropModal";
+import { ClearConversationModal } from "./ClearConversationModal";
 import {
   BroadcastModal,
   CreateGroupModal,
@@ -44,6 +46,9 @@ export function AppModals({
   removeContactTarget,
   onConfirmRemoveContact,
   onCloseRemoveContact,
+  clearConvTarget,
+  onConfirmClearConversation,
+  onCloseClearConversation,
   avatarCropOpen,
   onSaveAvatar,
   onCloseAvatarCrop,
@@ -81,6 +86,9 @@ export function AppModals({
     deleteChatHistory: boolean,
   ) => Promise<void>;
   onCloseRemoveContact: () => void;
+  clearConvTarget: ConversationDto | null;
+  onConfirmClearConversation: (conversation: ConversationDto) => Promise<void>;
+  onCloseClearConversation: () => void;
   avatarCropOpen: boolean;
   onSaveAvatar: (bytes: number[], previewDataUrl: string) => Promise<void>;
   onCloseAvatarCrop: () => void;
@@ -201,6 +209,14 @@ export function AppModals({
           peer={removeContactTarget}
           onConfirm={onConfirmRemoveContact}
           onClose={onCloseRemoveContact}
+        />
+      ) : null}
+
+      {clearConvTarget ? (
+        <ClearConversationModal
+          conversation={clearConvTarget}
+          onConfirm={onConfirmClearConversation}
+          onClose={onCloseClearConversation}
         />
       ) : null}
 

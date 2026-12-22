@@ -66,8 +66,10 @@ pub fn insert_message(
     if inserted > 0 {
         tx.execute(
             "UPDATE conversations
-             SET last_msg_id = ?1, last_msg_at = ?2
-             WHERE conv_id = ?3 AND (last_msg_id IS NULL OR last_msg_at <= ?2)",
+             SET last_msg_id = CASE WHEN last_msg_id IS NULL OR last_msg_at <= ?2 THEN ?1 ELSE last_msg_id END,
+                 last_msg_at = CASE WHEN last_msg_id IS NULL OR last_msg_at <= ?2 THEN ?2 ELSE last_msg_at END,
+                 is_hidden = 0
+             WHERE conv_id = ?3",
             params![msg.msg_id, effective_sort_ts, msg.conv_id],
         )?;
 
@@ -137,8 +139,10 @@ pub fn insert_message_monotonic(
     if inserted > 0 {
         tx.execute(
             "UPDATE conversations
-             SET last_msg_id = ?1, last_msg_at = ?2
-             WHERE conv_id = ?3 AND (last_msg_id IS NULL OR last_msg_at <= ?2)",
+             SET last_msg_id = CASE WHEN last_msg_id IS NULL OR last_msg_at <= ?2 THEN ?1 ELSE last_msg_id END,
+                 last_msg_at = CASE WHEN last_msg_id IS NULL OR last_msg_at <= ?2 THEN ?2 ELSE last_msg_at END,
+                 is_hidden = 0
+             WHERE conv_id = ?3",
             params![msg.msg_id, sort_ts, msg.conv_id],
         )?;
 
@@ -180,8 +184,10 @@ pub fn insert_messages_batch(
         )?;
         let mut update_conv_stmt = tx.prepare_cached(
             "UPDATE conversations
-             SET last_msg_id = ?1, last_msg_at = ?2
-             WHERE conv_id = ?3 AND (last_msg_id IS NULL OR last_msg_at <= ?2)",
+             SET last_msg_id = CASE WHEN last_msg_id IS NULL OR last_msg_at <= ?2 THEN ?1 ELSE last_msg_id END,
+                 last_msg_at = CASE WHEN last_msg_id IS NULL OR last_msg_at <= ?2 THEN ?2 ELSE last_msg_at END,
+                 is_hidden = 0
+             WHERE conv_id = ?3",
         )?;
         let mut insert_fts_stmt = tx.prepare_cached(
             "INSERT INTO messages_fts (msg_id, conv_id, searchable_text)
@@ -610,6 +616,7 @@ pub fn clear_conversation_messages(
         params![conv_id],
     )?;
     let deleted = tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![conv_id])?;
+    tx.execute("DELETE FROM drafts WHERE conv_id = ?1", params![conv_id])?;
     tx.execute(
         "UPDATE conversations SET last_msg_id = NULL, last_msg_at = 0, unread_count = 0 WHERE conv_id = ?1",
         params![conv_id],

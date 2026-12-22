@@ -48,6 +48,7 @@ import { EMPTY_TYPING_USERS, useTypingState } from "./hooks/useTypingState";
 import { useWorkbenchData } from "./hooks/useWorkbenchData";
 import { isTauriRuntime, limesApi } from "./lib/ipc";
 import type {
+  ConversationDto,
   DraftDto,
   GroupReadStatusDto,
   LiveTransferProgress,
@@ -141,6 +142,8 @@ export function App() {
   );
   const [removeContactTarget, setRemoveContactTarget] =
     useState<PeerDto | null>(null);
+  const [clearConvTarget, setClearConvTarget] =
+    useState<ConversationDto | null>(null);
   const [manualIpMode, setManualIpMode] = useState(false);
   const [broadcastOpen, setBroadcastOpen] = useState(false);
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
@@ -409,8 +412,12 @@ export function App() {
     if (!isTauriRuntime()) return;
     let active = true;
     let unlisten: (() => void) | null = null;
-    const navigateToConv = (convId: string) => {
+    let navSeq = 0;
+    const navigateToConv = async (convId: string) => {
       if (!convId) return;
+      const seq = ++navSeq;
+      await convData.ensureConversationVisible(convId);
+      if (!active || seq !== navSeq) return;
       selectConversation(convId, { switchToMessages: true });
     };
     if (!pendingNavTakenRef.current) {
@@ -418,7 +425,7 @@ export function App() {
       void limesApi
         .takePendingNavigation()
         .then((cid) => {
-          if (cid) navigateToConv(cid);
+          if (cid && active) void navigateToConv(cid);
         })
         .catch((err) => {
           console.warn("Failed to take pending navigation:", err);
@@ -440,7 +447,7 @@ export function App() {
     void limesApi
       .subscribeNavigateConv((cid) => {
         if (!active) return;
-        navigateToConv(cid);
+        void navigateToConv(cid);
       })
       .then((fn) => {
         if (!active) {
@@ -456,7 +463,7 @@ export function App() {
       active = false;
       unlisten?.();
     };
-  }, [selectConversation]);
+  }, [convData.ensureConversationVisible, selectConversation]);
 
   useEffect(() => {
     if (activeConvId && historyWindowConvId !== activeConvId) {
@@ -717,7 +724,8 @@ export function App() {
                   onTogglePin={chatActions.handleTogglePin}
                   onToggleMute={chatActions.handleToggleMute}
                   onMarkAsRead={chatActions.handleMarkAsRead}
-                  onDeleteConversation={chatActions.handleDeleteConversation}
+                  onHideConversation={chatActions.handleHideConversation}
+                  onRequestClearConversation={(conv) => setClearConvTarget(conv)}
                   onOpenCreateGroup={() => setCreateGroupOpen(true)}
                   onOpenBroadcast={() => setBroadcastOpen(true)}
                   onOpenGlobalSearch={() =>
@@ -872,6 +880,8 @@ export function App() {
                   fullWidth={isCompact}
                   width={effectiveSidebarWidth}
                   peers={snapshot.peers}
+                  groups={snapshot.groups}
+                  selfUserId={snapshot.self_profile.user_id}
                   selectedUserId={selectedContactId}
                   manualIpSelected={manualIpMode}
                   onSelectPeer={(uid) => {
@@ -879,6 +889,9 @@ export function App() {
                     setSelectedContactId(uid);
                     if (isCompact) setCompactView("detail");
                   }}
+                  onOpenGroup={(gid) =>
+                    void contactTools.handleOpenGroupConversation(gid)
+                  }
                   onSelectManualIp={() => {
                     setManualIpMode(true);
                     if (isCompact) setCompactView("detail");
@@ -1101,6 +1114,9 @@ export function App() {
         removeContactTarget={removeContactTarget}
         onConfirmRemoveContact={contactTools.handleRemoveContactConfirm}
         onCloseRemoveContact={() => setRemoveContactTarget(null)}
+        clearConvTarget={clearConvTarget}
+        onConfirmClearConversation={chatActions.handleClearConversationConfirm}
+        onCloseClearConversation={() => setClearConvTarget(null)}
         avatarCropOpen={avatarCropOpen}
         onSaveAvatar={convData.handleSaveAvatar}
         onCloseAvatarCrop={() => setAvatarCropOpen(false)}

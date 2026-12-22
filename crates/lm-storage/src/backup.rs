@@ -523,9 +523,9 @@ pub fn merge_backup_sync(
 
             let merged_conversations = tx.execute(
                 "INSERT OR IGNORE INTO main.conversations (
-                    conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at
+                    conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at, is_hidden
                  )
-                 SELECT conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at
+                 SELECT conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at, is_hidden
                  FROM src.conversations",
                 [],
             )?;

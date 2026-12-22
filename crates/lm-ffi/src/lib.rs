@@ -700,6 +700,7 @@ impl ReteMobileEngine {
                             unread_count: 0,
                             last_msg_id: None,
                             last_msg_at: 0,
+                            is_hidden: false,
                         })
                         .await?;
                 } else if let Some(uid_hex) = clean_conv.strip_prefix("dm:") {
@@ -727,6 +728,7 @@ impl ReteMobileEngine {
                             unread_count: 0,
                             last_msg_id: None,
                             last_msg_at: now_ms,
+                            is_hidden: false,
                         })
                         .await?;
                 } else {
@@ -783,6 +785,7 @@ impl ReteMobileEngine {
                         unread_count: 0,
                         last_msg_id: None,
                         last_msg_at: 0,
+                        is_hidden: false,
                     })
                     .await?;
                 return Ok(true);
@@ -2777,6 +2780,7 @@ mod tests {
                         unread_count: 0,
                         last_msg_id: None,
                         last_msg_at: 1000,
+                        is_hidden: false,
                     })
                     .await?;
                 core.storage()
@@ -3042,6 +3046,7 @@ mod tests {
                             unread_count: 0,
                             last_msg_id: None,
                             last_msg_at: 1000,
+                            is_hidden: false,
                         })
                         .await?;
                     core.storage()
@@ -3468,6 +3473,7 @@ mod tests {
                         unread_count: 0,
                         last_msg_id: None,
                         last_msg_at: 3000,
+                        is_hidden: false,
                     })
                     .await?;
                 // Insert out of chronological order, including tied timestamps for msg_id tie-break.

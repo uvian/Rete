@@ -64,6 +64,7 @@ impl LimesCore {
                 unread_count: 0,
                 last_msg_id: None,
                 last_msg_at: now_ms as i64,
+                is_hidden: false,
             })
             .await?;
 

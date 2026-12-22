@@ -3,6 +3,7 @@ import {
   Bell,
   BellOff,
   CheckCheck,
+  EyeOff,
   Monitor,
   Pin,
   PinOff,
@@ -37,7 +38,8 @@ interface ConversationSidebarProps {
   onTogglePin: (convId: string, pinned: boolean) => void;
   onToggleMute: (convId: string, muted: boolean) => void;
   onMarkAsRead: (convId: string) => void;
-  onDeleteConversation: (convId: string) => void;
+  onHideConversation: (convId: string) => void;
+  onRequestClearConversation: (conv: ConversationDto) => void;
   onOpenCreateGroup: () => void;
   onOpenBroadcast: () => void;
   onOpenGlobalSearch: () => void;
@@ -54,7 +56,8 @@ export function ConversationSidebar({
   onTogglePin,
   onToggleMute,
   onMarkAsRead,
-  onDeleteConversation,
+  onHideConversation,
+  onRequestClearConversation,
   onOpenCreateGroup,
   onOpenBroadcast,
   onOpenGlobalSearch,
@@ -123,20 +126,39 @@ export function ConversationSidebar({
 
     if (contextConv.conv_type !== "self_chat") {
       groups.push({
-        id: "conv-danger",
+        id: "conv-visibility",
         items: [
           {
-            id: "delete",
-            label: "删除会话",
-            icon: Trash2,
-            danger: true,
-            onSelect: () => onDeleteConversation(contextConv.conv_id),
+            id: "hide",
+            label: "不显示该会话",
+            icon: EyeOff,
+            onSelect: () => onHideConversation(contextConv.conv_id),
           },
         ],
       });
     }
+
+    groups.push({
+      id: "conv-danger",
+      items: [
+        {
+          id: "clear",
+          label: "清空聊天记录",
+          icon: Trash2,
+          danger: true,
+          onSelect: () => onRequestClearConversation(contextConv),
+        },
+      ],
+    });
     return groups;
-  }, [contextConv, onDeleteConversation, onMarkAsRead, onToggleMute, onTogglePin]);
+  }, [
+    contextConv,
+    onHideConversation,
+    onMarkAsRead,
+    onRequestClearConversation,
+    onToggleMute,
+    onTogglePin,
+  ]);
 
   const handleRowContextMenu = (
     e: ReactMouseEvent<HTMLDivElement>,

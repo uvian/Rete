@@ -75,6 +75,7 @@ pub(super) fn map_conversation(row: &Row<'_>) -> Result<ConversationRecord, Stor
         unread_count: row.get(5)?,
         last_msg_id: row.get(6)?,
         last_msg_at: row.get(7)?,
+        is_hidden: row.get::<_, i64>(8)? != 0,
     })
 }
 

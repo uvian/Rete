@@ -15,8 +15,8 @@ pub fn upsert_conversation(
 ) -> Result<(), StorageError> {
     conn.execute(
         "INSERT INTO conversations (
-            conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at, is_hidden
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         ON CONFLICT(conv_id) DO UPDATE SET
             conv_type = excluded.conv_type,
             title = excluded.title,
@@ -24,7 +24,8 @@ pub fn upsert_conversation(
             is_muted = excluded.is_muted,
             unread_count = excluded.unread_count,
             last_msg_id = excluded.last_msg_id,
-            last_msg_at = excluded.last_msg_at",
+            last_msg_at = excluded.last_msg_at,
+            is_hidden = excluded.is_hidden",
         params![
             conv.conv_id,
             conv.conv_type.as_str(),
@@ -34,6 +35,7 @@ pub fn upsert_conversation(
             conv.unread_count,
             conv.last_msg_id,
             conv.last_msg_at,
+            i64::from(conv.is_hidden),
         ],
     )?;
     Ok(())
@@ -44,7 +46,7 @@ pub fn get_conversation(
     conv_id: &str,
 ) -> Result<Option<ConversationRecord>, StorageError> {
     let mut stmt = conn.prepare(
-        "SELECT conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at
+        "SELECT conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at, is_hidden
          FROM conversations WHERE conv_id = ?1",
     )?;
     let mut rows = stmt.query(params![conv_id])?;
@@ -56,12 +58,41 @@ pub fn get_conversation(
 
 pub fn list_conversations(conn: &Connection) -> Result<Vec<ConversationRecord>, StorageError> {
     let stmt = conn.prepare(
-        "SELECT conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at
+        "SELECT conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at, is_hidden
+         FROM conversations
+         WHERE conv_id != ?1 AND is_hidden = 0
+         ORDER BY is_pinned DESC, last_msg_at DESC",
+    )?;
+    collect_rows(stmt, params![SHARE_CABINET_CONV_ID], map_conversation)
+}
+
+pub fn list_all_conversations(conn: &Connection) -> Result<Vec<ConversationRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at, is_hidden
          FROM conversations
          WHERE conv_id != ?1
          ORDER BY is_pinned DESC, last_msg_at DESC",
     )?;
     collect_rows(stmt, params![SHARE_CABINET_CONV_ID], map_conversation)
+}
+
+pub fn set_conversation_hidden(
+    conn: &Connection,
+    conv_id: &str,
+    hidden: bool,
+) -> Result<bool, StorageError> {
+    let changed = if hidden {
+        conn.execute(
+            "UPDATE conversations SET is_hidden = 1, unread_count = 0 WHERE conv_id = ?1",
+            params![conv_id],
+        )?
+    } else {
+        conn.execute(
+            "UPDATE conversations SET is_hidden = 0 WHERE conv_id = ?1",
+            params![conv_id],
+        )?
+    };
+    Ok(changed > 0)
 }
 
 pub fn set_conversation_pinned(

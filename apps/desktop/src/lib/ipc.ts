@@ -14,6 +14,7 @@ import type {
   ClipboardEntryDto,
   ClipboardMonitorStatusDto,
   ClockProbeResponseDto,
+  ConversationDto,
   ConversationMediaItemDto,
   CustomStickerDto,
   DataDirMigrationDto,
@@ -97,6 +98,10 @@ export const limesApi = {
     return invoke<string>("open_dm_conversation", { userId });
   },
 
+  openGroupConversation(groupId: string): Promise<ConversationDto> {
+    return invoke<ConversationDto>("open_group_conversation", { groupId });
+  },
+
   sendDmMessage(
     targetUserId: string,
     text: string,
@@ -168,6 +173,14 @@ export const limesApi = {
 
   setConversationMuted(convId: string, muted: boolean): Promise<boolean> {
     return invoke<boolean>("set_conversation_muted", { convId, muted });
+  },
+
+  hideConversation(convId: string): Promise<boolean> {
+    return invoke<boolean>("hide_conversation", { convId });
+  },
+
+  clearConversationMessages(convId: string): Promise<number> {
+    return invoke<number>("clear_conversation_messages", { convId });
   },
 
   deleteConversation(convId: string): Promise<boolean> {
