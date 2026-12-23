@@ -2198,6 +2198,67 @@ pub(crate) async fn finalize_local_only_self_transfer(
     Some(updated)
 }
 
+/// Cancels non-ended transfers in `transfers`, drops pending Stream `0x02` offers and pull
+/// authorizations, and removes any leftover `<local_path>.part` files for receive transfers.
+async fn cancel_and_cleanup_transfers(state: &SharedCoreState, transfers: Vec<FileTransferRecord>) {
+    for ft in transfers {
+        if ft.state.is_ended() {
+            continue;
+        }
+        state.remove_authorized_pull(&ft.transfer_id);
+        let pending_opt = {
+            let mut guard = match state.pending_transfers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.remove(&ft.transfer_id)
+        };
+        if let Some(entry) = pending_opt {
+            let _ = entry.decision_tx.send(FileOfferDecision::Reject {
+                reason: FileRejectReason::UserDeclined,
+                detail: "associated message or conversation deleted".to_string(),
+            });
+        }
+        if ft.direction == TransferDirection::Send {
+            let mut set = match state.canceled_transfers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            set.insert(ft.transfer_id.clone());
+        }
+        let _ = state.request_transfer_cancel(&ft.transfer_id);
+        if ft.direction == TransferDirection::Recv && !ft.local_path.trim().is_empty() {
+            let part_path = lm_storage::part_path_for(Path::new(&ft.local_path));
+            if part_path.is_file() {
+                let _ = std::fs::remove_file(&part_path);
+            }
+        }
+    }
+}
+
+pub(crate) async fn cancel_and_cleanup_transfers_for_message(
+    state: &SharedCoreState,
+    msg_id: &str,
+) {
+    if let Ok(transfers) = state
+        .storage
+        .list_file_transfers_for_message(msg_id.to_string())
+        .await
+    {
+        cancel_and_cleanup_transfers(state, transfers).await;
+    }
+}
+
+pub(crate) async fn cancel_and_cleanup_transfers_for_conv(state: &SharedCoreState, conv_id: &str) {
+    if let Ok(transfers) = state
+        .storage
+        .list_file_transfers_for_conversation(conv_id.to_string())
+        .await
+    {
+        cancel_and_cleanup_transfers(state, transfers).await;
+    }
+}
+
 pub(super) fn hash_file_blake3_sync(
     path: &Path,
 ) -> Result<(u64, lm_proto::HashBytes), std::io::Error> {

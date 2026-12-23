@@ -130,8 +130,43 @@ pub fn get_cas_object_sync(
     Ok(Some((path, bytes)))
 }
 
+/// Lists unpinned CAS objects eligible for LRU eviction or manual cache cleanup, excluding any
+/// object still referenced by `custom_stickers` or a pinned `clipboard_history` image entry.
+fn list_evictable_unpinned_cas(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<CasObjectRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT hash, size_bytes, mime_type, is_pinned, last_accessed_at, created_at
+         FROM cas_objects
+         WHERE is_pinned = 0
+           AND NOT EXISTS (
+               SELECT 1 FROM custom_stickers cs WHERE cs.cas_hash = cas_objects.hash
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM clipboard_history ch
+               WHERE ch.is_pinned = 1 AND ch.cas_hash = cas_objects.hash
+           )
+         ORDER BY last_accessed_at ASC, hash ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let size_raw: i64 = row.get(1)?;
+        out.push(CasObjectRecord {
+            hash: row.get(0)?,
+            size_bytes: u64::try_from(size_raw).unwrap_or(0),
+            mime_type: row.get(2)?,
+            is_pinned: row.get::<_, i64>(3)? != 0,
+            last_accessed_at: row.get(4)?,
+            created_at: row.get(5)?,
+        });
+    }
+    Ok(out)
+}
+
 /// Evicts unpinned CAS objects exceeding `retention_days` or pushing total cache over `max_bytes`
-/// in strict LRU (`last_accessed_at ASC`) order. Pinned objects are never removed.
+/// in strict LRU (`last_accessed_at ASC`) order. Pinned objects, custom stickers, and pinned
+/// clipboard images are never removed.
 pub fn evict_cas_lru_sync(
     db: &DbHandle,
     cas_root: &Path,
@@ -143,7 +178,7 @@ pub fn evict_cas_lru_sync(
 
     let (mut total_bytes, candidates) = db.with_reader(|conn| {
         let total = repo::total_cas_bytes(conn)?;
-        let list = repo::list_unpinned_cas_lru(conn)?;
+        let list = list_evictable_unpinned_cas(conn)?;
         Ok((total, list))
     })?;
 
@@ -160,12 +195,13 @@ pub fn evict_cas_lru_sync(
     remove_cas_records_sync(db, cas_root, &to_remove)
 }
 
-/// Deletes every unpinned CAS object immediately (used by Storage Cleanup UI).
+/// Deletes every evictable unpinned CAS object immediately (used by Storage Cleanup UI),
+/// skipping custom stickers and pinned clipboard images.
 pub fn clear_unpinned_cas_sync(
     db: &DbHandle,
     cas_root: &Path,
 ) -> Result<CasEvictionReport, StorageError> {
-    let candidates = db.with_reader(repo::list_unpinned_cas_lru)?;
+    let candidates = db.with_reader(list_evictable_unpinned_cas)?;
     remove_cas_records_sync(db, cas_root, &candidates)
 }
 

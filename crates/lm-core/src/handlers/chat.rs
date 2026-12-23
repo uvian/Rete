@@ -43,14 +43,18 @@ pub(super) async fn handle_incoming_chat(
         return None;
     }
 
-    let record = state
+    let Some(record) = state
         .hydrate_incoming_chat_record(
             &msg,
             conv_id.clone(),
             now_ms,
             state.next_sort_ts(&conv_id, now_ms).await,
         )
-        .await;
+        .await
+    else {
+        warn!(msg_id = %msg.msg_id, %conv_id, "dropped invalid incoming burn ChatMessage");
+        return None;
+    };
 
     let inserted = match state.storage.insert_message(record.clone(), None).await {
         Ok(b) => b,
@@ -100,38 +104,44 @@ pub(super) async fn handle_incoming_chat(
     }
 
     if inserted || healed_group_file {
+        let mut burn_destroyed = false;
         if let Some(burn) = record.extra_json.as_deref().and_then(BurnExtra::parse) {
             if burn.burned {
                 let _ = burn_message_now(state, &record.msg_id).await;
+                burn_destroyed = true;
             } else if let Some(exp) = burn.expires_at_ms {
                 if now_ms >= exp {
                     let _ = burn_message_now(state, &record.msg_id).await;
+                    burn_destroyed = true;
                 } else {
                     schedule_burn_deadline(state, record.msg_id.clone(), exp);
                 }
             }
         }
-        if msg.sender_uid != local_uid {
-            let _ = state.storage.increment_unread(conv_id.clone(), 1).await;
-        }
-        state.emit(CoreEvent::MessageReceived {
-            message: record,
-            is_auto_reply: msg.is_auto_reply,
-        });
-
-        // Away/Busy/DND auto-reply for normal colleague DMs ONLY (strict anti-loop & 600s cooldown).
-        let is_colleague_dm =
-            msg.group_id.is_none() && !conv_id.starts_with("grp:") && msg.sender_uid != local_uid;
-        if is_colleague_dm
-            && let Some(reply_text) =
-                state.check_and_consume_auto_reply(msg.sender_uid, msg.is_auto_reply)
-        {
-            let state_bg = Arc::clone(state);
-            let target_uid = msg.sender_uid;
-            let target_did = peer.peer_device_id;
-            tokio::spawn(async move {
-                send_auto_reply_bg(state_bg, target_uid, target_did, reply_text).await;
+        if !burn_destroyed {
+            if msg.sender_uid != local_uid {
+                let _ = state.storage.increment_unread(conv_id.clone(), 1).await;
+            }
+            state.emit(CoreEvent::MessageReceived {
+                message: record,
+                is_auto_reply: msg.is_auto_reply,
             });
+
+            // Away/Busy/DND auto-reply for normal colleague DMs ONLY (strict anti-loop & 600s cooldown).
+            let is_colleague_dm = msg.group_id.is_none()
+                && !conv_id.starts_with("grp:")
+                && msg.sender_uid != local_uid;
+            if is_colleague_dm
+                && let Some(reply_text) =
+                    state.check_and_consume_auto_reply(msg.sender_uid, msg.is_auto_reply)
+            {
+                let state_bg = Arc::clone(state);
+                let target_uid = msg.sender_uid;
+                let target_did = peer.peer_device_id;
+                tokio::spawn(async move {
+                    send_auto_reply_bg(state_bg, target_uid, target_did, reply_text).await;
+                });
+            }
         }
     }
 
@@ -415,6 +425,15 @@ pub(super) async fn handle_incoming_reaction(
         debug!(msg_id = %rxn.msg_id, "ignoring MessageReaction for unknown local message");
         return;
     };
+    if msg
+        .extra_json
+        .as_deref()
+        .and_then(BurnExtra::parse)
+        .is_some()
+    {
+        debug!(msg_id = %rxn.msg_id, "ignoring MessageReaction on burn-after-reading message");
+        return;
+    }
 
     let updated_at = rxn.updated_at_ms as i64;
     if let Ok(true) = state
@@ -480,8 +499,9 @@ pub(super) async fn handle_incoming_burn_reveal_sync(
     let Some(local_burn) = BurnExtra::parse(local_extra) else {
         return;
     };
+    let now_ms = now_unix_ms() as i64;
     let Some(merged) =
-        merge_burn_reveal_into_extra(&local_burn, sync.revealed_at_ms, sync.expires_at_ms)
+        merge_burn_reveal_into_extra(&local_burn, sync.revealed_at_ms, sync.expires_at_ms, now_ms)
     else {
         return;
     };
@@ -492,19 +512,17 @@ pub(super) async fn handle_incoming_burn_reveal_sync(
         .storage
         .update_message_extra_json(msg.msg_id.clone(), Some(merged_json.clone()))
         .await
+        && let Some(exp) = merged.expires_at_ms
     {
-        let now_ms = now_unix_ms() as i64;
-        if let Some(exp) = merged.expires_at_ms {
-            if now_ms >= exp {
-                let _ = burn_message_now(state, &msg.msg_id).await;
-            } else {
-                schedule_burn_deadline(state, msg.msg_id.clone(), exp);
-                state.emit(CoreEvent::BurnStateUpdated {
-                    conv_id: msg.conv_id,
-                    msg_id: msg.msg_id,
-                    extra_json: merged_json,
-                });
-            }
+        if now_ms >= exp {
+            let _ = burn_message_now(state, &msg.msg_id).await;
+        } else {
+            schedule_burn_deadline(state, msg.msg_id.clone(), exp);
+            state.emit(CoreEvent::BurnStateUpdated {
+                conv_id: msg.conv_id,
+                msg_id: msg.msg_id,
+                extra_json: merged_json,
+            });
         }
     }
 }

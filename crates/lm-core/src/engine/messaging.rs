@@ -572,6 +572,16 @@ impl LimesCore {
                 "message not found: {msg_id}"
             )));
         };
+        if msg
+            .extra_json
+            .as_deref()
+            .and_then(BurnExtra::parse)
+            .is_some()
+        {
+            return Err(CoreError::InvalidArgument(
+                "阅后即焚消息不支持表情回应".to_string(),
+            ));
+        }
 
         let local_uid = self.user_id();
         let local_uid_hex = id_to_hex(&local_uid);
@@ -2234,6 +2244,7 @@ impl LimesCore {
         if clean_text.is_empty() {
             return Err(CoreError::InvalidArgument("消息内容不能为空".to_string()));
         }
+        check_burn_target_capability(&self.state, &target_user_id)?;
 
         let now_ms = now_unix_ms();
         let local_did = self.device_id();
@@ -2337,6 +2348,7 @@ impl LimesCore {
                 "阅后即焚图片压缩后仍超过传输上限（2.5 MB），请选择更小的图片".to_string(),
             ));
         }
+        check_burn_target_capability(&self.state, &target_user_id)?;
 
         let now_ms = now_unix_ms();
         let local_did = self.device_id();
@@ -2421,13 +2433,48 @@ impl LimesCore {
         let net = self.state.net()?;
         let target_devices = self.state.online_devices_for_user(&target_user_id);
         let mut delivered_devices = 0usize;
+        let mut skipped_incapable = 0usize;
         for did in &target_devices {
-            if net.send_chat_to_peer(*did, wire.clone()).await.is_ok() {
-                delivered_devices += 1;
+            match net
+                .send_control_frame_to_peer_if_capable(
+                    *did,
+                    CAP_BURN_MESSAGE,
+                    ControlFrame::ChatMessage(wire.clone()),
+                    true,
+                )
+                .await
+            {
+                Ok(Some(ControlFrame::DeliveryAck(_))) => {
+                    delivered_devices += 1;
+                }
+                Ok(None) => {
+                    skipped_incapable += 1;
+                }
+                Ok(Some(_)) | Err(_) => {}
             }
         }
+        // If peer had online devices and every single one lacked CAP_BURN_MESSAGE on handshake
+        // (e.g. manual/relayed peer not yet cached in discovery.peers()), abort cleanly without
+        // leaving persisted message, burn_media file, or outbox entry behind.
+        if delivered_devices == 0
+            && !target_devices.is_empty()
+            && skipped_incapable == target_devices.len()
+        {
+            cleanup_burn_media_for_message(&self.state, &msg_id).await;
+            let _ = self.state.storage.delete_message(msg_id).await;
+            return Err(CoreError::InvalidArgument(
+                BURN_PEER_UNSUPPORTED_ERR.to_string(),
+            ));
+        }
         for own_did in self.state.own_other_online_devices() {
-            let _ = net.send_chat_to_peer(own_did, wire.clone()).await;
+            let _ = net
+                .send_control_frame_to_peer_if_capable(
+                    own_did,
+                    CAP_BURN_MESSAGE,
+                    ControlFrame::ChatMessage(wire.clone()),
+                    true,
+                )
+                .await;
         }
 
         let mut queued_offline = false;
@@ -2578,14 +2625,24 @@ impl LimesCore {
         Ok(burn_message_now(&self.state, &msg_id).await?.is_some())
     }
 
-    /// Deletes a single message after erasing any associated `burn_media/` file and deadline.
+    /// Re-scans SQLite pending burn messages, destroys expired entries, schedules active
+    /// countdowns, and sweeps temp/orphan regular files from `<DataDir>/burn_media/`.
+    pub async fn rescan_pending_burns(&self) {
+        scan_and_schedule_pending_burns(&self.state).await;
+    }
+
+    /// Deletes a single message after canceling active transfers (cleaning `.part`) and erasing
+    /// any associated `burn_media/` file and deadline.
     pub async fn delete_message(&self, msg_id: String) -> Result<bool, CoreError> {
+        cancel_and_cleanup_transfers_for_message(&self.state, &msg_id).await;
         cleanup_burn_media_for_message(&self.state, &msg_id).await;
         Ok(self.state.storage.delete_message(msg_id).await?)
     }
 
-    /// Clears all messages in a conversation after erasing any `burn_media/` files and deadlines.
+    /// Clears all messages in a conversation after canceling active transfers (cleaning `.part`)
+    /// and erasing any `burn_media/` files and deadlines.
     pub async fn clear_conversation_messages(&self, conv_id: String) -> Result<usize, CoreError> {
+        cancel_and_cleanup_transfers_for_conv(&self.state, &conv_id).await;
         cleanup_burn_media_for_conv(&self.state, &conv_id).await;
         Ok(self
             .state
@@ -2594,13 +2651,15 @@ impl LimesCore {
             .await?)
     }
 
-    /// Deletes a conversation after erasing any `burn_media/` files and deadlines.
+    /// Deletes a conversation after canceling active transfers (cleaning `.part`) and erasing any
+    /// `burn_media/` files and deadlines.
     pub async fn delete_conversation(&self, conv_id: String) -> Result<bool, CoreError> {
         if conv_id == SELF_CONV_ID {
             return Err(CoreError::InvalidArgument(
                 "文件传输助手会话不可删除".to_string(),
             ));
         }
+        cancel_and_cleanup_transfers_for_conv(&self.state, &conv_id).await;
         cleanup_burn_media_for_conv(&self.state, &conv_id).await;
         Ok(self.state.storage.delete_conversation(conv_id).await?)
     }
@@ -2608,4 +2667,31 @@ impl LimesCore {
     // -----------------------------------------------------------------------
     // 8. Team Isolation (`network_id`) & Local Blocklist (`is_blocked`)
     // -----------------------------------------------------------------------
+}
+
+fn check_burn_target_capability(
+    state: &SharedCoreState,
+    target_user_id: &UserId,
+) -> Result<(), CoreError> {
+    let target_devices = state.online_devices_for_user(target_user_id);
+    if target_devices.is_empty() {
+        return Ok(());
+    }
+    let net = state.net()?;
+    let caps_by_did: HashMap<DeviceId, u32> = net
+        .peers()
+        .into_iter()
+        .map(|p| (p.device_id, p.capability_flags))
+        .collect();
+    let has_capable_or_unknown = target_devices.iter().any(|did| {
+        caps_by_did
+            .get(did)
+            .is_none_or(|&caps| has_capability(caps, CAP_BURN_MESSAGE))
+    });
+    if !has_capable_or_unknown {
+        return Err(CoreError::InvalidArgument(
+            BURN_PEER_UNSUPPORTED_ERR.to_string(),
+        ));
+    }
+    Ok(())
 }

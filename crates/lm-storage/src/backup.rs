@@ -282,6 +282,69 @@ fn collect_cas_entries(cas_dir: &Path) -> Result<Vec<(String, Vec<u8>)>, Storage
     Ok(entries)
 }
 
+fn is_safe_burn_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && !name.contains("..")
+}
+
+/// Scrubs all `limes_burn` rows inside a temporary SQLite backup snapshot so unburned plaintext
+/// and `burn_media` filenames are never exported into `.limes-backup`.
+fn sanitize_burn_messages_in_snapshot(snapshot_path: &Path) -> Result<(), StorageError> {
+    let mut conn = rusqlite::Connection::open(snapshot_path)?;
+    conn.execute_batch("PRAGMA secure_delete = ON;")?;
+    let tx = conn.transaction()?;
+    let mut updates: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT msg_id, extra_json FROM messages WHERE extra_json LIKE '%\"limes_burn\"%'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let msg_id: String = row.get(0)?;
+            let raw_extra: String = row.get(1)?;
+            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw_extra)
+                && let Some(burn_obj) = val
+                    .get_mut("limes_burn")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                burn_obj.insert("burned".to_string(), serde_json::Value::Bool(true));
+                burn_obj.remove("media_file");
+                burn_obj.remove("media_mime");
+                burn_obj.remove("media_size");
+                if let Ok(sanitized_json) = serde_json::to_string(&val) {
+                    updates.push((msg_id, sanitized_json));
+                }
+            }
+        }
+    }
+    let had_updates = !updates.is_empty();
+    for (msg_id, sanitized_json) in updates {
+        tx.execute(
+            "UPDATE messages SET content = '', extra_json = ?2 WHERE msg_id = ?1",
+            params![msg_id, sanitized_json],
+        )?;
+        tx.execute(
+            "DELETE FROM messages_fts WHERE msg_id = ?1",
+            params![msg_id],
+        )?;
+        tx.execute(
+            "DELETE FROM delivery_outbox WHERE msg_id = ?1",
+            params![msg_id],
+        )?;
+    }
+    tx.commit()?;
+    if had_updates {
+        conn.execute_batch("VACUUM;")?;
+    }
+    drop(conn);
+    Ok(())
+}
+
 /// Exports a consistent `.limes-backup` snapshot using SQLite `VACUUM INTO`, CAS media objects,
 /// and optional `identity.key` (which strictly requires passphrase encryption).
 pub fn export_backup_sync(
@@ -303,6 +366,10 @@ pub fn export_backup_sync(
         .root()
         .join(format!("limes_snapshot_{}.db.tmp", ulid::Ulid::new()));
     db.vacuum_into(&tmp_snap)?;
+    if let Err(err) = sanitize_burn_messages_in_snapshot(&tmp_snap) {
+        let _ = std::fs::remove_file(&tmp_snap);
+        return Err(err);
+    }
     let db_snapshot = std::fs::read(&tmp_snap);
     let _ = std::fs::remove_file(&tmp_snap);
     let db_snapshot = db_snapshot?;
@@ -493,10 +560,11 @@ pub fn merge_backup_sync(
         return Err(err);
     }
 
+    let mut burn_media_to_delete: Vec<String> = Vec::new();
     let merge_result = db.with_writer(|conn| {
         conn.execute("ATTACH DATABASE ?1 AS src", params![tmp_src_str])?;
 
-        let tx_res = (|| -> Result<BackupMergeReport, StorageError> {
+        let tx_res = (|| -> Result<(BackupMergeReport, Vec<String>), StorageError> {
             let tx = conn.transaction()?;
 
             let merged_peers = tx.execute(
@@ -554,6 +622,145 @@ pub fn merge_backup_sync(
                  FROM src.messages",
                 [],
             )?;
+
+            // Monotonically converge existing messages that are already recalled in `src`.
+            let mut local_burn_files_to_remove: Vec<String> = Vec::new();
+            {
+                let mut recalled_media_stmt = tx.prepare(
+                    "SELECT m.extra_json FROM main.messages m
+                     WHERE m.status != 'recalled'
+                       AND m.extra_json LIKE '%\"limes_burn\"%'
+                       AND m.msg_id IN (SELECT msg_id FROM src.messages WHERE status = 'recalled')",
+                )?;
+                let mut rows = recalled_media_stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    if let Some(raw) = row.get::<_, Option<String>>(0)?
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                        && let Some(fname) = val
+                            .get("limes_burn")
+                            .and_then(|b| b.get("media_file"))
+                            .and_then(serde_json::Value::as_str)
+                        && is_safe_burn_file_name(fname)
+                    {
+                        local_burn_files_to_remove.push(fname.to_string());
+                    }
+                }
+            }
+            tx.execute(
+                "DELETE FROM main.delivery_outbox
+                 WHERE msg_id IN (SELECT msg_id FROM src.messages WHERE status = 'recalled')",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE main.messages
+                 SET status = 'recalled', content = '', extra_json = NULL
+                 WHERE status != 'recalled'
+                   AND msg_id IN (SELECT msg_id FROM src.messages WHERE status = 'recalled')",
+                [],
+            )?;
+
+            // Monotonically converge existing burn messages that are already burned in `src`.
+            let mut burn_updates: Vec<(String, String)> = Vec::new();
+            {
+                let mut burn_stmt = tx.prepare(
+                    "SELECT m.msg_id, m.extra_json, s.extra_json
+                     FROM main.messages m
+                     INNER JOIN src.messages s ON s.msg_id = m.msg_id
+                     WHERE m.extra_json LIKE '%\"limes_burn\"%'
+                       AND s.extra_json LIKE '%\"limes_burn\"%'",
+                )?;
+                let mut rows = burn_stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let msg_id: String = row.get(0)?;
+                    let main_raw: String = row.get(1)?;
+                    let src_raw: String = row.get(2)?;
+                    let Ok(mut main_val) = serde_json::from_str::<serde_json::Value>(&main_raw)
+                    else {
+                        continue;
+                    };
+                    let Ok(src_val) = serde_json::from_str::<serde_json::Value>(&src_raw) else {
+                        continue;
+                    };
+                    let Some(src_burn) = src_val
+                        .get("limes_burn")
+                        .and_then(serde_json::Value::as_object)
+                    else {
+                        continue;
+                    };
+                    if src_burn.get("burned").and_then(serde_json::Value::as_bool) != Some(true) {
+                        continue;
+                    }
+                    let src_rev = src_burn
+                        .get("revealed_at_ms")
+                        .and_then(serde_json::Value::as_i64);
+                    let src_exp = src_burn
+                        .get("expires_at_ms")
+                        .and_then(serde_json::Value::as_i64);
+                    let Some(main_burn) = main_val
+                        .get_mut("limes_burn")
+                        .and_then(serde_json::Value::as_object_mut)
+                    else {
+                        continue;
+                    };
+                    if main_burn.get("burned").and_then(serde_json::Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    if let Some(fname) = main_burn
+                        .get("media_file")
+                        .and_then(serde_json::Value::as_str)
+                        && is_safe_burn_file_name(fname)
+                    {
+                        local_burn_files_to_remove.push(fname.to_string());
+                    }
+                    let merged_rev = match (
+                        main_burn
+                            .get("revealed_at_ms")
+                            .and_then(serde_json::Value::as_i64),
+                        src_rev,
+                    ) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    let merged_exp = match (
+                        main_burn
+                            .get("expires_at_ms")
+                            .and_then(serde_json::Value::as_i64),
+                        src_exp,
+                    ) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    main_burn.insert("burned".to_string(), serde_json::Value::Bool(true));
+                    if let Some(r) = merged_rev {
+                        main_burn.insert(
+                            "revealed_at_ms".to_string(),
+                            serde_json::Value::Number(r.into()),
+                        );
+                    }
+                    if let Some(e) = merged_exp {
+                        main_burn.insert(
+                            "expires_at_ms".to_string(),
+                            serde_json::Value::Number(e.into()),
+                        );
+                    }
+                    main_burn.remove("media_file");
+                    main_burn.remove("media_mime");
+                    main_burn.remove("media_size");
+                    if let Ok(json) = serde_json::to_string(&main_val) {
+                        burn_updates.push((msg_id, json));
+                    }
+                }
+            }
+            for (msg_id, burned_json) in burn_updates {
+                tx.execute(
+                    "UPDATE main.messages SET content = '', extra_json = ?2 WHERE msg_id = ?1",
+                    params![msg_id, burned_json],
+                )?;
+                tx.execute(
+                    "DELETE FROM main.delivery_outbox WHERE msg_id = ?1",
+                    params![msg_id],
+                )?;
+            }
 
             let merged_file_transfers = tx.execute(
                 "INSERT OR IGNORE INTO main.file_transfers (
@@ -667,25 +874,39 @@ pub fn merge_backup_sync(
             let _ = repo::rebuild_clipboard_fts_in_tx(&tx)?;
             tx.commit()?;
 
-            Ok(BackupMergeReport {
-                merged_peers,
-                merged_devices,
-                merged_conversations,
-                merged_groups,
-                merged_messages,
-                merged_file_transfers,
-                merged_cas_objects: merged_cas_rows.max(merged_cas_files),
-                merged_read_receipts,
-                rebuilt_fts_entries,
-                restored_identity_key: false,
-            })
+            Ok((
+                BackupMergeReport {
+                    merged_peers,
+                    merged_devices,
+                    merged_conversations,
+                    merged_groups,
+                    merged_messages,
+                    merged_file_transfers,
+                    merged_cas_objects: merged_cas_rows.max(merged_cas_files),
+                    merged_read_receipts,
+                    rebuilt_fts_entries,
+                    restored_identity_key: false,
+                },
+                local_burn_files_to_remove,
+            ))
         })();
 
         let detach_res = conn.execute("DETACH DATABASE src", []);
-        let report = tx_res?;
+        let (report, files_to_remove) = tx_res?;
         detach_res?;
+        burn_media_to_delete = files_to_remove;
         Ok(report)
     });
+
+    if merge_result.is_ok() {
+        let burn_dir = layout.burn_media_dir();
+        for fname in burn_media_to_delete {
+            let candidate = burn_dir.join(&fname);
+            if candidate.parent() == Some(&burn_dir) && candidate.is_file() {
+                let _ = std::fs::remove_file(&candidate);
+            }
+        }
+    }
 
     let _ = std::fs::remove_file(&tmp_src);
     let _ = std::fs::remove_file(tmp_src.with_extension("tmp-wal"));

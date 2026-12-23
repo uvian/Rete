@@ -532,11 +532,50 @@ pub fn list_burn_messages(
 
 pub fn delete_message(conn: &mut Connection, msg_id: &str) -> Result<bool, StorageError> {
     let tx = conn.transaction()?;
+    let conv_id: Option<String> = tx
+        .query_row(
+            "SELECT conv_id FROM messages WHERE msg_id = ?1",
+            params![msg_id],
+            |row| row.get(0),
+        )
+        .optional()?;
     tx.execute(
         "DELETE FROM messages_fts WHERE msg_id = ?1",
         params![msg_id],
     )?;
     let changed = tx.execute("DELETE FROM messages WHERE msg_id = ?1", params![msg_id])?;
+    if changed > 0
+        && let Some(conv_id) = conv_id
+    {
+        let latest: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT msg_id, sort_ts FROM messages
+                 WHERE conv_id = ?1
+                 ORDER BY sort_ts DESC, msg_id DESC
+                 LIMIT 1",
+                params![conv_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match latest {
+            Some((latest_id, latest_at)) => {
+                tx.execute(
+                    "UPDATE conversations
+                     SET last_msg_id = ?1, last_msg_at = ?2
+                     WHERE conv_id = ?3 AND last_msg_id = ?4",
+                    params![latest_id, latest_at, conv_id, msg_id],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE conversations
+                     SET last_msg_id = NULL, last_msg_at = 0
+                     WHERE conv_id = ?1 AND last_msg_id = ?2",
+                    params![conv_id, msg_id],
+                )?;
+            }
+        }
+    }
     tx.commit()?;
     Ok(changed > 0)
 }

@@ -2242,7 +2242,8 @@ mod review1_tests {
                 now_ms,
                 now_ms - 20_000,
             )
-            .await;
+            .await
+            .expect("expired burn_image should produce tombstone record");
         assert!(
             !bob_burn_dir.join("m_burn_expired_env.png").exists(),
             "expired burn image envelope must never be written to disk"
@@ -2414,5 +2415,526 @@ mod review1_tests {
                 .unwrap()
                 .contains_key("m_burn_reveal_md")
         );
+    }
+
+    #[tokio::test]
+    async fn session12_malformed_burn_envelopes_clock_skew_expired_events_and_reactions() {
+        use crate::burn::{
+            BurnExtra, BurnImageWireEnvelope, BurnTextWireEnvelope, merge_burn_extra_states,
+        };
+        use crate::state::encode_base64;
+        use lm_proto::{BurnRevealSync, MessageReaction};
+
+        let dir_alice = TestDir::new("s12-h-alice");
+        let dir_bob = TestDir::new("s12-h-bob");
+        let (_state_a, alice) = make_state(&dir_alice.0, "Alice");
+        let (state_b, bob) = make_state(&dir_bob.0, "Bob");
+        let mut bob_rx = state_b.events_tx.subscribe();
+
+        let now_ms = now_unix_ms() as i64;
+        let conv_dm = dm_conv_id(&alice.user_id());
+        let conv_grp = "grp:g_noburn".to_string();
+        for (cid, ctype, title) in [
+            (conv_dm.clone(), ConversationType::Dm, "Alice"),
+            (conv_grp.clone(), ConversationType::Group, "NoBurnGroup"),
+            ("self".to_string(), ConversationType::SelfChat, "Self"),
+        ] {
+            state_b
+                .storage
+                .upsert_conversation(ConversationRecord {
+                    conv_id: cid,
+                    conv_type: ctype,
+                    title: title.to_string(),
+                    is_pinned: false,
+                    is_muted: false,
+                    unread_count: 0,
+                    last_msg_id: None,
+                    last_msg_at: now_ms,
+                    is_hidden: false,
+                })
+                .await
+                .unwrap();
+        }
+        let alice_peer = peer_info(&alice);
+        let bob_peer = peer_info(&bob);
+
+        // 1. Non-DM, invalid TTL, corrupt JSON, and mismatched msg_type must be dropped (never plain fallback).
+        let valid_text_json = serde_json::to_string(&BurnTextWireEnvelope {
+            limes_kind: "burn_text".into(),
+            ttl_secs: 30,
+            text: "SECRET_NEVER_STORE".into(),
+            revealed_at_ms: None,
+            expires_at_ms: None,
+            burned: false,
+        })
+        .unwrap();
+        let bad_ttl_json = serde_json::json!({
+            "limes_kind": "burn_text",
+            "ttl_secs": 3,
+            "text": "BAD_TTL_SECRET"
+        })
+        .to_string();
+        let corrupt_burn_json = serde_json::json!({
+            "limes_kind": "burn_image",
+            "ttl_secs": "not-a-number",
+            "data_b64": "AAAA"
+        })
+        .to_string();
+
+        for (mid, cid, kind, content) in [
+            (
+                "m_grp_burn",
+                conv_grp.as_str(),
+                MessageKind::Text,
+                valid_text_json.as_str(),
+            ),
+            (
+                "m_self_burn",
+                "self",
+                MessageKind::Text,
+                valid_text_json.as_str(),
+            ),
+            (
+                "m_bad_ttl",
+                conv_dm.as_str(),
+                MessageKind::Text,
+                bad_ttl_json.as_str(),
+            ),
+            (
+                "m_corrupt",
+                conv_dm.as_str(),
+                MessageKind::Image,
+                corrupt_burn_json.as_str(),
+            ),
+            (
+                "m_wrong_kind",
+                conv_dm.as_str(),
+                MessageKind::Image,
+                valid_text_json.as_str(),
+            ),
+        ] {
+            let is_self_conv = cid == "self";
+            let (peer_ref, sender_uid, sender_did) = if is_self_conv {
+                (&bob_peer, bob.user_id(), bob.device_id())
+            } else {
+                (&alice_peer, alice.user_id(), alice.device_id())
+            };
+            let wire = ChatMessage {
+                msg_id: mid.to_string(),
+                conv_id: cid.to_string(),
+                group_id: cid.strip_prefix("grp:").map(ToString::to_string),
+                sender_uid,
+                sender_did,
+                msg_type: kind,
+                content: content.to_string(),
+                reply_to_id: None,
+                mentions: Vec::new(),
+                mention_all: false,
+                is_auto_reply: false,
+                created_at_ms: now_ms as u64,
+            };
+            assert!(
+                state_b
+                    .hydrate_incoming_chat_record(&wire, cid.to_string(), now_ms, now_ms)
+                    .await
+                    .is_none(),
+                "invalid burn frame {mid} must return None"
+            );
+            assert!(
+                handle_incoming_chat(&state_b, peer_ref, wire)
+                    .await
+                    .is_none()
+            );
+            assert!(
+                state_b
+                    .storage
+                    .get_message(mid.to_string())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "invalid burn frame {mid} must never be persisted"
+            );
+        }
+
+        // 2. Empty / bad-magic BurnImageWireEnvelope in eligible DM -> burned tombstone, never raw JSON.
+        for (mid, b64) in [
+            ("m_img_empty", String::new()),
+            ("m_img_bad_magic", encode_base64(b"NOT_AN_IMAGE_PAYLOAD")),
+        ] {
+            let env = serde_json::to_string(&BurnImageWireEnvelope {
+                limes_kind: "burn_image".into(),
+                ttl_secs: 30,
+                mime_type: "image/png".into(),
+                size_bytes: 16,
+                data_b64: b64,
+                revealed_at_ms: None,
+                expires_at_ms: None,
+                burned: false,
+            })
+            .unwrap();
+            let rec = state_b
+                .hydrate_incoming_chat_record(
+                    &ChatMessage {
+                        msg_id: mid.to_string(),
+                        conv_id: conv_dm.clone(),
+                        group_id: None,
+                        sender_uid: alice.user_id(),
+                        sender_did: alice.device_id(),
+                        msg_type: MessageKind::Image,
+                        content: env,
+                        reply_to_id: None,
+                        mentions: Vec::new(),
+                        mention_all: false,
+                        is_auto_reply: false,
+                        created_at_ms: now_ms as u64,
+                    },
+                    conv_dm.clone(),
+                    now_ms,
+                    now_ms,
+                )
+                .await
+                .expect("should produce tombstone");
+            assert_eq!(rec.content, "");
+            let burn = BurnExtra::parse(rec.extra_json.as_deref().unwrap()).unwrap();
+            assert!(burn.burned);
+            assert!(burn.media_file.is_none());
+        }
+
+        // 3. Expired incoming burn_text -> tombstone in SQLite, zero unread increment, no MessageReceived!
+        while bob_rx.try_recv().is_ok() {}
+        let expired_text_env = serde_json::to_string(&BurnTextWireEnvelope {
+            limes_kind: "burn_text".into(),
+            ttl_secs: 10,
+            text: "EXPIRED_PLAINTEXT_MUST_DROP".into(),
+            revealed_at_ms: Some(now_ms - 30_000),
+            expires_at_ms: Some(now_ms - 20_000),
+            burned: false,
+        })
+        .unwrap();
+        let _ack = handle_incoming_chat(
+            &state_b,
+            &alice_peer,
+            ChatMessage {
+                msg_id: "m_expired_text_drop".into(),
+                conv_id: conv_dm.clone(),
+                group_id: None,
+                sender_uid: alice.user_id(),
+                sender_did: alice.device_id(),
+                msg_type: MessageKind::Text,
+                content: expired_text_env,
+                reply_to_id: None,
+                mentions: Vec::new(),
+                mention_all: false,
+                is_auto_reply: false,
+                created_at_ms: (now_ms - 30_000) as u64,
+            },
+        )
+        .await;
+        let stored_exp = state_b
+            .storage
+            .get_message("m_expired_text_drop".into())
+            .await
+            .unwrap()
+            .expect("tombstone persisted");
+        assert_eq!(stored_exp.content, "");
+        assert!(
+            BurnExtra::parse(stored_exp.extra_json.as_deref().unwrap())
+                .unwrap()
+                .burned
+        );
+        let conv_after_exp = state_b
+            .storage
+            .get_conversation(conv_dm.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(conv_after_exp.unread_count, 0);
+        let mut saw_msg_received = false;
+        while let Ok(ev) = bob_rx.try_recv() {
+            if matches!(ev, CoreEvent::MessageReceived { .. }) {
+                saw_msg_received = true;
+            }
+        }
+        assert!(
+            !saw_msg_received,
+            "expired burn message must not emit CoreEvent::MessageReceived"
+        );
+
+        // 4. Clock skew: remote BurnRevealSync 10 min ahead is clamped to <= local_now + ttl_secs.
+        state_b
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_skew_burn".into(),
+                    conv_id: conv_dm.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Text,
+                    content: "secret".into(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: now_ms,
+                    sort_ts: now_ms,
+                    extra_json: Some(BurnExtra::new_unrevealed(20).to_extra_json().unwrap()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let before_sync = now_unix_ms() as i64;
+        handle_incoming_burn_reveal_sync(
+            &state_b,
+            &alice_peer,
+            BurnRevealSync {
+                msg_id: "m_skew_burn".into(),
+                conv_id: dm_conv_id(&bob.user_id()),
+                reader_uid: bob.user_id(),
+                revealed_at_ms: before_sync + 600_000,
+                expires_at_ms: before_sync + 620_000,
+            },
+        )
+        .await;
+        let after_sync = now_unix_ms() as i64;
+        let skewed_rec = state_b
+            .storage
+            .get_message("m_skew_burn".into())
+            .await
+            .unwrap()
+            .unwrap();
+        let skewed_burn = BurnExtra::parse(skewed_rec.extra_json.as_deref().unwrap()).unwrap();
+        assert!(
+            skewed_burn.expires_at_ms.unwrap() <= after_sync + 20_000,
+            "clamped expiry must not exceed local_now + ttl_secs"
+        );
+        assert!(skewed_burn.revealed_at_ms.unwrap() <= skewed_burn.expires_at_ms.unwrap());
+
+        // 5. Incoming reaction on burn message is ignored.
+        handle_incoming_reaction(
+            &state_b,
+            &alice_peer,
+            MessageReaction {
+                msg_id: "m_skew_burn".into(),
+                conv_id: conv_dm.clone(),
+                user_id: alice.user_id(),
+                emoji: "👍".into(),
+                removed: false,
+                updated_at_ms: after_sync as u64,
+            },
+        )
+        .await;
+        assert!(
+            state_b
+                .storage
+                .list_reactions_for_messages(vec!["m_skew_burn".into()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 6. apply_sync_batch remote burned=true preserves revealed_at_ms & expires_at_ms on local burned row.
+        state_b
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_relay_burned".into(),
+                    conv_id: conv_dm.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Text,
+                    content: "relay secret".into(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: now_ms - 60_000,
+                    sort_ts: now_ms - 60_000,
+                    extra_json: Some(BurnExtra::new_unrevealed(10).to_extra_json().unwrap()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let remote_rev = now_ms - 50_000;
+        let remote_exp = now_ms - 40_000;
+        let remote_burned_json = BurnExtra {
+            ttl_secs: 10,
+            revealed_at_ms: Some(remote_rev),
+            expires_at_ms: Some(remote_exp),
+            burned: true,
+            media_file: None,
+            media_mime: None,
+            media_size: None,
+        }
+        .to_extra_json()
+        .unwrap();
+        assert!(
+            merge_burn_extra_states(
+                &BurnExtra::new_unrevealed(10).to_extra_json().unwrap(),
+                &remote_burned_json,
+                now_ms,
+            )
+            .is_some()
+        );
+        let remote_env = serde_json::to_string(&BurnTextWireEnvelope {
+            limes_kind: "burn_text".into(),
+            ttl_secs: 10,
+            text: String::new(),
+            revealed_at_ms: Some(remote_rev),
+            expires_at_ms: Some(remote_exp),
+            burned: true,
+        })
+        .unwrap();
+        state_b
+            .apply_sync_batch(
+                SyncBatch {
+                    scope: SyncScope::SelfAccount,
+                    messages: vec![ChatMessage {
+                        msg_id: "m_relay_burned".into(),
+                        conv_id: conv_dm,
+                        group_id: None,
+                        sender_uid: alice.user_id(),
+                        sender_did: alice.device_id(),
+                        msg_type: MessageKind::Text,
+                        content: remote_env,
+                        reply_to_id: None,
+                        mentions: Vec::new(),
+                        mention_all: false,
+                        is_auto_reply: false,
+                        created_at_ms: (now_ms - 60_000) as u64,
+                    }],
+                    recalls: vec![],
+                    read_receipts: vec![],
+                    reactions: vec![],
+                    card_actions: vec![],
+                    raffle_actions: vec![],
+                    next_since_ts_ms: now_ms as u64,
+                    has_more: false,
+                },
+                "self",
+                alice.device_id(),
+            )
+            .await
+            .unwrap();
+        let relay_after = state_b
+            .storage
+            .get_message("m_relay_burned".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(relay_after.content, "");
+        let relay_burn = BurnExtra::parse(relay_after.extra_json.as_deref().unwrap()).unwrap();
+        assert!(relay_burn.burned);
+        assert_eq!(relay_burn.revealed_at_ms, Some(remote_rev));
+        assert_eq!(relay_burn.expires_at_ms, Some(remote_exp));
+    }
+
+    #[tokio::test]
+    async fn session12_sync_self_account_gates_burn_messages_by_capability() {
+        use crate::burn::BurnExtra;
+        use lm_proto::{CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP, SyncRequest};
+
+        let dir_host = TestDir::new("s12-sync-burn-host");
+        let (state, host) = make_state(&dir_host.0, "Host");
+        let peer_uid_hex = "aa".repeat(32);
+        let conv_id = format!("dm:{peer_uid_hex}");
+        let now_ms = now_unix_ms() as i64;
+
+        state
+            .storage
+            .upsert_conversation(ConversationRecord {
+                conv_id: conv_id.clone(),
+                conv_type: ConversationType::Dm,
+                title: "Peer".into(),
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: now_ms,
+                is_hidden: false,
+            })
+            .await
+            .unwrap();
+
+        let burn_extra = BurnExtra::new_unrevealed(30).to_extra_json().unwrap();
+        for (mid, status, content, extra, ts) in [
+            (
+                "m_sync_normal",
+                MessageStatus::Delivered,
+                "normal hello",
+                None,
+                now_ms - 3,
+            ),
+            (
+                "m_sync_burn_live",
+                MessageStatus::Delivered,
+                "burn secret",
+                Some(burn_extra.clone()),
+                now_ms - 2,
+            ),
+            (
+                "m_sync_burn_recalled",
+                MessageStatus::Recalled,
+                "",
+                Some(burn_extra),
+                now_ms - 1,
+            ),
+        ] {
+            state
+                .storage
+                .insert_message(
+                    MessageRecord {
+                        msg_id: mid.into(),
+                        conv_id: conv_id.clone(),
+                        sender_uid: id_to_hex(&host.user_id()),
+                        sender_did: id_to_hex(&host.device_id()),
+                        msg_type: MessageType::Text,
+                        content: content.into(),
+                        reply_to_id: None,
+                        status,
+                        created_at: ts,
+                        sort_ts: ts,
+                        extra_json: extra,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut incapable_peer = peer_info(&host);
+        incapable_peer.peer_device_id = [0x91; 32];
+        incapable_peer.capability_flags = CAP_DEFAULT_ANDROID;
+
+        let mut capable_peer = peer_info(&host);
+        capable_peer.peer_device_id = [0x92; 32];
+        capable_peer.capability_flags = CAP_DEFAULT_DESKTOP;
+
+        let req = SyncRequest {
+            scope: SyncScope::SelfAccount,
+            since_ts_ms: 0,
+            limit: 50,
+        };
+
+        let batch_android = handle_incoming_sync_request(&state, &incapable_peer, req.clone())
+            .await
+            .expect("android sync batch");
+        assert_eq!(batch_android.messages.len(), 1);
+        assert_eq!(batch_android.messages[0].msg_id, "m_sync_normal");
+        assert!(
+            batch_android.recalls.is_empty(),
+            "recall for skipped burn message must not be pushed to incapable peer"
+        );
+
+        let batch_desktop = handle_incoming_sync_request(&state, &capable_peer, req)
+            .await
+            .expect("desktop sync batch");
+        let desktop_ids: HashSet<&str> = batch_desktop
+            .messages
+            .iter()
+            .map(|m| m.msg_id.as_str())
+            .collect();
+        assert!(desktop_ids.contains("m_sync_normal"));
+        assert!(desktop_ids.contains("m_sync_burn_live"));
+        assert!(desktop_ids.contains("m_sync_burn_recalled"));
+        assert_eq!(batch_desktop.recalls.len(), 1);
+        assert_eq!(batch_desktop.recalls[0].msg_id, "m_sync_burn_recalled");
     }
 }

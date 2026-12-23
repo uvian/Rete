@@ -29,9 +29,10 @@ use zeroize::Zeroizing;
 
 use crate::burn::{
     BURN_IMAGE_PLACEHOLDER, BurnExtra, BurnImageWireEnvelope, BurnTextWireEnvelope,
-    MAX_BURN_IMAGE_WIRE_BYTES, burn_message_now, detect_burn_image_mime, is_burn_eligible_conv_id,
-    merge_burn_extra_states, resolve_safe_burn_media_path, schedule_burn_deadline,
-    validate_burn_ttl, write_burn_media_atomic,
+    MAX_BURN_IMAGE_WIRE_BYTES, burn_message_now, burn_message_now_with_timestamps,
+    detect_burn_image_mime, is_burn_eligible_conv_id, merge_burn_extra_states,
+    resolve_safe_burn_media_path, schedule_burn_deadline, validate_burn_ttl,
+    write_burn_media_atomic,
 };
 use crate::clock::LocalClockAuthority;
 use crate::config::{AutoReplyConfig, CoreConfig, FileTransferPolicyConfig};
@@ -1604,10 +1605,12 @@ impl SharedCoreState {
             if created_at < i64::MAX && created_at > max_ts {
                 max_ts = created_at;
             }
-            let rec = self
+            if let Some(rec) = self
                 .hydrate_incoming_chat_record(msg, conv_id, now_ms, clamped_sort_ts)
-                .await;
-            records.push(rec);
+                .await
+            {
+                records.push(rec);
+            }
         }
 
         let mut messages_inserted = if records.is_empty() {
@@ -1665,9 +1668,16 @@ impl SharedCoreState {
                     merge_burn_extra_states(local_extra, remote_extra, now_ms)
                 {
                     if should_burn {
-                        // Do NOT persist `burned = true` before `burn_message_now`, otherwise
-                        // `burn_message_now` would return early without wiping `content` or files.
-                        let _ = burn_message_now(self, &rec.msg_id).await;
+                        // Do NOT persist `burned = true` before `burn_message_now_with_timestamps`,
+                        // otherwise it would return early without wiping `content` or files.
+                        // Preserve merged reveal timestamps so a third offline device still converges.
+                        let _ = burn_message_now_with_timestamps(
+                            self,
+                            &rec.msg_id,
+                            merged_burn.revealed_at_ms,
+                            merged_burn.expires_at_ms,
+                        )
+                        .await;
                     } else {
                         let _ = self
                             .storage
@@ -1771,6 +1781,14 @@ impl SharedCoreState {
             if let Ok(Some(msg)) = self.storage.get_message(rxn.msg_id.clone()).await {
                 if let Some(ref gconv) = expected_group_conv
                     && msg.conv_id != *gconv
+                {
+                    continue;
+                }
+                if msg
+                    .extra_json
+                    .as_deref()
+                    .and_then(BurnExtra::parse)
+                    .is_some()
                 {
                     continue;
                 }
@@ -2023,29 +2041,36 @@ impl SharedCoreState {
 
     /// Converts an incoming wire `ChatMessage` into a local `MessageRecord`, transparently
     /// extracting embedded custom sticker payloads into local CAS + compact `extra_json`.
+    ///
+    /// Returns `None` for malformed or disallowed burn-after-reading envelopes so they can NEVER
+    /// fall back to plain unmasked `extra_json = None` messages.
     pub async fn hydrate_incoming_chat_record(
         &self,
         msg: &ChatMessage,
         conv_id: String,
         now_ms: i64,
         sort_ts: i64,
-    ) -> MessageRecord {
+    ) -> Option<MessageRecord> {
         let mut content = msg.content.clone();
         let mut extra_json: Option<String> = None;
 
-        if msg.msg_type == MessageKind::Image
-            && let Ok(env) = serde_json::from_str::<BurnImageWireEnvelope>(&msg.content)
-            && env.limes_kind == "burn_image"
-            && is_burn_eligible_conv_id(&conv_id)
-            && validate_burn_ttl(env.ttl_secs).is_ok()
-        {
-            let clamped_exp = match (env.revealed_at_ms, env.expires_at_ms) {
-                (Some(r), Some(e)) => {
-                    let max_ttl_ms = i64::from(env.ttl_secs).saturating_mul(1000);
-                    Some(e.max(r).min(r.saturating_add(max_ttl_ms)))
-                }
-                _ => env.expires_at_ms,
-            };
+        // Detect any JSON payload declaring itself as a burn envelope before typed parsing so
+        // corrupt/invalid-TTL/non-DM burn frames NEVER degrade to plaintext `extra_json = None`.
+        let detected_burn_kind: Option<&'static str> =
+            serde_json::from_str::<serde_json::Value>(&msg.content)
+                .ok()
+                .and_then(
+                    |v| match v.get("limes_kind").and_then(serde_json::Value::as_str) {
+                        Some("burn_text") => Some("burn_text"),
+                        Some("burn_image") => Some("burn_image"),
+                        _ => None,
+                    },
+                );
+
+        if let Some(burn_kind) = detected_burn_kind {
+            if !is_burn_eligible_conv_id(&conv_id) {
+                return None;
+            }
             let existing = self
                 .storage
                 .get_message(msg.msg_id.clone())
@@ -2063,62 +2088,135 @@ impl SharedCoreState {
             let existing_expired = existing_burn
                 .as_ref()
                 .is_some_and(|b| b.is_expired_at(now_ms));
-            let env_expired = clamped_exp.is_some_and(|exp| now_ms >= exp);
 
-            if env.burned || existing_burned || existing_recalled || existing_expired || env_expired
-            {
-                content = String::new();
-                let burn = BurnExtra {
-                    ttl_secs: env.ttl_secs,
-                    revealed_at_ms: env
-                        .revealed_at_ms
-                        .or_else(|| existing_burn.as_ref().and_then(|b| b.revealed_at_ms)),
-                    expires_at_ms: clamped_exp
-                        .or_else(|| existing_burn.as_ref().and_then(|b| b.expires_at_ms)),
-                    burned: env.burned || existing_burned || existing_expired || env_expired,
-                    media_file: None,
-                    media_mime: None,
-                    media_size: None,
-                };
-                extra_json = burn.to_extra_json().ok();
-            } else if let Some(bytes) = decode_base64(&env.data_b64)
-                && !bytes.is_empty()
-                && bytes.len() <= MAX_BURN_IMAGE_WIRE_BYTES
-                && let Some((mime, ext)) = detect_burn_image_mime(&bytes)
-                && let Ok(file_name) = write_burn_media_atomic(
-                    &self.storage.layout().burn_media_dir(),
-                    &msg.msg_id,
-                    ext,
-                    &bytes,
-                )
-            {
-                let mut burn = BurnExtra::new_unrevealed_image(
-                    env.ttl_secs,
-                    file_name,
-                    mime.to_string(),
-                    bytes.len() as u64,
-                );
-                burn.revealed_at_ms = env.revealed_at_ms;
-                burn.expires_at_ms = clamped_exp;
-                content = BURN_IMAGE_PLACEHOLDER.to_string();
-                extra_json = burn.to_extra_json().ok();
+            match burn_kind {
+                "burn_image" => {
+                    if msg.msg_type != MessageKind::Image {
+                        return None;
+                    }
+                    let Ok(env) = serde_json::from_str::<BurnImageWireEnvelope>(&msg.content)
+                    else {
+                        return None;
+                    };
+                    if validate_burn_ttl(env.ttl_secs).is_err() {
+                        return None;
+                    }
+                    let max_ttl_ms = i64::from(env.ttl_secs).saturating_mul(1000);
+                    let clamped_rev = env.revealed_at_ms.map(|r| r.min(now_ms));
+                    let clamped_exp = match (clamped_rev, env.expires_at_ms) {
+                        (Some(r), Some(e)) => Some(
+                            e.max(r)
+                                .min(r.saturating_add(max_ttl_ms))
+                                .min(now_ms.saturating_add(max_ttl_ms)),
+                        ),
+                        (None, Some(e)) => Some(e.min(now_ms.saturating_add(max_ttl_ms))),
+                        _ => None,
+                    };
+                    let env_expired = clamped_exp.is_some_and(|exp| now_ms >= exp);
+                    let tombstone = || {
+                        let burn = BurnExtra {
+                            ttl_secs: env.ttl_secs,
+                            revealed_at_ms: clamped_rev
+                                .or_else(|| existing_burn.as_ref().and_then(|b| b.revealed_at_ms)),
+                            expires_at_ms: clamped_exp
+                                .or_else(|| existing_burn.as_ref().and_then(|b| b.expires_at_ms)),
+                            burned: true,
+                            media_file: None,
+                            media_mime: None,
+                            media_size: None,
+                        };
+                        burn.to_extra_json().ok().map(|j| (String::new(), j))
+                    };
+
+                    if env.burned
+                        || existing_burned
+                        || existing_recalled
+                        || existing_expired
+                        || env_expired
+                    {
+                        let (c, ej) = tombstone()?;
+                        content = c;
+                        extra_json = Some(ej);
+                    } else if let Some(bytes) = decode_base64(&env.data_b64)
+                        && !bytes.is_empty()
+                        && bytes.len() <= MAX_BURN_IMAGE_WIRE_BYTES
+                        && let Some((mime, ext)) = detect_burn_image_mime(&bytes)
+                        && let Ok(file_name) = write_burn_media_atomic(
+                            &self.storage.layout().burn_media_dir(),
+                            &msg.msg_id,
+                            ext,
+                            &bytes,
+                        )
+                    {
+                        let mut burn = BurnExtra::new_unrevealed_image(
+                            env.ttl_secs,
+                            file_name,
+                            mime.to_string(),
+                            bytes.len() as u64,
+                        );
+                        burn.revealed_at_ms = clamped_rev;
+                        burn.expires_at_ms = clamped_exp;
+                        content = BURN_IMAGE_PLACEHOLDER.to_string();
+                        extra_json = Some(burn.to_extra_json().ok()?);
+                    } else {
+                        // Missing/corrupt image payload must become a burned tombstone, never raw JSON.
+                        let (c, ej) = tombstone()?;
+                        content = c;
+                        extra_json = Some(ej);
+                    }
+                }
+                "burn_text" => {
+                    if msg.msg_type != MessageKind::Text {
+                        return None;
+                    }
+                    let Ok(env) = serde_json::from_str::<BurnTextWireEnvelope>(&msg.content) else {
+                        return None;
+                    };
+                    if validate_burn_ttl(env.ttl_secs).is_err() {
+                        return None;
+                    }
+                    let max_ttl_ms = i64::from(env.ttl_secs).saturating_mul(1000);
+                    let clamped_rev = env.revealed_at_ms.map(|r| r.min(now_ms));
+                    let clamped_exp = match (clamped_rev, env.expires_at_ms) {
+                        (Some(r), Some(e)) => Some(
+                            e.max(r)
+                                .min(r.saturating_add(max_ttl_ms))
+                                .min(now_ms.saturating_add(max_ttl_ms)),
+                        ),
+                        (None, Some(e)) => Some(e.min(now_ms.saturating_add(max_ttl_ms))),
+                        _ => None,
+                    };
+                    let env_expired = clamped_exp.is_some_and(|exp| now_ms >= exp);
+
+                    if env.burned
+                        || existing_burned
+                        || existing_recalled
+                        || existing_expired
+                        || env_expired
+                    {
+                        let burn = BurnExtra {
+                            ttl_secs: env.ttl_secs,
+                            revealed_at_ms: clamped_rev
+                                .or_else(|| existing_burn.as_ref().and_then(|b| b.revealed_at_ms)),
+                            expires_at_ms: clamped_exp
+                                .or_else(|| existing_burn.as_ref().and_then(|b| b.expires_at_ms)),
+                            burned: true,
+                            media_file: None,
+                            media_mime: None,
+                            media_size: None,
+                        };
+                        content = String::new();
+                        extra_json = Some(burn.to_extra_json().ok()?);
+                    } else {
+                        let mut burn = BurnExtra::new_unrevealed(env.ttl_secs);
+                        burn.revealed_at_ms = clamped_rev;
+                        burn.expires_at_ms = clamped_exp;
+                        content = env.text;
+                        extra_json = Some(burn.to_extra_json().ok()?);
+                    }
+                }
+                _ => return None,
             }
-        } else if msg.msg_type == MessageKind::Text
-            && let Ok(env) = serde_json::from_str::<BurnTextWireEnvelope>(&msg.content)
-            && env.limes_kind == "burn_text"
-            && is_burn_eligible_conv_id(&conv_id)
-            && validate_burn_ttl(env.ttl_secs).is_ok()
-        {
-            let mut burn = BurnExtra::new_unrevealed(env.ttl_secs);
-            burn.revealed_at_ms = env.revealed_at_ms;
-            burn.expires_at_ms = env.expires_at_ms;
-            burn.burned = env.burned;
-            if let (Some(r), Some(e)) = (env.revealed_at_ms, env.expires_at_ms) {
-                let max_ttl_ms = i64::from(burn.ttl_secs).saturating_mul(1000);
-                burn.expires_at_ms = Some(e.max(r).min(r.saturating_add(max_ttl_ms)));
-            }
-            content = if env.burned { String::new() } else { env.text };
-            extra_json = burn.to_extra_json().ok();
         } else if msg.msg_type == MessageKind::Image
             && let Ok(env) = serde_json::from_str::<StickerWireEnvelope>(&msg.content)
             && env.limes_kind == "sticker"
@@ -2135,7 +2233,7 @@ impl SharedCoreState {
                 };
                 if self
                     .storage
-                    .put_cas_object(bytes, mime.clone(), false, now_ms)
+                    .put_cas_object(bytes, mime.clone(), true, now_ms)
                     .await
                     .is_ok()
                 {
@@ -2229,14 +2327,16 @@ impl SharedCoreState {
             extra_json = GroupFileExtra::merge_into_extra_json(extra_json, &clean_meta);
         }
 
-        extra_json = MentionsExtra::merge_into_extra_json(
-            extra_json,
-            &msg.mentions,
-            msg.mention_all,
-            &msg.sender_uid,
-        );
+        if detected_burn_kind.is_none() {
+            extra_json = MentionsExtra::merge_into_extra_json(
+                extra_json,
+                &msg.mentions,
+                msg.mention_all,
+                &msg.sender_uid,
+            );
+        }
 
-        MessageRecord {
+        Some(MessageRecord {
             msg_id: msg.msg_id.clone(),
             conv_id,
             sender_uid: id_to_hex(&msg.sender_uid),
@@ -2248,7 +2348,7 @@ impl SharedCoreState {
             created_at: i64::try_from(msg.created_at_ms).unwrap_or(i64::MAX),
             sort_ts,
             extra_json,
-        }
+        })
     }
 
     /// Converts stored `MessageRecord`s into wire `ChatMessage` frames for `SyncBatch` responses.

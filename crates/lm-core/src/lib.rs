@@ -17,10 +17,11 @@ pub mod update;
 pub mod web_share;
 
 pub use burn::{
-    BURN_DESTROYED_PLACEHOLDER, BURN_EXTRA_KEY, BURN_IMAGE_PLACEHOLDER, BURN_TEXT_PLACEHOLDER,
-    BURN_TTL_MAX_SECS, BURN_TTL_MIN_SECS, BurnExtra, MAX_BURN_IMAGE_INPUT_BYTES,
-    MAX_BURN_IMAGE_WIRE_BYTES, burn_preview_text, detect_burn_image_mime, is_burn_eligible_conv_id,
-    resolve_safe_burn_media_path, validate_burn_ttl,
+    BURN_DESTROYED_PLACEHOLDER, BURN_EXTRA_KEY, BURN_IMAGE_PLACEHOLDER, BURN_PEER_UNSUPPORTED_ERR,
+    BURN_TEXT_PLACEHOLDER, BURN_TTL_MAX_SECS, BURN_TTL_MIN_SECS, BurnExtra,
+    MAX_BURN_IMAGE_INPUT_BYTES, MAX_BURN_IMAGE_WIRE_BYTES, burn_preview_text,
+    detect_burn_image_mime, is_burn_eligible_conv_id, resolve_safe_burn_media_path,
+    validate_burn_ttl,
 };
 pub use clock::{
     CALIBRATION_COOLDOWN_MS, CLOCK_PROBE_SAMPLES, CLOCK_PROBE_TIMEOUT_MS,

@@ -1,6 +1,7 @@
 //! Single-chat (`dm:*`) burn-after-reading data contracts, isolated `burn_media/` storage,
 //! bidirectional countdown sync, and background expiration reaper.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +36,8 @@ pub const MAX_BURN_IMAGE_WIRE_BYTES: usize = 2 * 1024 * 1024 + 512 * 1024;
 pub const BURN_TEXT_PLACEHOLDER: &str = "[阅后即焚消息]";
 pub const BURN_IMAGE_PLACEHOLDER: &str = "[阅后即焚图片]";
 pub const BURN_DESTROYED_PLACEHOLDER: &str = "[阅后即焚消息已销毁]";
+pub const BURN_PEER_UNSUPPORTED_ERR: &str =
+    "对方当前在线设备暂不支持阅后即焚，请升级至最新版客户端后重试";
 
 /// Structured metadata persisted under `{"limes_burn": ...}` in `messages.extra_json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,24 +331,29 @@ pub(crate) async fn cleanup_burn_media_for_conv(state: &SharedCoreState, conv_id
 }
 
 /// Monotonically merges a reveal timestamp pair into `local`.
-/// Never un-burns, never extends an existing expiration, and clamps `expires_at_ms` to
-/// `revealed_at_ms + ttl_secs * 1000`.
+/// Never un-burns, never extends an existing expiration, and strictly clamps `expires_at_ms`
+/// to `min(clamped_rev + ttl_secs * 1000, local_now_ms + ttl_secs * 1000)` to defend against
+/// cross-device clock skew or malicious future timestamps.
 pub(crate) fn merge_burn_reveal_into_extra(
     local: &BurnExtra,
     revealed_at_ms: i64,
     expires_at_ms: i64,
+    local_now_ms: i64,
 ) -> Option<BurnExtra> {
     if local.burned || revealed_at_ms <= 0 {
         return None;
     }
+    let clamped_rev = revealed_at_ms.min(local_now_ms);
     let max_ttl_ms = i64::from(local.ttl_secs).saturating_mul(1000);
+    let local_max_exp = local_now_ms.saturating_add(max_ttl_ms);
     let clamped_exp = expires_at_ms
-        .max(revealed_at_ms)
-        .min(revealed_at_ms.saturating_add(max_ttl_ms));
+        .max(clamped_rev)
+        .min(clamped_rev.saturating_add(max_ttl_ms))
+        .min(local_max_exp);
 
     match (local.revealed_at_ms, local.expires_at_ms) {
         (Some(cur_rev), Some(cur_exp)) => {
-            let next_rev = cur_rev.min(revealed_at_ms);
+            let next_rev = cur_rev.min(clamped_rev);
             let next_exp = cur_exp.min(clamped_exp);
             if next_rev == cur_rev && next_exp == cur_exp {
                 return None;
@@ -357,7 +365,7 @@ pub(crate) fn merge_burn_reveal_into_extra(
         }
         _ => {
             let mut next = local.clone();
-            next.revealed_at_ms = Some(revealed_at_ms);
+            next.revealed_at_ms = Some(clamped_rev);
             next.expires_at_ms = Some(clamped_exp);
             Some(next)
         }
@@ -379,7 +387,7 @@ pub(crate) fn merge_burn_extra_states(
     if remote.burned {
         let mut next = local.clone();
         if let (Some(r), Some(e)) = (remote.revealed_at_ms, remote.expires_at_ms)
-            && let Some(m) = merge_burn_reveal_into_extra(&next, r, e)
+            && let Some(m) = merge_burn_reveal_into_extra(&next, r, e, now_ms)
         {
             next = m;
         }
@@ -388,7 +396,7 @@ pub(crate) fn merge_burn_extra_states(
         return Some((json, next, true));
     }
     if let (Some(rev), Some(exp)) = (remote.revealed_at_ms, remote.expires_at_ms)
-        && let Some(merged) = merge_burn_reveal_into_extra(&local, rev, exp)
+        && let Some(merged) = merge_burn_reveal_into_extra(&local, rev, exp, now_ms)
     {
         let should_burn = merged.is_expired_at(now_ms);
         let json = merged.to_extra_json().ok()?;
@@ -422,6 +430,17 @@ pub(crate) async fn burn_message_now(
     state: &SharedCoreState,
     msg_id: &str,
 ) -> Result<Option<String>, CoreError> {
+    burn_message_now_with_timestamps(state, msg_id, None, None).await
+}
+
+/// Same as [`burn_message_now`], preserving optional remote/merged reveal timestamps so
+/// `sync_pending_burn_states_to_peer` can relay destruction to a third offline device.
+pub(crate) async fn burn_message_now_with_timestamps(
+    state: &SharedCoreState,
+    msg_id: &str,
+    override_revealed_at_ms: Option<i64>,
+    override_expires_at_ms: Option<i64>,
+) -> Result<Option<String>, CoreError> {
     {
         let mut guard = match state.burn_deadlines.lock() {
             Ok(g) => g,
@@ -443,10 +462,19 @@ pub(crate) async fn burn_message_now(
         return Ok(None);
     }
 
+    let revealed_at_ms = match (burn.revealed_at_ms, override_revealed_at_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let expires_at_ms = match (burn.expires_at_ms, override_expires_at_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+
     let burned_extra = BurnExtra {
         ttl_secs: burn.ttl_secs,
-        revealed_at_ms: burn.revealed_at_ms,
-        expires_at_ms: burn.expires_at_ms,
+        revealed_at_ms,
+        expires_at_ms,
         burned: true,
         media_file: None,
         media_mime: None,
@@ -503,8 +531,43 @@ pub(crate) async fn burn_message_now(
     Ok(Some(burned_json))
 }
 
-/// Scans SQLite on startup for all unburned burn messages with `expires_at_ms IS NOT NULL`.
-/// Expired messages are immediately destroyed; active ones are scheduled into `burn_deadlines`.
+/// Deletes temporary (`tmp_*`, `*.tmp`) and orphaned regular files inside `burn_media_dir`
+/// that are not referenced by any unburned `BurnExtra.media_file`. Never follows symlinks.
+pub(crate) fn sweep_orphan_burn_media_files(
+    burn_media_dir: &Path,
+    active_media_files: &HashSet<String>,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(burn_media_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        let is_temp = name.starts_with("tmp_") || name.ends_with(".tmp");
+        let is_orphan = !active_media_files.contains(name.as_ref());
+        if is_temp || is_orphan {
+            let path = entry.path();
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    warn!(%err, ?path, "failed removing orphan/temp burn media file");
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    removed
+}
+
+/// Scans SQLite for all unburned burn messages, destroying expired ones, scheduling active
+/// countdowns into `burn_deadlines`, and sweeping temp/orphan regular files in `burn_media/`.
 pub(crate) async fn scan_and_schedule_pending_burns(state: &SharedCoreState) {
     let rows = match state.storage.list_burn_messages(None).await {
         Ok(r) => r,
@@ -514,6 +577,7 @@ pub(crate) async fn scan_and_schedule_pending_burns(state: &SharedCoreState) {
         }
     };
     let now_ms = now_unix_ms() as i64;
+    let mut active_media_files: HashSet<String> = HashSet::new();
     for msg in rows {
         let Some(raw) = msg.extra_json.as_deref() else {
             continue;
@@ -526,13 +590,27 @@ pub(crate) async fn scan_and_schedule_pending_burns(state: &SharedCoreState) {
         }
         if let Some(exp) = burn.expires_at_ms {
             if now_ms >= exp {
-                if let Err(err) = burn_message_now(state, &msg.msg_id).await {
-                    warn!(%err, msg_id = %msg.msg_id, "failed burning expired message on startup");
+                match burn_message_now(state, &msg.msg_id).await {
+                    Ok(_) => continue,
+                    Err(err) => {
+                        warn!(%err, msg_id = %msg.msg_id, "failed burning expired message on startup");
+                    }
                 }
             } else {
                 schedule_burn_deadline(state, msg.msg_id, exp);
             }
         }
+        if let Some(media_file) = burn.media_file
+            && is_safe_burn_media_file_name(&media_file)
+        {
+            active_media_files.insert(media_file);
+        }
+    }
+
+    let burn_dir = state.storage.layout().burn_media_dir();
+    let swept = sweep_orphan_burn_media_files(&burn_dir, &active_media_files);
+    if swept > 0 {
+        debug!(swept, "swept temp/orphan files from burn_media directory");
     }
 }
 
@@ -708,7 +786,7 @@ mod tests {
     #[test]
     fn burn_merge_is_monotonic_and_clamps_ttl() {
         let base = BurnExtra::new_unrevealed(30);
-        let m1 = merge_burn_reveal_into_extra(&base, 1_000, 999_999);
+        let m1 = merge_burn_reveal_into_extra(&base, 1_000, 999_999, 1_000);
         assert_eq!(
             m1.as_ref().and_then(|b| b.expires_at_ms),
             Some(31_000),
@@ -716,16 +794,34 @@ mod tests {
         );
         if let Some(revealed) = m1 {
             assert!(
-                merge_burn_reveal_into_extra(&revealed, 5_000, 35_000).is_none(),
+                merge_burn_reveal_into_extra(&revealed, 5_000, 35_000, 5_000).is_none(),
                 "must never extend an existing countdown"
             );
             let mut burned = revealed.clone();
             burned.burned = true;
             assert!(
-                merge_burn_reveal_into_extra(&burned, 100, 200).is_none(),
+                merge_burn_reveal_into_extra(&burned, 100, 200, 1_000).is_none(),
                 "must never un-burn"
             );
         }
+
+        // Future-skewed peer clock (10 min ahead) must be clamped to local_now_ms + ttl_secs.
+        let local_now = 1_000_000;
+        let skewed = merge_burn_reveal_into_extra(
+            &base,
+            local_now + 600_000,
+            local_now + 630_000,
+            local_now,
+        );
+        assert_eq!(
+            skewed.as_ref().and_then(|b| b.expires_at_ms),
+            Some(local_now + 30_000),
+            "must clamp expiry to local_now_ms + ttl_secs * 1000 even when remote clock is ahead"
+        );
+        assert_eq!(
+            skewed.as_ref().and_then(|b| b.revealed_at_ms),
+            Some(local_now)
+        );
     }
 
     #[test]

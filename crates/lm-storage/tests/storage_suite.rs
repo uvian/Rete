@@ -3919,3 +3919,623 @@ async fn burn_messages_are_excluded_from_fts_masked_in_export_and_wiped_atomical
     let md2 = std::fs::read_to_string(&md_after).expect("read md2");
     assert!(md2.contains("[阅后即焚消息已销毁]"));
 }
+
+#[tokio::test]
+async fn session12_hidden_transfer_restores_on_non_terminal_update() {
+    let tmp = TestDir::new("s12-hidden-restore");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+    let conv_id = "dm:u_retry".to_string();
+    storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: conv_id.clone(),
+            conv_type: ConversationType::Dm,
+            title: "Retry".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 1000,
+            is_hidden: false,
+        })
+        .await
+        .unwrap();
+    storage
+        .insert_message(
+            MessageRecord {
+                msg_id: "m_retry".to_string(),
+                conv_id,
+                sender_uid: "u_retry".to_string(),
+                sender_did: "d_retry".to_string(),
+                msg_type: MessageType::File,
+                content: "a.bin".to_string(),
+                reply_to_id: None,
+                status: MessageStatus::Delivered,
+                created_at: 1000,
+                sort_ts: 1000,
+                extra_json: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    for (tid, init_state) in [
+        ("t_via_state", TransferState::Failed),
+        ("t_via_prog", TransferState::Failed),
+        ("t_via_upsert", TransferState::Done),
+        ("t_stay_hidden", TransferState::Failed),
+    ] {
+        storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: tid.to_string(),
+                msg_id: "m_retry".to_string(),
+                direction: TransferDirection::Recv,
+                peer_did: "d_retry".to_string(),
+                file_name: "a.bin".to_string(),
+                rel_path: String::new(),
+                total_size: 100,
+                chunk_size: 64,
+                blake3_hash: None,
+                local_path: String::new(),
+                chunk_bitmap: Vec::new(),
+                transferred: 0,
+                state: init_state,
+                updated_at: 1000,
+                has_remote_copy: false,
+            })
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .delete_ended_file_transfer(tid.to_string())
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        storage
+            .list_all_file_transfers_with_conv()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Non-terminal transitions must reset hidden_in_center = 0.
+    assert!(
+        storage
+            .update_transfer_state("t_via_state".into(), TransferState::Queued, None, 2000)
+            .await
+            .unwrap()
+    );
+    assert!(
+        storage
+            .update_transfer_progress(
+                "t_via_prog".into(),
+                vec![1],
+                64,
+                TransferState::Transferring,
+                2001,
+            )
+            .await
+            .unwrap()
+    );
+    storage
+        .upsert_file_transfer(FileTransferRecord {
+            transfer_id: "t_via_upsert".to_string(),
+            msg_id: "m_retry".to_string(),
+            direction: TransferDirection::Recv,
+            peer_did: "d_retry".to_string(),
+            file_name: "a.bin".to_string(),
+            rel_path: String::new(),
+            total_size: 100,
+            chunk_size: 64,
+            blake3_hash: None,
+            local_path: String::new(),
+            chunk_bitmap: Vec::new(),
+            transferred: 0,
+            state: TransferState::Queued,
+            updated_at: 2002,
+            has_remote_copy: false,
+        })
+        .await
+        .unwrap();
+    // Terminal-to-terminal transition must preserve hidden_in_center = 1.
+    assert!(
+        storage
+            .update_transfer_state("t_stay_hidden".into(), TransferState::Canceled, None, 2003)
+            .await
+            .unwrap()
+    );
+
+    let visible: std::collections::HashSet<String> = storage
+        .list_all_file_transfers_with_conv()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(ft, _)| ft.transfer_id)
+        .collect();
+    assert!(visible.contains("t_via_state"));
+    assert!(visible.contains("t_via_prog"));
+    assert!(visible.contains("t_via_upsert"));
+    assert!(!visible.contains("t_stay_hidden"));
+}
+
+#[tokio::test]
+async fn session12_delete_message_recomputes_last_msg_and_group_delete_clears_cursor() {
+    let tmp = TestDir::new("s12-del-msg-preview");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+    let dm = "dm:u_prev".to_string();
+    let grp = "grp:g_prev".to_string();
+    for (cid, ctype) in [
+        (dm.clone(), ConversationType::Dm),
+        (grp.clone(), ConversationType::Group),
+    ] {
+        storage
+            .upsert_conversation(ConversationRecord {
+                conv_id: cid,
+                conv_type: ctype,
+                title: "Prev".to_string(),
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: 0,
+                is_hidden: false,
+            })
+            .await
+            .unwrap();
+    }
+    for (id, ts, text) in [("m1", 1000, "first"), ("m2", 2000, "second")] {
+        storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: id.into(),
+                    conv_id: dm.clone(),
+                    sender_uid: "u_prev".into(),
+                    sender_did: "d_prev".into(),
+                    msg_type: MessageType::Text,
+                    content: text.into(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: ts,
+                    sort_ts: ts,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let c0 = storage.get_conversation(dm.clone()).await.unwrap().unwrap();
+    assert_eq!(c0.last_msg_id.as_deref(), Some("m2"));
+    assert_eq!(c0.last_msg_at, 2000);
+
+    assert!(storage.delete_message("m2".into()).await.unwrap());
+    let c1 = storage.get_conversation(dm.clone()).await.unwrap().unwrap();
+    assert_eq!(c1.last_msg_id.as_deref(), Some("m1"));
+    assert_eq!(c1.last_msg_at, 1000);
+
+    assert!(storage.delete_message("m1".into()).await.unwrap());
+    let c2 = storage.get_conversation(dm).await.unwrap().unwrap();
+    assert_eq!(c2.last_msg_id, None);
+    assert_eq!(c2.last_msg_at, 0);
+
+    storage
+        .upsert_sync_cursor(SyncCursorRecord {
+            scope_id: grp.clone(),
+            last_msg_ts: 5000,
+            updated_at: 5000,
+        })
+        .await
+        .unwrap();
+    assert!(storage.delete_conversation(grp.clone()).await.unwrap());
+    assert!(storage.get_sync_cursor(grp).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn session12_cas_cleanup_protects_stickers_and_pinned_clipboard_images() {
+    let tmp = TestDir::new("s12-cas-protect");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    let (plain_rec, plain_path) = storage
+        .put_cas_object(b"plain-unpinned".to_vec(), "image/png".into(), false, 100)
+        .await
+        .unwrap();
+    let (sticker_rec, sticker_path) = storage
+        .put_cas_object(b"sticker-bytes".to_vec(), "image/png".into(), false, 100)
+        .await
+        .unwrap();
+    let (pinned_clip_rec, pinned_clip_path) = storage
+        .put_cas_object(b"pinned-clip-img".to_vec(), "image/png".into(), false, 100)
+        .await
+        .unwrap();
+    let (unpinned_clip_rec, unpinned_clip_path) = storage
+        .put_cas_object(
+            b"unpinned-clip-img".to_vec(),
+            "image/png".into(),
+            false,
+            100,
+        )
+        .await
+        .unwrap();
+
+    storage
+        .upsert_custom_sticker(lm_storage::CustomStickerRecord {
+            sticker_id: "stk_1".into(),
+            cas_hash: sticker_rec.hash.clone(),
+            name: "ok".into(),
+            mime_type: "image/png".into(),
+            width: 32,
+            height: 32,
+            sort_order: 0,
+            created_at: 100,
+        })
+        .await
+        .unwrap();
+    storage
+        .upsert_clipboard_entry(
+            lm_storage::ClipboardHistoryRecord {
+                entry_id: "clip_pin".into(),
+                content_kind: lm_storage::ClipboardContentKind::Image,
+                text_content: String::new(),
+                cas_hash: Some(pinned_clip_rec.hash.clone()),
+                content_hash: pinned_clip_rec.hash.clone(),
+                byte_size: 15,
+                is_pinned: true,
+                created_at: 100,
+                updated_at: 100,
+            },
+            100,
+        )
+        .await
+        .unwrap();
+    storage
+        .upsert_clipboard_entry(
+            lm_storage::ClipboardHistoryRecord {
+                entry_id: "clip_unpin".into(),
+                content_kind: lm_storage::ClipboardContentKind::Image,
+                text_content: String::new(),
+                cas_hash: Some(unpinned_clip_rec.hash.clone()),
+                content_hash: unpinned_clip_rec.hash.clone(),
+                byte_size: 17,
+                is_pinned: false,
+                created_at: 100,
+                updated_at: 100,
+            },
+            100,
+        )
+        .await
+        .unwrap();
+
+    let evict = storage.evict_cas_lru(0, 0, 999_999_999).await.unwrap();
+    assert_eq!(evict.removed_count, 2);
+    assert!(!plain_path.exists());
+    assert!(!unpinned_clip_path.exists());
+    assert!(
+        sticker_path.is_file(),
+        "custom sticker CAS must survive LRU"
+    );
+    assert!(
+        pinned_clip_path.is_file(),
+        "pinned clipboard image CAS must survive LRU"
+    );
+
+    // Re-add plain blob and test clear_unpinned_cas as well.
+    let (_plain2, plain2_path) = storage
+        .put_cas_object(b"plain-unpinned-2".to_vec(), "image/png".into(), false, 200)
+        .await
+        .unwrap();
+    let cleared = storage.clear_unpinned_cas().await.unwrap();
+    assert_eq!(cleared.removed_count, 1);
+    assert!(!plain2_path.exists());
+    assert!(
+        sticker_path.is_file(),
+        "custom sticker CAS must survive clear"
+    );
+    assert!(
+        pinned_clip_path.is_file(),
+        "pinned clipboard image CAS must survive clear"
+    );
+    assert!(
+        storage
+            .get_cas_object_meta(plain_rec.hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn session12_backup_export_scrubs_burn_and_merge_converges_monotonically() {
+    let dir_src = TestDir::new("s12-bkp-src");
+    let dir_restored = TestDir::new("s12-bkp-restored");
+    let dir_main = TestDir::new("s12-bkp-main");
+    let src = Storage::open(dir_src.path()).unwrap();
+    let conv_id = "dm:u_peer".to_string();
+
+    src.upsert_conversation(ConversationRecord {
+        conv_id: conv_id.clone(),
+        conv_type: ConversationType::Dm,
+        title: "Peer".into(),
+        is_pinned: false,
+        is_muted: false,
+        unread_count: 0,
+        last_msg_id: None,
+        last_msg_at: 1000,
+        is_hidden: false,
+    })
+    .await
+    .unwrap();
+
+    let unburned_txt_extra = serde_json::json!({
+        "limes_burn": {
+            "ttl_secs": 30,
+            "revealed_at_ms": null,
+            "expires_at_ms": null,
+            "burned": false
+        }
+    })
+    .to_string();
+    let unburned_img_extra = serde_json::json!({
+        "limes_burn": {
+            "ttl_secs": 30,
+            "revealed_at_ms": null,
+            "expires_at_ms": null,
+            "burned": false,
+            "media_file": "m_bkp_img.png",
+            "media_mime": "image/png",
+            "media_size": 10
+        }
+    })
+    .to_string();
+
+    src.insert_message(
+        MessageRecord {
+            msg_id: "m_bkp_txt".into(),
+            conv_id: conv_id.clone(),
+            sender_uid: "u_peer".into(),
+            sender_did: "d_peer".into(),
+            msg_type: MessageType::Text,
+            content: "EXPORT_SECRET_PLAIN".into(),
+            reply_to_id: None,
+            status: MessageStatus::Delivered,
+            created_at: 1000,
+            sort_ts: 1000,
+            extra_json: Some(unburned_txt_extra.clone()),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    src.insert_message(
+        MessageRecord {
+            msg_id: "m_bkp_img".into(),
+            conv_id: conv_id.clone(),
+            sender_uid: "u_peer".into(),
+            sender_did: "d_peer".into(),
+            msg_type: MessageType::Image,
+            content: "[阅后即焚图片]".into(),
+            reply_to_id: None,
+            status: MessageStatus::Delivered,
+            created_at: 1001,
+            sort_ts: 1001,
+            extra_json: Some(unburned_img_extra.clone()),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // 1. Export backup (both unencrypted raw byte scan and encrypted restore) and verify zero plaintext remnants.
+    let bkp_plain_path = dir_src.path().join("scrub_plain.limes-backup");
+    src.export_backup(
+        bkp_plain_path.clone(),
+        BackupExportOptions {
+            include_identity_key: false,
+            passphrase: None,
+        },
+    )
+    .await
+    .unwrap();
+    let raw_backup_bytes = std::fs::read(&bkp_plain_path).unwrap();
+    let secret = "EXPORT_SECRET_PLAIN";
+    assert!(
+        !raw_backup_bytes
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes()),
+        "raw unencrypted backup SQLite pages must not retain burn plaintext remnants"
+    );
+    let media_secret = "m_bkp_img.png";
+    assert!(
+        !raw_backup_bytes
+            .windows(media_secret.len())
+            .any(|w| w == media_secret.as_bytes()),
+        "raw unencrypted backup SQLite pages must not retain burn media_file remnants"
+    );
+
+    let bkp_path = dir_src.path().join("scrub.limes-backup");
+    src.export_backup(
+        bkp_path.clone(),
+        BackupExportOptions {
+            include_identity_key: false,
+            passphrase: Some("pw-123".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let restored_layout = lm_storage::DataDirLayout::new(dir_restored.path());
+    restore_backup_full_sync(&restored_layout, &bkp_path, Some("pw-123")).unwrap();
+    let restored = Storage::open(dir_restored.path()).unwrap();
+    let r_txt = restored
+        .get_message("m_bkp_txt".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_txt.content, "");
+    assert!(
+        r_txt
+            .extra_json
+            .as_deref()
+            .unwrap()
+            .contains("\"burned\":true")
+    );
+    let r_img = restored
+        .get_message("m_bkp_img".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_img.content, "");
+    assert!(
+        r_img
+            .extra_json
+            .as_deref()
+            .unwrap()
+            .contains("\"burned\":true")
+    );
+    assert!(!r_img.extra_json.as_deref().unwrap().contains("media_file"));
+
+    // 2. Merge backup monotonically converges recalled & burned messages onto live main DB.
+    let main = Storage::open(dir_main.path()).unwrap();
+    main.upsert_conversation(ConversationRecord {
+        conv_id: conv_id.clone(),
+        conv_type: ConversationType::Dm,
+        title: "Peer".into(),
+        is_pinned: false,
+        is_muted: false,
+        unread_count: 0,
+        last_msg_id: None,
+        last_msg_at: 1000,
+        is_hidden: false,
+    })
+    .await
+    .unwrap();
+    let local_media_path = main.layout().burn_media_dir().join("m_bkp_img.png");
+    std::fs::write(&local_media_path, b"burn-local").unwrap();
+
+    main.insert_message(
+        MessageRecord {
+            msg_id: "m_bkp_img".into(),
+            conv_id: conv_id.clone(),
+            sender_uid: "u_peer".into(),
+            sender_did: "d_peer".into(),
+            msg_type: MessageType::Image,
+            content: "LOCAL_IMG_SECRET".into(),
+            reply_to_id: None,
+            status: MessageStatus::Delivered,
+            created_at: 1001,
+            sort_ts: 1001,
+            extra_json: Some(unburned_img_extra),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    main.insert_message(
+        MessageRecord {
+            msg_id: "m_recalled_merge".into(),
+            conv_id: conv_id.clone(),
+            sender_uid: "u_peer".into(),
+            sender_did: "d_peer".into(),
+            msg_type: MessageType::Text,
+            content: "SHOULD_RECALL_ON_MERGE".into(),
+            reply_to_id: None,
+            status: MessageStatus::Delivered,
+            created_at: 1002,
+            sort_ts: 1002,
+            extra_json: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    main.enqueue_outbox(DeliveryOutboxRecord {
+        msg_id: "m_bkp_img".into(),
+        target_user_id: "u_peer".into(),
+        attempts: 0,
+        next_retry_at: 2000,
+        created_at: 1001,
+    })
+    .await
+    .unwrap();
+
+    // Mark m_bkp_img burned (with reveal timestamps) and m_recalled_merge recalled in src.
+    src.burn_message_atomic(
+        "m_bkp_img".into(),
+        serde_json::json!({
+            "limes_burn": {
+                "ttl_secs": 30,
+                "revealed_at_ms": 2000,
+                "expires_at_ms": 32000,
+                "burned": true
+            }
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    src.insert_message(
+        MessageRecord {
+            msg_id: "m_recalled_merge".into(),
+            conv_id,
+            sender_uid: "u_peer".into(),
+            sender_did: "d_peer".into(),
+            msg_type: MessageType::Text,
+            content: String::new(),
+            reply_to_id: None,
+            status: MessageStatus::Recalled,
+            created_at: 1002,
+            sort_ts: 1002,
+            extra_json: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let bkp_merge_path = dir_src.path().join("merge.limes-backup");
+    src.export_backup(
+        bkp_merge_path.clone(),
+        BackupExportOptions {
+            include_identity_key: false,
+            passphrase: Some("pw-merge".into()),
+        },
+    )
+    .await
+    .unwrap();
+
+    main.merge_backup(bkp_merge_path, Some("pw-merge".into()))
+        .await
+        .unwrap();
+
+    let m_img = main.get_message("m_bkp_img".into()).await.unwrap().unwrap();
+    assert_eq!(m_img.content, "");
+    let extra_str = m_img.extra_json.as_deref().unwrap();
+    assert!(extra_str.contains("\"burned\":true"));
+    assert!(extra_str.contains("\"revealed_at_ms\":2000"));
+    assert!(extra_str.contains("\"expires_at_ms\":32000"));
+    assert!(!extra_str.contains("media_file"));
+    assert!(
+        !local_media_path.exists(),
+        "merged burn must delete local burn_media file"
+    );
+
+    let m_rec = main
+        .get_message("m_recalled_merge".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(m_rec.status, MessageStatus::Recalled);
+    assert_eq!(m_rec.content, "");
+    assert!(
+        main.search_messages("SHOULD_RECALL_ON_MERGE".into(), None, 10, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        main.list_due_outbox(None, i64::MAX, 20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

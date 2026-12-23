@@ -11,7 +11,8 @@ pub(crate) use files::PullErrorTracker;
 #[cfg(test)]
 pub(crate) use files::finalize_local_only_self_transfer;
 pub(crate) use files::{
-    SendStopGuard, request_incoming_file_auto, run_outbound_send_job_with_token,
+    SendStopGuard, cancel_and_cleanup_transfers_for_conv, cancel_and_cleanup_transfers_for_message,
+    request_incoming_file_auto, run_outbound_send_job_with_token,
 };
 pub(crate) use sync_and_presence::pull_peer_profile_inner;
 
@@ -38,21 +39,22 @@ use lm_net::{
     RawIpv4Interface, RelayStats, Route, RouteEvent, SendFileRequest,
 };
 use lm_proto::{
-    BurnRevealSync, CAP_ALLOW_RELAY, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP,
-    CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_ON_DEMAND_FILE_PULL, CAP_PRIMARY_DEVICE, CAP_REACTIONS,
-    CAP_SHARE_ACTIVE, CAP_SHARE_CABINET, CAP_SIGNED_UPDATE, CAP_UPDATE_SEEDER, CardAction,
-    CardActionKind, ChatMessage, ClipboardPayload, ClipboardSync, ClockSourceKind, ControlFrame,
-    DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceCert, DeviceId, DeviceRevocation, DeviceType,
-    EphemeralFrame, FilePullRequest, FilePullResponse, FileRejectReason, FileTransferClaimSync,
-    FileTransferMetaItem, GroupAnnouncement, GroupMetaSync, MAX_MULTI_DEVICE_POLICY_ENTRIES,
-    MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS, MAX_RAFFLE_PARTICIPANTS, MAX_REACTION_EMOJI_BYTES,
-    MAX_SHARE_CABINETS_PER_NODE, MessageKind, MessageReaction, MessageRecall, MultiDeviceFileMode,
-    NudgeAck, NudgeFrame, PROTO_VERSION, PairingQrPayload, PairingRequest, PairingResponse,
-    PresenceStatus, ProfileRequest, ProfileSync, PublicKeyBytes, RaffleAction, RaffleActionKind,
-    ReadReceipt, ReleaseManifest, SYNC_OVERLAP_WINDOW_MS, ShareListRequest, ShareListResponse,
-    ShareMetaRequest, ShareMetaResponse, SharePullRequest, ShareSearchRequest, ShareSearchResponse,
-    SyncRequest, SyncScope, TypingIndicator, UpdateAnnounce, UpdatePackageRequest, UpdateQuery,
-    UserId, has_capability,
+    BurnRevealSync, CAP_ALLOW_RELAY, CAP_BURN_MESSAGE, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID,
+    CAP_DEFAULT_DESKTOP, CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_ON_DEMAND_FILE_PULL,
+    CAP_PRIMARY_DEVICE, CAP_REACTIONS, CAP_SHARE_ACTIVE, CAP_SHARE_CABINET, CAP_SIGNED_UPDATE,
+    CAP_UPDATE_SEEDER, CardAction, CardActionKind, ChatMessage, ClipboardPayload, ClipboardSync,
+    ClockSourceKind, ControlFrame, DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceCert, DeviceId,
+    DeviceRevocation, DeviceType, EphemeralFrame, FilePullRequest, FilePullResponse,
+    FileRejectReason, FileTransferClaimSync, FileTransferMetaItem, GroupAnnouncement,
+    GroupMetaSync, MAX_MULTI_DEVICE_POLICY_ENTRIES, MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS,
+    MAX_RAFFLE_PARTICIPANTS, MAX_REACTION_EMOJI_BYTES, MAX_SHARE_CABINETS_PER_NODE, MessageKind,
+    MessageReaction, MessageRecall, MultiDeviceFileMode, NudgeAck, NudgeFrame, PROTO_VERSION,
+    PairingQrPayload, PairingRequest, PairingResponse, PresenceStatus, ProfileRequest, ProfileSync,
+    PublicKeyBytes, RaffleAction, RaffleActionKind, ReadReceipt, ReleaseManifest,
+    SYNC_OVERLAP_WINDOW_MS, ShareListRequest, ShareListResponse, ShareMetaRequest,
+    ShareMetaResponse, SharePullRequest, ShareSearchRequest, ShareSearchResponse, SyncRequest,
+    SyncScope, TypingIndicator, UpdateAnnounce, UpdatePackageRequest, UpdateQuery, UserId,
+    has_capability,
 };
 use lm_storage::{
     ConversationRecord, ConversationType, DeliveryOutboxRecord, DeviceRecord, FileTransferRecord,
@@ -69,12 +71,13 @@ use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use crate::burn::{
-    BURN_IMAGE_PLACEHOLDER, BurnExtra, BurnImageWireEnvelope, BurnTextWireEnvelope,
-    MAX_BURN_IMAGE_INPUT_BYTES, MAX_BURN_IMAGE_WIRE_BYTES, broadcast_burn_reveal_sync,
-    burn_message_now, cleanup_burn_media_for_conv, cleanup_burn_media_for_message,
-    detect_burn_image_mime, is_burn_eligible_conv_id, remove_burn_media_if_safe,
-    scan_and_schedule_pending_burns, schedule_burn_deadline, spawn_burn_reaper_task,
-    sync_pending_burn_states_to_peer, validate_burn_ttl, write_burn_media_atomic,
+    BURN_IMAGE_PLACEHOLDER, BURN_PEER_UNSUPPORTED_ERR, BurnExtra, BurnImageWireEnvelope,
+    BurnTextWireEnvelope, MAX_BURN_IMAGE_INPUT_BYTES, MAX_BURN_IMAGE_WIRE_BYTES,
+    broadcast_burn_reveal_sync, burn_message_now, cleanup_burn_media_for_conv,
+    cleanup_burn_media_for_message, detect_burn_image_mime, is_burn_eligible_conv_id,
+    remove_burn_media_if_safe, scan_and_schedule_pending_burns, schedule_burn_deadline,
+    spawn_burn_reaper_task, sync_pending_burn_states_to_peer, validate_burn_ttl,
+    write_burn_media_atomic,
 };
 use crate::clock::{
     CLOCK_PROBE_SAMPLES, CLOCK_PROBE_TIMEOUT_MS, ClockPeerInput, ClockProbeReport, ClockSample,
@@ -1429,6 +1432,20 @@ pub(super) async fn drain_outbox_once(
                 .await;
             continue;
         };
+        let burn_meta = msg_rec.extra_json.as_deref().and_then(BurnExtra::parse);
+        if let Some(burn) = &burn_meta {
+            if burn.burned {
+                let _ = state
+                    .storage
+                    .remove_outbox_entry(entry.msg_id, entry.target_user_id)
+                    .await;
+                continue;
+            }
+            if burn.is_expired_at(now_ms) {
+                let _ = burn_message_now(state, &entry.msg_id).await;
+                continue;
+            }
+        }
         let Some(wire) = state.record_to_wire_message_with_cas(&msg_rec).await else {
             let _ = state
                 .storage
@@ -1438,8 +1455,22 @@ pub(super) async fn drain_outbox_once(
         };
 
         let mut delivered = false;
+        let is_burn = burn_meta.is_some();
         for did in online_dids {
-            if net.send_chat_to_peer(did, wire.clone()).await.is_ok() {
+            if is_burn {
+                if matches!(
+                    net.send_control_frame_to_peer_if_capable(
+                        did,
+                        CAP_BURN_MESSAGE,
+                        ControlFrame::ChatMessage(wire.clone()),
+                        true,
+                    )
+                    .await,
+                    Ok(Some(ControlFrame::DeliveryAck(_)))
+                ) {
+                    delivered = true;
+                }
+            } else if net.send_chat_to_peer(did, wire.clone()).await.is_ok() {
                 delivered = true;
             }
         }

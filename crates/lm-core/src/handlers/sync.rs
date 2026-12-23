@@ -3,7 +3,7 @@ use std::sync::Arc;
 use lm_crypto::verify_device_revocation;
 use lm_net::{ControlHandshakeInfo, SendFileRequest};
 use lm_proto::{
-    CAP_COLLAB_CARDS, CAP_INTERACTIVE_RAFFLE, CAP_MULTI_DEVICE_FILE_POLICY,
+    CAP_BURN_MESSAGE, CAP_COLLAB_CARDS, CAP_INTERACTIVE_RAFFLE, CAP_MULTI_DEVICE_FILE_POLICY,
     CAP_MULTI_DEVICE_FILE_PULL, CAP_REACTIONS, DEFAULT_CHUNK_SIZE, MessageRecall, SyncBatch,
     SyncScope, UpdateAnnounce, UpdatePackageRequest, UpdateQuery, has_capability,
 };
@@ -186,7 +186,17 @@ pub(super) async fn handle_incoming_sync_request(
 
             let mut messages = Vec::with_capacity(page.len());
             let mut recalls = Vec::new();
+            let can_burn = has_capability(peer.capability_flags, CAP_BURN_MESSAGE);
             for rec in &page {
+                if !can_burn
+                    && rec
+                        .extra_json
+                        .as_deref()
+                        .and_then(crate::burn::BurnExtra::parse)
+                        .is_some()
+                {
+                    continue;
+                }
                 if rec.status == MessageStatus::Recalled
                     && let Ok(sender_uid) = crate::identity::hex_to_id(&rec.sender_uid)
                 {
@@ -336,7 +346,17 @@ pub(super) async fn handle_incoming_sync_request(
 
             let mut messages = Vec::with_capacity(page.len());
             let mut recalls = Vec::new();
+            let can_burn = has_capability(peer.capability_flags, CAP_BURN_MESSAGE);
             for rec in &page {
+                if !can_burn
+                    && rec
+                        .extra_json
+                        .as_deref()
+                        .and_then(crate::burn::BurnExtra::parse)
+                        .is_some()
+                {
+                    continue;
+                }
                 if rec.status == MessageStatus::Recalled
                     && let Ok(sender_uid) = crate::identity::hex_to_id(&rec.sender_uid)
                 {

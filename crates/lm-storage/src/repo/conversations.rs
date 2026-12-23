@@ -145,6 +145,12 @@ pub fn delete_conversation(conn: &mut Connection, conv_id: &str) -> Result<bool,
         "DELETE FROM messages_fts WHERE conv_id = ?1",
         params![conv_id],
     )?;
+    if conv_id.starts_with("grp:") {
+        tx.execute(
+            "DELETE FROM sync_cursors WHERE scope_id = ?1",
+            params![conv_id],
+        )?;
+    }
     let changed = tx.execute(
         "DELETE FROM conversations WHERE conv_id = ?1",
         params![conv_id],

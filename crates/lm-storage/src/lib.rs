@@ -1010,6 +1010,17 @@ impl Storage {
             .await
     }
 
+    pub async fn list_file_transfers_for_conversation(
+        &self,
+        conv_id: String,
+    ) -> Result<Vec<FileTransferRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::list_file_transfers_for_conversation(conn, &conv_id)
+            })
+            .await
+    }
+
     pub async fn list_file_transfers_by_state(
         &self,
         states: Vec<TransferState>,

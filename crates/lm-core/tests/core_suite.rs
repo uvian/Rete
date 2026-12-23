@@ -9276,3 +9276,443 @@ async fn session11_core_delete_and_clear_erase_burn_media() {
 
     core.shutdown().await;
 }
+
+#[tokio::test]
+async fn session12_burn_capability_gating_blocks_android_and_outbox() {
+    let dir_a = TempDir::new("s12-cap-alice");
+    let dir_b = TempDir::new("s12-cap-android");
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "AliceDesktop",
+            "Alice-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_b.path(),
+            "BobAndroid",
+            "Bob-Phone",
+            DeviceType::Android,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    wait_for_user_online(&alice, bob.user_id(), Duration::from_secs(10)).await;
+    wait_for_user_online(&bob, alice.user_id(), Duration::from_secs(10)).await;
+
+    assert!(!lm_proto::has_capability(
+        lm_proto::CAP_DEFAULT_ANDROID,
+        lm_proto::CAP_BURN_MESSAGE
+    ));
+
+    // 1. Direct send of burn text to online Android peer (no CAP_BURN_MESSAGE) must fail immediately
+    //    without writing DB, burn_media, or delivery_outbox.
+    let err_txt = alice
+        .send_burn_text_to_user(bob.user_id(), "blocked secret".into(), 15, None)
+        .await
+        .expect_err("burn text to Android without CAP_BURN_MESSAGE must fail");
+    assert!(
+        err_txt.to_string().contains("暂不支持阅后即焚"),
+        "unexpected error: {err_txt}"
+    );
+    assert!(
+        alice
+            .storage()
+            .list_burn_messages(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        alice
+            .storage()
+            .list_due_outbox(None, i64::MAX, 20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let src_png = dir_a.path().join("blocked_burn.png");
+    std::fs::write(&src_png, TINY_PNG).unwrap();
+    let err_img = alice
+        .send_burn_image_to_user(bob.user_id(), src_png, 15, None)
+        .await
+        .expect_err("burn image to Android without CAP_BURN_MESSAGE must fail");
+    assert!(err_img.to_string().contains("暂不支持阅后即焚"));
+    assert!(
+        std::fs::read_dir(alice.storage().layout().burn_media_dir())
+            .unwrap()
+            .next()
+            .is_none(),
+        "blocked burn image must not leave files in burn_media"
+    );
+
+    // 2. Pre-queued outbox burn message must NOT be flushed to an online Android device lacking CAP_BURN_MESSAGE.
+    let conv_id = format!("dm:{}", lm_core::id_to_hex(&bob.user_id()));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    alice
+        .storage()
+        .upsert_conversation(lm_storage::ConversationRecord {
+            conv_id: conv_id.clone(),
+            conv_type: lm_storage::ConversationType::Dm,
+            title: "BobAndroid".into(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: now_ms,
+            is_hidden: false,
+        })
+        .await
+        .unwrap();
+    alice
+        .storage()
+        .insert_message(
+            lm_storage::MessageRecord {
+                msg_id: "m_outbox_burn_gated".into(),
+                conv_id: conv_id.clone(),
+                sender_uid: lm_core::id_to_hex(&alice.user_id()),
+                sender_did: lm_core::id_to_hex(&alice.device_id()),
+                msg_type: lm_storage::MessageType::Text,
+                content: "queued burn secret".into(),
+                reply_to_id: None,
+                status: lm_storage::MessageStatus::Sent,
+                created_at: now_ms,
+                sort_ts: now_ms,
+                extra_json: Some(
+                    lm_core::BurnExtra::new_unrevealed(30)
+                        .to_extra_json()
+                        .unwrap(),
+                ),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    alice
+        .storage()
+        .enqueue_outbox(lm_storage::DeliveryOutboxRecord {
+            msg_id: "m_outbox_burn_gated".into(),
+            target_user_id: lm_core::id_to_hex(&bob.user_id()),
+            attempts: 0,
+            next_retry_at: now_ms,
+            created_at: now_ms,
+        })
+        .await
+        .unwrap();
+
+    // Reaction on burn message must be rejected locally too.
+    assert!(
+        alice
+            .toggle_message_reaction("m_outbox_burn_gated".into(), "👍".into())
+            .await
+            .is_err()
+    );
+
+    let flushed = alice
+        .flush_outbox_for_user(Some(bob.user_id()))
+        .await
+        .unwrap();
+    assert_eq!(flushed, 0, "burn outbox entry must not deliver to Android");
+    sleep(Duration::from_millis(150)).await;
+    assert!(
+        bob.storage()
+            .get_message("m_outbox_burn_gated".into())
+            .await
+            .unwrap()
+            .is_none(),
+        "Android peer must never receive raw burn JSON envelope"
+    );
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+}
+
+#[tokio::test]
+async fn session12_rescan_sweeps_burn_media_and_deletes_cleanup_part_files() {
+    let dir = TempDir::new("s12-sweep-and-part");
+    let sub_port = reserve_free_udp_ports(1)[0];
+    let sub = SimulatedSubnet::with_port(
+        "lan-s12-sweep",
+        Ipv4Addr::new(192, 168, 99, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        sub_port,
+    );
+    let cfg = fast_loopback_config(
+        dir.path(),
+        "Sweep",
+        "Sweep-PC",
+        DeviceType::Desktop,
+        sub.clone(),
+    );
+    let core = LimesCore::start(cfg).await.expect("start core");
+    let burn_dir = core.storage().layout().burn_media_dir();
+    let peer_hex = "ee".repeat(32);
+    let conv_id = format!("dm:{peer_hex}");
+    let grp_conv = "grp:g_s12_cleanup".to_string();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    for (cid, ctype) in [
+        (conv_id.clone(), lm_storage::ConversationType::Dm),
+        (grp_conv.clone(), lm_storage::ConversationType::Group),
+    ] {
+        core.storage()
+            .upsert_conversation(lm_storage::ConversationRecord {
+                conv_id: cid,
+                conv_type: ctype,
+                title: "Test".into(),
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: now_ms,
+                is_hidden: false,
+            })
+            .await
+            .unwrap();
+    }
+
+    // 1. Seed one active unburned image + tmp_* + *.tmp + orphan files.
+    let active_file = burn_dir.join("m_keep_active.png");
+    let tmp_prefix = burn_dir.join("tmp_abandoned.bin");
+    let tmp_suffix = burn_dir.join("partial.png.tmp");
+    let orphan_file = burn_dir.join("orphan_dead.png");
+    std::fs::write(&active_file, b"keep").unwrap();
+    std::fs::write(&tmp_prefix, b"tmp1").unwrap();
+    std::fs::write(&tmp_suffix, b"tmp2").unwrap();
+    std::fs::write(&orphan_file, b"orphan").unwrap();
+    core.storage()
+        .insert_message(
+            lm_storage::MessageRecord {
+                msg_id: "m_keep_active".into(),
+                conv_id: conv_id.clone(),
+                sender_uid: peer_hex.clone(),
+                sender_did: "ff".repeat(32),
+                msg_type: lm_storage::MessageType::Image,
+                content: lm_core::BURN_IMAGE_PLACEHOLDER.into(),
+                reply_to_id: None,
+                status: lm_storage::MessageStatus::Delivered,
+                created_at: now_ms,
+                sort_ts: now_ms,
+                extra_json: Some(
+                    lm_core::BurnExtra::new_unrevealed_image(
+                        60,
+                        "m_keep_active.png".into(),
+                        "image/png".into(),
+                        4,
+                    )
+                    .to_extra_json()
+                    .unwrap(),
+                ),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    core.rescan_pending_burns().await;
+    assert!(active_file.is_file(), "active burn image must be preserved");
+    assert!(!tmp_prefix.exists(), "tmp_* must be swept");
+    assert!(!tmp_suffix.exists(), "*.tmp must be swept");
+    assert!(!orphan_file.exists(), "orphan file must be swept");
+
+    // 2. Startup scan also sweeps newly placed orphan files.
+    std::fs::write(&orphan_file, b"orphan-restart").unwrap();
+    core.shutdown().await;
+    let cfg2 = fast_loopback_config(dir.path(), "Sweep", "Sweep-PC", DeviceType::Desktop, sub);
+    let core2 = LimesCore::start(cfg2).await.expect("restart core");
+    assert!(!orphan_file.exists(), "startup must sweep orphan burn file");
+    assert!(active_file.is_file(), "startup must keep active burn file");
+
+    // 3. Cascading `.part` cleanup on delete_message / clear_conversation_messages / delete_conversation / remove_contact(true).
+    let recv_dir = core2.storage().layout().recv_files_dir(None);
+    std::fs::create_dir_all(&recv_dir).unwrap();
+    let seed_active_part = |name: &str| {
+        let final_path = recv_dir.join(name);
+        let part_path = lm_storage::part_path_for(&final_path);
+        std::fs::write(&part_path, b"partial-bytes").unwrap();
+        (final_path, part_path)
+    };
+
+    let (f1, p1) = seed_active_part("del_msg.bin");
+    let (f2, p2) = seed_active_part("clr_conv.bin");
+    let (f3, p3) = seed_active_part("del_conv.bin");
+    for (mid, cid, tid, fpath) in [
+        ("m_part_1", conv_id.clone(), "t_part_1", f1),
+        ("m_part_2", conv_id.clone(), "t_part_2", f2),
+        ("m_part_3", grp_conv.clone(), "t_part_3", f3),
+    ] {
+        core2
+            .storage()
+            .insert_message(
+                lm_storage::MessageRecord {
+                    msg_id: mid.into(),
+                    conv_id: cid,
+                    sender_uid: peer_hex.clone(),
+                    sender_did: "ff".repeat(32),
+                    msg_type: lm_storage::MessageType::File,
+                    content: "file.bin".into(),
+                    reply_to_id: None,
+                    status: lm_storage::MessageStatus::Delivered,
+                    created_at: now_ms,
+                    sort_ts: now_ms,
+                    extra_json: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        core2
+            .storage()
+            .upsert_file_transfer(lm_storage::FileTransferRecord {
+                transfer_id: tid.into(),
+                msg_id: mid.into(),
+                direction: lm_storage::TransferDirection::Recv,
+                peer_did: "ff".repeat(32),
+                file_name: "file.bin".into(),
+                rel_path: String::new(),
+                total_size: 100,
+                chunk_size: 1024,
+                blake3_hash: None,
+                local_path: fpath.to_string_lossy().into_owned(),
+                chunk_bitmap: Vec::new(),
+                transferred: 13,
+                state: lm_storage::TransferState::Paused,
+                updated_at: now_ms,
+                has_remote_copy: false,
+            })
+            .await
+            .unwrap();
+    }
+    core2
+        .storage()
+        .upsert_sync_cursor(lm_storage::SyncCursorRecord {
+            scope_id: grp_conv.clone(),
+            last_msg_ts: now_ms,
+            updated_at: now_ms,
+        })
+        .await
+        .unwrap();
+
+    assert!(core2.delete_message("m_part_1".into()).await.unwrap());
+    assert!(!p1.exists(), "delete_message must clean .part file");
+    assert!(p2.exists());
+
+    assert!(core2.clear_conversation_messages(conv_id).await.unwrap() >= 1);
+    assert!(
+        !p2.exists(),
+        "clear_conversation_messages must clean .part file"
+    );
+
+    assert!(core2.delete_conversation(grp_conv.clone()).await.unwrap());
+    assert!(!p3.exists(), "delete_conversation must clean .part file");
+    assert!(
+        core2
+            .storage()
+            .get_sync_cursor(grp_conv)
+            .await
+            .unwrap()
+            .is_none(),
+        "delete_conversation must remove group sync_cursor"
+    );
+
+    // remove_contact(delete_chat_history = true) cleans .part too.
+    let rm_uid: lm_proto::UserId = [0xAB; 32];
+    let rm_hex = lm_core::id_to_hex(&rm_uid);
+    let rm_conv = format!("dm:{rm_hex}");
+    core2
+        .storage()
+        .upsert_peer(lm_storage::PeerRecord {
+            user_id: rm_hex.clone(),
+            display_name: "RmPeer".into(),
+            department: String::new(),
+            avatar_hash: None,
+            remark: String::new(),
+            status_text: String::new(),
+            offline_notice: String::new(),
+            profile_version: 1,
+            is_blocked: false,
+            is_self: false,
+            updated_at: now_ms,
+        })
+        .await
+        .unwrap();
+    core2
+        .storage()
+        .upsert_conversation(lm_storage::ConversationRecord {
+            conv_id: rm_conv.clone(),
+            conv_type: lm_storage::ConversationType::Dm,
+            title: "RmPeer".into(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: now_ms,
+            is_hidden: false,
+        })
+        .await
+        .unwrap();
+    let (f4, p4) = seed_active_part("rm_contact.bin");
+    core2
+        .storage()
+        .insert_message(
+            lm_storage::MessageRecord {
+                msg_id: "m_part_4".into(),
+                conv_id: rm_conv,
+                sender_uid: rm_hex,
+                sender_did: "fe".repeat(32),
+                msg_type: lm_storage::MessageType::File,
+                content: "rm_contact.bin".into(),
+                reply_to_id: None,
+                status: lm_storage::MessageStatus::Delivered,
+                created_at: now_ms,
+                sort_ts: now_ms,
+                extra_json: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    core2
+        .storage()
+        .upsert_file_transfer(lm_storage::FileTransferRecord {
+            transfer_id: "t_part_4".into(),
+            msg_id: "m_part_4".into(),
+            direction: lm_storage::TransferDirection::Recv,
+            peer_did: "fe".repeat(32),
+            file_name: "rm_contact.bin".into(),
+            rel_path: String::new(),
+            total_size: 100,
+            chunk_size: 1024,
+            blake3_hash: None,
+            local_path: f4.to_string_lossy().into_owned(),
+            chunk_bitmap: Vec::new(),
+            transferred: 13,
+            state: lm_storage::TransferState::Transferring,
+            updated_at: now_ms,
+            has_remote_copy: false,
+        })
+        .await
+        .unwrap();
+    core2.remove_contact(rm_uid, true).await.unwrap();
+    assert!(!p4.exists(), "remove_contact(true) must clean .part file");
+
+    core2.shutdown().await;
+}

@@ -15,7 +15,8 @@ use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lm_core::{
-    CoreConfig, CoreEvent, LimesCore, SELF_CONV_ID, hex_to_id, humanize_share_error, id_to_hex,
+    BURN_DESTROYED_PLACEHOLDER, BURN_TEXT_PLACEHOLDER, BurnExtra, CoreConfig, CoreEvent, LimesCore,
+    SELF_CONV_ID, burn_preview_text, hex_to_id, humanize_share_error, id_to_hex,
 };
 use lm_net::RawIpv4Interface;
 use lm_proto::{CardActionKind, ClipboardPayload, NudgeAckStatus, PROTO_VERSION, PairingQrPayload};
@@ -1164,7 +1165,10 @@ impl ReteMobileEngine {
                     .cmp(&b.effective_sort_ts())
                     .then_with(|| a.msg_id.cmp(&b.msg_id))
             });
-            Ok(list.into_iter().map(Into::into).collect())
+            Ok(list
+                .into_iter()
+                .map(|m| sanitize_burn_message_for_ffi(m).into())
+                .collect())
         })
     }
 
@@ -1293,7 +1297,7 @@ impl ReteMobileEngine {
 
     pub fn delete_message(&self, msg_id: String) -> Result<bool, FfiError> {
         let core = self.core_handle()?;
-        self.block_on(async move { Ok(core.storage().delete_message(msg_id).await?) })
+        self.block_on(async move { Ok(core.delete_message(msg_id).await?) })
     }
 
     pub fn toggle_reaction(
@@ -1321,7 +1325,10 @@ impl ReteMobileEngine {
                 .storage()
                 .search_messages(query, conv_id, capped, 0)
                 .await?;
-            Ok(hits.into_iter().map(|h| h.message.into()).collect())
+            Ok(hits
+                .into_iter()
+                .map(|h| sanitize_burn_message_for_ffi(h.message).into())
+                .collect())
         })
     }
 
@@ -1505,7 +1512,10 @@ impl ReteMobileEngine {
                 .storage()
                 .list_messages_around(conv_id, anchor_ts_ms, before_capped, after_capped)
                 .await?;
-            Ok(rows.into_iter().map(Into::into).collect())
+            Ok(rows
+                .into_iter()
+                .map(|m| sanitize_burn_message_for_ffi(m).into())
+                .collect())
         })
     }
 
@@ -2140,7 +2150,7 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             message,
             is_auto_reply,
         } => Some(FfiCoreEvent::MessageReceived {
-            message: message.into(),
+            message: sanitize_burn_message_for_ffi(message).into(),
             is_auto_reply,
         }),
         CoreEvent::MessageStatusUpdated {
@@ -2184,6 +2194,24 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             msg_id,
             conv_id,
             extra_json,
+        }),
+        CoreEvent::BurnStateUpdated {
+            msg_id,
+            conv_id,
+            extra_json,
+        } => Some(FfiCoreEvent::CardUpdated {
+            msg_id,
+            conv_id,
+            extra_json: sanitize_burn_extra_json_for_ffi(&extra_json, false),
+        }),
+        CoreEvent::MessageBurned {
+            msg_id,
+            conv_id,
+            extra_json,
+        } => Some(FfiCoreEvent::CardUpdated {
+            msg_id,
+            conv_id,
+            extra_json: sanitize_burn_extra_json_for_ffi(&extra_json, true),
         }),
         CoreEvent::GroupUpdated { group, .. } => Some(FfiCoreEvent::GroupUpdated {
             group_id: group.group_id,
@@ -2409,9 +2437,68 @@ fn decode_pairing_qr(raw: &str) -> Result<PairingQrPayload, FfiError> {
     })
 }
 
+fn sanitize_burn_message_for_ffi(mut msg: MessageRecord) -> MessageRecord {
+    if let Some(burn) = msg.extra_json.as_deref().and_then(BurnExtra::parse) {
+        let now_ms = now_unix_ms() as i64;
+        let is_expired = burn.is_expired_at(now_ms);
+        let is_burned = burn.burned || is_expired;
+        let is_unrevealed = burn.revealed_at_ms.is_none();
+        if is_burned || is_unrevealed {
+            let label = if is_burned {
+                BURN_DESTROYED_PLACEHOLDER
+            } else {
+                burn_preview_text(&msg).unwrap_or(BURN_TEXT_PLACEHOLDER)
+            };
+            msg.content = label.to_string();
+            let mut sanitized = burn;
+            if is_burned {
+                sanitized.burned = true;
+                sanitized.media_file = None;
+                sanitized.media_mime = None;
+                sanitized.media_size = None;
+            } else {
+                sanitized.media_file = None;
+            }
+            msg.extra_json = sanitized.to_extra_json().ok();
+        }
+    }
+    msg
+}
+
+fn sanitize_burn_extra_json_for_ffi(extra_json: &str, force_burned: bool) -> String {
+    if let Some(mut burn) = BurnExtra::parse(extra_json) {
+        let is_expired = burn.is_expired_at(now_unix_ms() as i64);
+        if force_burned || burn.burned || is_expired {
+            burn.burned = true;
+            burn.media_file = None;
+            burn.media_mime = None;
+            burn.media_size = None;
+        } else if burn.revealed_at_ms.is_none() {
+            burn.media_file = None;
+        }
+        if let Ok(json) = burn.to_extra_json() {
+            return json;
+        }
+    }
+    if force_burned {
+        r#"{"limes_burn":{"ttl_secs":5,"revealed_at_ms":null,"expires_at_ms":null,"burned":true}}"#
+            .to_string()
+    } else {
+        extra_json.to_string()
+    }
+}
+
 fn summarize_message_preview(msg: &MessageRecord) -> String {
     if msg.status == MessageStatus::Recalled {
         return "消息已撤回".to_string();
+    }
+    if let Some(burn) = msg.extra_json.as_deref().and_then(BurnExtra::parse) {
+        if burn.burned || burn.is_expired_at(now_unix_ms() as i64) {
+            return BURN_DESTROYED_PLACEHOLDER.to_string();
+        }
+        if let Some(preview) = burn_preview_text(msg) {
+            return preview.to_string();
+        }
     }
     match msg.msg_type {
         MessageType::Image => "[图片]".to_string(),
@@ -3523,6 +3610,191 @@ mod tests {
             .expect("older page");
         let older_ids: Vec<&str> = older.iter().map(|m| m.msg_id.as_str()).collect();
         assert_eq!(older_ids, vec!["m_001", "m_002a", "m_002b"]);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session12_ffi_delete_cleans_burn_media_and_masks_burn_messages_and_events() {
+        let dir = temp_data_dir("rete_ffi_s12_burn");
+        let engine = start_isolated_test_engine(&dir, "S12-Burn-FFI").expect("start");
+        let core = engine.core_handle().expect("core");
+        let burn_dir = core.storage().layout().burn_media_dir();
+        let peer_hex = "ab".repeat(32);
+        let conv_id = format!("dm:{peer_hex}");
+        let now_ms = now_unix_ms() as i64;
+        let media_path = burn_dir.join("m_ffi_burn_img.png");
+        std::fs::write(&media_path, b"fake-png").expect("write burn png");
+
+        let unrevealed_txt_extra = BurnExtra::new_unrevealed(30).to_extra_json().unwrap();
+        let unrevealed_img_extra =
+            BurnExtra::new_unrevealed_image(30, "m_ffi_burn_img.png".into(), "image/png".into(), 8)
+                .to_extra_json()
+                .unwrap();
+        let expired_txt_extra = BurnExtra {
+            ttl_secs: 10,
+            revealed_at_ms: Some(now_ms - 20_000),
+            expires_at_ms: Some(now_ms - 10_000),
+            burned: false,
+            media_file: None,
+            media_mime: None,
+            media_size: None,
+        }
+        .to_extra_json()
+        .unwrap();
+
+        let conv_clone = conv_id.clone();
+        let peer_clone = peer_hex.clone();
+        let u_txt = unrevealed_txt_extra.clone();
+        let u_img = unrevealed_img_extra.clone();
+        let e_txt = expired_txt_extra;
+        engine
+            .block_on(async move {
+                core.storage()
+                    .upsert_conversation(ConversationRecord {
+                        conv_id: conv_clone.clone(),
+                        conv_type: ConversationType::Dm,
+                        title: "BurnPeer".into(),
+                        is_pinned: false,
+                        is_muted: false,
+                        unread_count: 0,
+                        last_msg_id: None,
+                        last_msg_at: now_ms,
+                        is_hidden: false,
+                    })
+                    .await?;
+                for (id, mt, content, extra, ts) in [
+                    (
+                        "m_ffi_burn_txt",
+                        MessageType::Text,
+                        "TOP_SECRET_TEXT",
+                        u_txt,
+                        now_ms - 2,
+                    ),
+                    (
+                        "m_ffi_burn_img",
+                        MessageType::Image,
+                        "SECRET_IMG",
+                        u_img,
+                        now_ms - 1,
+                    ),
+                    (
+                        "m_ffi_burn_exp",
+                        MessageType::Text,
+                        "EXPIRED_SECRET",
+                        e_txt,
+                        now_ms,
+                    ),
+                ] {
+                    core.storage()
+                        .insert_message(
+                            MessageRecord {
+                                msg_id: id.into(),
+                                conv_id: conv_clone.clone(),
+                                sender_uid: peer_clone.clone(),
+                                sender_did: "cd".repeat(32),
+                                msg_type: mt,
+                                content: content.into(),
+                                reply_to_id: None,
+                                status: MessageStatus::Delivered,
+                                created_at: ts,
+                                sort_ts: ts,
+                                extra_json: Some(extra),
+                            },
+                            None,
+                        )
+                        .await?;
+                }
+                Ok(())
+            })
+            .expect("seed burn messages");
+
+        // 1. Conversation preview is masked.
+        let conv = engine
+            .list_conversations()
+            .expect("list convs")
+            .into_iter()
+            .find(|c| c.conv_id == conv_id)
+            .expect("conv exists");
+        assert_eq!(
+            conv.last_msg_preview.as_deref(),
+            Some(BURN_DESTROYED_PLACEHOLDER)
+        );
+
+        // 2. get_messages masks unrevealed and expired burn messages and strips media_file.
+        let msgs = engine
+            .get_messages(conv_id.clone(), 20, None)
+            .expect("msgs");
+        let txt_msg = msgs.iter().find(|m| m.msg_id == "m_ffi_burn_txt").unwrap();
+        assert_eq!(txt_msg.content, BURN_TEXT_PLACEHOLDER);
+        let img_msg = msgs.iter().find(|m| m.msg_id == "m_ffi_burn_img").unwrap();
+        assert_eq!(img_msg.content, lm_core::BURN_IMAGE_PLACEHOLDER);
+        assert!(
+            !img_msg
+                .extra_json
+                .as_deref()
+                .unwrap_or("")
+                .contains("media_file")
+        );
+        let exp_msg = msgs.iter().find(|m| m.msg_id == "m_ffi_burn_exp").unwrap();
+        assert_eq!(exp_msg.content, BURN_DESTROYED_PLACEHOLDER);
+
+        // 3. map_core_event masks MessageReceived, BurnStateUpdated, and MessageBurned.
+        let ev_recv = map_core_event(CoreEvent::MessageReceived {
+            message: MessageRecord {
+                msg_id: "m_ev_burn".into(),
+                conv_id: conv_id.clone(),
+                sender_uid: peer_hex,
+                sender_did: "cd".repeat(32),
+                msg_type: MessageType::Text,
+                content: "LEAK_ME_NOT".into(),
+                reply_to_id: None,
+                status: MessageStatus::Delivered,
+                created_at: now_ms,
+                sort_ts: now_ms,
+                extra_json: Some(unrevealed_txt_extra),
+            },
+            is_auto_reply: false,
+        });
+        assert!(matches!(
+            ev_recv,
+            Some(FfiCoreEvent::MessageReceived { message, .. })
+                if message.content == BURN_TEXT_PLACEHOLDER
+        ));
+
+        let ev_state = map_core_event(CoreEvent::BurnStateUpdated {
+            conv_id: conv_id.clone(),
+            msg_id: "m_ffi_burn_img".into(),
+            extra_json: unrevealed_img_extra.clone(),
+        });
+        assert!(matches!(
+            ev_state,
+            Some(FfiCoreEvent::CardUpdated { extra_json, .. })
+                if !extra_json.contains("media_file")
+        ));
+
+        let ev_burned = map_core_event(CoreEvent::MessageBurned {
+            conv_id,
+            msg_id: "m_ffi_burn_img".into(),
+            extra_json: unrevealed_img_extra,
+        });
+        assert!(matches!(
+            ev_burned,
+            Some(FfiCoreEvent::CardUpdated { extra_json, .. })
+                if extra_json.contains("\"burned\":true") && !extra_json.contains("media_file")
+        ));
+
+        // 4. delete_message delegates to core.delete_message and removes burn_media file.
+        assert!(
+            engine
+                .delete_message("m_ffi_burn_img".into())
+                .expect("delete")
+        );
+        assert!(
+            !media_path.exists(),
+            "FFI delete_message must remove burn_media file"
+        );
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

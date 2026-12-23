@@ -45,7 +45,8 @@ pub fn upsert_file_transfer(
             transferred = excluded.transferred,
             state = excluded.state,
             updated_at = excluded.updated_at,
-            has_remote_copy = MAX(file_transfers.has_remote_copy, excluded.has_remote_copy)",
+            has_remote_copy = MAX(file_transfers.has_remote_copy, excluded.has_remote_copy),
+            hidden_in_center = CASE WHEN excluded.state IN ('done', 'failed', 'canceled') THEN file_transfers.hidden_in_center ELSE 0 END",
         params![
             ft.transfer_id,
             ft.msg_id,
@@ -134,6 +135,22 @@ pub fn list_file_transfers_for_message(
          FROM file_transfers WHERE msg_id = ?1 ORDER BY rel_path ASC, file_name ASC",
     )?;
     collect_rows(stmt, params![msg_id], map_file_transfer)
+}
+
+/// Lists every file transfer row owned by any message in `conv_id` (including recalled messages).
+pub fn list_file_transfers_for_conversation(
+    conn: &Connection,
+    conv_id: &str,
+) -> Result<Vec<FileTransferRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT ft.transfer_id, ft.msg_id, ft.direction, ft.peer_did, ft.file_name, ft.rel_path,
+                ft.total_size, ft.chunk_size, ft.blake3_hash, ft.local_path, ft.chunk_bitmap,
+                ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy
+         FROM file_transfers ft
+         INNER JOIN messages m ON m.msg_id = ft.msg_id
+         WHERE m.conv_id = ?1",
+    )?;
+    collect_rows(stmt, params![conv_id], map_file_transfer)
 }
 
 pub fn list_file_transfers_by_state(
@@ -459,9 +476,14 @@ pub fn update_transfer_progress(
 ) -> Result<bool, StorageError> {
     let transferred_i64 = i64::try_from(transferred)
         .map_err(|_| StorageError::InvalidArgument("transferred overflows i64"))?;
+    let reset_hidden = i64::from(!state.is_ended());
     let changed = conn.execute(
         "UPDATE file_transfers
-         SET chunk_bitmap = ?1, transferred = ?2, state = ?3, updated_at = ?4
+         SET chunk_bitmap = ?1,
+             transferred = ?2,
+             state = ?3,
+             updated_at = ?4,
+             hidden_in_center = CASE WHEN ?6 != 0 THEN 0 ELSE hidden_in_center END
          WHERE transfer_id = ?5",
         params![
             chunk_bitmap,
@@ -469,6 +491,7 @@ pub fn update_transfer_progress(
             state.as_str(),
             updated_at,
             transfer_id,
+            reset_hidden,
         ],
     )?;
     Ok(changed > 0)
@@ -481,14 +504,24 @@ pub fn update_transfer_state(
     local_path: Option<&str>,
     updated_at: i64,
 ) -> Result<bool, StorageError> {
+    let reset_hidden = i64::from(!state.is_ended());
     let changed = match local_path {
         Some(path) => conn.execute(
-            "UPDATE file_transfers SET state = ?1, local_path = ?2, updated_at = ?3 WHERE transfer_id = ?4",
-            params![state.as_str(), path, updated_at, transfer_id],
+            "UPDATE file_transfers
+             SET state = ?1,
+                 local_path = ?2,
+                 updated_at = ?3,
+                 hidden_in_center = CASE WHEN ?5 != 0 THEN 0 ELSE hidden_in_center END
+             WHERE transfer_id = ?4",
+            params![state.as_str(), path, updated_at, transfer_id, reset_hidden],
         )?,
         None => conn.execute(
-            "UPDATE file_transfers SET state = ?1, updated_at = ?2 WHERE transfer_id = ?3",
-            params![state.as_str(), updated_at, transfer_id],
+            "UPDATE file_transfers
+             SET state = ?1,
+                 updated_at = ?2,
+                 hidden_in_center = CASE WHEN ?4 != 0 THEN 0 ELSE hidden_in_center END
+             WHERE transfer_id = ?3",
+            params![state.as_str(), updated_at, transfer_id, reset_hidden],
         )?,
     };
     Ok(changed > 0)
