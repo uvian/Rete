@@ -17,8 +17,8 @@ interface AvatarCropModalProps {
 }
 
 const VIEWPORT_SIZE = 240;
-const EXPORT_SIZE = 256;
-const MAX_AVATAR_OUTPUT_BYTES = 180 * 1024;
+const EXPORT_SIZE = 512;
+const MAX_AVATAR_OUTPUT_BYTES = 260 * 1024;
 
 function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v));
@@ -45,7 +45,7 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 
 /**
  * Pure offline `<canvas>` square avatar cropper & compressor.
- * Produces compact 256x256 WebP/PNG bytes suitable for LAN `ProfileSync`.
+ * Produces compact 512x512 WebP/PNG bytes suitable for LAN `ProfileSync`.
  */
 export function AvatarCropModal({
   displayName,
@@ -283,7 +283,7 @@ export function AvatarCropModal({
                   点击选择本地图片
                 </div>
                 <div className="text-[11px] text-[var(--lm-text-muted)]">
-                  支持 PNG、JPG、WebP 等格式，保存后将自动裁剪为 256×256
+                  支持 PNG、JPG、WebP 等格式，保存后将自动裁剪为 512×512
                 </div>
               </div>
             </button>

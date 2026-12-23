@@ -5,7 +5,9 @@ import type {
   AppSettingsDto,
   SelfProfileDto,
 } from "../../types/limes";
+import type { AvatarPreviewTarget } from "../AvatarPreviewModal";
 import { Avatar } from "../ui/Avatar";
+import { Tooltip } from "../ui/Tooltip";
 import { ACTION_BUTTON_CLASS } from "./settingsShared";
 
 interface ProfileSettingsSectionProps {
@@ -19,6 +21,7 @@ interface ProfileSettingsSectionProps {
     offlineNotice: string;
   }) => Promise<boolean>;
   onOpenAvatarCrop: () => void;
+  onPreviewAvatar?: (target: AvatarPreviewTarget) => void;
   onResetAvatar: () => Promise<void>;
   onOpenDevicesModal: () => void;
   onOpenAppLockModal: () => void;
@@ -31,6 +34,7 @@ export function ProfileSettingsSection({
   appSettings,
   onUpdateProfile,
   onOpenAvatarCrop,
+  onPreviewAvatar,
   onResetAvatar,
   onOpenDevicesModal,
   onOpenAppLockModal,
@@ -82,24 +86,50 @@ export function ProfileSettingsSection({
         <div className="py-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-3">
-              <button
-                type="button"
-                onClick={onOpenAvatarCrop}
-                title="点击更换头像"
-                className="group relative inline-flex shrink-0 items-center justify-center rounded-full focus:outline-none"
-              >
-                <Avatar
-                  name={selfProfile.display_name}
-                  avatarHash={selfProfile.avatar_hash}
-                  size="lg"
-                  presence={selfProfile.presence}
-                  online
-                  showPresenceDot
-                />
-                <span className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition group-hover:opacity-100">
-                  <Camera size={15} strokeWidth={1.75} />
-                </span>
-              </button>
+              {selfProfile.avatar_hash && onPreviewAvatar ? (
+                <Tooltip label="查看高清头像" side="top">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onPreviewAvatar({
+                        avatarHash: selfProfile.avatar_hash!,
+                        displayName: selfProfile.display_name,
+                        subtitle: selfProfile.department || null,
+                      })
+                    }
+                    className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/35 focus:outline-none"
+                    aria-label="查看高清头像"
+                  >
+                    <Avatar
+                      name={selfProfile.display_name}
+                      avatarHash={selfProfile.avatar_hash}
+                      size="lg"
+                      presence={selfProfile.presence}
+                      online
+                      showPresenceDot
+                    />
+                  </button>
+                </Tooltip>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onOpenAvatarCrop}
+                  title="点击更换头像"
+                  className="group relative inline-flex shrink-0 items-center justify-center rounded-full focus:outline-none"
+                >
+                  <Avatar
+                    name={selfProfile.display_name}
+                    avatarHash={selfProfile.avatar_hash}
+                    size="lg"
+                    presence={selfProfile.presence}
+                    online
+                    showPresenceDot
+                  />
+                  <span className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition group-hover:opacity-100">
+                    <Camera size={15} strokeWidth={1.75} />
+                  </span>
+                </button>
+              )}
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="truncate text-sm font-medium text-[var(--lm-text-primary)]">

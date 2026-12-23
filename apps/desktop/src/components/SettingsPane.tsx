@@ -18,6 +18,7 @@ import type {
   UpdateAppSettingsPatch,
   UpdateStatusDto,
 } from "../types/limes";
+import type { AvatarPreviewTarget } from "./AvatarPreviewModal";
 import { AboutSettingsSection } from "./settings/AboutSettingsSection";
 import { AppearanceSettingsSection } from "./settings/AppearanceSettingsSection";
 import { MultiDeviceSettingsSection } from "./settings/MultiDeviceSettingsSection";
@@ -90,6 +91,7 @@ interface SettingsPaneProps {
     offlineNotice: string;
   }) => Promise<boolean>;
   onOpenAvatarCrop: () => void;
+  onPreviewAvatar?: (target: AvatarPreviewTarget) => void;
   onResetAvatar: () => Promise<void>;
   onToggleRelay: (enabled: boolean) => Promise<void>;
   onRefreshDiscovery: () => Promise<void>;
@@ -139,6 +141,7 @@ export function SettingsPane({
   onRefreshSnapshot,
   onUpdateProfile,
   onOpenAvatarCrop,
+  onPreviewAvatar,
   onResetAvatar,
   onToggleRelay,
   onRefreshDiscovery,
@@ -186,6 +189,7 @@ export function SettingsPane({
               appSettings={appSettings}
               onUpdateProfile={onUpdateProfile}
               onOpenAvatarCrop={onOpenAvatarCrop}
+              onPreviewAvatar={onPreviewAvatar}
               onResetAvatar={onResetAvatar}
               onOpenDevicesModal={() => setDevicesModalOpen(true)}
               onOpenAppLockModal={() => setAppLockModalOpen(true)}

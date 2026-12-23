@@ -1,6 +1,8 @@
-import type { MouseEvent as ReactMouseEvent } from "react";
+import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import {
+  AlertCircle,
   Check,
+  Clock,
   Download,
   ExternalLink,
   FileText,
@@ -8,17 +10,20 @@ import {
   FolderOpen,
   FolderSearch,
   Image as ImageIcon,
+  Loader2,
 } from "lucide-react";
 import { useCasMediaSrc } from "../../lib/casMediaCache";
 import {
   classifyTransferCard,
   formatBytes,
+  formatShortTime,
   formatSpeed,
   MISSING_LOCAL_BADGE,
   ON_DEMAND_TRANSFER_BADGE,
   TRANSFER_STATE_META,
 } from "../../lib/format";
 import type {
+  ConversationDto,
   LiveTransferProgress,
   MessageDto,
   ReplyPreviewDto,
@@ -30,38 +35,228 @@ import { LazyThumbImage } from "../ui/LazyThumbImage";
 import { Tooltip } from "../ui/Tooltip";
 import { parseFolderSummary, TelegramBubbleTail } from "./chatHelpers";
 
+/**
+ * Telegram-style overlapping double check: compact front tick paired with a
+ * slightly taller, wider back tick (前小后稍大).
+ */
+function TgDoubleCheck({
+  size = 15,
+  className = "",
+}: {
+  size?: number;
+  className?: string;
+}) {
+  const height = Math.round((size * 14) / 18 * 10) / 10;
+  return (
+    <svg
+      width={size}
+      height={height}
+      viewBox="0 0 18 14"
+      fill="none"
+      aria-hidden="true"
+      className={`shrink-0 ${className}`}
+    >
+      {/* Front (smaller) tick */}
+      <path
+        d="M1.5 7.9L4.7 11.1L10.1 4.9"
+        stroke="currentColor"
+        strokeWidth="1.65"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      {/* Back (slightly larger & taller) tick */}
+      <path
+        d="M7.4 9.7L8.9 11.2L16.4 2.7"
+        stroke="currentColor"
+        strokeWidth="1.65"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export interface BubbleMetaFooterProps {
+  msg: MessageDto;
+  isSelf: boolean;
+  convType: ConversationDto["conv_type"];
+  groupId?: string | null;
+  groupTargetCount: number;
+  variant?: "inline" | "overlay" | "sticker" | "card";
+  onOpenGroupReadStatus?: (groupId: string, msgId: string) => void;
+}
+
+/**
+ * Compact Telegram-style timestamp + delivery/read receipt indicator embedded
+ * at the bottom-right of text bubbles, images, stickers, and file/collab cards.
+ */
+export function BubbleMetaFooter({
+  msg,
+  isSelf,
+  convType,
+  groupId,
+  groupTargetCount,
+  variant = "inline",
+  onOpenGroupReadStatus,
+}: BubbleMetaFooterProps) {
+  const isOverlay = variant === "overlay";
+  const isSticker = variant === "sticker";
+  const timeLabel = formatShortTime(msg.created_at);
+  const showReceipt = isSelf && convType !== "self_chat";
+
+  const wrapperClass = isOverlay
+    ? "inline-flex items-end gap-[3px] rounded-full bg-black/50 px-1.5 py-0.5 text-white shadow-2xs backdrop-blur-xs select-none"
+    : isSticker
+      ? "inline-flex items-end gap-[3px] rounded-full border border-black/[0.06] bg-[#EEF0F3] px-1.5 py-0.5 text-[#5F6672] shadow-2xs select-none dark:border-white/[0.1] dark:bg-[#2C2F36] dark:text-[#C5CAD3]"
+      : "inline-flex items-end gap-[3px] text-[var(--lm-text-secondary)]/80 select-none";
+
+  const readGreenClass = isOverlay
+    ? "text-[#6CD368]"
+    : "text-[#2EA121] dark:text-[#6CD368]";
+  const subtleIconClass = isOverlay
+    ? "text-white/85"
+    : isSticker
+      ? "text-[#5F6672] dark:text-[#C5CAD3]"
+      : "text-[var(--lm-text-muted)] dark:text-[#9AA0A6]";
+  const allGroupRead =
+    groupTargetCount > 0 && msg.read_count >= groupTargetCount;
+
+  let receiptNode: ReactNode = null;
+  if (showReceipt) {
+    if (msg.status === "failed") {
+      receiptNode = (
+        <Tooltip label="发送失败" side="top">
+          <span
+            className={`inline-flex shrink-0 items-center ${
+              isOverlay ? "text-[#FF827D]" : "text-[#D83931] dark:text-[#FF827D]"
+            }`}
+            aria-label="发送失败"
+          >
+            <AlertCircle size={12} strokeWidth={1.75} />
+          </span>
+        </Tooltip>
+      );
+    } else if (convType === "group" && groupId && onOpenGroupReadStatus) {
+      receiptNode = (
+        <Tooltip label="查看已读明细" side="top">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenGroupReadStatus(groupId, msg.msg_id);
+            }}
+            aria-label={`已读 ${msg.read_count}/${groupTargetCount}，查看已读明细`}
+            className={`inline-flex shrink-0 items-end gap-[3px] rounded px-0.5 text-[10.5px] leading-none tabular-nums transition focus:outline-none ${
+              allGroupRead
+                ? `${readGreenClass} hover:opacity-80`
+                : isOverlay
+                  ? "text-white/90 hover:text-white"
+                  : "text-[var(--lm-text-secondary)] hover:text-[var(--lm-brand-text)]"
+            }`}
+          >
+            <span>
+              {msg.read_count}/{groupTargetCount}
+            </span>
+            <TgDoubleCheck size={15} />
+          </button>
+        </Tooltip>
+      );
+    } else if (msg.status === "read" || msg.read_count > 0) {
+      receiptNode = (
+        <Tooltip label="已读" side="top">
+          <span
+            className={`inline-flex shrink-0 items-center ${readGreenClass}`}
+            aria-label="已读"
+          >
+            <TgDoubleCheck size={15} />
+          </span>
+        </Tooltip>
+      );
+    } else if (msg.status === "delivered") {
+      receiptNode = (
+        <Tooltip label="未读（已送达）" side="top">
+          <span
+            className={`inline-flex shrink-0 items-center ${subtleIconClass}`}
+            aria-label="未读（已送达）"
+          >
+            <Check size={13} strokeWidth={1.75} />
+          </span>
+        </Tooltip>
+      );
+    } else if (msg.status === "sent") {
+      receiptNode = (
+        <Tooltip label="离线暂存，对方上线后自动送达" side="top">
+          <span
+            className={`inline-flex shrink-0 items-center ${subtleIconClass}`}
+            aria-label="离线暂存，对方上线后自动送达"
+          >
+            <Clock size={11} strokeWidth={1.75} />
+          </span>
+        </Tooltip>
+      );
+    } else {
+      receiptNode = (
+        <Tooltip label="发送中..." side="top">
+          <span
+            className={`inline-flex shrink-0 items-center ${subtleIconClass}`}
+            aria-label="发送中"
+          >
+            <Loader2 size={11} strokeWidth={1.75} className="animate-spin" />
+          </span>
+        </Tooltip>
+      );
+    }
+  }
+
+  return (
+    <span className={wrapperClass}>
+      <span className="whitespace-nowrap text-[10.5px] leading-none tabular-nums">
+        {timeLabel}
+      </span>
+      {receiptNode}
+    </span>
+  );
+}
+
 export function StickerBubble({
   sticker,
+  metaFooter,
   onOpenPreview,
   onLoaded,
 }: {
   sticker: StickerMetaDto;
+  metaFooter?: ReactNode;
   onOpenPreview?: () => void;
   onLoaded?: () => void;
 }) {
   const src = useCasMediaSrc(sticker.cas_hash);
 
   return (
-    <button
-      type="button"
-      onClick={onOpenPreview}
-      title={sticker.name || "自定义表情"}
-      className="inline-flex max-h-[140px] max-w-[140px] items-center justify-center overflow-hidden rounded-lg border border-black/[0.05] bg-transparent p-0.5 transition hover:border-[var(--lm-border)] focus:outline-none dark:border-white/[0.06]"
-    >
-      {src ? (
-        <img
-          src={src}
-          alt={sticker.name || "自定义表情"}
-          draggable={false}
-          onLoad={() => onLoaded?.()}
-          className="max-h-[136px] max-w-[136px] rounded-md object-contain"
-        />
-      ) : (
-        <div className="flex h-32 w-32 items-center justify-center rounded-md bg-[var(--lm-surface)] text-[11px] text-[var(--lm-text-muted)]">
-          加载表情...
-        </div>
-      )}
-    </button>
+    <div className="relative inline-flex w-fit max-w-full flex-col items-end">
+      <button
+        type="button"
+        onClick={onOpenPreview}
+        title={sticker.name || "自定义表情"}
+        className="inline-flex max-h-[140px] max-w-[140px] items-center justify-center overflow-hidden rounded-lg border border-black/[0.05] bg-transparent p-0.5 transition hover:border-[var(--lm-border)] focus:outline-none dark:border-white/[0.06]"
+      >
+        {src ? (
+          <img
+            src={src}
+            alt={sticker.name || "自定义表情"}
+            draggable={false}
+            onLoad={() => onLoaded?.()}
+            className="max-h-[136px] max-w-[136px] rounded-md object-contain"
+          />
+        ) : (
+          <div className="flex h-32 w-32 items-center justify-center rounded-md bg-[var(--lm-surface)] text-[11px] text-[var(--lm-text-muted)]">
+            加载表情...
+          </div>
+        )}
+      </button>
+      {metaFooter ? (
+        <div className="mt-1 flex justify-end">{metaFooter}</div>
+      ) : null}
+    </div>
   );
 }
 
@@ -132,6 +327,7 @@ export function FolderSummaryCard({
   isSelf,
   showTail,
   radiusClass,
+  metaFooter,
   onOpenFile,
   onRevealFile,
 }: {
@@ -139,6 +335,7 @@ export function FolderSummaryCard({
   isSelf: boolean;
   showTail: boolean;
   radiusClass: string;
+  metaFooter?: ReactNode;
   onOpenFile: (path: string) => Promise<void>;
   onRevealFile: (path: string) => Promise<void>;
 }) {
@@ -171,24 +368,29 @@ export function FolderSummaryCard({
           </div>
         </div>
         {info.localPath ? (
-          <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-[var(--lm-border-subtle)] pt-2">
-            <button
-              type="button"
-              onClick={() => void onOpenFile(info.localPath!)}
-              className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-            >
-              <ExternalLink size={12} strokeWidth={1.75} />
-              打开文件夹
-            </button>
-            <button
-              type="button"
-              onClick={() => void onRevealFile(info.localPath!)}
-              className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-            >
-              <FolderSearch size={12} strokeWidth={1.75} />
-              在文件夹中显示
-            </button>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-[var(--lm-border-subtle)] pt-2">
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                onClick={() => void onOpenFile(info.localPath!)}
+                className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+              >
+                <ExternalLink size={12} strokeWidth={1.75} />
+                打开文件夹
+              </button>
+              <button
+                type="button"
+                onClick={() => void onRevealFile(info.localPath!)}
+                className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+              >
+                <FolderSearch size={12} strokeWidth={1.75} />
+                在文件夹中显示
+              </button>
+            </div>
+            {metaFooter ? <div className="ml-auto shrink-0">{metaFooter}</div> : null}
           </div>
+        ) : metaFooter ? (
+          <div className="mt-2 flex justify-end">{metaFooter}</div>
         ) : null}
       </div>
     </div>
@@ -200,11 +402,13 @@ export function PlainFileFallbackCard({
   isSelf,
   showTail,
   radiusClass,
+  metaFooter,
 }: {
   content: string;
   isSelf: boolean;
   showTail: boolean;
   radiusClass: string;
+  metaFooter?: ReactNode;
 }) {
   return (
     <div className="relative max-w-full min-w-0">
@@ -224,6 +428,9 @@ export function PlainFileFallbackCard({
           className="shrink-0 text-[var(--lm-brand-text)]"
         />
         <span className="min-w-0 truncate font-medium">{content}</span>
+        {metaFooter ? (
+          <div className="ml-auto shrink-0 self-end pl-1">{metaFooter}</div>
+        ) : null}
       </div>
     </div>
   );
@@ -234,6 +441,7 @@ export function ImageTransferCard({
   transfer,
   cardRadiusClass,
   lbIdx,
+  metaFooter,
   onContextMenu,
   onOpenLightbox,
   onRevealFile,
@@ -243,6 +451,7 @@ export function ImageTransferCard({
   transfer: TransferDto;
   cardRadiusClass: string;
   lbIdx: number;
+  metaFooter?: ReactNode;
   onContextMenu: (
     e: ReactMouseEvent<HTMLElement>,
     msg: MessageDto,
@@ -267,7 +476,7 @@ export function ImageTransferCard({
           }}
           aria-label={`查看图片 ${transfer.file_name}`}
           title={transfer.file_name}
-          className="block w-fit max-w-full cursor-pointer overflow-hidden focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lm-brand)]/40"
+          className="block min-h-[44px] min-w-[76px] w-fit max-w-full cursor-pointer overflow-hidden focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lm-brand)]/40"
         >
           <LazyThumbImage
             localPath={transfer.local_path}
@@ -281,7 +490,8 @@ export function ImageTransferCard({
         </button>
       </div>
 
-      <div className="pointer-events-none absolute right-1.5 bottom-1.5 z-10 opacity-0 transition-opacity duration-150 group-hover/img:pointer-events-auto group-hover/img:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
+      {/* Hover quick-reveal button relocated to top-right to avoid colliding with bottom-right time pill */}
+      <div className="pointer-events-none absolute top-1.5 right-1.5 z-10 opacity-0 transition-opacity duration-150 group-hover/img:pointer-events-auto group-hover/img:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
         <Tooltip label="在文件夹中显示" side="top">
           <button
             type="button"
@@ -296,6 +506,10 @@ export function ImageTransferCard({
           </button>
         </Tooltip>
       </div>
+
+      {metaFooter ? (
+        <div className="absolute right-1.5 bottom-1.5 z-10">{metaFooter}</div>
+      ) : null}
     </div>
   );
 }
@@ -312,6 +526,7 @@ export function FileTransferCard({
   busyTransferIds,
   promptedTransferIds,
   dismissedTransferIds,
+  metaFooter,
   onContextMenu,
   onRunTransferAction,
   onAcceptTransfer,
@@ -332,6 +547,7 @@ export function FileTransferCard({
   busyTransferIds: ReadonlySet<string>;
   promptedTransferIds?: ReadonlySet<string>;
   dismissedTransferIds?: ReadonlySet<string>;
+  metaFooter?: ReactNode;
   onContextMenu: (
     e: ReactMouseEvent<HTMLElement>,
     msg: MessageDto,
@@ -504,30 +720,33 @@ export function FileTransferCard({
         ) : null}
 
         {cardKind === "redownload" ? (
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-[var(--lm-border-subtle)] pt-2">
-            <button
-              type="button"
-              disabled={busyTransferIds.has(ft.transfer_id)}
-              onClick={() =>
-                void onRunTransferAction(ft.transfer_id, () =>
-                  onAcceptTransfer(ft.transfer_id),
-                )
-              }
-              className="inline-flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
-            >
-              <Download size={12} strokeWidth={1.75} />
-              重新下载
-            </button>
-            {canRevealLocal ? (
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-[var(--lm-border-subtle)] pt-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => void onRevealFile(ft.local_path)}
-                className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                disabled={busyTransferIds.has(ft.transfer_id)}
+                onClick={() =>
+                  void onRunTransferAction(ft.transfer_id, () =>
+                    onAcceptTransfer(ft.transfer_id),
+                  )
+                }
+                className="inline-flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
               >
-                <FolderSearch size={12} strokeWidth={1.75} />
-                打开所在目录
+                <Download size={12} strokeWidth={1.75} />
+                重新下载
               </button>
-            ) : null}
+              {canRevealLocal ? (
+                <button
+                  type="button"
+                  onClick={() => void onRevealFile(ft.local_path)}
+                  className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                >
+                  <FolderSearch size={12} strokeWidth={1.75} />
+                  打开所在目录
+                </button>
+              ) : null}
+            </div>
+            {metaFooter ? <div className="ml-auto shrink-0">{metaFooter}</div> : null}
           </div>
         ) : null}
 
@@ -538,7 +757,7 @@ export function FileTransferCard({
           canRevealLocal ||
           ft.state === "queued" ||
           ft.state === "transferring") ? (
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 border-t border-[var(--lm-border-subtle)] pt-2">
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-[var(--lm-border-subtle)] pt-2">
             <div className="flex flex-wrap items-center gap-1">
               {canOpenLocal ? (
                 <button
@@ -562,21 +781,26 @@ export function FileTransferCard({
               ) : null}
             </div>
 
-            {ft.state === "queued" || ft.state === "transferring" ? (
-              <button
-                type="button"
-                disabled={busyTransferIds.has(ft.transfer_id)}
-                onClick={() =>
-                  void onRunTransferAction(ft.transfer_id, () =>
-                    onCancelTransfer(ft.transfer_id),
-                  )
-                }
-                className="inline-flex h-6 items-center whitespace-nowrap rounded px-1.5 text-[11px] text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[#D83931] disabled:opacity-45 dark:hover:text-[#FF827D]"
-              >
-                取消
-              </button>
-            ) : null}
+            <div className="ml-auto flex shrink-0 items-center gap-2">
+              {ft.state === "queued" || ft.state === "transferring" ? (
+                <button
+                  type="button"
+                  disabled={busyTransferIds.has(ft.transfer_id)}
+                  onClick={() =>
+                    void onRunTransferAction(ft.transfer_id, () =>
+                      onCancelTransfer(ft.transfer_id),
+                    )
+                  }
+                  className="inline-flex h-6 items-center whitespace-nowrap rounded px-1.5 text-[11px] text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[#D83931] disabled:opacity-45 dark:hover:text-[#FF827D]"
+                >
+                  取消
+                </button>
+              ) : null}
+              {metaFooter}
+            </div>
           </div>
+        ) : cardKind !== "redownload" && metaFooter ? (
+          <div className="mt-1.5 flex justify-end">{metaFooter}</div>
         ) : null}
       </div>
     </div>

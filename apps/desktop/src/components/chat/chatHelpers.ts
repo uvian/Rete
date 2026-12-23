@@ -68,19 +68,19 @@ export function estimateStreamItemSize(item: StreamItem | undefined): number {
       (msg.msg_type === "image" || isImageName(ft.file_name)),
   );
   if (msg.sticker) {
-    height = 156;
+    height = 162;
   } else if (hasImageTransfer || msg.msg_type === "image") {
-    height = 232;
+    height = 212;
   } else if (msg.ack_card || msg.poll_card || msg.raffle_card) {
-    height = 180;
+    height = 160;
   } else if (
     msg.msg_type === "file" ||
     msg.msg_type === "folder" ||
     msg.transfers.length > 0
   ) {
-    height = 124;
+    height = 104;
   } else {
-    const base = groupedWithPrev ? 26 : 50;
+    const base = groupedWithPrev ? 18 : 30;
     height = base + estimateTextLines(msg.content) * 22;
   }
 

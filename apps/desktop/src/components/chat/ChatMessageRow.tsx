@@ -1,12 +1,6 @@
 import type { MouseEvent as ReactMouseEvent } from "react";
-import {
-  AlertCircle,
-  Check,
-  CheckCheck,
-  Pin,
-  SmilePlus,
-} from "lucide-react";
-import { formatShortTime, isImageName } from "../../lib/format";
+import { AlertCircle, Pin, SmilePlus } from "lucide-react";
+import { isImageName } from "../../lib/format";
 import type {
   ConversationDto,
   GroupDto,
@@ -16,12 +10,14 @@ import type {
   ReplyPreviewDto,
   TransferDto,
 } from "../../types/limes";
+import type { AvatarPreviewTarget } from "../AvatarPreviewModal";
 import { AckNoticeCard, LiveRaffleCard, PollJielongCard } from "../CollabCards";
 import type { LightboxImageItem } from "../ImageLightbox";
 import { Avatar } from "../ui/Avatar";
 import { EmojiGlyph, EmojiText } from "../ui/EmojiGlyph";
 import { Tooltip } from "../ui/Tooltip";
 import {
+  BubbleMetaFooter,
   FileTransferCard,
   FolderSummaryCard,
   ImageTransferCard,
@@ -48,6 +44,7 @@ interface ChatMessageRowProps {
   groupTargetCount: number;
   selfUserId: string;
   selfDisplayName?: string;
+  selfDepartment?: string;
   selfAvatarHash: string | null;
   peersById: Map<string, PeerDto>;
   replyPreview: ReplyPreviewDto | null;
@@ -72,6 +69,7 @@ interface ChatMessageRowProps {
     userId: string,
     displayName: string,
   ) => void;
+  onPreviewAvatar?: (target: AvatarPreviewTarget) => void;
   onOpenGroupReadStatus: (groupId: string, msgId: string) => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
   onJumpToMessage: (msgId: string) => void;
@@ -112,6 +110,7 @@ export function ChatMessageRow({
   groupTargetCount,
   selfUserId,
   selfDisplayName = "",
+  selfDepartment = "",
   selfAvatarHash,
   peersById,
   replyPreview,
@@ -128,6 +127,7 @@ export function ChatMessageRow({
   onOpenMessageContextMenu,
   onMentionMember,
   onOpenAvatarContextMenu,
+  onPreviewAvatar,
   onOpenGroupReadStatus,
   onNotify,
   onJumpToMessage,
@@ -200,6 +200,35 @@ export function ChatMessageRow({
     onJumpToMessage(msg.reply_to_id!);
   };
 
+  const senderPeer = isSelf ? null : (peersById.get(msg.sender_uid) ?? null);
+  const senderAvatarHash = isSelf
+    ? selfAvatarHash
+    : (senderPeer?.avatar_hash ?? null);
+  const senderAvatarDisplayName = isSelf
+    ? selfDisplayName || msg.sender_name
+    : msg.sender_name;
+  const senderAvatarSubtitle = isSelf
+    ? selfDepartment || null
+    : senderPeer?.department || null;
+
+  const canPreviewAvatar = Boolean(senderAvatarHash && onPreviewAvatar);
+  const isGroupPeerAvatar =
+    conversation.conv_type === "group" && !isSelf && Boolean(onMentionMember);
+
+  const renderMetaFooter = (
+    variant: "inline" | "overlay" | "sticker" | "card",
+  ) => (
+    <BubbleMetaFooter
+      msg={msg}
+      isSelf={isSelf}
+      convType={conversation.conv_type}
+      groupId={group?.group_id ?? null}
+      groupTargetCount={groupTargetCount}
+      variant={variant}
+      onOpenGroupReadStatus={onOpenGroupReadStatus}
+    />
+  );
+
   return (
     <div
       onContextMenu={(e) => onOpenMessageContextMenu(e, msg)}
@@ -215,7 +244,36 @@ export function ChatMessageRow({
     >
       {groupedWithPrev ? (
         <div className="w-8 shrink-0" aria-hidden="true" />
-      ) : conversation.conv_type === "group" && !isSelf && onMentionMember ? (
+      ) : canPreviewAvatar && senderAvatarHash && onPreviewAvatar ? (
+        <Tooltip label="查看高清头像" side="top">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onPreviewAvatar({
+                avatarHash: senderAvatarHash,
+                displayName: senderAvatarDisplayName,
+                subtitle: senderAvatarSubtitle,
+              });
+            }}
+            onContextMenu={(e) => {
+              if (!isGroupPeerAvatar || !onOpenAvatarContextMenu) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenAvatarContextMenu(e, msg.sender_uid, msg.sender_name);
+            }}
+            className="inline-flex shrink-0 cursor-pointer rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/35 focus:outline-none"
+            aria-label={`查看 ${senderAvatarDisplayName} 的高清头像`}
+          >
+            <Avatar
+              name={msg.sender_name}
+              avatarHash={senderAvatarHash}
+              size="sm"
+              variant={conversation.conv_type === "self_chat" ? "self" : "user"}
+            />
+          </button>
+        </Tooltip>
+      ) : isGroupPeerAvatar && onMentionMember ? (
         <Tooltip label={`点击 @${msg.sender_name}`} side="top">
           <button
             type="button"
@@ -229,12 +287,12 @@ export function ChatMessageRow({
               e.stopPropagation();
               onOpenAvatarContextMenu(e, msg.sender_uid, msg.sender_name);
             }}
-            className="inline-flex shrink-0 rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/35 focus:outline-none"
+            className="inline-flex shrink-0 cursor-pointer rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/35 focus:outline-none"
             aria-label={`@${msg.sender_name}`}
           >
             <Avatar
               name={msg.sender_name}
-              avatarHash={peersById.get(msg.sender_uid)?.avatar_hash ?? null}
+              avatarHash={senderAvatarHash}
               size="sm"
               variant="user"
             />
@@ -243,11 +301,7 @@ export function ChatMessageRow({
       ) : (
         <Avatar
           name={msg.sender_name}
-          avatarHash={
-            isSelf
-              ? selfAvatarHash
-              : (peersById.get(msg.sender_uid)?.avatar_hash ?? null)
-          }
+          avatarHash={senderAvatarHash}
           size="sm"
           variant={conversation.conv_type === "self_chat" ? "self" : "user"}
         />
@@ -258,17 +312,10 @@ export function ChatMessageRow({
           isSelf ? "items-end" : "items-start"
         }`}
       >
-        {/* Sender & time (hidden on consecutive 2-min merged messages) */}
-        {!groupedWithPrev ? (
-          <div
-            className={`mb-1 flex min-w-0 max-w-full items-center gap-2 text-[11px] text-[var(--lm-text-muted)] ${
-              isSelf ? "flex-row-reverse" : "flex-row"
-            }`}
-          >
-            <span className="truncate">{isSelf ? "我" : msg.sender_name}</span>
-            <span className="shrink-0 tabular-nums">
-              {formatShortTime(msg.created_at)}
-            </span>
+        {/* Group sender nickname (only on first incoming message of a merged run) */}
+        {!isSelf && !groupedWithPrev && conversation.conv_type === "group" ? (
+          <div className="mb-1 min-w-0 max-w-full truncate text-[11px] font-medium text-[var(--lm-text-secondary)]">
+            {msg.sender_name}
           </div>
         ) : null}
 
@@ -305,6 +352,7 @@ export function ChatMessageRow({
                   body={msg.content}
                   card={msg.ack_card}
                   isSelf={isSelf}
+                  metaFooter={renderMetaFooter("card")}
                   onConfirm={onConfirmAck}
                 />
               </div>
@@ -326,6 +374,7 @@ export function ChatMessageRow({
                 <PollJielongCard
                   msgId={msg.msg_id}
                   card={msg.poll_card}
+                  metaFooter={renderMetaFooter("card")}
                   onVote={onVotePoll}
                   onSubmitJielong={onSubmitJielong}
                   onClosePoll={onClosePoll}
@@ -349,6 +398,7 @@ export function ChatMessageRow({
                 <LiveRaffleCard
                   msgId={msg.msg_id}
                   card={msg.raffle_card}
+                  metaFooter={renderMetaFooter("card")}
                   onJoinSignup={onJoinSignupRaffle}
                   onFinalizeSignup={onFinalizeSignupRaffle}
                   onDrawBlindBox={onDrawBlindBoxLot}
@@ -379,7 +429,7 @@ export function ChatMessageRow({
                       style={{
                         fontSize: "var(--lm-chat-font-size)",
                       }}
-                      className={`relative min-w-0 max-w-full px-3.5 py-2 leading-[1.6] text-[var(--lm-text-primary)] ${radiusClass} ${
+                      className={`relative min-w-0 max-w-full px-3.5 pt-[7px] pb-[8px] leading-[1.55] text-[var(--lm-text-primary)] ${radiusClass} ${
                         isSelf
                           ? "bg-[var(--lm-bubble-out)]"
                           : "bg-[var(--lm-bubble-in)]"
@@ -393,17 +443,22 @@ export function ChatMessageRow({
                         />
                       ) : null}
 
-                      <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
-                        <MentionEmojiText
-                          text={msg.content}
-                          mentions={msg.mentions}
-                          mentionAll={msg.mention_all}
-                          selfUserId={selfUserId}
-                          selfDisplayName={selfDisplayName}
-                          peersById={peersById}
-                          group={group}
-                        />
-                      </p>
+                      <div className="flow-root [overflow-wrap:anywhere]">
+                        <span className="whitespace-pre-wrap">
+                          <MentionEmojiText
+                            text={msg.content}
+                            mentions={msg.mentions}
+                            mentionAll={msg.mention_all}
+                            selfUserId={selfUserId}
+                            selfDisplayName={selfDisplayName}
+                            peersById={peersById}
+                            group={group}
+                          />
+                        </span>
+                        <span className="relative top-[2px] float-right mt-[0.38em] -mr-1 ml-2.5 inline-flex items-end leading-none whitespace-nowrap">
+                          {renderMetaFooter("inline")}
+                        </span>
+                      </div>
                     </div>
                   </div>
                 );
@@ -425,6 +480,7 @@ export function ChatMessageRow({
                 ) : null}
                 <StickerBubble
                   sticker={msg.sticker}
+                  metaFooter={renderMetaFooter("sticker")}
                   onLoaded={() => onMediaLoaded(msg.msg_id)}
                   onOpenPreview={() => {
                     const idx = conversationImages.findIndex(
@@ -450,6 +506,7 @@ export function ChatMessageRow({
                       groupedWithPrev,
                       groupedWithNext,
                     )}
+                    metaFooter={renderMetaFooter("card")}
                     onOpenFile={onOpenFile}
                     onRevealFile={onRevealFile}
                   />
@@ -465,16 +522,17 @@ export function ChatMessageRow({
                       groupedWithPrev,
                       groupedWithNext,
                     )}
+                    metaFooter={renderMetaFooter("card")}
                   />
                 ) : null}
 
                 {msg.transfers.slice(0, 6).map((ft, ftIdx) => {
                   const visibleTransfers = msg.transfers.slice(0, 6);
+                  const isLastVisible = ftIdx === visibleTransfers.length - 1;
                   const cardGroupedPrev = groupedWithPrev || ftIdx > 0;
-                  const cardGroupedNext =
-                    ftIdx < visibleTransfers.length - 1
-                      ? true
-                      : groupedWithNext;
+                  const cardGroupedNext = !isLastVisible
+                    ? true
+                    : groupedWithNext;
                   const showCardTail = !cardGroupedPrev;
                   const cardRadiusClass = getBubbleRadiusClass(
                     isSelf,
@@ -506,6 +564,7 @@ export function ChatMessageRow({
                         transfer={ft}
                         cardRadiusClass={cardRadiusClass}
                         lbIdx={lbIdx}
+                        metaFooter={renderMetaFooter("overlay")}
                         onContextMenu={onOpenMessageContextMenu}
                         onOpenLightbox={onOpenLightbox}
                         onRevealFile={onRevealFile}
@@ -528,6 +587,9 @@ export function ChatMessageRow({
                       busyTransferIds={busyTransferIds}
                       promptedTransferIds={promptedTransferIds}
                       dismissedTransferIds={dismissedTransferIds}
+                      metaFooter={
+                        isLastVisible ? renderMetaFooter("card") : undefined
+                      }
                       onContextMenu={onOpenMessageContextMenu}
                       onRunTransferAction={onRunTransferAction}
                       onAcceptTransfer={onAcceptTransfer}
@@ -606,48 +668,17 @@ export function ChatMessageRow({
           </div>
         ) : null}
 
-        {/* Read / Unread Receipt Line */}
-        {isSelf && conversation.conv_type !== "self_chat" ? (
+        {/* Failed send retry action (only external receipt line kept outside bubble) */}
+        {isSelf && msg.status === "failed" ? (
           <div className="mt-1 flex items-center gap-1 text-[11px]">
-            {msg.status === "failed" ? (
-              <button
-                type="button"
-                onClick={() => void onRetryMessage(msg.msg_id)}
-                className="inline-flex items-center gap-1 text-[#D83931] hover:underline dark:text-[#FF827D]"
-              >
-                <AlertCircle size={12} strokeWidth={1.75} />
-                发送失败，点击重发
-              </button>
-            ) : conversation.conv_type === "group" && group ? (
-              <button
-                type="button"
-                onClick={() => onOpenGroupReadStatus(group.group_id, msg.msg_id)}
-                className="inline-flex items-center gap-1 text-[var(--lm-text-muted)] tabular-nums hover:text-[var(--lm-brand-text)]"
-              >
-                <CheckCheck size={12} strokeWidth={1.75} />
-                {msg.read_count}/{groupTargetCount} 已读
-              </button>
-            ) : msg.status === "read" || msg.read_count > 0 ? (
-              <span className="inline-flex items-center gap-1 text-[var(--lm-text-muted)]">
-                <CheckCheck
-                  size={12}
-                  strokeWidth={1.75}
-                  className="text-[#2EA121] dark:text-[#6CD368]"
-                />
-                已读
-              </span>
-            ) : msg.status === "delivered" ? (
-              <span className="inline-flex items-center gap-1 text-[var(--lm-brand-text)]">
-                <Check size={12} strokeWidth={1.75} />
-                未读
-              </span>
-            ) : msg.status === "sent" ? (
-              <span className="inline-flex items-center gap-1 text-[var(--lm-text-muted)]">
-                离线暂存
-              </span>
-            ) : (
-              <span className="text-[var(--lm-text-muted)]">发送中...</span>
-            )}
+            <button
+              type="button"
+              onClick={() => void onRetryMessage(msg.msg_id)}
+              className="inline-flex items-center gap-1 font-medium text-[#D83931] hover:underline dark:text-[#FF827D]"
+            >
+              <AlertCircle size={12} strokeWidth={1.75} />
+              发送失败，点击重发
+            </button>
           </div>
         ) : null}
       </div>

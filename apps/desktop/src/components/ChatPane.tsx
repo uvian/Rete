@@ -59,7 +59,9 @@ export const ChatPane = memo(function ChatPane({
   group,
   selfUserId,
   selfDisplayName = "",
+  selfDepartment = "",
   selfAvatarHash,
+  onPreviewAvatar,
   messages,
   draft,
   liveProgress,
@@ -1052,6 +1054,7 @@ export const ChatPane = memo(function ChatPane({
           onOpenGroupManage={onOpenGroupManage}
           onOpenGroupReadStatus={onOpenGroupReadStatus}
           onOpenChatSearch={onOpenChatSearch}
+          onPreviewAvatar={onPreviewAvatar}
           onReturnToLatest={onReturnToLatest}
         />
 
@@ -1139,7 +1142,13 @@ export const ChatPane = memo(function ChatPane({
                           }}
                           className="flex justify-center py-2.5"
                         >
-                          <span className="rounded-full bg-[var(--lm-surface)]/90 px-3 py-0.5 text-[11px] font-medium text-[var(--lm-text-muted)] shadow-2xs backdrop-blur-xs">
+                          <span
+                            className={`rounded-full bg-[var(--lm-surface)]/90 px-3 py-0.5 text-[11px] font-medium text-[var(--lm-text-muted)] shadow-2xs backdrop-blur-xs ${
+                              hasActiveWallpaper
+                                ? "border border-black/[0.06] dark:border-white/[0.08]"
+                                : ""
+                            }`}
+                          >
                             {item.label}
                           </span>
                         </div>
@@ -1189,6 +1198,7 @@ export const ChatPane = memo(function ChatPane({
                           groupTargetCount={groupTargetCount}
                           selfUserId={selfUserId}
                           selfDisplayName={selfDisplayName}
+                          selfDepartment={selfDepartment}
                           selfAvatarHash={selfAvatarHash}
                           peersById={peersById}
                           replyPreview={replyPreview}
@@ -1207,6 +1217,7 @@ export const ChatPane = memo(function ChatPane({
                           onOpenMessageContextMenu={handleOpenMessageContextMenu}
                           onMentionMember={insertMentionMember}
                           onOpenAvatarContextMenu={handleOpenAvatarContextMenu}
+                          onPreviewAvatar={onPreviewAvatar}
                           onOpenGroupReadStatus={onOpenGroupReadStatus}
                           onNotify={onNotify}
                           onJumpToMessage={jumpToMessage}

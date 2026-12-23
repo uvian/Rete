@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   BarChart3,
@@ -43,6 +43,7 @@ interface AckNoticeCardProps {
   body: string;
   card: AckNoticeCardDto;
   isSelf: boolean;
+  metaFooter?: ReactNode;
   onConfirm: (msgId: string) => Promise<void>;
 }
 
@@ -51,6 +52,7 @@ export function AckNoticeCard({
   body,
   card,
   isSelf,
+  metaFooter,
   onConfirm,
 }: AckNoticeCardProps) {
   const [busy, setBusy] = useState(false);
@@ -115,30 +117,33 @@ export function AckNoticeCard({
           )}
         </button>
 
-        {!isSelf ? (
-          card.my_acked ? (
-            <span className="inline-flex h-7 items-center gap-1 rounded-md bg-[#E8F7E6] px-2.5 text-[11.5px] font-medium text-[#1D7F14] dark:bg-[#1E3B22] dark:text-[#6CD368]">
-              <CheckCircle2 size={13} strokeWidth={1.75} />
-              已确认收到
-            </span>
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          {!isSelf ? (
+            card.my_acked ? (
+              <span className="inline-flex h-7 items-center gap-1 rounded-md bg-[#E8F7E6] px-2.5 text-[11.5px] font-medium text-[#1D7F14] dark:bg-[#1E3B22] dark:text-[#6CD368]">
+                <CheckCircle2 size={13} strokeWidth={1.75} />
+                已确认收到
+              </span>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleAck()}
+                className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-3 text-[11.5px] font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+              >
+                <Check size={13} strokeWidth={2} />
+                {busy ? "确认中..." : "已收到"}
+              </button>
+            )
           ) : (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleAck()}
-              className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--lm-brand)] px-3 text-[11.5px] font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
-            >
-              <Check size={13} strokeWidth={2} />
-              {busy ? "确认中..." : "已收到"}
-            </button>
-          )
-        ) : (
-          <span className="text-[11px] text-[var(--lm-text-muted)]">
-            {card.unconfirmed_members.length === 0 && card.total_target_count > 0
-              ? "已全部确认"
-              : `待确认 ${card.unconfirmed_members.length} 人`}
-          </span>
-        )}
+            <span className="text-[11px] text-[var(--lm-text-muted)]">
+              {card.unconfirmed_members.length === 0 && card.total_target_count > 0
+                ? "已全部确认"
+                : `待确认 ${card.unconfirmed_members.length} 人`}
+            </span>
+          )}
+          {metaFooter}
+        </div>
       </div>
 
       {/* Expandable Confirmed / Unconfirmed Member Breakdown */}
@@ -201,6 +206,7 @@ export function AckNoticeCard({
 interface PollJielongCardProps {
   msgId: string;
   card: PollCardDto;
+  metaFooter?: ReactNode;
   onVote: (msgId: string, optionIds: string[]) => Promise<void>;
   onSubmitJielong: (msgId: string, text: string) => Promise<void>;
   onClosePoll: (msgId: string) => Promise<void>;
@@ -209,6 +215,7 @@ interface PollJielongCardProps {
 export function PollJielongCard({
   msgId,
   card,
+  metaFooter,
   onVote,
   onSubmitJielong,
   onClosePoll,
@@ -529,16 +536,19 @@ export function PollJielongCard({
           ) : null}
         </div>
 
-        {card.can_close ? (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleClose()}
-            className="shrink-0 whitespace-nowrap text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:text-[#D83931] dark:hover:text-[#FF827D]"
-          >
-            {card.mode === "jielong" ? "结束接龙" : "截止投票"}
-          </button>
-        ) : null}
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          {card.can_close ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleClose()}
+              className="shrink-0 whitespace-nowrap text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:text-[#D83931] dark:hover:text-[#FF827D]"
+            >
+              {card.mode === "jielong" ? "结束接龙" : "截止投票"}
+            </button>
+          ) : null}
+          {metaFooter}
+        </div>
       </div>
     </div>
   );
@@ -820,6 +830,7 @@ export function CreatePollModal({
 interface LiveRaffleCardProps {
   msgId: string;
   card: RaffleCardDto;
+  metaFooter?: ReactNode;
   onJoinSignup: (msgId: string) => Promise<void>;
   onFinalizeSignup: (msgId: string) => Promise<void>;
   onDrawBlindBox: (msgId: string) => Promise<void>;
@@ -829,6 +840,7 @@ interface LiveRaffleCardProps {
 export function LiveRaffleCard({
   msgId,
   card,
+  metaFooter,
   onJoinSignup,
   onFinalizeSignup,
   onDrawBlindBox,
@@ -1178,28 +1190,31 @@ export function LiveRaffleCard({
           ) : null}
         </div>
 
-        {/* Host secondary action */}
-        {isSignup && card.can_finalize ? (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void runAction(() => onFinalizeSignup(msgId))}
-            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-[var(--lm-brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-brand)] hover:text-[var(--lm-brand-fg)] disabled:opacity-45"
-          >
-            <Shuffle size={11} strokeWidth={2} />
-            立即开奖
-          </button>
-        ) : !isSignup && card.can_reveal_early ? (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void runAction(() => onRevealBlindBox(msgId))}
-            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-brand-text)] disabled:opacity-45"
-          >
-            <Eye size={11} strokeWidth={1.75} />
-            提前揭晓
-          </button>
-        ) : null}
+        {/* Host secondary action + embedded timestamp/read meta */}
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          {isSignup && card.can_finalize ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void runAction(() => onFinalizeSignup(msgId))}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-[var(--lm-brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-brand)] hover:text-[var(--lm-brand-fg)] disabled:opacity-45"
+            >
+              <Shuffle size={11} strokeWidth={2} />
+              立即开奖
+            </button>
+          ) : !isSignup && card.can_reveal_early ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void runAction(() => onRevealBlindBox(msgId))}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-brand-text)] disabled:opacity-45"
+            >
+              <Eye size={11} strokeWidth={1.75} />
+              提前揭晓
+            </button>
+          ) : null}
+          {metaFooter}
+        </div>
       </div>
 
       {/* Expandable Fairness Verification Drawer */}

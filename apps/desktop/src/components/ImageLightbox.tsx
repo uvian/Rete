@@ -1,4 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -47,11 +52,31 @@ export function ImageLightbox({
   );
   const [scale, setScale] = useState(1);
   const [rotation, setRotation] = useState(0);
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
   const [fullSrcMap, setFullSrcMap] = useState<Record<string, string>>({});
   const requestedKeysRef = useRef<Set<string>>(new Set());
+  const dragRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+  }>({ active: false, moved: false, startX: 0, startY: 0, originX: 0, originY: 0 });
+  const suppressBackdropClickRef = useRef(false);
+  const suppressResetTimerRef = useRef<number | null>(null);
   const [localOcrTarget, setLocalOcrTarget] = useState<OcrTargetRequest | null>(
     null,
   );
+
+  useEffect(() => {
+    return () => {
+      if (suppressResetTimerRef.current !== null) {
+        window.clearTimeout(suppressResetTimerRef.current);
+      }
+    };
+  }, []);
 
   const current = items[index];
   const currentPath = current?.localPath ?? "";
@@ -60,9 +85,20 @@ export function ImageLightbox({
   const activeSrc =
     (cacheKey ? fullSrcMap[cacheKey] : undefined) || current?.src || "";
 
+  const applyScale = (next: number) => {
+    const clamped = Math.max(0.25, Math.min(4, Number(next.toFixed(2))));
+    setScale(clamped);
+    if (clamped <= 1) {
+      setOffset({ x: 0, y: 0 });
+    }
+  };
+
   useEffect(() => {
     setScale(1);
     setRotation(0);
+    setOffset({ x: 0, y: 0 });
+    setIsDragging(false);
+    dragRef.current.active = false;
   }, [index]);
 
   useEffect(() => {
@@ -99,7 +135,11 @@ export function ImageLightbox({
       if (e.key === "+" || e.key === "=")
         setScale((s) => Math.min(4, Number((s + 0.25).toFixed(2))));
       if (e.key === "-")
-        setScale((s) => Math.max(0.25, Number((s - 0.25).toFixed(2))));
+        setScale((s) => {
+          const next = Math.max(0.25, Number((s - 0.25).toFixed(2)));
+          if (next <= 1) setOffset({ x: 0, y: 0 });
+          return next;
+        });
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -168,18 +208,95 @@ export function ImageLightbox({
     }
   };
 
+  const handleDoubleClick = () => {
+    if (scale > 1.01) {
+      setScale(1);
+      setOffset({ x: 0, y: 0 });
+    } else {
+      setScale(2);
+      setOffset({ x: 0, y: 0 });
+    }
+  };
+
+  const handleBackdropClick = () => {
+    if (suppressBackdropClickRef.current) {
+      suppressBackdropClickRef.current = false;
+      if (suppressResetTimerRef.current !== null) {
+        window.clearTimeout(suppressResetTimerRef.current);
+        suppressResetTimerRef.current = null;
+      }
+      return;
+    }
+    onClose();
+  };
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLImageElement>) => {
+    if (e.button !== 0 || scale <= 1) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (suppressResetTimerRef.current !== null) {
+      window.clearTimeout(suppressResetTimerRef.current);
+      suppressResetTimerRef.current = null;
+    }
+    suppressBackdropClickRef.current = false;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      active: true,
+      moved: false,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: offset.x,
+      originY: offset.y,
+    };
+    setIsDragging(true);
+  };
+
+  const handlePointerMove = (e: ReactPointerEvent<HTMLImageElement>) => {
+    if (!dragRef.current.active) return;
+    const dx = e.clientX - dragRef.current.startX;
+    const dy = e.clientY - dragRef.current.startY;
+    if (!dragRef.current.moved && Math.hypot(dx, dy) > 3) {
+      dragRef.current.moved = true;
+    }
+    setOffset({
+      x: dragRef.current.originX + dx,
+      y: dragRef.current.originY + dy,
+    });
+  };
+
+  const handlePointerUp = (e: ReactPointerEvent<HTMLImageElement>) => {
+    if (!dragRef.current.active) return;
+    const didDrag = dragRef.current.moved;
+    dragRef.current.active = false;
+    dragRef.current.moved = false;
+    setIsDragging(false);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (didDrag) {
+      suppressBackdropClickRef.current = true;
+      suppressResetTimerRef.current = window.setTimeout(() => {
+        suppressBackdropClickRef.current = false;
+        suppressResetTimerRef.current = null;
+      }, 0);
+    }
+  };
+
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="图片查看器"
       className="fixed inset-0 z-50 flex flex-col bg-black/88 backdrop-blur-xs"
-      onClick={onClose}
+      onClick={handleBackdropClick}
     >
       {/* Top toolbar */}
       <div
         className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#18191C]/95 px-3 text-[#E8EAED] sm:px-4"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
-          <span className="truncate text-sm font-medium">{current.fileName}</span>
+        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden sm:gap-3">
+          <span className="min-w-0 truncate text-sm font-medium">{current.fileName}</span>
           <span className="shrink-0 rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-400 tabular-nums">
             {index + 1} / {items.length}
           </span>
@@ -192,9 +309,7 @@ export function ImageLightbox({
           <Tooltip label="缩小" shortcut="-" side="bottom">
             <button
               type="button"
-              onClick={() =>
-                setScale((s) => Math.max(0.25, Number((s - 0.25).toFixed(2))))
-              }
+              onClick={() => applyScale(scale - 0.25)}
               className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white"
               aria-label="缩小"
             >
@@ -204,9 +319,7 @@ export function ImageLightbox({
           <Tooltip label="放大" shortcut="+" side="bottom">
             <button
               type="button"
-              onClick={() =>
-                setScale((s) => Math.min(4, Number((s + 0.25).toFixed(2))))
-              }
+              onClick={() => applyScale(scale + 0.25)}
               className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white"
               aria-label="放大"
             >
@@ -218,6 +331,7 @@ export function ImageLightbox({
             onClick={() => {
               setScale(1);
               setRotation(0);
+              setOffset({ x: 0, y: 0 });
             }}
             className="inline-flex h-8 items-center justify-center rounded-lg px-2 text-xs text-slate-300 hover:bg-slate-800 hover:text-white"
           >
@@ -229,7 +343,10 @@ export function ImageLightbox({
           <Tooltip label="逆时针旋转 90°" side="bottom">
             <button
               type="button"
-              onClick={() => setRotation((r) => (r - 90 + 360) % 360)}
+              onClick={() => {
+                setRotation((r) => (r - 90 + 360) % 360);
+                setOffset({ x: 0, y: 0 });
+              }}
               className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white"
               aria-label="逆时针旋转"
             >
@@ -239,7 +356,10 @@ export function ImageLightbox({
           <Tooltip label="顺时针旋转 90°" side="bottom">
             <button
               type="button"
-              onClick={() => setRotation((r) => (r + 90) % 360)}
+              onClick={() => {
+                setRotation((r) => (r + 90) % 360);
+                setOffset({ x: 0, y: 0 });
+              }}
               className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white"
               aria-label="顺时针旋转"
             >
@@ -253,10 +373,11 @@ export function ImageLightbox({
             <button
               type="button"
               onClick={() => void handleCopy()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 lg:px-2.5"
+              aria-label="复制图片"
             >
               <Copy size={15} strokeWidth={1.75} />
-              复制
+              <span className="hidden lg:inline">复制</span>
             </button>
           </Tooltip>
           {current.localPath ? (
@@ -264,10 +385,11 @@ export function ImageLightbox({
               <button
                 type="button"
                 onClick={() => void handleSaveAs()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 lg:px-2.5"
+                aria-label="另存为"
               >
                 <Download size={15} strokeWidth={1.75} />
-                另存为
+                <span className="hidden lg:inline">另存为</span>
               </button>
             </Tooltip>
           ) : null}
@@ -276,10 +398,11 @@ export function ImageLightbox({
               <button
                 type="button"
                 onClick={() => void onRevealFile(current.localPath)}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 lg:px-2.5"
+                aria-label="定位文件"
               >
                 <FolderSearch size={15} strokeWidth={1.75} />
-                定位文件
+                <span className="hidden lg:inline">定位文件</span>
               </button>
             </Tooltip>
           ) : null}
@@ -291,9 +414,10 @@ export function ImageLightbox({
               type="button"
               onClick={() => void handlePinToScreen()}
               className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-white"
+              aria-label="贴图"
             >
               <Pin size={14} strokeWidth={1.75} />
-              贴图
+              <span className="hidden lg:inline">贴图</span>
             </button>
           </Tooltip>
           <Tooltip label="识别图片中的文字" side="bottom">
@@ -318,9 +442,10 @@ export function ImageLightbox({
                 }
               }}
               className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-white"
+              aria-label="识别文字"
             >
               <ScanText size={14} strokeWidth={1.75} />
-              识别文字
+              <span className="hidden lg:inline">识别文字</span>
             </button>
           </Tooltip>
 
@@ -345,16 +470,16 @@ export function ImageLightbox({
         onWheel={(e) => {
           e.preventDefault();
           const delta = e.deltaY < 0 ? 0.15 : -0.15;
-          setScale((s) =>
-            Math.max(0.25, Math.min(4, Number((s + delta).toFixed(2)))),
-          );
+          applyScale(scale + delta);
         }}
-        onClick={(e) => e.stopPropagation()}
       >
         {index > 0 ? (
           <button
             type="button"
-            onClick={() => setIndex((i) => i - 1)}
+            onClick={(e) => {
+              e.stopPropagation();
+              setIndex((i) => i - 1);
+            }}
             className="absolute left-5 z-10 inline-flex h-10 w-10 items-center justify-center rounded-full bg-slate-900/80 text-white shadow-lg ring-1 ring-slate-700 transition hover:bg-slate-800"
             aria-label="上一张"
           >
@@ -367,13 +492,31 @@ export function ImageLightbox({
             src={activeSrc}
             alt={current.fileName}
             draggable={false}
-            style={{
-              transform: `scale(${scale}) rotate(${rotation}deg)`,
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              handleDoubleClick();
             }}
-            className="max-h-full max-w-full rounded-lg object-contain shadow-2xl transition-transform duration-150 select-none"
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            style={{
+              transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale}) rotate(${rotation}deg)`,
+            }}
+            className={`max-h-full max-w-full rounded-lg object-contain shadow-2xl select-none ${
+              isDragging
+                ? "cursor-grabbing transition-none"
+                : scale > 1
+                  ? "cursor-grab transition-transform duration-150 ease-out"
+                  : "cursor-zoom-in transition-transform duration-150 ease-out"
+            }`}
           />
         ) : (
-          <div className="rounded-lg bg-slate-900/75 px-4 py-2.5 text-xs text-slate-300">
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="rounded-lg bg-slate-900/75 px-4 py-2.5 text-xs text-slate-300"
+          >
             正在加载原图...
           </div>
         )}
@@ -381,7 +524,10 @@ export function ImageLightbox({
         {index < items.length - 1 ? (
           <button
             type="button"
-            onClick={() => setIndex((i) => i + 1)}
+            onClick={(e) => {
+              e.stopPropagation();
+              setIndex((i) => i + 1);
+            }}
             className="absolute right-5 z-10 inline-flex h-10 w-10 items-center justify-center rounded-full bg-slate-900/80 text-white shadow-lg ring-1 ring-slate-700 transition hover:bg-slate-800"
             aria-label="下一张"
           >

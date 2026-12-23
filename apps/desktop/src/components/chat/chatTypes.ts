@@ -10,6 +10,7 @@ import type {
   PollMode,
   QuickPhraseDto,
 } from "../../types/limes";
+import type { AvatarPreviewTarget } from "../AvatarPreviewModal";
 import type { CreateRaffleSubmitPayload } from "../CollabCards";
 import type { TypingUserEntry } from "../ui/TypingDots";
 import type { UnifiedSearchTab } from "../UnifiedSearchModal";
@@ -21,7 +22,9 @@ export interface ChatPaneProps {
   group: GroupDto | null;
   selfUserId: string;
   selfDisplayName?: string;
+  selfDepartment?: string;
   selfAvatarHash: string | null;
+  onPreviewAvatar?: (target: AvatarPreviewTarget) => void;
   messages: MessageDto[];
   draft: DraftDto | undefined;
   liveProgress: Record<string, LiveTransferProgress>;

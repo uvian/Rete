@@ -8,6 +8,10 @@ import type {
   WorkbenchSnapshotDto,
 } from "../types/limes";
 import { AvatarCropModal } from "./AvatarCropModal";
+import {
+  AvatarPreviewModal,
+  type AvatarPreviewTarget,
+} from "./AvatarPreviewModal";
 import { ClearConversationModal } from "./ClearConversationModal";
 import {
   BroadcastModal,
@@ -52,6 +56,8 @@ export function AppModals({
   avatarCropOpen,
   onSaveAvatar,
   onCloseAvatarCrop,
+  avatarPreviewTarget,
+  onCloseAvatarPreview,
   workbenchOcrTarget,
   onCloseOcrTarget,
   onInsertTextToActiveChat,
@@ -93,6 +99,8 @@ export function AppModals({
   avatarCropOpen: boolean;
   onSaveAvatar: (bytes: number[], previewDataUrl: string) => Promise<void>;
   onCloseAvatarCrop: () => void;
+  avatarPreviewTarget: AvatarPreviewTarget | null;
+  onCloseAvatarPreview: () => void;
   workbenchOcrTarget: OcrTargetRequest | null;
   onCloseOcrTarget: () => void;
   onInsertTextToActiveChat: (text: string) => void;
@@ -244,6 +252,12 @@ export function AppModals({
           onNotify={onNotify}
         />
       ) : null}
+
+      <AvatarPreviewModal
+        target={avatarPreviewTarget}
+        onClose={onCloseAvatarPreview}
+        onNotify={onNotify}
+      />
 
       <OcrResultModal
         target={workbenchOcrTarget}

@@ -21,6 +21,7 @@ import type {
 } from "../../types/limes";
 import { AnchoredPopover } from "../ui/AnchoredPopover";
 import { Avatar } from "../ui/Avatar";
+import type { AvatarPreviewTarget } from "../AvatarPreviewModal";
 import { EmojiText } from "../ui/EmojiGlyph";
 import { Tooltip } from "../ui/Tooltip";
 import {
@@ -62,6 +63,7 @@ interface ChatHeaderProps {
   onOpenGroupManage: (tab: "announcement" | "members") => void;
   onOpenGroupReadStatus: (groupId: string, msgId: string) => void;
   onOpenChatSearch: (initialTab?: UnifiedSearchTab) => void;
+  onPreviewAvatar?: (target: AvatarPreviewTarget) => void;
   onReturnToLatest?: (convId: string) => Promise<void>;
 }
 
@@ -94,6 +96,7 @@ export function ChatHeader({
   onOpenGroupManage,
   onOpenGroupReadStatus,
   onOpenChatSearch,
+  onPreviewAvatar,
   onReturnToLatest,
 }: ChatHeaderProps) {
   const routeMeta =
@@ -158,15 +161,47 @@ export function ChatHeader({
                 className="w-72 max-w-[calc(100vw-24px)] rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl"
               >
                 <div className="flex items-start gap-3">
-                  <Avatar
-                    name={conversation.title}
-                    avatarHash={peer.avatar_hash}
-                    size="lg"
-                    variant="user"
-                    presence={peer.presence}
-                    online={peer.is_online}
-                    showPresenceDot
-                  />
+                  {peer.avatar_hash && onPreviewAvatar ? (
+                    <Tooltip label="查看高清头像" side="top">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClosePeerPopover();
+                          onPreviewAvatar({
+                            avatarHash: peer.avatar_hash!,
+                            displayName: conversation.title,
+                            subtitle:
+                              peer.department ||
+                              (peer.remark && peer.remark !== peer.display_name
+                                ? peer.display_name
+                                : null),
+                          });
+                        }}
+                        className="inline-flex shrink-0 cursor-pointer rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/35 focus:outline-none"
+                        aria-label={`查看 ${conversation.title} 的高清头像`}
+                      >
+                        <Avatar
+                          name={conversation.title}
+                          avatarHash={peer.avatar_hash}
+                          size="lg"
+                          variant="user"
+                          presence={peer.presence}
+                          online={peer.is_online}
+                          showPresenceDot
+                        />
+                      </button>
+                    </Tooltip>
+                  ) : (
+                    <Avatar
+                      name={conversation.title}
+                      avatarHash={peer.avatar_hash}
+                      size="lg"
+                      variant="user"
+                      presence={peer.presence}
+                      online={peer.is_online}
+                      showPresenceDot
+                    />
+                  )}
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-sm font-semibold text-[var(--lm-text-primary)]">
                       {conversation.title}

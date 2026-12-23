@@ -20,6 +20,7 @@ import {
 import { CONNECTION_META, peerLabel, PRESENCE_META } from "../lib/format";
 import { limesApi } from "../lib/ipc";
 import type { PeerDto } from "../types/limes";
+import type { AvatarPreviewTarget } from "./AvatarPreviewModal";
 import { Avatar } from "./ui/Avatar";
 import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
 import { Tooltip } from "./ui/Tooltip";
@@ -33,6 +34,7 @@ interface ContactDetailPaneProps {
   onSaveRemark: (userId: string, remark: string) => Promise<void>;
   onToggleBlocked: (userId: string, blocked: boolean) => Promise<void>;
   onRequestRemoveContact: (peer: PeerDto) => void;
+  onPreviewAvatar?: (target: AvatarPreviewTarget) => void;
   onRefreshDiscovery: () => Promise<void>;
   onNotify: (msg: string, tone?: "info" | "error") => void;
 }
@@ -46,6 +48,7 @@ export function ContactDetailPane({
   onSaveRemark,
   onToggleBlocked,
   onRequestRemoveContact,
+  onPreviewAvatar,
   onRefreshDiscovery,
   onNotify,
 }: ContactDetailPaneProps) {
@@ -349,14 +352,44 @@ export function ContactDetailPane({
           <div className="rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-5 sm:p-6">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="flex min-w-0 items-center gap-3.5">
-              <Avatar
-                name={peerLabel(peer)}
-                avatarHash={peer.avatar_hash}
-                size="lg"
-                presence={peer.presence}
-                online={peer.is_online}
-                showPresenceDot
-              />
+              {peer.avatar_hash && onPreviewAvatar ? (
+                <Tooltip label="查看高清头像" side="top">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onPreviewAvatar({
+                        avatarHash: peer.avatar_hash!,
+                        displayName: peerLabel(peer),
+                        subtitle:
+                          peer.department ||
+                          (peer.remark && peer.remark !== peer.display_name
+                            ? peer.display_name
+                            : null),
+                      })
+                    }
+                    className="inline-flex shrink-0 cursor-pointer rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/35 focus:outline-none"
+                    aria-label={`查看 ${peerLabel(peer)} 的高清头像`}
+                  >
+                    <Avatar
+                      name={peerLabel(peer)}
+                      avatarHash={peer.avatar_hash}
+                      size="lg"
+                      presence={peer.presence}
+                      online={peer.is_online}
+                      showPresenceDot
+                    />
+                  </button>
+                </Tooltip>
+              ) : (
+                <Avatar
+                  name={peerLabel(peer)}
+                  avatarHash={peer.avatar_hash}
+                  size="lg"
+                  presence={peer.presence}
+                  online={peer.is_online}
+                  showPresenceDot
+                />
+              )}
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <h1 className="truncate text-base font-semibold text-[var(--lm-text-primary)]">

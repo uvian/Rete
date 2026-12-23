@@ -20,6 +20,7 @@ import type {
   ThemeMode,
   UiPresence,
 } from "../types/limes";
+import type { AvatarPreviewTarget } from "./AvatarPreviewModal";
 import { NetworkCapsule } from "./NetworkCapsule";
 import { Avatar, PresenceBadge } from "./ui/Avatar";
 import { AnchoredPopover } from "./ui/AnchoredPopover";
@@ -45,6 +46,7 @@ interface NavRailProps {
     offlineNotice: string;
   }) => Promise<boolean>;
   onOpenAvatarCrop: () => void;
+  onPreviewAvatar?: (target: AvatarPreviewTarget) => void;
   onResetAvatar: () => Promise<void>;
   onClickLockPlaceholder: () => void;
 }
@@ -72,6 +74,7 @@ export function NavRail({
   onChangePresence,
   onUpdateProfile,
   onOpenAvatarCrop,
+  onPreviewAvatar,
   onResetAvatar,
   onClickLockPlaceholder,
 }: NavRailProps) {
@@ -231,27 +234,54 @@ export function NavRail({
             className="w-[336px] max-w-[calc(100vw-76px)] rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl"
           >
               <div className="mb-3 flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setProfileOpen(false);
-                    onOpenAvatarCrop();
-                  }}
-                  title="点击更换头像"
-                  className="group relative inline-flex shrink-0 items-center justify-center rounded-full focus:outline-none"
-                >
-                  <Avatar
-                    name={selfProfile.display_name}
-                    avatarHash={selfProfile.avatar_hash}
-                    size="lg"
-                    presence={selfProfile.presence}
-                    online
-                    showPresenceDot
-                  />
-                  <span className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition group-hover:opacity-100">
-                    <Camera size={15} strokeWidth={1.75} />
-                  </span>
-                </button>
+                {selfProfile.avatar_hash && onPreviewAvatar ? (
+                  <Tooltip label="查看高清头像" side="top">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileOpen(false);
+                        onPreviewAvatar({
+                          avatarHash: selfProfile.avatar_hash!,
+                          displayName: selfProfile.display_name,
+                          subtitle: selfProfile.department || null,
+                        });
+                      }}
+                      className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/35 focus:outline-none"
+                      aria-label="查看高清头像"
+                    >
+                      <Avatar
+                        name={selfProfile.display_name}
+                        avatarHash={selfProfile.avatar_hash}
+                        size="lg"
+                        presence={selfProfile.presence}
+                        online
+                        showPresenceDot
+                      />
+                    </button>
+                  </Tooltip>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileOpen(false);
+                      onOpenAvatarCrop();
+                    }}
+                    title="点击更换头像"
+                    className="group relative inline-flex shrink-0 items-center justify-center rounded-full focus:outline-none"
+                  >
+                    <Avatar
+                      name={selfProfile.display_name}
+                      avatarHash={selfProfile.avatar_hash}
+                      size="lg"
+                      presence={selfProfile.presence}
+                      online
+                      showPresenceDot
+                    />
+                    <span className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition group-hover:opacity-100">
+                      <Camera size={15} strokeWidth={1.75} />
+                    </span>
+                  </button>
+                )}
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-sm font-semibold text-[var(--lm-text-primary)]">
                     {selfProfile.display_name}

@@ -9,6 +9,7 @@ import {
 } from "react";
 import { AppLockScreen } from "./components/AppLockScreen";
 import { AppModals } from "./components/AppModals";
+import type { AvatarPreviewTarget } from "./components/AvatarPreviewModal";
 import {
   AppErrorScreen,
   AppLoadingScreen,
@@ -157,6 +158,8 @@ export function App() {
     tab: UnifiedSearchTab;
   } | null>(null);
   const [avatarCropOpen, setAvatarCropOpen] = useState(false);
+  const [avatarPreviewTarget, setAvatarPreviewTarget] =
+    useState<AvatarPreviewTarget | null>(null);
   const [workbenchSection, setWorkbenchSection] =
     useState<WorkbenchSection>("overview");
   const [shareRefreshSignal, setShareRefreshSignal] = useState(0);
@@ -776,6 +779,7 @@ export function App() {
         onChangePresence={convData.handleChangePresence}
         onUpdateProfile={convData.handleUpdateProfile}
         onOpenAvatarCrop={() => setAvatarCropOpen(true)}
+        onPreviewAvatar={setAvatarPreviewTarget}
         onResetAvatar={convData.handleResetAvatar}
         onClickLockPlaceholder={convData.handleClickLockRail}
       />
@@ -835,7 +839,9 @@ export function App() {
                   group={activeGroup}
                   selfUserId={snapshot.self_profile.user_id}
                   selfDisplayName={snapshot.self_profile.display_name}
+                  selfDepartment={snapshot.self_profile.department}
                   selfAvatarHash={snapshot.self_profile.avatar_hash}
+                  onPreviewAvatar={setAvatarPreviewTarget}
                   messages={
                     activeConvId ? (messagesByConv[activeConvId] ?? []) : []
                   }
@@ -1017,6 +1023,7 @@ export function App() {
                   onSaveRemark={contactTools.handleSavePeerRemark}
                   onToggleBlocked={contactTools.handleTogglePeerBlocked}
                   onRequestRemoveContact={(peer) => setRemoveContactTarget(peer)}
+                  onPreviewAvatar={setAvatarPreviewTarget}
                   onRefreshDiscovery={convData.handleRefreshDiscovery}
                   onNotify={notify}
                 />
@@ -1155,6 +1162,7 @@ export function App() {
                 onRefreshSnapshot={convData.refreshSnapshot}
                 onUpdateProfile={convData.handleUpdateProfile}
                 onOpenAvatarCrop={() => setAvatarCropOpen(true)}
+                onPreviewAvatar={setAvatarPreviewTarget}
                 onResetAvatar={convData.handleResetAvatar}
                 onToggleRelay={convData.handleToggleRelay}
                 onRefreshDiscovery={convData.handleRefreshDiscovery}
@@ -1207,6 +1215,8 @@ export function App() {
         avatarCropOpen={avatarCropOpen}
         onSaveAvatar={convData.handleSaveAvatar}
         onCloseAvatarCrop={() => setAvatarCropOpen(false)}
+        avatarPreviewTarget={avatarPreviewTarget}
+        onCloseAvatarPreview={() => setAvatarPreviewTarget(null)}
         workbenchOcrTarget={workbenchOcrTarget}
         onCloseOcrTarget={() => setWorkbenchOcrTarget(null)}
         onInsertTextToActiveChat={handleInsertTextToActiveChat}
