@@ -889,7 +889,7 @@ export function buildPreviewSeededQuickPhrases(): QuickPhraseDto[] {
 
 export function buildPreviewUpdateStatus(): UpdateStatusDto {
   return {
-    current_version: "0.1.4",
+    current_version: "0.1.5",
     target_platform: "windows-x86_64",
     shared_release: null,
     available_update: null,
