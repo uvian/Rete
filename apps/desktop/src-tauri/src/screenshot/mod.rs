@@ -39,6 +39,18 @@ use self::clipboard_img::{encode_rgba_to_png, write_rgba_to_clipboard_dual};
 /// Guards against launching overlapping fullscreen screenshot overlays simultaneously.
 static CAPTURE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
+/// Extracts a readable message from a caught panic payload for structured `tracing::error!` logs.
+#[cfg(target_os = "windows")]
+pub(super) fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
 pub fn active_pin_count() -> usize {
     #[cfg(target_os = "windows")]
     {

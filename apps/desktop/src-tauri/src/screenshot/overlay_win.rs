@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection,
@@ -20,26 +20,29 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HCURSOR, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MSG, MoveWindow, PostQuitMessage,
-    RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WM_CHAR, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    GetMessageW, GetParent, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HCURSOR,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MSG, MoveWindow,
+    PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CHILD,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use super::annotation::{
-    ANNOTATION_PALETTE, Annotation, AnnotationHistory, AnnotationTool, MosaicMode, RgbaColor,
-    SizePreset, ToolSizeState, WheelAccumulator, render_annotation, render_final_cropped_rgba,
+    ANNOTATION_PALETTE, Annotation, AnnotationHandle, AnnotationHistory, AnnotationTool,
+    HistoryMergeKind, MosaicMode, RgbaColor, SizePreset, ToolSizeState, WheelAccumulator,
+    find_palette_index, hit_test_annotation, hit_test_annotation_handle, render_annotation,
+    render_final_cropped_rgba, resize_rect_annotation_with_handle, snap_arrow_angle_15,
+    text_annotation_bounds, text_max_width_for_clip,
 };
 use super::capture_win::{
     DesktopCapture, copy_pixmap_rgba_to_bgra, enable_per_monitor_v2_for_thread,
@@ -63,7 +66,84 @@ const TIMER_SIZE_HUD_CLEAR: usize = 102;
 const SIZE_HUD_DURATION_MS: u64 = 900;
 const WM_COMMIT_INLINE_TEXT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 11;
 const WM_CANCEL_INLINE_TEXT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 12;
+const WM_RESIZE_INLINE_TEXT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 13;
 const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
+const WM_IME_CHAR_MSG: u32 = 0x0286;
+const EN_CHANGE_CODE: u32 = 0x0300;
+const EM_SETSEL_MSG: u32 = 0x00B1;
+const EM_SCROLLCARET_MSG: u32 = 0x00B7;
+
+/// Safe, non-panicking screen bounds computed for the native inline Win32 EDIT control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InlineTextBounds {
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// Pure layout calculator for inline text editor bounds.
+/// Guarantees `min <= max` across all DPI scales (100% / 150% / 200%+) and extreme edge positions,
+/// gently shifting the display box up/left when touching the selection's bottom/right edges.
+fn compute_inline_text_bounds(
+    anchor_x: i32,
+    anchor_y: i32,
+    text_w: i32,
+    text_h: i32,
+    font_size: f32,
+    selection: Option<ScreenRect>,
+    default_max_h: i32,
+) -> InlineTextBounds {
+    let safe_font = if font_size.is_finite() {
+        font_size.max(9.0)
+    } else {
+        22.0
+    };
+    let min_w = 120i32;
+    let min_h = ((safe_font * 1.55).round() as i32).max(28);
+    let edge_pad = 4i32;
+
+    let (sel_max_w, sel_max_h) = if let Some(sel) = selection {
+        let avail_w = sel.width().saturating_sub(edge_pad * 2).max(min_w);
+        let avail_h = sel.height().saturating_sub(edge_pad * 2).max(min_h);
+        (
+            avail_w.min(480).max(min_w),
+            avail_h.min(default_max_h.max(min_h)).max(min_h),
+        )
+    } else {
+        (480, default_max_h.max(min_h))
+    };
+
+    let max_w = sel_max_w.max(min_w);
+    let max_h = sel_max_h.max(min_h);
+    let width = text_w.saturating_add(28).clamp(min_w, max_w);
+    let height = text_h.saturating_add(14).clamp(min_h, max_h);
+
+    let (origin_x, origin_y) = if let Some(sel) = selection {
+        let min_x = sel.left.saturating_add(edge_pad);
+        let max_x = sel
+            .right
+            .saturating_sub(edge_pad)
+            .saturating_sub(width)
+            .max(min_x);
+        let min_y = sel.top.saturating_add(edge_pad);
+        let max_y = sel
+            .bottom
+            .saturating_sub(edge_pad)
+            .saturating_sub(height)
+            .max(min_y);
+        (anchor_x.clamp(min_x, max_x), anchor_y.clamp(min_y, max_y))
+    } else {
+        (anchor_x, anchor_y)
+    };
+
+    InlineTextBounds {
+        origin_x,
+        origin_y,
+        width,
+        height,
+    }
+}
 
 static REGISTER_OVERLAY_CLASS: Once = Once::new();
 
@@ -102,7 +182,7 @@ pub enum OverlayOutcome {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum InteractionMode {
     Hover,
     DraggingSelection {
@@ -119,10 +199,21 @@ enum InteractionMode {
         orig_rect: ScreenRect,
     },
     DrawingAnnotation,
-    DraggingBadge {
+    DraggingAnnotation {
         index: usize,
-        offset_x: f32,
-        offset_y: f32,
+        start_ann: (f32, f32),
+        orig: Annotation,
+        before_snapshot: Vec<Annotation>,
+    },
+    DraggingAnnotationHandle {
+        index: usize,
+        handle: AnnotationHandle,
+        orig: Annotation,
+        before_snapshot: Vec<Annotation>,
+    },
+    DraggingInlineText {
+        offset_x: i32,
+        offset_y: i32,
     },
 }
 
@@ -130,7 +221,12 @@ struct InlineTextEditor {
     hwnd: HWND,
     hfont: HFONT,
     hbrush: HBRUSH,
-    /// Virtual desktop coordinates of the text editor box on screen.
+    /// Index of the existing `Annotation::Text` being re-edited, or `None` when creating a new one.
+    editing_index: Option<usize>,
+    /// Unclamped anchor coordinates (preserved during auto-grow so deleting lines restores position).
+    anchor_x: i32,
+    anchor_y: i32,
+    /// Virtual desktop coordinates of the displayed text editor box on screen.
     origin_x: i32,
     origin_y: i32,
     /// Annotation-space coordinates (equals virtual coords in desktop mode, image coords in stitched review).
@@ -180,6 +276,26 @@ impl InlineTextEditor {
                 .trim_end_matches('\n')
                 .to_string()
         }
+    }
+
+    /// Returns true if virtual screen point `(vx, vy)` hits the draggable top bar or thin outer
+    /// border ring around the inline EDIT control so users can reposition while typing.
+    fn hit_drag_border(&self, vx: i32, vy: i32, scale: f32) -> bool {
+        let grip_h = (12.0 * scale).round().max(10.0) as i32;
+        let pad = (6.0 * scale).round().max(5.0) as i32;
+        let outer = ScreenRect::new(
+            self.origin_x - pad,
+            self.origin_y - grip_h,
+            self.origin_x + self.width + pad,
+            self.origin_y + self.height + pad,
+        );
+        let inner = ScreenRect::new(
+            self.origin_x,
+            self.origin_y,
+            self.origin_x + self.width,
+            self.origin_y + self.height,
+        );
+        outer.contains(vx, vy) && !inner.contains(vx, vy)
     }
 }
 
@@ -297,6 +413,7 @@ struct OverlayState {
     wheel_accum: WheelAccumulator,
     mosaic_mode: MosaicMode,
     history: AnnotationHistory,
+    selected_index: Option<usize>,
     active_draft: Option<Annotation>,
     rect_anchor_ann: (f32, f32),
     inline_text: Option<InlineTextEditor>,
@@ -367,6 +484,7 @@ impl OverlayState {
             wheel_accum: WheelAccumulator::new(),
             mosaic_mode: MosaicMode::Pixelate,
             history: AnnotationHistory::new(),
+            selected_index: None,
             active_draft: None,
             rect_anchor_ann: (0.0, 0.0),
             inline_text: None,
@@ -484,6 +602,7 @@ impl OverlayState {
             wheel_accum: WheelAccumulator::new(),
             mosaic_mode: MosaicMode::Pixelate,
             history: AnnotationHistory::new(),
+            selected_index: None,
             active_draft: None,
             rect_anchor_ann: (0.0, 0.0),
             inline_text: None,
@@ -523,6 +642,214 @@ impl OverlayState {
             .map_or(1.0, |sv| 1.0 / sv.view_scale.max(0.05))
     }
 
+    fn ann_to_screen_point(&self, ax: f32, ay: f32) -> (i32, i32) {
+        if let (Some(sv), Some(vp)) = (&self.stitched_view, self.selection) {
+            (
+                vp.left + (ax * sv.view_scale).round() as i32,
+                vp.top + ((ay - sv.scroll_y) * sv.view_scale).round() as i32,
+            )
+        } else {
+            (ax.round() as i32, ay.round() as i32)
+        }
+    }
+
+    fn ann_to_local_f32(&self, ax: f32, ay: f32) -> (f32, f32) {
+        let ox = self.capture.virtual_bounds.left as f32;
+        let oy = self.capture.virtual_bounds.top as f32;
+        if let (Some(sv), Some(vp)) = (&self.stitched_view, self.selection) {
+            (
+                vp.left as f32 - ox + ax * sv.view_scale,
+                vp.top as f32 - oy + (ay - sv.scroll_y) * sv.view_scale,
+            )
+        } else {
+            (ax - ox, ay - oy)
+        }
+    }
+
+    /// Clip rect in annotation coordinate space matching rendering bounds for text hit-testing & clamping.
+    fn annotation_clip_rect(&self) -> Option<ScreenRect> {
+        if let Some(sv) = &self.stitched_view {
+            Some(ScreenRect::new(
+                0,
+                0,
+                sv.pixmap.width() as i32,
+                sv.pixmap.height() as i32,
+            ))
+        } else {
+            self.selection
+        }
+    }
+
+    fn selected_annotation_tool(&self) -> Option<AnnotationTool> {
+        self.selected_index
+            .and_then(|i| self.history.items().get(i))
+            .map(Annotation::tool)
+    }
+
+    fn subbar_tool(&self) -> Option<AnnotationTool> {
+        self.active_tool.or_else(|| self.selected_annotation_tool())
+    }
+
+    fn wheel_target_tool(&self) -> Option<AnnotationTool> {
+        if self.inline_text.is_some() {
+            return Some(AnnotationTool::Text);
+        }
+        if let Some(tool) = self.selected_annotation_tool()
+            && tool != AnnotationTool::Mosaic
+        {
+            return Some(tool);
+        }
+        self.active_tool
+    }
+
+    fn sync_style_from_annotation(&mut self, ann: &Annotation) {
+        let mon = self.active_monitor_for_selection();
+        let unit = (mon.scale() * self.ann_scale_factor()).max(0.25);
+        if let Some(color) = ann.color()
+            && let Some(idx) = find_palette_index(color)
+        {
+            self.color_idx = idx;
+        }
+        match ann {
+            Annotation::Rect { stroke_width, .. } | Annotation::Arrow { stroke_width, .. } => {
+                self.tool_sizes.stroke_width_dp = (stroke_width / unit).clamp(
+                    super::annotation::STROKE_WIDTH_MIN_DP,
+                    super::annotation::STROKE_WIDTH_MAX_DP,
+                );
+            }
+            Annotation::NumberBadge { radius, .. } => {
+                self.tool_sizes.badge_radius_dp = (radius / unit).clamp(
+                    super::annotation::BADGE_RADIUS_MIN_DP,
+                    super::annotation::BADGE_RADIUS_MAX_DP,
+                );
+            }
+            Annotation::Text { font_size, .. } => {
+                self.tool_sizes.font_size_dp = (font_size / unit).clamp(
+                    super::annotation::FONT_SIZE_MIN_DP,
+                    super::annotation::FONT_SIZE_MAX_DP,
+                );
+            }
+            Annotation::Mosaic { .. } => {}
+        }
+    }
+
+    fn select_annotation(&mut self, index: usize) {
+        let Some(ann) = self.history.items().get(index).cloned() else {
+            return;
+        };
+        if self.selected_index != Some(index) {
+            self.history.break_merge();
+        }
+        self.selected_index = Some(index);
+        self.sync_style_from_annotation(&ann);
+        self.recompute_bars();
+    }
+
+    fn clear_selection(&mut self) {
+        if self.selected_index.take().is_some() {
+            self.history.break_merge();
+            self.recompute_bars();
+        }
+    }
+
+    fn reconcile_selection_after_history_change(&mut self, prev_tool: Option<AnnotationTool>) {
+        let Some(idx) = self.selected_index else {
+            return;
+        };
+        match self.history.items().get(idx).cloned() {
+            Some(ann) if prev_tool.is_none() || prev_tool == Some(ann.tool()) => {
+                self.sync_style_from_annotation(&ann);
+            }
+            _ => {
+                self.selected_index = None;
+            }
+        }
+        self.recompute_bars();
+    }
+
+    fn apply_selected_annotation_size(&mut self, coalesced: bool) {
+        let Some(idx) = self.selected_index else {
+            return;
+        };
+        let Some(curr) = self.history.items().get(idx).cloned() else {
+            self.selected_index = None;
+            return;
+        };
+        let mon = self.active_monitor_for_selection();
+        let s = mon.scale() * self.ann_scale_factor();
+        let mut next = curr.clone();
+        match &mut next {
+            Annotation::Rect { stroke_width, .. } | Annotation::Arrow { stroke_width, .. } => {
+                *stroke_width = self.tool_sizes.stroke_width(s);
+            }
+            Annotation::NumberBadge { radius, .. } => {
+                *radius = self.tool_sizes.badge_radius(s);
+            }
+            Annotation::Text { font_size, .. } => {
+                *font_size = self.tool_sizes.font_size(s);
+            }
+            Annotation::Mosaic { .. } => return,
+        }
+        if coalesced {
+            let _ = self
+                .history
+                .replace_at_coalesced(idx, next, HistoryMergeKind::StyleSize);
+        } else {
+            let _ = self.history.replace_at(idx, next);
+        }
+    }
+
+    fn apply_selected_annotation_color(&mut self, color: RgbaColor) {
+        let Some(idx) = self.selected_index else {
+            return;
+        };
+        let Some(curr) = self.history.items().get(idx).cloned() else {
+            self.selected_index = None;
+            return;
+        };
+        if curr.tool() == AnnotationTool::Mosaic {
+            return;
+        }
+        let next = curr.with_color(color);
+        let _ = self.history.replace_at(idx, next);
+    }
+
+    fn delete_selected_annotation(&mut self) -> bool {
+        let Some(idx) = self.selected_index.take() else {
+            return false;
+        };
+        if self.history.remove_at(idx).is_some() {
+            self.recompute_bars();
+            self.request_redraw();
+            true
+        } else {
+            self.recompute_bars();
+            false
+        }
+    }
+
+    fn nudge_selected_annotation(&mut self, dx_screen: f32, dy_screen: f32) -> bool {
+        let Some(idx) = self.selected_index else {
+            return false;
+        };
+        let Some(mut next) = self.history.items().get(idx).cloned() else {
+            self.selected_index = None;
+            return false;
+        };
+        let scale = self.ann_scale_factor();
+        let clip = self.annotation_clip_rect();
+        next.translate_clamped(dx_screen * scale, dy_screen * scale, clip);
+        if self
+            .history
+            .replace_at_coalesced(idx, next, HistoryMergeKind::Move)
+        {
+            self.request_redraw();
+            true
+        } else {
+            false
+        }
+    }
+
     fn scroll_stitched_by(&mut self, delta_img_px: f32) {
         if self.stitched_view.is_none() {
             return;
@@ -559,7 +886,7 @@ impl OverlayState {
         {
             let mon = self.active_monitor_for_selection();
             let tb = ToolbarLayout::compute(sel, mon);
-            let sb = self.active_tool.map(|tool| {
+            let sb = self.subbar_tool().map(|tool| {
                 SubBarLayout::compute(
                     &tb,
                     mon,
@@ -687,34 +1014,95 @@ impl OverlayState {
                     }
                 }
 
-                // Auto-fit the live EDIT control to the updated font metrics.
+                // Auto-fit the live EDIT control to the updated font metrics safely without panicking.
                 let text = ed.read_text();
                 let (tw, th) = measure_text(&text, next_font_size.round() as i32, false, Some(480));
-                let sel_max_w = selection
-                    .map(|s| (s.right - ed.origin_x - 4).clamp(120, 480))
-                    .unwrap_or(480);
-                let sel_max_h = selection
-                    .map(|s| (s.bottom - ed.origin_y - 4).clamp(32, 360))
-                    .unwrap_or(320);
-                let min_h = ((next_font_size * 1.55) as i32).max(28);
-                let next_w = (tw + 28).clamp(120, sel_max_w);
-                let next_h = (th + 14).clamp(min_h, sel_max_h.max(min_h));
-                ed.width = next_w;
-                ed.height = next_h;
-                let cx = ed.origin_x - vbounds_left;
-                let cy = ed.origin_y - vbounds_top;
+                let bounds = compute_inline_text_bounds(
+                    ed.anchor_x,
+                    ed.anchor_y,
+                    tw,
+                    th,
+                    next_font_size,
+                    selection,
+                    360,
+                );
+                ed.origin_x = bounds.origin_x;
+                ed.origin_y = bounds.origin_y;
+                ed.width = bounds.width;
+                ed.height = bounds.height;
+                let cx = bounds.origin_x - vbounds_left;
+                let cy = bounds.origin_y - vbounds_top;
                 // SAFETY: Repositions and repaints our live child EDIT control cleanly.
                 unsafe {
-                    MoveWindow(ed.hwnd, cx, cy, next_w, next_h, 1);
+                    MoveWindow(ed.hwnd, cx, cy, bounds.width, bounds.height, 1);
                     InvalidateRect(ed.hwnd, std::ptr::null(), 1);
                 }
             }
         }
+        if let Some(ed) = &mut self.inline_text {
+            let (ox, oy) = (ed.origin_x, ed.origin_y);
+            let ann_origin = if let (Some(sv), Some(vp)) = (&self.stitched_view, self.selection) {
+                (
+                    (ox - vp.left) as f32 / sv.view_scale,
+                    (oy - vp.top) as f32 / sv.view_scale + sv.scroll_y,
+                )
+            } else {
+                (ox as f32, oy as f32)
+            };
+            ed.ann_origin = ann_origin;
+        }
         self.request_redraw();
     }
 
+    /// Recomputes and applies the inline EDIT box size/position asynchronously (invoked via `WM_RESIZE_INLINE_TEXT`).
+    fn resize_inline_text_editor(&mut self) {
+        let Some(ed) = &mut self.inline_text else {
+            return;
+        };
+        if ed.hwnd.is_null() {
+            return;
+        }
+        let text = ed.read_text();
+        let (tw, th) = measure_text(&text, ed.font_size.round() as i32, false, Some(480));
+        let bounds = compute_inline_text_bounds(
+            ed.anchor_x,
+            ed.anchor_y,
+            tw,
+            th,
+            ed.font_size,
+            self.selection,
+            320,
+        );
+        let changed = bounds.origin_x != ed.origin_x
+            || bounds.origin_y != ed.origin_y
+            || bounds.width != ed.width
+            || bounds.height != ed.height;
+        if changed {
+            ed.origin_x = bounds.origin_x;
+            ed.origin_y = bounds.origin_y;
+            ed.width = bounds.width;
+            ed.height = bounds.height;
+            let ann_origin = if let (Some(sv), Some(vp)) = (&self.stitched_view, self.selection) {
+                (
+                    (bounds.origin_x - vp.left) as f32 / sv.view_scale,
+                    (bounds.origin_y - vp.top) as f32 / sv.view_scale + sv.scroll_y,
+                )
+            } else {
+                (bounds.origin_x as f32, bounds.origin_y as f32)
+            };
+            ed.ann_origin = ann_origin;
+            let cx = bounds.origin_x - self.capture.virtual_bounds.left;
+            let cy = bounds.origin_y - self.capture.virtual_bounds.top;
+            // SAFETY: Moves our live child EDIT control cleanly at top level of parent wndproc.
+            unsafe {
+                MoveWindow(ed.hwnd, cx, cy, bounds.width, bounds.height, 1);
+            }
+            self.request_redraw();
+        }
+    }
+
     fn adjust_active_tool_size_by_wheel(&mut self, delta: i16) {
-        let Some(tool) = self.active_tool else {
+        let Some(tool) = self.wheel_target_tool() else {
             return;
         };
         let steps = self.wheel_accum.push_delta(delta);
@@ -724,15 +1112,17 @@ impl OverlayState {
         let _ = self.tool_sizes.step_by(tool, steps);
         if tool == AnnotationTool::Text && self.inline_text.is_some() {
             self.sync_inline_text_style();
+        } else if self.selected_annotation_tool() == Some(tool) {
+            self.apply_selected_annotation_size(true);
         }
         self.show_size_hud(self.tool_sizes.hud_label(tool));
         self.request_redraw();
     }
 
     /// Unified `WM_MOUSEWHEEL` dispatcher:
-    /// - Normal capture: wheel adjusts the active tool's continuous size directly.
+    /// - Normal capture: wheel adjusts the selected annotation or active tool's continuous size directly.
     /// - Stitched long-image review: plain wheel scrolls the long image; `Ctrl + wheel`,
-    ///   hovering over the style sub-bar, or scrolling while editing inline text resizes the tool.
+    ///   hovering over the style sub-bar, or scrolling while editing inline text resizes the tool/selection.
     fn handle_mouse_wheel(&mut self, wx: i32, wy: i32, delta: i16, ctrl: bool) {
         self.cursor_x = wx;
         self.cursor_y = wy;
@@ -742,13 +1132,15 @@ impl OverlayState {
             .is_some_and(|sb| sb.bar_rect.contains(wx, wy));
 
         if self.is_stitched_review() {
-            if self.active_tool.is_some() && (ctrl || over_subbar || self.inline_text.is_some()) {
+            if self.wheel_target_tool().is_some()
+                && (ctrl || over_subbar || self.inline_text.is_some())
+            {
                 self.adjust_active_tool_size_by_wheel(delta);
             } else {
                 let step = -(f32::from(delta) / 120.0) * 120.0;
                 self.scroll_stitched_by(step);
             }
-        } else if self.active_tool.is_some() {
+        } else if self.wheel_target_tool().is_some() {
             self.adjust_active_tool_size_by_wheel(delta);
         }
     }
@@ -766,18 +1158,44 @@ impl OverlayState {
     fn commit_inline_text(&mut self) {
         if let Some(editor) = self.inline_text.take() {
             let text = editor.read_text();
+            let editing_index = editor.editing_index;
             let origin = editor.ann_origin;
             let color = editor.color;
             let font_size = editor.ann_font_size;
             drop(editor);
-            if !text.trim().is_empty() {
-                self.history.push(Annotation::Text {
-                    origin,
-                    content: text,
-                    color,
-                    font_size,
-                });
+
+            match editing_index {
+                Some(idx) => {
+                    if text.trim().is_empty() {
+                        // Clearing an existing text annotation removes it (undoable via Ctrl+Z).
+                        let _ = self.history.remove_at(idx);
+                        self.selected_index = None;
+                    } else {
+                        let _ = self.history.replace_at(
+                            idx,
+                            Annotation::Text {
+                                origin,
+                                content: text,
+                                color,
+                                font_size,
+                            },
+                        );
+                        self.selected_index = Some(idx);
+                    }
+                }
+                None => {
+                    if !text.trim().is_empty() {
+                        self.history.push(Annotation::Text {
+                            origin,
+                            content: text,
+                            color,
+                            font_size,
+                        });
+                        self.selected_index = self.history.items().len().checked_sub(1);
+                    }
+                }
             }
+            self.recompute_bars();
             if !self.hwnd.is_null() {
                 // SAFETY: Returns keyboard focus to the overlay window so shortcuts keep working.
                 unsafe {
@@ -790,7 +1208,17 @@ impl OverlayState {
 
     fn cancel_inline_text(&mut self) {
         if let Some(editor) = self.inline_text.take() {
+            let editing_index = editor.editing_index;
             drop(editor);
+            if let Some(idx) = editing_index
+                && idx < self.history.items().len()
+            {
+                self.selected_index = Some(idx);
+                if let Some(ann) = self.history.items().get(idx).cloned() {
+                    self.sync_style_from_annotation(&ann);
+                }
+            }
+            self.recompute_bars();
             if !self.hwnd.is_null() {
                 // SAFETY: Returns keyboard focus to the overlay window.
                 unsafe {
@@ -803,18 +1231,66 @@ impl OverlayState {
 
     fn spawn_inline_text_at(&mut self, vx: i32, vy: i32) {
         self.commit_inline_text();
-        let Some(sel) = self.selection else {
-            return;
-        };
         let mon = self.active_monitor_for_selection();
         let font_size = self.tool_sizes.font_size(mon.scale());
         let color = self.current_color();
+        self.spawn_inline_text_editor(None, vx, vy, "", color, font_size);
+    }
 
-        let client_x = vx - self.capture.virtual_bounds.left;
-        let client_y = vy - self.capture.virtual_bounds.top;
-        let max_w = (sel.right - vx - 4).clamp(120, 480);
-        let init_w = max_w.min((180.0 * mon.scale()) as i32).max(120);
-        let init_h = ((font_size * 1.55) as i32).max(28);
+    /// Re-opens an existing `Annotation::Text` in place with its original content pre-filled,
+    /// caret positioned at the end, and the static text hidden until commit or cancel.
+    fn open_inline_text_for_existing(&mut self, index: usize) -> bool {
+        self.commit_inline_text();
+        let Some(Annotation::Text {
+            origin,
+            content,
+            color,
+            font_size,
+        }) = self.history.items().get(index).cloned()
+        else {
+            return false;
+        };
+        let Some(sel) = self.selection else {
+            return false;
+        };
+
+        // Ensure the annotation is scrolled inside the viewport in stitched long-image review mode.
+        if let Some(sv) = &mut self.stitched_view {
+            let vis_h = sel.height() as f32 / sv.view_scale.max(0.05);
+            if origin.1 < sv.scroll_y || origin.1 > sv.scroll_y + vis_h - 32.0 {
+                sv.scroll_y = (origin.1 - 40.0).clamp(0.0, sv.max_scroll_y);
+            }
+        }
+
+        let (vx, vy) = self.ann_to_screen_point(origin.0, origin.1);
+        let screen_font_size = (font_size / self.ann_scale_factor()).max(12.0);
+        self.select_annotation(index);
+        self.spawn_inline_text_editor(Some(index), vx, vy, &content, color, screen_font_size);
+        true
+    }
+
+    fn spawn_inline_text_editor(
+        &mut self,
+        editing_index: Option<usize>,
+        anchor_x: i32,
+        anchor_y: i32,
+        initial_text: &str,
+        color: RgbaColor,
+        font_size: f32,
+    ) {
+        if self.selection.is_none() {
+            return;
+        }
+        let mon = self.active_monitor_for_selection();
+        let (tw, th) = if initial_text.is_empty() {
+            ((152.0 * mon.scale()).round() as i32, 0)
+        } else {
+            measure_text(initial_text, font_size.round() as i32, false, Some(480))
+        };
+        let bounds =
+            compute_inline_text_bounds(anchor_x, anchor_y, tw, th, font_size, self.selection, 360);
+        let client_x = bounds.origin_x - self.capture.virtual_bounds.left;
+        let client_y = bounds.origin_y - self.capture.virtual_bounds.top;
 
         let class_edit: Vec<u16> = "EDIT\0".encode_utf16().collect();
         let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
@@ -829,8 +1305,8 @@ impl OverlayState {
                 WS_CHILD | WS_VISIBLE | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
                 client_x,
                 client_y,
-                init_w,
-                init_h,
+                bounds.width,
+                bounds.height,
                 self.hwnd,
                 std::ptr::null_mut(),
                 hinst,
@@ -867,28 +1343,42 @@ impl OverlayState {
             };
             let hbrush = CreateSolidBrush(bg_ref);
 
-            // Subclass the EDIT control to intercept Esc & Ctrl+Enter cleanly without breaking IME.
+            // Subclass the EDIT control to intercept Esc, Ctrl+Enter & wheel cleanly via PostMessageW.
             let prev_proc = SetWindowLongPtrW(
                 edit_hwnd,
                 GWLP_WNDPROC,
                 inline_edit_subclass_proc as *const () as usize as isize,
             );
             SetWindowLongPtrW(edit_hwnd, GWLP_USERDATA, prev_proc);
+
+            if !initial_text.is_empty() {
+                // Win32 multiline EDIT expects CRLF line breaks.
+                let crlf = initial_text.replace("\r\n", "\n").replace('\n', "\r\n");
+                let wide: Vec<u16> = crlf.encode_utf16().chain(std::iter::once(0)).collect();
+                let end_pos = wide.len().saturating_sub(1);
+                SetWindowTextW(edit_hwnd, wide.as_ptr());
+                SendMessageW(edit_hwnd, EM_SETSEL_MSG, end_pos, end_pos as LPARAM);
+                SendMessageW(edit_hwnd, EM_SCROLLCARET_MSG, 0, 0);
+            }
+
             SetFocus(edit_hwnd);
 
-            let ann_origin = self.screen_to_ann_point(vx, vy);
+            let ann_origin = self.screen_to_ann_point(bounds.origin_x, bounds.origin_y);
             let ann_font_size = font_size * self.ann_scale_factor();
 
             self.inline_text = Some(InlineTextEditor {
                 hwnd: edit_hwnd,
                 hfont,
                 hbrush,
-                origin_x: vx,
-                origin_y: vy,
+                editing_index,
+                anchor_x,
+                anchor_y,
+                origin_x: bounds.origin_x,
+                origin_y: bounds.origin_y,
                 ann_origin,
                 ann_font_size,
-                width: init_w,
-                height: init_h,
+                width: bounds.width,
+                height: bounds.height,
                 color,
                 font_size,
             });
@@ -956,13 +1446,17 @@ impl OverlayState {
             ToolbarAction::ToolMosaic => self.toggle_tool(AnnotationTool::Mosaic),
             ToolbarAction::Undo => {
                 self.commit_inline_text();
+                let prev_tool = self.selected_annotation_tool();
                 if self.history.undo().is_some() {
+                    self.reconcile_selection_after_history_change(prev_tool);
                     self.request_redraw();
                 }
             }
             ToolbarAction::Redo => {
                 self.commit_inline_text();
+                let prev_tool = self.selected_annotation_tool();
                 if self.history.redo().is_some() {
+                    self.reconcile_selection_after_history_change(prev_tool);
                     self.request_redraw();
                 }
             }
@@ -1037,6 +1531,9 @@ impl OverlayState {
             self.active_tool = None;
         } else {
             self.active_tool = Some(tool);
+            if self.selected_annotation_tool().is_some_and(|t| t != tool) {
+                self.selected_index = None;
+            }
         }
         self.recompute_bars();
         self.request_redraw();
@@ -1098,23 +1595,33 @@ impl OverlayState {
     }
 
     fn handle_subbar_click(&mut self, item: SubBarItem) {
+        let target_tool = self.subbar_tool();
         match item {
             SubBarItem::SizeSmall => {
-                if let Some(tool) = self.active_tool {
+                if let Some(tool) = target_tool {
                     self.tool_sizes.apply_preset(tool, SizePreset::Small);
                     self.wheel_accum.reset();
+                    if self.selected_annotation_tool() == Some(tool) && self.inline_text.is_none() {
+                        self.apply_selected_annotation_size(false);
+                    }
                 }
             }
             SubBarItem::SizeMedium => {
-                if let Some(tool) = self.active_tool {
+                if let Some(tool) = target_tool {
                     self.tool_sizes.apply_preset(tool, SizePreset::Medium);
                     self.wheel_accum.reset();
+                    if self.selected_annotation_tool() == Some(tool) && self.inline_text.is_none() {
+                        self.apply_selected_annotation_size(false);
+                    }
                 }
             }
             SubBarItem::SizeLarge => {
-                if let Some(tool) = self.active_tool {
+                if let Some(tool) = target_tool {
                     self.tool_sizes.apply_preset(tool, SizePreset::Large);
                     self.wheel_accum.reset();
+                    if self.selected_annotation_tool() == Some(tool) && self.inline_text.is_none() {
+                        self.apply_selected_annotation_size(false);
+                    }
                 }
             }
             SubBarItem::MosaicPixelate => self.mosaic_mode = MosaicMode::Pixelate,
@@ -1122,6 +1629,9 @@ impl OverlayState {
             SubBarItem::Color(idx) => {
                 if idx < ANNOTATION_PALETTE.len() {
                     self.color_idx = idx;
+                    if self.inline_text.is_none() {
+                        self.apply_selected_annotation_color(ANNOTATION_PALETTE[idx]);
+                    }
                 }
             }
         }
@@ -1184,7 +1694,11 @@ impl OverlayState {
                             .data_mut()
                             .copy_from_slice(&sv.pixmap.data()[src_off..src_off + copy_bytes]);
 
-                        for ann in self.history.items() {
+                        let editing_idx = self.inline_text.as_ref().and_then(|ed| ed.editing_index);
+                        for (idx, ann) in self.history.items().iter().enumerate() {
+                            if Some(idx) == editing_idx {
+                                continue;
+                            }
                             render_annotation(&mut slice, ann, 0, vis_y0, None);
                         }
                         if let Some(draft) = &self.active_draft {
@@ -1267,13 +1781,22 @@ impl OverlayState {
 
                     // 3. Render committed + in-progress annotations clipped cleanly to selection.
                     if self.selection.is_some() {
-                        for ann in self.history.items() {
+                        let editing_idx = self.inline_text.as_ref().and_then(|ed| ed.editing_index);
+                        for (idx, ann) in self.history.items().iter().enumerate() {
+                            if Some(idx) == editing_idx {
+                                continue;
+                            }
                             render_annotation(&mut self.frame_pixmap, ann, ox, oy, Some(sel));
                         }
                         if let Some(draft) = &self.active_draft {
                             render_annotation(&mut self.frame_pixmap, draft, ox, oy, Some(sel));
                         }
                     }
+                }
+
+                // 3b. Render secondary-editing selection border & control handles (overlay-only, never exported).
+                if self.selection.is_some() {
+                    self.render_selected_annotation_overlay(sel);
                 }
 
                 // 4. Crisp Limes Indigo selection border.
@@ -1356,19 +1879,49 @@ impl OverlayState {
             }
         }
 
-        // 7. Inline text edit border guide.
+        // 7. Inline text edit dashed border guide + top drag handle pill.
         if let Some(ed) = &self.inline_text {
+            let s = self.active_monitor_for_selection().scale();
             let lx = (ed.origin_x - ox) as f32;
             let ly = (ed.origin_y - oy) as f32;
-            stroke_rounded_rect(
+            let w = ed.width as f32;
+            let h = ed.height as f32;
+            if let Some(path) = build_rounded_rect_path(lx - 2.0, ly - 2.0, w + 4.0, h + 4.0, 4.0) {
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(51, 112, 255, 235));
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: (1.5 * s).max(1.2),
+                    dash: StrokeDash::new(vec![4.0 * s, 3.0 * s], 0.0),
+                    ..Stroke::default()
+                };
+                self.frame_pixmap
+                    .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+            // Subtle top drag strip pill so users immediately see they can drag while typing.
+            let pill_w = (36.0 * s).min((w - 16.0).max(20.0));
+            let pill_h = (7.0 * s).max(6.0);
+            let pill_x = lx + (w - pill_w) * 0.5;
+            let pill_y = ly - pill_h - 3.0 * s;
+            fill_rounded_rect(
                 &mut self.frame_pixmap,
-                lx - 2.0,
-                ly - 2.0,
-                ed.width as f32 + 4.0,
-                ed.height as f32 + 4.0,
-                4.0,
-                1.5,
-                Color::from_rgba8(51, 112, 255, 235),
+                pill_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                pill_h * 0.5,
+                Color::from_rgba8(51, 112, 255, 225),
+            );
+            let grip_w = (pill_w * 0.48).max(8.0);
+            let grip_h = (1.6 * s).max(1.2);
+            fill_rounded_rect(
+                &mut self.frame_pixmap,
+                pill_x + (pill_w - grip_w) * 0.5,
+                pill_y + (pill_h - grip_h) * 0.5,
+                grip_w,
+                grip_h,
+                grip_h * 0.5,
+                Color::from_rgba8(255, 255, 255, 225),
             );
         }
 
@@ -1405,6 +1958,165 @@ impl OverlayState {
         copy_pixmap_rgba_to_bgra(&self.frame_pixmap, self.backbuffer.as_bytes_mut());
     }
 
+    /// Draws crisp Snipaste-style selection border and drag handles for the currently selected
+    /// vector annotation. Strictly overlay-only (never invoked during PNG/clipboard/OCR/Pin export).
+    fn render_selected_annotation_overlay(&mut self, sel: ScreenRect) {
+        let Some(sel_idx) = self.selected_index else {
+            return;
+        };
+        if self.inline_text.as_ref().and_then(|ed| ed.editing_index) == Some(sel_idx) {
+            return;
+        }
+        let Some(ann) = self.history.items().get(sel_idx).cloned() else {
+            return;
+        };
+
+        let mon = self.active_monitor_for_selection();
+        let s = mon.scale();
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let vp_local = ScreenRect::new(
+            sel.left - ox - 14,
+            sel.top - oy - 14,
+            sel.right - ox + 14,
+            sel.bottom - oy + 14,
+        );
+        let dash = StrokeDash::new(vec![4.0 * s, 3.0 * s], 0.0);
+        let draw_handle = |pixmap: &mut Pixmap, lx: f32, ly: f32, r: f32| {
+            if !vp_local.contains(lx.round() as i32, ly.round() as i32) {
+                return;
+            }
+            let mut sh_pb = PathBuilder::new();
+            sh_pb.push_circle(lx, ly + 1.0 * s, r + 1.1 * s);
+            if let Some(p) = sh_pb.finish() {
+                let mut sp = Paint::default();
+                sp.set_color(Color::from_rgba8(15, 23, 42, 65));
+                sp.anti_alias = true;
+                pixmap.fill_path(&p, &sp, FillRule::Winding, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            pb.push_circle(lx, ly, r);
+            if let Some(p) = pb.finish() {
+                let mut fp = Paint::default();
+                fp.set_color(Color::WHITE);
+                fp.anti_alias = true;
+                pixmap.fill_path(&p, &fp, FillRule::Winding, Transform::identity(), None);
+                let mut rp = Paint::default();
+                rp.set_color(Color::from_rgba8(51, 112, 255, 255));
+                rp.anti_alias = true;
+                let st = Stroke {
+                    width: (1.75 * s).max(1.5),
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&p, &rp, &st, Transform::identity(), None);
+            }
+        };
+
+        match ann {
+            Annotation::Arrow { start, end, .. } => {
+                let (sx, sy) = self.ann_to_local_f32(start.0, start.1);
+                let (ex, ey) = self.ann_to_local_f32(end.0, end.1);
+                let hr = (5.0 * s).max(4.5);
+                draw_handle(&mut self.frame_pixmap, sx, sy, hr);
+                draw_handle(&mut self.frame_pixmap, ex, ey, hr);
+            }
+            Annotation::Rect { rect, .. } => {
+                let (lx0, ly0) = self.ann_to_local_f32(rect.left as f32, rect.top as f32);
+                let (lx1, ly1) = self.ann_to_local_f32(rect.right as f32, rect.bottom as f32);
+                let rw = (lx1 - lx0).max(1.0);
+                let rh = (ly1 - ly0).max(1.0);
+                if let Some(path) =
+                    build_rounded_rect_path(lx0 - 1.5, ly0 - 1.5, rw + 3.0, rh + 3.0, 2.0)
+                {
+                    let mut p = Paint::default();
+                    p.set_color(Color::from_rgba8(51, 112, 255, 195));
+                    p.anti_alias = true;
+                    let st = Stroke {
+                        width: (1.25 * s).max(1.0),
+                        dash: dash.clone(),
+                        ..Stroke::default()
+                    };
+                    self.frame_pixmap
+                        .stroke_path(&path, &p, &st, Transform::identity(), None);
+                }
+                let hr = (4.5 * s).max(4.0);
+                for h in ResizeHandle::ALL {
+                    let (ax, ay) = h.anchor_point(rect);
+                    let (hx, hy) = self.ann_to_local_f32(ax as f32, ay as f32);
+                    draw_handle(&mut self.frame_pixmap, hx, hy, hr);
+                }
+            }
+            Annotation::Text {
+                origin,
+                content,
+                font_size,
+                ..
+            } => {
+                let max_w = text_max_width_for_clip(origin, self.annotation_clip_rect());
+                let bounds = text_annotation_bounds(origin, &content, font_size, max_w);
+                let (lx0, ly0) = self.ann_to_local_f32(bounds.left as f32, bounds.top as f32);
+                let (lx1, ly1) = self.ann_to_local_f32(bounds.right as f32, bounds.bottom as f32);
+                if let Some(path) = build_rounded_rect_path(
+                    lx0,
+                    ly0,
+                    (lx1 - lx0).max(12.0),
+                    (ly1 - ly0).max(12.0),
+                    4.0,
+                ) {
+                    let mut p = Paint::default();
+                    p.set_color(Color::from_rgba8(51, 112, 255, 225));
+                    p.anti_alias = true;
+                    let st = Stroke {
+                        width: (1.5 * s).max(1.2),
+                        dash,
+                        ..Stroke::default()
+                    };
+                    self.frame_pixmap
+                        .stroke_path(&path, &p, &st, Transform::identity(), None);
+                }
+            }
+            Annotation::NumberBadge { center, radius, .. } => {
+                let (cx, cy) = self.ann_to_local_f32(center.0, center.1);
+                let view_r = if let Some(sv) = &self.stitched_view {
+                    radius * sv.view_scale
+                } else {
+                    radius
+                };
+                let ring_r = view_r.max(8.0) + 4.5 * s;
+                if vp_local.contains(cx.round() as i32, cy.round() as i32) {
+                    let mut halo_pb = PathBuilder::new();
+                    halo_pb.push_circle(cx, cy, ring_r + 1.5 * s);
+                    if let Some(p) = halo_pb.finish() {
+                        let mut hp = Paint::default();
+                        hp.set_color(Color::from_rgba8(51, 112, 255, 48));
+                        hp.anti_alias = true;
+                        self.frame_pixmap.fill_path(
+                            &p,
+                            &hp,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                    let mut pb = PathBuilder::new();
+                    pb.push_circle(cx, cy, ring_r);
+                    if let Some(p) = pb.finish() {
+                        let mut rp = Paint::default();
+                        rp.set_color(Color::from_rgba8(51, 112, 255, 235));
+                        rp.anti_alias = true;
+                        let st = Stroke {
+                            width: (1.75 * s).max(1.5),
+                            ..Stroke::default()
+                        };
+                        self.frame_pixmap
+                            .stroke_path(&p, &rp, &st, Transform::identity(), None);
+                    }
+                }
+            }
+            Annotation::Mosaic { .. } => {}
+        }
+    }
+
     fn render_size_badge(&mut self, sel: ScreenRect, mon: MonitorInfo) {
         let ox = self.capture.virtual_bounds.left;
         let oy = self.capture.virtual_bounds.top;
@@ -1432,7 +2144,7 @@ impl OverlayState {
 
         let bx = sel.left.clamp(
             mon.bounds.left + gap,
-            (mon.bounds.right - gap - badge_w).max(mon.bounds.left),
+            (mon.bounds.right - gap - badge_w).max(mon.bounds.left + gap),
         );
         let by = if sel.top - gap - badge_h >= mon.bounds.top + 4 {
             sel.top - gap - badge_h
@@ -1669,8 +2381,10 @@ impl OverlayState {
                         SubBarItem::SizeMedium => SizePreset::Medium,
                         _ => SizePreset::Large,
                     };
-                    let active =
-                        self.active_tool.map(|t| self.tool_sizes.nearest_preset(t)) == Some(preset);
+                    let active = self
+                        .subbar_tool()
+                        .map(|t| self.tool_sizes.nearest_preset(t))
+                        == Some(preset);
                     if active {
                         fill_rounded_rect(
                             &mut self.frame_pixmap,
@@ -1828,7 +2542,7 @@ impl OverlayState {
         }
 
         // Compact numeric value readout pill next to the S/M/L quick dots.
-        if let Some(tool) = self.active_tool {
+        if let Some(tool) = self.subbar_tool() {
             let vr = sb.value_rect;
             let vrx = (vr.left - ox) as f32;
             let vry = (vr.top - oy) as f32;
@@ -2387,7 +3101,7 @@ impl OverlayState {
     fn handle_left_button_up(&mut self, vx: i32, vy: i32) {
         self.cursor_x = vx;
         self.cursor_y = vy;
-        match self.mode {
+        match self.mode.clone() {
             InteractionMode::DraggingSelection { start_x, start_y } => {
                 let dragged = ScreenRect::from_points(start_x, start_y, vx, vy)
                     .clamp_to(self.capture.virtual_bounds);
@@ -2407,11 +3121,32 @@ impl OverlayState {
                 }
                 self.request_redraw();
             }
-            InteractionMode::MovingSelection { .. }
-            | InteractionMode::ResizingSelection { .. }
-            | InteractionMode::DraggingBadge { .. } => {
+            InteractionMode::MovingSelection { .. } | InteractionMode::ResizingSelection { .. } => {
                 self.mode = InteractionMode::Ready;
                 self.recompute_bars();
+                self.request_redraw();
+            }
+            InteractionMode::DraggingAnnotation {
+                before_snapshot, ..
+            }
+            | InteractionMode::DraggingAnnotationHandle {
+                before_snapshot, ..
+            } => {
+                let _ = self.history.commit_snapshot(before_snapshot);
+                self.mode = InteractionMode::Ready;
+                self.recompute_bars();
+                self.request_redraw();
+            }
+            InteractionMode::DraggingInlineText { .. } => {
+                self.mode = InteractionMode::Ready;
+                if let Some(ed) = &self.inline_text
+                    && !ed.hwnd.is_null()
+                {
+                    // SAFETY: Returns keyboard focus to the live child EDIT control after repositioning.
+                    unsafe {
+                        SetFocus(ed.hwnd);
+                    }
+                }
                 self.request_redraw();
             }
             InteractionMode::DrawingAnnotation => {
@@ -2427,7 +3162,12 @@ impl OverlayState {
                         _ => true,
                     };
                     if valid {
+                        let is_vector = !matches!(draft, Annotation::Mosaic { .. });
                         self.history.push(draft);
+                        if is_vector {
+                            self.selected_index = self.history.items().len().checked_sub(1);
+                            self.recompute_bars();
+                        }
                     }
                 }
                 self.mode = InteractionMode::Ready;
@@ -2438,7 +3178,7 @@ impl OverlayState {
     }
 
     fn handle_capture_lost(&mut self) {
-        match self.mode {
+        match self.mode.clone() {
             InteractionMode::DraggingSelection { .. } => {
                 if self
                     .selection
@@ -2457,11 +3197,24 @@ impl OverlayState {
                 self.mode = InteractionMode::Ready;
                 self.request_redraw();
             }
-            InteractionMode::MovingSelection { .. }
-            | InteractionMode::ResizingSelection { .. }
-            | InteractionMode::DraggingBadge { .. } => {
+            InteractionMode::MovingSelection { .. } | InteractionMode::ResizingSelection { .. } => {
                 self.mode = InteractionMode::Ready;
                 self.recompute_bars();
+                self.request_redraw();
+            }
+            InteractionMode::DraggingAnnotation {
+                before_snapshot, ..
+            }
+            | InteractionMode::DraggingAnnotationHandle {
+                before_snapshot, ..
+            } => {
+                let _ = self.history.commit_snapshot(before_snapshot);
+                self.mode = InteractionMode::Ready;
+                self.recompute_bars();
+                self.request_redraw();
+            }
+            InteractionMode::DraggingInlineText { .. } => {
+                self.mode = InteractionMode::Ready;
                 self.request_redraw();
             }
             InteractionMode::Hover | InteractionMode::Ready => {}
@@ -2469,6 +3222,8 @@ impl OverlayState {
     }
 
     fn update_cursor_shape(&self) {
+        let mon = self.active_monitor_for_selection();
+        let s = mon.scale();
         let cur_id = if let Some(tb) = &self.toolbar_layout
             && tb.hit_test(self.cursor_x, self.cursor_y).is_some()
         {
@@ -2477,10 +3232,36 @@ impl OverlayState {
             && sb.hit_test(self.cursor_x, self.cursor_y).is_some()
         {
             IDC_HAND
+        } else if matches!(self.mode, InteractionMode::DraggingInlineText { .. })
+            || self
+                .inline_text
+                .as_ref()
+                .is_some_and(|ed| ed.hit_drag_border(self.cursor_x, self.cursor_y, s))
+        {
+            IDC_SIZEALL
         } else if let Some(sel) = self.selection {
-            let mon = self.active_monitor_for_selection();
-            let hit_r = (7.0 * mon.scale()).round() as i32;
-            if !self.is_stitched_review()
+            let hit_r = (7.0 * s).round() as i32;
+            let (ax, ay) = self.screen_to_ann_point(self.cursor_x, self.cursor_y);
+            let ann_scale = self.ann_scale_factor();
+            let handle_r = 7.5 * s * ann_scale;
+            let ann_tol = 6.5 * s * ann_scale;
+            let selected_handle = self
+                .selected_index
+                .and_then(|i| self.history.items().get(i))
+                .filter(|ann| self.active_tool.is_none() || self.active_tool == Some(ann.tool()))
+                .and_then(|ann| hit_test_annotation_handle(ann, ax, ay, handle_r));
+
+            if let Some(h) = selected_handle {
+                match h {
+                    AnnotationHandle::ArrowStart | AnnotationHandle::ArrowEnd => IDC_HAND,
+                    AnnotationHandle::Rect(rh) => match rh {
+                        ResizeHandle::NorthWest | ResizeHandle::SouthEast => IDC_SIZENWSE,
+                        ResizeHandle::NorthEast | ResizeHandle::SouthWest => IDC_SIZENESW,
+                        ResizeHandle::North | ResizeHandle::South => IDC_SIZENS,
+                        ResizeHandle::East | ResizeHandle::West => IDC_SIZEWE,
+                    },
+                }
+            } else if !self.is_stitched_review()
                 && let Some(h) = hit_test_resize_handle(sel, self.cursor_x, self.cursor_y, hit_r)
             {
                 match h {
@@ -2490,16 +3271,30 @@ impl OverlayState {
                     ResizeHandle::East | ResizeHandle::West => IDC_SIZEWE,
                 }
             } else if sel.contains(self.cursor_x, self.cursor_y) {
-                match self.active_tool {
-                    None => {
-                        if self.is_stitched_review() {
-                            IDC_ARROW
-                        } else {
-                            IDC_SIZEALL
+                let over_existing = self.active_tool != Some(AnnotationTool::Mosaic)
+                    && hit_test_annotation(
+                        self.history.items(),
+                        ax,
+                        ay,
+                        ann_tol,
+                        self.active_tool,
+                        self.annotation_clip_rect(),
+                    )
+                    .is_some();
+                if over_existing {
+                    IDC_SIZEALL
+                } else {
+                    match self.active_tool {
+                        None => {
+                            if self.is_stitched_review() {
+                                IDC_ARROW
+                            } else {
+                                IDC_SIZEALL
+                            }
                         }
+                        Some(AnnotationTool::Text) => IDC_IBEAM,
+                        Some(_) => IDC_CROSS,
                     }
-                    Some(AnnotationTool::Text) => IDC_IBEAM,
-                    Some(_) => IDC_CROSS,
                 }
             } else {
                 IDC_ARROW
@@ -2538,15 +3333,34 @@ unsafe extern "system" fn inline_edit_subclass_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        inline_edit_subclass_proc_inner(hwnd, msg, wparam, lparam)
+    }));
+    match res {
+        Ok(ret) => ret,
+        Err(payload) => {
+            let reason = super::panic_payload_to_string(&*payload);
+            tracing::error!(msg, %reason, "panic caught in screenshot inline_edit_subclass_proc");
+            0
+        }
+    }
+}
+
+unsafe fn inline_edit_subclass_proc_inner(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     let prev = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
-    let parent = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd) };
+    let parent = unsafe { GetParent(hwnd) };
     match msg {
         WM_KEYDOWN => {
             let vk = wparam as i32;
             if vk == VK_ESCAPE as i32 {
                 if !parent.is_null() {
                     unsafe {
-                        SendMessageW(parent, WM_CANCEL_INLINE_TEXT, 0, 0);
+                        PostMessageW(parent, WM_CANCEL_INLINE_TEXT, 0, 0);
                     }
                 }
                 return 0;
@@ -2554,7 +3368,7 @@ unsafe extern "system" fn inline_edit_subclass_proc(
             if vk == VK_RETURN as i32 && is_key_down(VK_CONTROL as i32) {
                 if !parent.is_null() {
                     unsafe {
-                        SendMessageW(parent, WM_COMMIT_INLINE_TEXT, 0, 0);
+                        PostMessageW(parent, WM_COMMIT_INLINE_TEXT, 0, 0);
                     }
                 }
                 return 0;
@@ -2567,10 +3381,10 @@ unsafe extern "system" fn inline_edit_subclass_proc(
             }
         }
         WM_MOUSEWHEEL => {
-            // Forward mouse wheel while editing text to the overlay so font size updates live.
+            // Forward mouse wheel asynchronously to the overlay so font size updates live without reentrancy.
             if !parent.is_null() {
                 unsafe {
-                    SendMessageW(parent, WM_MOUSEWHEEL, wparam, lparam);
+                    PostMessageW(parent, WM_MOUSEWHEEL, wparam, lparam);
                 }
                 return 0;
             }
@@ -2586,35 +3400,10 @@ unsafe extern "system" fn inline_edit_subclass_proc(
     };
     let ret = unsafe { CallWindowProcW(prev_fn, hwnd, msg, wparam, lparam) };
 
-    // Auto-grow the inline EDIT control neatly after text input.
-    if matches!(msg, WM_CHAR | WM_KEYDOWN) && !parent.is_null() {
-        let state_ptr = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut OverlayState };
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            if let Some(ed) = &mut state.inline_text {
-                let text = ed.read_text();
-                let (tw, th) = measure_text(&text, ed.font_size.round() as i32, false, Some(480));
-                let sel_max_w = state
-                    .selection
-                    .map(|s| (s.right - ed.origin_x - 4).clamp(120, 480))
-                    .unwrap_or(480);
-                let sel_max_h = state
-                    .selection
-                    .map(|s| (s.bottom - ed.origin_y - 4).clamp(32, 320))
-                    .unwrap_or(280);
-                let next_w = (tw + 28).clamp(120, sel_max_w);
-                let next_h = (th + 14).clamp((ed.font_size * 1.55) as i32, sel_max_h);
-                if next_w != ed.width || next_h != ed.height {
-                    ed.width = next_w;
-                    ed.height = next_h;
-                    let cx = ed.origin_x - state.capture.virtual_bounds.left;
-                    let cy = ed.origin_y - state.capture.virtual_bounds.top;
-                    unsafe {
-                        MoveWindow(ed.hwnd, cx, cy, next_w, next_h, 1);
-                    }
-                    state.request_redraw();
-                }
-            }
+    // Post async resize request instead of synchronously accessing parent `&mut OverlayState`.
+    if matches!(msg, WM_CHAR | WM_KEYDOWN | WM_IME_CHAR_MSG) && !parent.is_null() {
+        unsafe {
+            PostMessageW(parent, WM_RESIZE_INLINE_TEXT, 0, 0);
         }
     }
 
@@ -2627,6 +3416,44 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        overlay_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }));
+    match res {
+        Ok(ret) => ret,
+        Err(payload) => {
+            let reason = super::panic_payload_to_string(&*payload);
+            tracing::error!(msg, %reason, "panic caught in screenshot overlay_wnd_proc");
+            let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayState };
+            if !state_ptr.is_null() {
+                // SAFETY: `overlay_wnd_proc_inner` unwound; `state_ptr` remains owned by `run_overlay_state_loop`.
+                unsafe {
+                    let state = &mut *state_ptr;
+                    let _ = state.inline_text.take();
+                    if state.outcome.is_none() {
+                        state.outcome = Some(OverlayOutcome::Cancelled);
+                    }
+                    state.hwnd = std::ptr::null_mut();
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+            }
+            if msg != WM_DESTROY {
+                unsafe {
+                    KillTimer(hwnd, TIMER_TOAST_CLEAR);
+                    KillTimer(hwnd, TIMER_SIZE_HUD_CLEAR);
+                    if GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
+                    DestroyWindow(hwnd);
+                    PostQuitMessage(0);
+                }
+            }
+            0
+        }
+    }
+}
+
+unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayState };
     if state_ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -2656,12 +3483,30 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_COMMAND => {
+            let notif = ((wparam >> 16) & 0xFFFF) as u32;
+            if notif == EN_CHANGE_CODE
+                && state
+                    .inline_text
+                    .as_ref()
+                    .is_some_and(|ed| ed.hwnd == lparam as HWND)
+            {
+                unsafe {
+                    PostMessageW(hwnd, WM_RESIZE_INLINE_TEXT, 0, 0);
+                }
+            }
+            0
+        }
         WM_COMMIT_INLINE_TEXT => {
             state.commit_inline_text();
             0
         }
         WM_CANCEL_INLINE_TEXT => {
             state.cancel_inline_text();
+            0
+        }
+        WM_RESIZE_INLINE_TEXT => {
+            state.resize_inline_text_editor();
             0
         }
         WM_TIMER => {
@@ -2705,7 +3550,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             state.cursor_x = vx;
             state.cursor_y = vy;
 
-            match state.mode {
+            match state.mode.clone() {
                 InteractionMode::Hover => {
                     let snap = pick_snap_rect(
                         &state.capture.window_rects,
@@ -2756,11 +3601,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                     let (ax, ay) = state.screen_to_ann_point(vx, vy);
                     let anchor_x = state.rect_anchor_ann.0;
                     let anchor_y = state.rect_anchor_ann.1;
+                    let shift = is_key_down(VK_SHIFT as i32);
                     if let Some(draft) = &mut state.active_draft {
                         match draft {
                             Annotation::Rect { rect, .. } => {
                                 let (mut ex, mut ey) = (ax, ay);
-                                if is_key_down(VK_SHIFT as i32) {
+                                if shift {
                                     let dx = ex - anchor_x;
                                     let dy = ey - anchor_y;
                                     let side = dx.abs().max(dy.abs());
@@ -2774,8 +3620,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                                     ey.round() as i32,
                                 );
                             }
-                            Annotation::Arrow { end, .. } => {
-                                *end = (ax, ay);
+                            Annotation::Arrow { start, end, .. } => {
+                                *end = if shift {
+                                    snap_arrow_angle_15(*start, (ax, ay))
+                                } else {
+                                    (ax, ay)
+                                };
                             }
                             Annotation::Mosaic { points, .. } => {
                                 let should_push = points
@@ -2795,18 +3645,121 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                     state.request_redraw();
                 }
-                InteractionMode::DraggingBadge {
+                InteractionMode::DraggingAnnotation {
                     index,
-                    offset_x,
-                    offset_y,
+                    start_ann,
+                    orig,
+                    ..
                 } => {
                     let (ax, ay) = state.screen_to_ann_point(vx, vy);
-                    if let Some(Annotation::NumberBadge { center, .. }) =
-                        state.history.items_mut().get_mut(index)
-                    {
-                        *center = (ax - offset_x, ay - offset_y);
+                    let clip = state.annotation_clip_rect();
+                    let mut next = orig;
+                    next.translate_clamped(ax - start_ann.0, ay - start_ann.1, clip);
+                    if let Some(slot) = state.history.items_mut().get_mut(index) {
+                        *slot = next;
                         state.request_redraw();
                     }
+                }
+                InteractionMode::DraggingAnnotationHandle {
+                    index,
+                    handle,
+                    orig,
+                    ..
+                } => {
+                    let (ax, ay) = state.screen_to_ann_point(vx, vy);
+                    let shift = is_key_down(VK_SHIFT as i32);
+                    let clip = state
+                        .annotation_clip_rect()
+                        .unwrap_or(state.capture.virtual_bounds);
+                    let mut next = orig;
+                    match (&mut next, handle) {
+                        (Annotation::Arrow { start, end, .. }, AnnotationHandle::ArrowStart) => {
+                            let target = (
+                                ax.clamp(clip.left as f32, clip.right.max(clip.left) as f32),
+                                ay.clamp(clip.top as f32, clip.bottom.max(clip.top) as f32),
+                            );
+                            *start = if shift {
+                                snap_arrow_angle_15(*end, target)
+                            } else {
+                                target
+                            };
+                        }
+                        (Annotation::Arrow { start, end, .. }, AnnotationHandle::ArrowEnd) => {
+                            let target = (
+                                ax.clamp(clip.left as f32, clip.right.max(clip.left) as f32),
+                                ay.clamp(clip.top as f32, clip.bottom.max(clip.top) as f32),
+                            );
+                            *end = if shift {
+                                snap_arrow_angle_15(*start, target)
+                            } else {
+                                target
+                            };
+                        }
+                        (Annotation::Rect { rect, .. }, AnnotationHandle::Rect(rh)) => {
+                            *rect = resize_rect_annotation_with_handle(
+                                *rect,
+                                rh,
+                                ax.round() as i32,
+                                ay.round() as i32,
+                                clip,
+                                6,
+                                shift,
+                            );
+                        }
+                        _ => {}
+                    }
+                    if let Some(slot) = state.history.items_mut().get_mut(index) {
+                        *slot = next;
+                        state.request_redraw();
+                    }
+                }
+                InteractionMode::DraggingInlineText { offset_x, offset_y } => {
+                    let sel = state.selection;
+                    let vleft = state.capture.virtual_bounds.left;
+                    let vtop = state.capture.virtual_bounds.top;
+                    if let Some(ed) = &mut state.inline_text {
+                        let desired_x = vx - offset_x;
+                        let desired_y = vy - offset_y;
+                        let bounds = compute_inline_text_bounds(
+                            desired_x,
+                            desired_y,
+                            ed.width.saturating_sub(28),
+                            ed.height.saturating_sub(14),
+                            ed.font_size,
+                            sel,
+                            360,
+                        );
+                        ed.anchor_x = bounds.origin_x;
+                        ed.anchor_y = bounds.origin_y;
+                        ed.origin_x = bounds.origin_x;
+                        ed.origin_y = bounds.origin_y;
+                        if !ed.hwnd.is_null() {
+                            unsafe {
+                                MoveWindow(
+                                    ed.hwnd,
+                                    bounds.origin_x - vleft,
+                                    bounds.origin_y - vtop,
+                                    ed.width,
+                                    ed.height,
+                                    1,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(ed) = &mut state.inline_text {
+                        let (ox, oy) = (ed.origin_x, ed.origin_y);
+                        let ann_origin =
+                            if let (Some(sv), Some(vp)) = (&state.stitched_view, state.selection) {
+                                (
+                                    (ox - vp.left) as f32 / sv.view_scale,
+                                    (oy - vp.top) as f32 / sv.view_scale + sv.scroll_y,
+                                )
+                            } else {
+                                (ox as f32, oy as f32)
+                            };
+                        ed.ann_origin = ann_origin;
+                    }
+                    state.request_redraw();
                 }
                 InteractionMode::Ready => {
                     let next_tb = state
@@ -2858,8 +3811,19 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return 0;
             }
 
-            // Clicking anywhere else commits an open inline text editor first.
-            if state.inline_text.is_some() {
+            // While inline text is open, dragging its top grip/border moves it live without committing.
+            if let Some(ed) = &state.inline_text {
+                let s = state.active_monitor_for_selection().scale();
+                if ed.hit_drag_border(vx, vy, s) {
+                    state.mode = InteractionMode::DraggingInlineText {
+                        offset_x: vx - ed.origin_x,
+                        offset_y: vy - ed.origin_y,
+                    };
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    return 0;
+                }
                 state.commit_inline_text();
                 if state.active_tool != Some(AnnotationTool::Text) {
                     return 0;
@@ -2881,7 +3845,34 @@ unsafe extern "system" fn overlay_wnd_proc(
                 InteractionMode::Ready => {
                     if let Some(sel) = state.selection {
                         let mon = state.active_monitor_for_selection();
-                        let hit_r = (7.0 * mon.scale()).round() as i32;
+                        let s_mon = mon.scale();
+                        let ann_scale = state.ann_scale_factor();
+                        let (ax, ay) = state.screen_to_ann_point(vx, vy);
+                        let handle_r = 7.5 * s_mon * ann_scale;
+                        let ann_tol = 6.5 * s_mon * ann_scale;
+
+                        // 1. Selected annotation handle takes highest priority (never spawns a duplicate).
+                        if let Some(sel_idx) = state.selected_index
+                            && let Some(orig) = state.history.items().get(sel_idx).cloned()
+                            && (state.active_tool.is_none()
+                                || state.active_tool == Some(orig.tool()))
+                            && let Some(handle) =
+                                hit_test_annotation_handle(&orig, ax, ay, handle_r)
+                        {
+                            state.mode = InteractionMode::DraggingAnnotationHandle {
+                                index: sel_idx,
+                                handle,
+                                orig,
+                                before_snapshot: state.history.snapshot(),
+                            };
+                            unsafe {
+                                SetCapture(hwnd);
+                            }
+                            return 0;
+                        }
+
+                        // 2. Selection box 8-direction resize handles (desktop capture mode only).
+                        let hit_r = (7.0 * s_mon).round() as i32;
                         if !state.is_stitched_review()
                             && let Some(handle) = hit_test_resize_handle(sel, vx, vy, hit_r)
                         {
@@ -2896,10 +3887,49 @@ unsafe extern "system" fn overlay_wnd_proc(
                         }
 
                         if sel.contains(vx, vy) {
+                            // 3. Existing annotation body hit (same tool when a tool is active, or any vector tool when idle).
+                            if state.active_tool != Some(AnnotationTool::Mosaic)
+                                && let Some(hit_idx) = hit_test_annotation(
+                                    state.history.items(),
+                                    ax,
+                                    ay,
+                                    ann_tol,
+                                    state.active_tool,
+                                    state.annotation_clip_rect(),
+                                )
+                            {
+                                state.select_annotation(hit_idx);
+                                if let Some(orig) = state.history.items().get(hit_idx).cloned() {
+                                    if let Some(handle) =
+                                        hit_test_annotation_handle(&orig, ax, ay, handle_r)
+                                    {
+                                        state.mode = InteractionMode::DraggingAnnotationHandle {
+                                            index: hit_idx,
+                                            handle,
+                                            orig,
+                                            before_snapshot: state.history.snapshot(),
+                                        };
+                                    } else {
+                                        state.mode = InteractionMode::DraggingAnnotation {
+                                            index: hit_idx,
+                                            start_ann: (ax, ay),
+                                            orig,
+                                            before_snapshot: state.history.snapshot(),
+                                        };
+                                    }
+                                    unsafe {
+                                        SetCapture(hwnd);
+                                    }
+                                }
+                                state.request_redraw();
+                                return 0;
+                            }
+
+                            // 4. Blank click inside selection: create new annotation or move selection.
                             if let Some(tool) = state.active_tool {
-                                let s = mon.scale() * state.ann_scale_factor();
+                                state.clear_selection();
+                                let s = s_mon * ann_scale;
                                 let color = state.current_color();
-                                let (ax, ay) = state.screen_to_ann_point(vx, vy);
                                 match tool {
                                     AnnotationTool::Rect => {
                                         state.rect_anchor_ann = (ax, ay);
@@ -2940,44 +3970,39 @@ unsafe extern "system" fn overlay_wnd_proc(
                                         }
                                     }
                                     AnnotationTool::Number => {
-                                        if let Some(idx) = state.history.hit_test_badge(ax, ay) {
-                                            if let Some(Annotation::NumberBadge {
-                                                center, ..
-                                            }) = state.history.items().get(idx)
-                                            {
-                                                state.mode = InteractionMode::DraggingBadge {
-                                                    index: idx,
-                                                    offset_x: ax - center.0,
-                                                    offset_y: ay - center.1,
-                                                };
-                                                unsafe {
-                                                    SetCapture(hwnd);
-                                                }
-                                            }
-                                        } else {
-                                            let num = state.history.next_badge_number();
-                                            state.history.push(Annotation::NumberBadge {
-                                                center: (ax, ay),
-                                                number: num,
-                                                color,
-                                                radius: state.tool_sizes.badge_radius(s),
-                                            });
-                                            state.request_redraw();
-                                        }
+                                        let num = state.history.next_badge_number();
+                                        state.history.push(Annotation::NumberBadge {
+                                            center: (ax, ay),
+                                            number: num,
+                                            color,
+                                            radius: state.tool_sizes.badge_radius(s),
+                                        });
+                                        state.selected_index =
+                                            state.history.items().len().checked_sub(1);
+                                        state.recompute_bars();
+                                        state.request_redraw();
                                     }
                                     AnnotationTool::Text => {
                                         state.spawn_inline_text_at(vx, vy);
                                     }
                                 }
-                            } else if !state.is_stitched_review() {
-                                state.mode = InteractionMode::MovingSelection {
-                                    last_x: vx,
-                                    last_y: vy,
-                                };
-                                unsafe {
-                                    SetCapture(hwnd);
+                            } else {
+                                state.clear_selection();
+                                if !state.is_stitched_review() {
+                                    state.mode = InteractionMode::MovingSelection {
+                                        last_x: vx,
+                                        last_y: vy,
+                                    };
+                                    unsafe {
+                                        SetCapture(hwnd);
+                                    }
+                                } else {
+                                    state.request_redraw();
                                 }
                             }
+                        } else if state.selected_index.is_some() {
+                            state.clear_selection();
+                            state.request_redraw();
                         }
                     }
                 }
@@ -3008,14 +4033,41 @@ unsafe extern "system" fn overlay_wnd_proc(
                     .subbar_layout
                     .as_ref()
                     .is_some_and(|sb| sb.bar_rect.contains(vx, vy))
+                || state.inline_text.is_some()
             {
                 return 0;
             }
-            if state.active_tool.is_none()
-                && state.inline_text.is_none()
-                && state.selection.is_some_and(|sel| sel.contains(vx, vy))
-            {
-                state.execute_action(ToolbarAction::CopyPrimary);
+            if state.selection.is_some_and(|sel| sel.contains(vx, vy)) {
+                let mon = state.active_monitor_for_selection();
+                let ann_tol = 6.5 * mon.scale() * state.ann_scale_factor();
+                let (ax, ay) = state.screen_to_ann_point(vx, vy);
+                // Double-clicking a Text annotation re-opens inline editing in place.
+                if (state.active_tool.is_none() || state.active_tool == Some(AnnotationTool::Text))
+                    && let Some(hit_idx) = hit_test_annotation(
+                        state.history.items(),
+                        ax,
+                        ay,
+                        ann_tol,
+                        Some(AnnotationTool::Text),
+                        state.annotation_clip_rect(),
+                    )
+                {
+                    let _ = state.open_inline_text_for_existing(hit_idx);
+                    return 0;
+                }
+                if state.active_tool.is_none()
+                    && hit_test_annotation(
+                        state.history.items(),
+                        ax,
+                        ay,
+                        ann_tol,
+                        None,
+                        state.annotation_clip_rect(),
+                    )
+                    .is_none()
+                {
+                    state.execute_action(ToolbarAction::CopyPrimary);
+                }
             }
             0
         }
@@ -3033,8 +4085,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return 0;
             }
             if state.is_stitched_review() {
-                // In stitched long-image review, right-click safely deactivates the active tool without discarding the stitched image.
-                if state.active_tool.is_some() {
+                // In stitched long-image review, right-click safely deselects annotation or tool without discarding image.
+                if state.selected_index.is_some() || state.active_tool.is_some() {
+                    state.selected_index = None;
                     state.active_tool = None;
                     state.wheel_accum.reset();
                     state.clear_size_hud();
@@ -3048,6 +4101,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             if state.selection.is_some() {
                 state.selection = None;
                 state.active_tool = None;
+                state.selected_index = None;
                 state.wheel_accum.reset();
                 state.clear_size_hud();
                 state.history.clear();
@@ -3073,9 +4127,13 @@ unsafe extern "system" fn overlay_wnd_proc(
             let ctrl = is_key_down(VK_CONTROL as i32);
             let shift = is_key_down(VK_SHIFT as i32);
 
+            // Graded Escape: cancel inline text edit -> deselect annotation -> cancel screenshot.
             if vk == VK_ESCAPE as i32 {
                 if state.inline_text.is_some() {
                     state.cancel_inline_text();
+                } else if state.selected_index.is_some() {
+                    state.clear_selection();
+                    state.request_redraw();
                 } else {
                     state.finish_with(OverlayOutcome::Cancelled);
                 }
@@ -3084,6 +4142,15 @@ unsafe extern "system" fn overlay_wnd_proc(
 
             if vk == VK_RETURN as i32 && state.selection.is_some() && state.inline_text.is_none() {
                 state.execute_action(ToolbarAction::CopyPrimary);
+                return 0;
+            }
+
+            // Delete / Backspace deletes the selected annotation (undoable via Ctrl+Z).
+            if matches!(vk, x if x == VK_DELETE as i32 || x == VK_BACK as i32)
+                && state.inline_text.is_none()
+                && state.selected_index.is_some()
+            {
+                state.delete_selected_annotation();
                 return 0;
             }
 
@@ -3115,7 +4182,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return 0;
             }
 
-            // Single-key tool switching & pixel nudging (or vertical scrolling in stitched review).
+            // Single-key tool switching & pixel nudging (annotation first if selected, else selection / scroll).
             if state.selection.is_some() && state.inline_text.is_none() {
                 let step = if shift { 10 } else { 1 };
                 match vk {
@@ -3133,16 +4200,24 @@ unsafe extern "system" fn overlay_wnd_proc(
                     x if x == VK_NEXT as i32 && state.is_stitched_review() => {
                         state.scroll_stitched_by(360.0);
                     }
-                    x if x == VK_LEFT as i32 && !state.is_stitched_review() => {
-                        if let Some(sel) = state.selection {
+                    x if x == VK_LEFT as i32 => {
+                        if state.selected_index.is_some() {
+                            state.nudge_selected_annotation(-(step as f32), 0.0);
+                        } else if !state.is_stitched_review()
+                            && let Some(sel) = state.selection
+                        {
                             state.selection =
                                 Some(sel.move_clamped(-step, 0, state.capture.virtual_bounds));
                             state.recompute_bars();
                             state.request_redraw();
                         }
                     }
-                    x if x == VK_RIGHT as i32 && !state.is_stitched_review() => {
-                        if let Some(sel) = state.selection {
+                    x if x == VK_RIGHT as i32 => {
+                        if state.selected_index.is_some() {
+                            state.nudge_selected_annotation(step as f32, 0.0);
+                        } else if !state.is_stitched_review()
+                            && let Some(sel) = state.selection
+                        {
                             state.selection =
                                 Some(sel.move_clamped(step, 0, state.capture.virtual_bounds));
                             state.recompute_bars();
@@ -3150,7 +4225,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                         }
                     }
                     x if x == VK_UP as i32 => {
-                        if state.is_stitched_review() {
+                        if state.selected_index.is_some() {
+                            state.nudge_selected_annotation(0.0, -(step as f32));
+                        } else if state.is_stitched_review() {
                             state.scroll_stitched_by(-96.0);
                         } else if let Some(sel) = state.selection {
                             state.selection =
@@ -3160,7 +4237,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                         }
                     }
                     x if x == VK_DOWN as i32 => {
-                        if state.is_stitched_review() {
+                        if state.selected_index.is_some() {
+                            state.nudge_selected_annotation(0.0, step as f32);
+                        } else if state.is_stitched_review() {
                             state.scroll_stitched_by(96.0);
                         } else if let Some(sel) = state.selection {
                             state.selection =
@@ -3753,5 +4832,160 @@ mod tests {
         state.handle_mouse_wheel(sb_center.0, sb_center.1, 120, false);
         assert!((state.stitched_view.as_ref().unwrap().scroll_y - scroll_after_plain).abs() < 1e-3);
         assert!((state.tool_sizes.stroke_width_dp - (initial_stroke + 1.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn inline_text_bounds_never_panic_across_dpis_and_bottom_edges() {
+        let sel = ScreenRect::new(100, 80, 900, 560);
+        for dpi in [96u32, 144, 192] {
+            let scale = dpi as f32 / 96.0;
+            for dp_font in [12.0_f32, 22.0, 32.0, 72.0] {
+                let font_px = dp_font * scale;
+                for dist_from_bottom in 0..=60 {
+                    for text_h in [0, 18, 48, 120, 420] {
+                        let anchor_y = sel.bottom - dist_from_bottom;
+                        let anchor_x = sel.right - 20;
+                        let b = compute_inline_text_bounds(
+                            anchor_x,
+                            anchor_y,
+                            240,
+                            text_h,
+                            font_px,
+                            Some(sel),
+                            360,
+                        );
+                        assert!(b.width >= 120);
+                        assert!(b.height >= ((font_px * 1.55).round() as i32).max(28));
+                        assert!(b.origin_x >= sel.left + 4);
+                        assert!(b.origin_y >= sel.top + 4);
+                        assert!(b.origin_x + b.width <= sel.right - 4);
+                        assert!(b.origin_y + b.height <= sel.bottom - 4);
+                    }
+                }
+            }
+        }
+
+        // Tiny selection smaller than minimum width/height still computes cleanly with zero panic.
+        let tiny_sel = ScreenRect::new(50, 50, 90, 70);
+        let b = compute_inline_text_bounds(88, 68, 200, 150, 48.0, Some(tiny_sel), 320);
+        assert!(b.width >= 120);
+        assert!(b.height >= 28);
+    }
+
+    #[test]
+    fn selected_annotation_overlay_subbar_sync_nudge_delete_and_clean_export() {
+        let mut state = make_synthetic_overlay(vec![]);
+        let sel = ScreenRect::new(60, 50, 740, 520);
+        state.selection = Some(sel);
+        state.mode = InteractionMode::Ready;
+        state.recompute_bars();
+
+        // Add arrow, rect, text, and badge.
+        state.history.push(Annotation::Rect {
+            rect: ScreenRect::new(100, 90, 260, 190),
+            color: ANNOTATION_PALETTE[0],
+            stroke_width: 3.6,
+        });
+        state.history.push(Annotation::Arrow {
+            start: (300.0, 140.0),
+            end: (460.0, 210.0),
+            color: ANNOTATION_PALETTE[3],
+            stroke_width: 5.6,
+        });
+        state.history.push(Annotation::Text {
+            origin: (120.0, 280.0),
+            content: "二次编辑文本".to_string(),
+            color: ANNOTATION_PALETTE[2],
+            font_size: 22.0,
+        });
+        state.history.push(Annotation::NumberBadge {
+            center: (520.0, 180.0),
+            number: 1,
+            color: ANNOTATION_PALETTE[1],
+            radius: 14.0,
+        });
+
+        // Selecting an annotation with no active tool opens & syncs the sub-bar automatically.
+        state.select_annotation(1);
+        assert_eq!(state.color_idx, 3);
+        assert!(state.subbar_layout.is_some());
+
+        // Render every selected vector annotation type cleanly (handles & dashed borders).
+        for idx in 0..4 {
+            state.select_annotation(idx);
+            state.dirty = true;
+            state.render_frame();
+        }
+
+        // Recolor via sub-bar updates both selected annotation and next default color, and is undoable.
+        state.select_annotation(1);
+        state.handle_subbar_click(SubBarItem::Color(4));
+        assert_eq!(state.color_idx, 4);
+        assert_eq!(
+            state.history.items()[1].color(),
+            Some(ANNOTATION_PALETTE[4])
+        );
+
+        // Nudge selected arrow right by 10px, then delete it, then undo both cleanly.
+        assert!(state.nudge_selected_annotation(10.0, 0.0));
+        assert_eq!(
+            state.history.items()[1],
+            Annotation::Arrow {
+                start: (310.0, 140.0),
+                end: (470.0, 210.0),
+                color: ANNOTATION_PALETTE[4],
+                stroke_width: 5.6,
+            }
+        );
+        assert!(state.delete_selected_annotation());
+        assert_eq!(state.history.items().len(), 3);
+        assert!(state.selected_index.is_none());
+
+        assert!(state.history.undo().is_some());
+        assert_eq!(state.history.items().len(), 4);
+        assert!(state.history.undo().is_some());
+        assert_eq!(
+            state.history.items()[1],
+            Annotation::Arrow {
+                start: (300.0, 140.0),
+                end: (460.0, 210.0),
+                color: ANNOTATION_PALETTE[4],
+                stroke_width: 5.6,
+            }
+        );
+        assert!(state.history.undo().is_some());
+        assert_eq!(
+            state.history.items()[1].color(),
+            Some(ANNOTATION_PALETTE[3])
+        );
+
+        // Exported image contains zero selection overlay/handles (matches raw render_final_cropped_rgba).
+        state.select_annotation(0);
+        let (exported, ew, eh, _) = state.export_current_selection().expect("export");
+        let (raw, rw, rh) = render_final_cropped_rgba(
+            &state.capture.base_pixmap,
+            state.capture.virtual_bounds.left,
+            state.capture.virtual_bounds.top,
+            sel,
+            state.history.items(),
+        )
+        .expect("raw crop");
+        assert_eq!((ew, eh), (rw, rh));
+        assert_eq!(exported, raw);
+    }
+
+    #[test]
+    fn size_badge_and_toolbar_handle_ultra_narrow_and_tiny_monitors() {
+        let tiny_mon = MonitorInfo {
+            bounds: ScreenRect::new(0, 0, 120, 40),
+            work_area: ScreenRect::new(0, 0, 120, 40),
+            dpi: 192,
+        };
+        let sel = ScreenRect::new(10, 5, 110, 35);
+        // Must not panic even when monitor is narrower/shorter than badge or toolbar.
+        let _ = ToolbarLayout::compute(sel, tiny_mon);
+
+        let mut state = make_synthetic_overlay(vec![]);
+        state.render_size_badge(sel, tiny_mon);
     }
 }

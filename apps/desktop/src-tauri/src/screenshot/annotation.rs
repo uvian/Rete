@@ -6,12 +6,14 @@
 //! 4. Text Annotation (`Text`: GDI ClearType/AA Chinese font + selectable size & color)
 //! 5. Mosaic (`Mosaic`: Pixelate blocks OR Box Blur brush)
 
+use std::time::{Duration, Instant};
+
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
-use super::geometry::ScreenRect;
-use super::text_gdi::{TextColor, draw_text_onto_pixmap};
+use super::geometry::{ResizeHandle, ScreenRect, hit_test_resize_handle};
+use super::text_gdi::{TextColor, draw_text_onto_pixmap, measure_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnotationTool {
@@ -388,6 +390,36 @@ pub const ANNOTATION_PALETTE: [RgbaColor; 7] = [
     RgbaColor::rgb(255, 255, 255), // Pure White
 ];
 
+/// Finds the palette index matching `color`, if any.
+pub fn find_palette_index(color: RgbaColor) -> Option<usize> {
+    ANNOTATION_PALETTE.iter().position(|&c| c == color)
+}
+
+/// Interactive secondary-editing handle on a selected vector annotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotationHandle {
+    ArrowStart,
+    ArrowEnd,
+    Rect(ResizeHandle),
+}
+
+/// Category key for coalescing rapid consecutive edits (wheel sizing / arrow-key nudging)
+/// into a single Undo snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryMergeKind {
+    Move,
+    StyleSize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HistoryMergeKey {
+    index: usize,
+    kind: HistoryMergeKind,
+}
+
+pub const MAX_UNDO_STEPS: usize = 100;
+const HISTORY_MERGE_WINDOW: Duration = Duration::from_millis(600);
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Annotation {
     Rect {
@@ -421,11 +453,159 @@ pub enum Annotation {
     },
 }
 
-/// Deterministic Undo/Redo history stack for screenshot annotations.
+impl Annotation {
+    pub fn tool(&self) -> AnnotationTool {
+        match self {
+            Annotation::Rect { .. } => AnnotationTool::Rect,
+            Annotation::Arrow { .. } => AnnotationTool::Arrow,
+            Annotation::NumberBadge { .. } => AnnotationTool::Number,
+            Annotation::Text { .. } => AnnotationTool::Text,
+            Annotation::Mosaic { .. } => AnnotationTool::Mosaic,
+        }
+    }
+
+    pub fn color(&self) -> Option<RgbaColor> {
+        match self {
+            Annotation::Rect { color, .. }
+            | Annotation::Arrow { color, .. }
+            | Annotation::NumberBadge { color, .. }
+            | Annotation::Text { color, .. } => Some(*color),
+            Annotation::Mosaic { .. } => None,
+        }
+    }
+
+    pub fn with_color(&self, next_color: RgbaColor) -> Annotation {
+        let mut out = self.clone();
+        match &mut out {
+            Annotation::Rect { color, .. }
+            | Annotation::Arrow { color, .. }
+            | Annotation::NumberBadge { color, .. }
+            | Annotation::Text { color, .. } => {
+                *color = next_color;
+            }
+            Annotation::Mosaic { .. } => {}
+        }
+        out
+    }
+
+    /// Translates the annotation by `(dx, dy)` in annotation coordinates.
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        match self {
+            Annotation::Rect { rect, .. } => {
+                *rect = rect.offset_by(dx.round() as i32, dy.round() as i32);
+            }
+            Annotation::Arrow { start, end, .. } => {
+                start.0 += dx;
+                start.1 += dy;
+                end.0 += dx;
+                end.1 += dy;
+            }
+            Annotation::NumberBadge { center, .. } => {
+                center.0 += dx;
+                center.1 += dy;
+            }
+            Annotation::Text { origin, .. } => {
+                origin.0 += dx;
+                origin.1 += dy;
+            }
+            Annotation::Mosaic { points, .. } => {
+                for p in points {
+                    p.0 += dx;
+                    p.1 += dy;
+                }
+            }
+        }
+    }
+
+    /// Translates the annotation while keeping it comfortably within `bounds` when provided.
+    pub fn translate_clamped(&mut self, dx: f32, dy: f32, bounds: Option<ScreenRect>) {
+        let Some(b) = bounds else {
+            self.translate(dx, dy);
+            return;
+        };
+        match self {
+            Annotation::Rect { rect, .. } => {
+                *rect = rect.move_clamped(dx.round() as i32, dy.round() as i32, b);
+            }
+            Annotation::Arrow { start, end, .. } => {
+                let min_x = start.0.min(end.0);
+                let max_x = start.0.max(end.0);
+                let min_y = start.1.min(end.1);
+                let max_y = start.1.max(end.1);
+                let bl = b.left as f32;
+                let br = b.right as f32;
+                let bt = b.top as f32;
+                let bb = b.bottom as f32;
+                let lo_dx = bl - min_x;
+                let hi_dx = (br - max_x).max(lo_dx);
+                let lo_dy = bt - min_y;
+                let hi_dy = (bb - max_y).max(lo_dy);
+                let cdx = dx.clamp(lo_dx, hi_dx);
+                let cdy = dy.clamp(lo_dy, hi_dy);
+                start.0 += cdx;
+                start.1 += cdy;
+                end.0 += cdx;
+                end.1 += cdy;
+            }
+            Annotation::NumberBadge { center, .. } => {
+                let bl = b.left as f32;
+                let br = b.right.max(b.left) as f32;
+                let bt = b.top as f32;
+                let bb = b.bottom.max(b.top) as f32;
+                center.0 = (center.0 + dx).clamp(bl, br);
+                center.1 = (center.1 + dy).clamp(bt, bb);
+            }
+            Annotation::Text { origin, .. } => {
+                let bl = b.left as f32;
+                let br = b.right.saturating_sub(12).max(b.left) as f32;
+                let bt = b.top as f32;
+                let bb = b.bottom.saturating_sub(12).max(b.top) as f32;
+                origin.0 = (origin.0 + dx).clamp(bl, br);
+                origin.1 = (origin.1 + dy).clamp(bt, bb);
+            }
+            Annotation::Mosaic { points, .. } => {
+                for p in points {
+                    p.0 += dx;
+                    p.1 += dy;
+                }
+            }
+        }
+    }
+}
+
+/// Operation-level snapshot Undo/Redo history stack (capped at [`MAX_UNDO_STEPS`] steps).
 #[derive(Debug, Default, Clone)]
 pub struct AnnotationHistory {
     items: Vec<Annotation>,
-    redo_stack: Vec<Annotation>,
+    undo_stack: Vec<Vec<Annotation>>,
+    redo_stack: Vec<Vec<Annotation>>,
+    merge_key: Option<HistoryMergeKey>,
+    merge_time: Option<Instant>,
+}
+
+fn diff_representative(before: &[Annotation], after: &[Annotation]) -> Option<Annotation> {
+    if after.len() > before.len() {
+        for (i, ann) in after.iter().enumerate() {
+            if before.get(i) != Some(ann) {
+                return Some(ann.clone());
+            }
+        }
+        after.last().cloned()
+    } else if before.len() > after.len() {
+        for (i, ann) in before.iter().enumerate() {
+            if after.get(i) != Some(ann) {
+                return Some(ann.clone());
+            }
+        }
+        before.last().cloned()
+    } else {
+        for (b, a) in before.iter().zip(after.iter()) {
+            if b != a {
+                return Some(a.clone());
+            }
+        }
+        after.last().cloned().or_else(|| before.last().cloned())
+    }
 }
 
 impl AnnotationHistory {
@@ -433,29 +613,161 @@ impl AnnotationHistory {
         Self::default()
     }
 
-    pub fn push(&mut self, ann: Annotation) {
-        self.items.push(ann);
+    fn push_undo_frame(&mut self, frame: Vec<Annotation>) {
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(frame);
+    }
+
+    fn push_redo_frame(&mut self, frame: Vec<Annotation>) {
+        if self.redo_stack.len() >= MAX_UNDO_STEPS {
+            self.redo_stack.remove(0);
+        }
+        self.redo_stack.push(frame);
+    }
+
+    /// Returns a cloned snapshot of current annotations prior to an interactive edit.
+    pub fn snapshot(&self) -> Vec<Annotation> {
+        self.items.clone()
+    }
+
+    /// Breaks any active coalescing window so the next modification starts a fresh Undo step.
+    pub fn break_merge(&mut self) {
+        self.merge_key = None;
+        self.merge_time = None;
+    }
+
+    /// Commits a transaction snapshot if and only if `before != self.items`.
+    /// Prevents no-op clicks from creating empty Undo steps.
+    pub fn commit_snapshot(&mut self, before: Vec<Annotation>) -> bool {
+        if before == self.items {
+            return false;
+        }
+        self.push_undo_frame(before);
         self.redo_stack.clear();
+        self.break_merge();
+        true
+    }
+
+    /// Commits a snapshot while coalescing consecutive modifications of the same `(index, kind)`
+    /// within a short time window into a single Undo step.
+    pub fn commit_snapshot_coalesced(
+        &mut self,
+        before: Vec<Annotation>,
+        index: usize,
+        kind: HistoryMergeKind,
+    ) -> bool {
+        self.commit_snapshot_coalesced_at(before, index, kind, Instant::now())
+    }
+
+    pub fn commit_snapshot_coalesced_at(
+        &mut self,
+        before: Vec<Annotation>,
+        index: usize,
+        kind: HistoryMergeKind,
+        now: Instant,
+    ) -> bool {
+        if before == self.items {
+            return false;
+        }
+        let key = HistoryMergeKey { index, kind };
+        let can_merge = self.merge_key == Some(key)
+            && self
+                .merge_time
+                .is_some_and(|t| now.saturating_duration_since(t) <= HISTORY_MERGE_WINDOW)
+            && !self.undo_stack.is_empty();
+
+        if can_merge {
+            // If coalesced adjustments returned exactly to the pre-burst state, drop the dead step.
+            if self.undo_stack.last() == Some(&self.items) {
+                self.undo_stack.pop();
+                self.break_merge();
+            } else {
+                self.merge_time = Some(now);
+            }
+        } else {
+            self.push_undo_frame(before);
+            self.redo_stack.clear();
+            self.merge_key = Some(key);
+            self.merge_time = Some(now);
+        }
+        true
+    }
+
+    pub fn push(&mut self, ann: Annotation) {
+        let before = self.items.clone();
+        self.items.push(ann);
+        let _ = self.commit_snapshot(before);
+    }
+
+    pub fn replace_at(&mut self, index: usize, next: Annotation) -> bool {
+        if index >= self.items.len() || self.items[index] == next {
+            return false;
+        }
+        let before = self.items.clone();
+        self.items[index] = next;
+        self.commit_snapshot(before)
+    }
+
+    pub fn replace_at_coalesced(
+        &mut self,
+        index: usize,
+        next: Annotation,
+        kind: HistoryMergeKind,
+    ) -> bool {
+        if index >= self.items.len() || self.items[index] == next {
+            return false;
+        }
+        let before = self.items.clone();
+        self.items[index] = next;
+        self.commit_snapshot_coalesced(before, index, kind)
+    }
+
+    pub fn remove_at(&mut self, index: usize) -> Option<Annotation> {
+        if index >= self.items.len() {
+            return None;
+        }
+        let before = self.items.clone();
+        let removed = self.items.remove(index);
+        let _ = self.commit_snapshot(before);
+        Some(removed)
     }
 
     pub fn undo(&mut self) -> Option<Annotation> {
-        let item = self.items.pop()?;
-        self.redo_stack.push(item.clone());
-        Some(item)
+        let prev = self.undo_stack.pop()?;
+        let old = std::mem::replace(&mut self.items, prev);
+        let rep = diff_representative(&old, &self.items);
+        self.push_redo_frame(old);
+        self.break_merge();
+        rep
     }
 
     pub fn redo(&mut self) -> Option<Annotation> {
-        let item = self.redo_stack.pop()?;
-        self.items.push(item.clone());
-        Some(item)
+        let next = self.redo_stack.pop()?;
+        let old = std::mem::replace(&mut self.items, next);
+        let rep = diff_representative(&old, &self.items);
+        self.push_undo_frame(old);
+        self.break_merge();
+        rep
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.items.is_empty()
+        !self.undo_stack.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    #[cfg(test)]
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
     }
 
     pub fn items(&self) -> &[Annotation] {
@@ -468,7 +780,9 @@ impl AnnotationHistory {
 
     pub fn clear(&mut self) {
         self.items.clear();
+        self.undo_stack.clear();
         self.redo_stack.clear();
+        self.break_merge();
     }
 
     /// Computes the next auto-incrementing badge number (`1, 2, 3...`).
@@ -500,19 +814,297 @@ impl AnnotationHistory {
     }
 }
 
+/// Computes the padded bounding box of a `Text` annotation in annotation space using GDI `measure_text`.
+pub fn text_annotation_bounds(
+    origin: (f32, f32),
+    content: &str,
+    font_size: f32,
+    clip_max_width: Option<i32>,
+) -> ScreenRect {
+    let safe_fs = if font_size.is_finite() {
+        font_size
+    } else {
+        22.0
+    };
+    let fpx = safe_fs.round().clamp(12.0, 288.0) as i32;
+    let (tw, th) = measure_text(content, fpx, false, clip_max_width);
+    let pad_x = 6i32;
+    let pad_y = 4i32;
+    let x = origin.0.round() as i32;
+    let y = origin.1.round() as i32;
+    ScreenRect::new(
+        x.saturating_sub(pad_x),
+        y.saturating_sub(pad_y),
+        x.saturating_add(tw.max(12)).saturating_add(pad_x),
+        y.saturating_add(th.max(fpx)).saturating_add(pad_y),
+    )
+}
+
+pub fn text_max_width_for_clip(origin: (f32, f32), clip_rect: Option<ScreenRect>) -> Option<i32> {
+    clip_rect.map(|clip| (clip.right - origin.0.round() as i32 - 4).max(60))
+}
+
+/// Snaps the vector from `anchor` to `moving` to the nearest 15° angle increment (used when holding `Shift`).
+pub fn snap_arrow_angle_15(anchor: (f32, f32), moving: (f32, f32)) -> (f32, f32) {
+    let dx = moving.0 - anchor.0;
+    let dy = moving.1 - anchor.1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if !len.is_finite() || len < 1e-3 {
+        return moving;
+    }
+    let step = 15.0_f32.to_radians();
+    let snapped = (dy.atan2(dx) / step).round() * step;
+    (
+        anchor.0 + len * snapped.cos(),
+        anchor.1 + len * snapped.sin(),
+    )
+}
+
+/// Resizes a `Rect` annotation with optional square aspect-ratio locking (`Shift`), clamped inside `bounds`.
+pub fn resize_rect_annotation_with_handle(
+    orig: ScreenRect,
+    handle: ResizeHandle,
+    x: i32,
+    y: i32,
+    bounds: ScreenRect,
+    min_size: i32,
+    keep_square: bool,
+) -> ScreenRect {
+    if !keep_square {
+        return super::geometry::resize_rect_with_handle(orig, handle, x, y, bounds, min_size);
+    }
+
+    let min_s = min_size.max(4);
+    let cx = x.clamp(bounds.left, bounds.right.max(bounds.left));
+    let cy = y.clamp(bounds.top, bounds.bottom.max(bounds.top));
+
+    let raw = match handle {
+        ResizeHandle::NorthWest
+        | ResizeHandle::NorthEast
+        | ResizeHandle::SouthEast
+        | ResizeHandle::SouthWest => {
+            let (ax, ay) = match handle {
+                ResizeHandle::NorthWest => (orig.right, orig.bottom),
+                ResizeHandle::NorthEast => (orig.left, orig.bottom),
+                ResizeHandle::SouthEast => (orig.left, orig.top),
+                ResizeHandle::SouthWest => (orig.right, orig.top),
+                _ => unreachable!(),
+            };
+            let dx = cx - ax;
+            let dy = cy - ay;
+            let dir_x = if dx >= 0 { 1 } else { -1 };
+            let dir_y = if dy >= 0 { 1 } else { -1 };
+            let max_dx = if dir_x > 0 {
+                bounds.right - ax
+            } else {
+                ax - bounds.left
+            };
+            let max_dy = if dir_y > 0 {
+                bounds.bottom - ay
+            } else {
+                ay - bounds.top
+            };
+            let max_side = max_dx
+                .min(max_dy)
+                .max(min_s.min(bounds.width()).min(bounds.height()).max(1));
+            let side = dx.abs().max(dy.abs()).clamp(min_s.min(max_side), max_side);
+            ScreenRect::from_points(ax, ay, ax + dir_x * side, ay + dir_y * side)
+        }
+        ResizeHandle::North | ResizeHandle::South | ResizeHandle::East | ResizeHandle::West => {
+            super::geometry::resize_rect_with_handle(orig, handle, x, y, bounds, min_s)
+        }
+    };
+    raw.clamp_to(bounds)
+}
+
+/// Squared shortest distance from point `(px, py)` to line segment `(ax, ay) -> (bx, by)`.
+fn point_to_segment_dist_sq(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let ab_len_sq = abx * abx + aby * aby;
+    if ab_len_sq <= 1e-4 {
+        let dx = px - ax;
+        let dy = py - ay;
+        return dx * dx + dy * dy;
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / ab_len_sq).clamp(0.0, 1.0);
+    let cx = ax + t * abx;
+    let cy = ay + t * aby;
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy
+}
+
+fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let dy = yj - yi;
+        if (yi > py) != (yj > py) && dy.abs() > 1e-6 && px < (xj - xi) * (py - yi) / dy + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Hit-tests control handles (`ArrowStart`/`ArrowEnd` or 8-direction `Rect` handles) on a single annotation.
+pub fn hit_test_annotation_handle(
+    ann: &Annotation,
+    x: f32,
+    y: f32,
+    hit_radius: f32,
+) -> Option<AnnotationHandle> {
+    let r = hit_radius.max(6.0);
+    let r_sq = r * r;
+    match ann {
+        Annotation::Arrow { start, end, .. } => {
+            let de_x = x - end.0;
+            let de_y = y - end.1;
+            if de_x * de_x + de_y * de_y <= r_sq {
+                return Some(AnnotationHandle::ArrowEnd);
+            }
+            let ds_x = x - start.0;
+            let ds_y = y - start.1;
+            if ds_x * ds_x + ds_y * ds_y <= r_sq {
+                return Some(AnnotationHandle::ArrowStart);
+            }
+            None
+        }
+        Annotation::Rect { rect, .. } => {
+            hit_test_resize_handle(*rect, x.round() as i32, y.round() as i32, r.round() as i32)
+                .map(AnnotationHandle::Rect)
+        }
+        Annotation::Text { .. } | Annotation::NumberBadge { .. } | Annotation::Mosaic { .. } => {
+            None
+        }
+    }
+}
+
+/// Tests whether `(x, y)` hits the selectable body of a single vector annotation.
+pub fn hit_test_annotation_body(
+    ann: &Annotation,
+    x: f32,
+    y: f32,
+    tolerance: f32,
+    clip_rect: Option<ScreenRect>,
+) -> bool {
+    let tol = tolerance.max(6.0);
+    match ann {
+        Annotation::Arrow {
+            start,
+            end,
+            stroke_width,
+            ..
+        } => {
+            let shaft_tol = (stroke_width * 0.9).max(tol);
+            if point_to_segment_dist_sq(x, y, start.0, start.1, end.0, end.1)
+                <= shaft_tol * shaft_tol
+            {
+                return true;
+            }
+            if let Some(poly) = build_tapered_arrow_polygon(*start, *end, *stroke_width) {
+                if point_in_polygon(x, y, &poly) {
+                    return true;
+                }
+                let t_sq = tol * tol;
+                for i in 0..poly.len() {
+                    let a = poly[i];
+                    let b = poly[(i + 1) % poly.len()];
+                    if point_to_segment_dist_sq(x, y, a.0, a.1, b.0, b.1) <= t_sq {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        Annotation::Rect {
+            rect, stroke_width, ..
+        } => {
+            let border_tol = (stroke_width * 0.65).max(tol);
+            let l = rect.left as f32;
+            let t = rect.top as f32;
+            let r = rect.right as f32;
+            let b = rect.bottom as f32;
+            let t_sq = border_tol * border_tol;
+            point_to_segment_dist_sq(x, y, l, t, r, t) <= t_sq
+                || point_to_segment_dist_sq(x, y, r, t, r, b) <= t_sq
+                || point_to_segment_dist_sq(x, y, r, b, l, b) <= t_sq
+                || point_to_segment_dist_sq(x, y, l, b, l, t) <= t_sq
+        }
+        Annotation::Text {
+            origin,
+            content,
+            font_size,
+            ..
+        } => {
+            if content.trim().is_empty() {
+                return false;
+            }
+            let max_w = text_max_width_for_clip(*origin, clip_rect);
+            text_annotation_bounds(*origin, content, *font_size, max_w)
+                .contains(x.round() as i32, y.round() as i32)
+        }
+        Annotation::NumberBadge { center, radius, .. } => {
+            let r = radius + tol.clamp(4.0, 8.0);
+            let dx = x - center.0;
+            let dy = y - center.1;
+            dx * dx + dy * dy <= r * r
+        }
+        Annotation::Mosaic { .. } => false,
+    }
+}
+
+/// Hit-tests committed vector annotations topmost-first, optionally filtering by active tool.
+pub fn hit_test_annotation(
+    items: &[Annotation],
+    x: f32,
+    y: f32,
+    tolerance: f32,
+    tool_filter: Option<AnnotationTool>,
+    clip_rect: Option<ScreenRect>,
+) -> Option<usize> {
+    for (idx, ann) in items.iter().enumerate().rev() {
+        if let Some(filter) = tool_filter
+            && ann.tool() != filter
+        {
+            continue;
+        }
+        if hit_test_annotation_body(ann, x, y, tolerance, clip_rect) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 /// Computes the 7 vertices of a Snipaste-style tapered filled arrow from `start` to `end`.
-/// Returns `None` when the vector length is too short (< 4px).
+/// Returns `None` when the vector length is too short (< 4px) or contains non-finite values.
 pub fn build_tapered_arrow_polygon(
     start: (f32, f32),
     end: (f32, f32),
     stroke_width: f32,
 ) -> Option<[(f32, f32); 7]> {
+    if !start.0.is_finite() || !start.1.is_finite() || !end.0.is_finite() || !end.1.is_finite() {
+        return None;
+    }
     let dx = end.0 - start.0;
     let dy = end.1 - start.1;
     let len = (dx * dx + dy * dy).sqrt();
-    if len < 4.0 {
+    if !len.is_finite() || len < 4.0 {
         return None;
     }
+
+    let sw = if stroke_width.is_finite() {
+        stroke_width.max(0.5)
+    } else {
+        1.0
+    };
 
     let ux = dx / len;
     let uy = dy / len;
@@ -520,10 +1112,24 @@ pub fn build_tapered_arrow_polygon(
     let px = -uy;
     let py = ux;
 
-    let head_len = (stroke_width * 4.6).clamp(12.0, len * 0.55);
-    let head_half_w = (stroke_width * 2.3).clamp(6.0, 26.0);
-    let neck_half_w = (stroke_width * 0.72).clamp(1.6, 8.0);
-    let tail_half_w = (stroke_width * 0.25).clamp(0.8, 3.0);
+    let max_head = (len * 0.55).max(3.5);
+    let min_head = (12.0_f32).min(max_head);
+    let head_len = (sw * 4.6).clamp(min_head, max_head);
+
+    let short_scale = (len / 28.0).clamp(0.35, 1.0);
+    let max_head_hw = (26.0 * short_scale)
+        .min((head_len * 0.95).max(2.5))
+        .max(2.5);
+    let min_head_hw = (6.0 * short_scale).min(max_head_hw);
+    let head_half_w = (sw * 2.3).clamp(min_head_hw, max_head_hw);
+
+    let max_neck_hw = (8.0 * short_scale).min(head_half_w * 0.72).max(1.0);
+    let min_neck_hw = (1.6 * short_scale).min(max_neck_hw);
+    let neck_half_w = (sw * 0.72).clamp(min_neck_hw, max_neck_hw);
+
+    let max_tail_hw = (3.0 * short_scale).min(neck_half_w).max(0.5);
+    let min_tail_hw = (0.8 * short_scale).min(max_tail_hw);
+    let tail_half_w = (sw * 0.25).clamp(min_tail_hw, max_tail_hw);
 
     let neck_dist = (len - head_len * 0.82).max(0.0);
     let wing_dist = (len - head_len).max(0.0);
@@ -995,22 +1601,7 @@ fn point_near_polyline(px: f32, py: f32, pts: &[(f32, f32)], r_sq: f32) -> bool 
     for win in pts.windows(2) {
         let (ax, ay) = win[0];
         let (bx, by) = win[1];
-        let abx = bx - ax;
-        let aby = by - ay;
-        let ab_len_sq = abx * abx + aby * aby;
-        let dist_sq = if ab_len_sq <= 1e-4 {
-            let dx = px - ax;
-            let dy = py - ay;
-            dx * dx + dy * dy
-        } else {
-            let t = (((px - ax) * abx + (py - ay) * aby) / ab_len_sq).clamp(0.0, 1.0);
-            let cx = ax + t * abx;
-            let cy = ay + t * aby;
-            let dx = px - cx;
-            let dy = py - cy;
-            dx * dx + dy * dy
-        };
-        if dist_sq <= r_sq {
+        if point_to_segment_dist_sq(px, py, ax, ay, bx, by) <= r_sq {
             return true;
         }
     }
@@ -1355,5 +1946,329 @@ mod tests {
         assert_eq!(sizes.hud_label(AnnotationTool::Text), "字号 28 px");
         sizes.badge_radius_dp = 16.0;
         assert_eq!(sizes.hud_label(AnnotationTool::Number), "序号 16 px");
+    }
+
+    #[test]
+    fn tapered_arrow_polygon_handles_all_short_lengths_and_extreme_strokes_without_panic() {
+        let lengths: Vec<f32> = (0..=40)
+            .map(|n| n as f32)
+            .chain([3.9, 4.0, 4.1, 5.0, 10.0, 15.0, 21.8, 21.82, 22.0, 120.0])
+            .collect();
+        let strokes = [
+            -2.0_f32,
+            0.0,
+            0.5,
+            1.0,
+            2.2,
+            3.6,
+            5.6,
+            12.0,
+            20.0,
+            40.0,
+            f32::NAN,
+            f32::INFINITY,
+        ];
+
+        for len in lengths {
+            for sw in strokes {
+                let res = build_tapered_arrow_polygon((10.0, 20.0), (10.0 + len, 20.0), sw);
+                if len < 4.0 {
+                    assert!(res.is_none(), "expected None for len={len}, sw={sw}");
+                } else {
+                    let pts = res.expect("valid arrow polygon");
+                    for &(x, y) in &pts {
+                        assert!(
+                            x.is_finite() && y.is_finite(),
+                            "non-finite vertex ({x}, {y}) for len={len}, sw={sw}"
+                        );
+                    }
+                    // Tip vertex always equals `end`.
+                    assert!((pts[3].0 - (10.0 + len)).abs() < 1e-3);
+                    assert!((pts[3].1 - 20.0).abs() < 1e-3);
+                    // Symmetric barbs across the shaft axis.
+                    assert!(((pts[2].1 - 20.0) + (pts[4].1 - 20.0)).abs() < 1e-3);
+                }
+            }
+        }
+
+        // Non-finite endpoints return None safely.
+        assert!(build_tapered_arrow_polygon((f32::NAN, 0.0), (20.0, 0.0), 3.0).is_none());
+        assert!(build_tapered_arrow_polygon((0.0, 0.0), (f32::INFINITY, 0.0), 3.0).is_none());
+    }
+
+    #[test]
+    fn operation_level_history_full_lifecycle_undo_redo_and_coalescing() {
+        let mut hist = AnnotationHistory::new();
+        let s0 = hist.snapshot();
+
+        // 1. Add Arrow
+        let arrow = Annotation::Arrow {
+            start: (100.0, 100.0),
+            end: (220.0, 100.0),
+            color: ANNOTATION_PALETTE[0],
+            stroke_width: 3.6,
+        };
+        hist.push(arrow);
+        let s1 = hist.snapshot();
+
+        // No-op snapshot commit must not push an empty undo frame or clear redo.
+        assert!(!hist.commit_snapshot(hist.snapshot()));
+        assert_eq!(hist.undo_len(), 1);
+        assert_eq!(hist.redo_len(), 0);
+
+        // 2. Move arrow endpoint
+        let mut moved_tip = hist.items()[0].clone();
+        if let Annotation::Arrow { end, .. } = &mut moved_tip {
+            *end = (280.0, 140.0);
+        }
+        assert!(hist.replace_at(0, moved_tip));
+        let s2 = hist.snapshot();
+
+        // 3. Translate whole arrow
+        let mut translated = hist.items()[0].clone();
+        translated.translate(30.0, -15.0);
+        assert!(hist.replace_at(0, translated));
+        let s3 = hist.snapshot();
+
+        // 4. Add Text and change color + font size
+        hist.push(Annotation::Text {
+            origin: (50.0, 60.0),
+            content: "初始文字".to_string(),
+            color: ANNOTATION_PALETTE[0],
+            font_size: 22.0,
+        });
+        let s4 = hist.snapshot();
+
+        let recolored_resized = Annotation::Text {
+            origin: (50.0, 60.0),
+            content: "初始文字".to_string(),
+            color: ANNOTATION_PALETTE[3],
+            font_size: 32.0,
+        };
+        assert!(hist.replace_at(1, recolored_resized));
+        let s5 = hist.snapshot();
+
+        // 5. Double-click edit text content
+        let edited_text = Annotation::Text {
+            origin: (50.0, 60.0),
+            content: "修改后的标注文字".to_string(),
+            color: ANNOTATION_PALETTE[3],
+            font_size: 32.0,
+        };
+        assert!(hist.replace_at(1, edited_text));
+        let s6 = hist.snapshot();
+
+        // 6. Delete text annotation
+        let removed = hist.remove_at(1).expect("delete text annotation");
+        assert!(matches!(removed, Annotation::Text { .. }));
+        let s7 = hist.snapshot();
+        assert_eq!(s7.len(), 1);
+
+        // Step-by-step Undo through every single state back to empty!
+        let states = [s0, s1, s2, s3, s4, s5, s6, s7];
+        for (step, expected) in states[..states.len() - 1].iter().rev().enumerate() {
+            assert!(hist.undo().is_some());
+            assert_eq!(hist.items(), expected.as_slice());
+            assert_eq!(hist.redo_len(), step + 1);
+        }
+        assert!(!hist.can_undo());
+        assert!(hist.undo().is_none());
+
+        // Step-by-step Redo restoring every single state!
+        for expected in &states[1..] {
+            assert!(hist.redo().is_some());
+            assert_eq!(hist.items(), expected.as_slice());
+        }
+        assert!(!hist.can_redo());
+        assert_eq!(hist.redo_len(), 0);
+        assert!(hist.redo().is_none());
+
+        // Rapid consecutive nudges within merge window collapse to a single Undo step.
+        let t0 = Instant::now();
+        let before_burst = hist.snapshot();
+        for step in 1..=5 {
+            let before = hist.snapshot();
+            let mut next = hist.items()[0].clone();
+            next.translate(1.0, 0.0);
+            *hist.items_mut().first_mut().unwrap() = next;
+            assert!(hist.commit_snapshot_coalesced_at(
+                before,
+                0,
+                HistoryMergeKind::Move,
+                t0 + Duration::from_millis(step * 50),
+            ));
+        }
+        assert_eq!(hist.undo_len(), 8); // only +1 frame for all 5 nudges
+        assert!(hist.undo().is_some());
+        assert_eq!(hist.items(), before_burst.as_slice());
+
+        // Coalesced moves returning exactly to pre-burst state drop the dead Undo frame.
+        let base_undo_len = hist.undo_len();
+        let b1 = hist.snapshot();
+        hist.items_mut()[0].translate(5.0, 0.0);
+        hist.commit_snapshot_coalesced_at(b1, 0, HistoryMergeKind::Move, t0);
+        let b2 = hist.snapshot();
+        hist.items_mut()[0].translate(-5.0, 0.0);
+        hist.commit_snapshot_coalesced_at(
+            b2,
+            0,
+            HistoryMergeKind::Move,
+            t0 + Duration::from_millis(40),
+        );
+        assert_eq!(hist.undo_len(), base_undo_len);
+
+        // Hard cap at MAX_UNDO_STEPS (100).
+        hist.clear();
+        for i in 0..(MAX_UNDO_STEPS + 15) {
+            hist.push(Annotation::NumberBadge {
+                center: (i as f32, i as f32),
+                number: i as u32 + 1,
+                color: ANNOTATION_PALETTE[0],
+                radius: 14.0,
+            });
+        }
+        assert_eq!(hist.undo_len(), MAX_UNDO_STEPS);
+    }
+
+    #[test]
+    fn hit_test_covers_arrow_text_rect_handles_badge_and_tool_filters() {
+        let clip = ScreenRect::new(0, 0, 800, 600);
+        let rect_ann = Annotation::Rect {
+            rect: ScreenRect::new(100, 100, 260, 200),
+            color: ANNOTATION_PALETTE[0],
+            stroke_width: 3.6,
+        };
+        let arrow_ann = Annotation::Arrow {
+            start: (300.0, 150.0),
+            end: (450.0, 220.0),
+            color: ANNOTATION_PALETTE[3],
+            stroke_width: 3.6,
+        };
+        let text_ann = Annotation::Text {
+            origin: (120.0, 280.0),
+            content: "测试标注".to_string(),
+            color: ANNOTATION_PALETTE[0],
+            font_size: 22.0,
+        };
+        let badge_ann = Annotation::NumberBadge {
+            center: (520.0, 180.0),
+            number: 1,
+            color: ANNOTATION_PALETTE[1],
+            radius: 14.0,
+        };
+        let items = vec![
+            rect_ann.clone(),
+            arrow_ann.clone(),
+            text_ann.clone(),
+            badge_ann.clone(),
+        ];
+
+        // Rect border hits, interior misses, and all 8 handles hit accurately.
+        assert_eq!(
+            hit_test_annotation(&items, 180.0, 102.0, 6.0, None, Some(clip)),
+            Some(0)
+        );
+        assert_eq!(
+            hit_test_annotation(&items, 180.0, 150.0, 6.0, None, Some(clip)),
+            None
+        );
+        let r = ScreenRect::new(100, 100, 260, 200);
+        for handle in ResizeHandle::ALL {
+            let (hx, hy) = handle.anchor_point(r);
+            assert_eq!(
+                hit_test_annotation_handle(&rect_ann, hx as f32 + 1.0, hy as f32 - 1.0, 7.0),
+                Some(AnnotationHandle::Rect(handle))
+            );
+        }
+
+        // Arrow shaft hit, arrowhead hit, and both endpoints.
+        assert_eq!(
+            hit_test_annotation(&items, 375.0, 185.0, 6.0, None, Some(clip)),
+            Some(1)
+        );
+        assert_eq!(
+            hit_test_annotation_handle(&arrow_ann, 302.0, 148.0, 7.0),
+            Some(AnnotationHandle::ArrowStart)
+        );
+        assert_eq!(
+            hit_test_annotation_handle(&arrow_ann, 448.0, 221.0, 7.0),
+            Some(AnnotationHandle::ArrowEnd)
+        );
+        assert_eq!(
+            hit_test_annotation(
+                &items,
+                375.0,
+                185.0,
+                6.0,
+                Some(AnnotationTool::Rect),
+                Some(clip)
+            ),
+            None
+        );
+        assert_eq!(
+            hit_test_annotation(
+                &items,
+                375.0,
+                185.0,
+                6.0,
+                Some(AnnotationTool::Arrow),
+                Some(clip)
+            ),
+            Some(1)
+        );
+
+        // Text bounding box hit.
+        let t_bounds = text_annotation_bounds((120.0, 280.0), "测试标注", 22.0, Some(676));
+        let (tcx, tcy) = t_bounds.center();
+        assert_eq!(
+            hit_test_annotation(&items, tcx as f32, tcy as f32, 6.0, None, Some(clip)),
+            Some(2)
+        );
+        assert_eq!(
+            hit_test_annotation(
+                &items,
+                tcx as f32,
+                tcy as f32,
+                6.0,
+                Some(AnnotationTool::Arrow),
+                Some(clip)
+            ),
+            None
+        );
+
+        // Badge hit and topmost-first priority.
+        assert_eq!(
+            hit_test_annotation(&items, 525.0, 184.0, 6.0, None, Some(clip)),
+            Some(3)
+        );
+        let mut stacked = items.clone();
+        stacked.push(Annotation::NumberBadge {
+            center: (522.0, 182.0),
+            number: 2,
+            color: ANNOTATION_PALETTE[2],
+            radius: 14.0,
+        });
+        assert_eq!(
+            hit_test_annotation(&stacked, 522.0, 182.0, 6.0, None, Some(clip)),
+            Some(4)
+        );
+
+        // 15-degree snapping keeps vector length and lands on exact 0° / 45° multiples.
+        let snapped = snap_arrow_angle_15((10.0, 10.0), (110.0, 14.0));
+        assert!((snapped.0 - 110.08).abs() < 0.2);
+        assert!((snapped.1 - 10.0).abs() < 0.2);
+
+        // Square resize preserves exact aspect ratio inside bounds.
+        let sq = resize_rect_annotation_with_handle(
+            ScreenRect::new(100, 100, 200, 200),
+            ResizeHandle::SouthEast,
+            280,
+            230,
+            clip,
+            6,
+            true,
+        );
+        assert_eq!(sq.width(), sq.height());
+        assert_eq!(sq.width(), 180);
     }
 }

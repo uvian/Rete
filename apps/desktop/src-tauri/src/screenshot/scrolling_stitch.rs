@@ -940,9 +940,14 @@ fn find_scroll_displacement(
     }
 
     let strip_h = if eff_h >= 160 {
-        (eff_h / 4).clamp(config.strip_height_min, config.strip_height_max)
+        let min_s = config.strip_height_min.min(config.strip_height_max);
+        let max_s = config.strip_height_min.max(config.strip_height_max);
+        (eff_h / 4).clamp(min_s, max_s)
     } else {
-        (eff_h / 3).clamp(24, config.strip_height_min.min(eff_h - 8))
+        (eff_h / 3).clamp(
+            24,
+            config.strip_height_min.min(eff_h.saturating_sub(8)).max(24),
+        )
     } as usize;
 
     // Coarse horizontal subsampling (~240 samples/row) for ~2ms search speed.

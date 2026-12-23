@@ -588,6 +588,25 @@ unsafe extern "system" fn pin_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        pin_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }));
+    match res {
+        Ok(ret) => ret,
+        Err(payload) => {
+            let reason = super::panic_payload_to_string(&*payload);
+            tracing::error!(msg, %reason, "panic caught in screenshot pin_wnd_proc");
+            unsafe {
+                if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+            }
+            0
+        }
+    }
+}
+
+unsafe fn pin_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinWindowState };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };

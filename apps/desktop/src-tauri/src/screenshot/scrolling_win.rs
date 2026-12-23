@@ -1371,9 +1371,17 @@ unsafe extern "system" fn border_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }));
+    match res {
+        Ok(ret) => ret,
+        Err(payload) => {
+            let reason = super::panic_payload_to_string(&*payload);
+            tracing::error!(msg, %reason, "panic caught in scrolling border_wnd_proc");
+            0
+        }
     }
 }
 
@@ -1383,6 +1391,28 @@ unsafe extern "system" fn panel_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        panel_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }));
+    match res {
+        Ok(ret) => ret,
+        Err(payload) => {
+            let reason = super::panic_payload_to_string(&*payload);
+            tracing::error!(msg, %reason, "panic caught in scrolling panel_wnd_proc");
+            if msg != WM_DESTROY {
+                unsafe {
+                    KillTimer(hwnd, TIMER_POLL);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    DestroyWindow(hwnd);
+                    PostQuitMessage(0);
+                }
+            }
+            0
+        }
+    }
+}
+
+unsafe fn panel_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ScrollingSessionState };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };

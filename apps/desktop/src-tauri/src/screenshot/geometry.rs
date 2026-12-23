@@ -430,7 +430,7 @@ impl ToolbarLayout {
         } else {
             let inside = (selection.bottom - bar_margin - total_h).clamp(
                 mon.top + bar_margin,
-                (mon.bottom - bar_margin - total_h).max(mon.top),
+                (mon.bottom - bar_margin - total_h).max(mon.top + bar_margin),
             );
             (inside, false)
         };
