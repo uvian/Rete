@@ -81,6 +81,8 @@ export function useChatActions({
     convId: string,
     text: string,
     replyToId: string | null,
+    mentions: string[] = [],
+    mentionAll = false,
   ): Promise<boolean> => {
     if (!isTauriRuntime()) {
       const quotedTarget = replyToId
@@ -118,6 +120,8 @@ export function useChatActions({
               is_deleted: false,
             }
           : null,
+        mentions,
+        mention_all: mentionAll,
         status: "delivered",
         created_at: Date.now(),
         read_count: 0,
@@ -156,7 +160,7 @@ export function useChatActions({
         }
       } else if (convId.startsWith("grp:")) {
         const gid = convId.slice(4);
-        await limesApi.sendGroupMessage(gid, text, replyToId, [], false);
+        await limesApi.sendGroupMessage(gid, text, replyToId, mentions, mentionAll);
       }
       await refreshSnapshot();
       await loadConversationMessages(convId, false);
@@ -497,7 +501,14 @@ export function useChatActions({
           ? {
               ...prev,
               conversations: prev.conversations.map((c) =>
-                c.conv_id === cid ? { ...c, unread_count: 0 } : c,
+                c.conv_id === cid
+                  ? {
+                      ...c,
+                      unread_count: 0,
+                      has_unread_mention: false,
+                      unread_mention_type: null,
+                    }
+                  : c,
               ),
             }
           : prev,
@@ -609,6 +620,8 @@ export function useChatActions({
                       last_msg_at: 0,
                       unread_count: 0,
                       draft_content: null,
+                      has_unread_mention: false,
+                      unread_mention_type: null,
                     }
                   : c,
               ),

@@ -1,4 +1,5 @@
 import {
+  AtSign,
   BookmarkPlus,
   Copy,
   CornerUpLeft,
@@ -34,6 +35,7 @@ export function buildMessageContextMenuGroups({
   selfUserId,
   conversationImages,
   onReply,
+  onMentionMember,
   onNotify,
   onOpenForward,
   onSetOcrTarget,
@@ -51,6 +53,7 @@ export function buildMessageContextMenuGroups({
   selfUserId: string;
   conversationImages: LightboxImageItem[];
   onReply: (convId: string, msg: MessageDto) => void;
+  onMentionMember?: (userId: string, displayName: string) => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
   onOpenForward: (msg: MessageDto) => void;
   onSetOcrTarget: (target: OcrTargetRequest) => void;
@@ -87,6 +90,19 @@ export function buildMessageContextMenuGroups({
       icon: CornerUpLeft,
       onSelect: () => onReply(conversation.conv_id, msg),
     });
+    if (
+      conversation.conv_type === "group" &&
+      !isSelf &&
+      onMentionMember &&
+      msg.sender_uid
+    ) {
+      primaryItems.push({
+        id: "mention-sender",
+        label: "@TA",
+        icon: AtSign,
+        onSelect: () => onMentionMember(msg.sender_uid, msg.sender_name),
+      });
+    }
   }
 
   if (hasSelection) {

@@ -7659,3 +7659,314 @@ impl TestOwnDeviceCountExt for LimesCore {
         self.online_devices_for_user(self.user_id()).len()
     }
 }
+
+// ===========================================================================
+// Test: Group @Mentions Persistence, Offline SyncScope::Group Catch-up & Card Coexistence
+// ===========================================================================
+
+#[tokio::test]
+async fn group_mentions_persist_sync_and_coexist_with_cards() {
+    let dir_a = TempDir::new("mention-alice");
+    let dir_b = TempDir::new("mention-bob");
+    let dir_c = TempDir::new("mention-charlie");
+
+    let bind_ip = test_bind_ip();
+    let ports = reserve_free_udp_ports(3);
+    let addrs: Vec<SocketAddr> = ports
+        .iter()
+        .map(|&p| SocketAddr::new(IpAddr::V4(bind_ip), p))
+        .collect();
+
+    let make_node = |idx: usize, dir: &Path, name: &str| {
+        let targets: Vec<SocketAddr> = addrs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != idx)
+            .map(|(_, &a)| a)
+            .collect();
+        let sub = SimulatedSubnet::with_port(
+            "lan",
+            Ipv4Addr::new(192, 168, 44, 0),
+            Ipv4Addr::new(255, 255, 255, 0),
+            ports[idx],
+        )
+        .with_targets(targets);
+        let mut cfg =
+            fast_loopback_config(dir, name, &format!("{name}-PC"), DeviceType::Desktop, sub);
+        cfg.peer_offline_timeout = Duration::from_millis(700);
+        cfg.gossip_peer_timeout = Duration::from_millis(800);
+        cfg
+    };
+
+    let alice = LimesCore::start(make_node(0, dir_a.path(), "Alice"))
+        .await
+        .expect("start alice");
+    let bob = LimesCore::start(make_node(1, dir_b.path(), "Bob"))
+        .await
+        .expect("start bob");
+    let charlie = LimesCore::start(make_node(2, dir_c.path(), "Charlie"))
+        .await
+        .expect("start charlie");
+
+    let alice_uid = alice.user_id();
+    let bob_uid = bob.user_id();
+    let charlie_uid = charlie.user_id();
+
+    wait_for_user_online(&alice, bob_uid, Duration::from_secs(5)).await;
+    wait_for_user_online(&alice, charlie_uid, Duration::from_secs(5)).await;
+    wait_for_user_online(&bob, alice_uid, Duration::from_secs(5)).await;
+    wait_for_user_online(&charlie, alice_uid, Duration::from_secs(5)).await;
+
+    let mut bob_ev = bob.subscribe();
+    let mut charlie_ev = charlie.subscribe();
+    let group = alice
+        .create_group("结构会审群".into(), vec![bob_uid, charlie_uid])
+        .await
+        .expect("create group");
+    let gid = group.group_id.clone();
+    let gconv = group_conv_id(&gid);
+
+    wait_event(&mut bob_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::GroupUpdated { group, .. } if group.group_id == gid => Some(()),
+        _ => None,
+    })
+    .await;
+    wait_event(&mut charlie_ev, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::GroupUpdated { group, .. } if group.group_id == gid => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Charlie goes offline before Alice sends mention message + cards.
+    charlie.shutdown().await;
+    let charlie_offline = wait_until(Duration::from_secs(4), || {
+        alice.online_devices_for_user(charlie_uid).is_empty()
+    })
+    .await;
+    assert!(charlie_offline);
+
+    // Send group message with duplicate mentions, self UID, zero UID, and mention_all = true.
+    let m_mention = alice
+        .send_group_message(
+            gid.clone(),
+            "@所有人 @Bob @Charlie 请今天下班前确认图纸".into(),
+            None,
+            vec![alice_uid, [0u8; 32], bob_uid, bob_uid, charlie_uid],
+            true,
+        )
+        .await
+        .expect("send mention group msg");
+
+    // Also send Poll, AckNotice, and Sticker in the same group to confirm zero interference.
+    let m_poll = alice
+        .send_poll_card(
+            gconv.clone(),
+            lm_core::PollMode::Single,
+            "评审时间".into(),
+            "请选择合适时间".into(),
+            vec!["14:00".into(), "16:00".into()],
+            None,
+        )
+        .await
+        .expect("send poll card");
+    let m_ack = alice
+        .send_ack_notice(
+            gconv.clone(),
+            "图纸冻结通知".into(),
+            "请确认已收到终版图纸".into(),
+            None,
+        )
+        .await
+        .expect("send ack notice");
+    let sticker_png: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let (sticker_cas, _) = alice
+        .storage()
+        .put_cas_object(sticker_png, "image/png".to_string(), true, 1000)
+        .await
+        .expect("put sticker cas");
+    let m_sticker = alice
+        .send_sticker_message(
+            gconv.clone(),
+            sticker_cas.hash.clone(),
+            "收到".into(),
+            "image/png".into(),
+            1,
+            1,
+            None,
+        )
+        .await
+        .expect("send sticker msg");
+
+    // Verify Alice (sender) persisted sanitized mentions into extra_json.
+    let alice_rec = alice
+        .storage()
+        .get_message(m_mention.msg_id.clone())
+        .await
+        .unwrap()
+        .expect("alice mention msg");
+    let alice_mentions = alice_rec
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::MentionsExtra::parse)
+        .expect("alice mentions parsed");
+    assert!(alice_mentions.all);
+    assert_eq!(
+        alice_mentions.user_ids,
+        vec![id_to_hex(&bob_uid), id_to_hex(&charlie_uid)]
+    );
+
+    // Wait for Bob (online receiver) to persist all 4 messages.
+    for expected_id in [
+        &m_mention.msg_id,
+        &m_poll.msg_id,
+        &m_ack.msg_id,
+        &m_sticker.msg_id,
+    ] {
+        let mut received = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if bob
+                .storage()
+                .get_message(expected_id.clone())
+                .await
+                .unwrap()
+                .is_some()
+            {
+                received = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(received, "bob timed out receiving message {expected_id}");
+    }
+
+    let bob_rec = bob
+        .storage()
+        .get_message(m_mention.msg_id.clone())
+        .await
+        .unwrap()
+        .expect("bob mention msg");
+    let bob_mentions = bob_rec
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::MentionsExtra::parse)
+        .expect("bob mentions parsed");
+    assert!(bob_mentions.all);
+    assert_eq!(
+        bob_mentions.user_ids,
+        vec![id_to_hex(&bob_uid), id_to_hex(&charlie_uid)]
+    );
+    assert_eq!(
+        lm_core::MentionsExtra::mention_kind_for(
+            bob_rec.extra_json.as_deref(),
+            &id_to_hex(&bob_uid),
+            &bob_rec.sender_uid
+        ),
+        Some("me")
+    );
+
+    // Charlie restarts and catches up missed messages via SyncScope::Group.
+    let charlie_reborn = LimesCore::start(make_node(2, dir_c.path(), "Charlie"))
+        .await
+        .expect("restart charlie");
+    wait_for_user_online(&charlie_reborn, alice_uid, Duration::from_secs(5)).await;
+
+    // Background auto-sync may race with this explicit sync call, so ignore the returned delta
+    // and assert all 4 missed records are persisted intact in Charlie's SQLite.
+    let _ = charlie_reborn
+        .sync_group(gid.clone())
+        .await
+        .expect("sync_group for charlie");
+    for expected_id in [
+        &m_mention.msg_id,
+        &m_poll.msg_id,
+        &m_ack.msg_id,
+        &m_sticker.msg_id,
+    ] {
+        let mut present = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if charlie_reborn
+                .storage()
+                .get_message(expected_id.clone())
+                .await
+                .unwrap()
+                .is_some()
+            {
+                present = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(present, "charlie missing synced message {expected_id}");
+    }
+
+    // Mentions & mention_all MUST survive SyncScope::Group round-trip.
+    let charlie_mention_rec = charlie_reborn
+        .storage()
+        .get_message(m_mention.msg_id.clone())
+        .await
+        .unwrap()
+        .expect("charlie synced mention msg");
+    let charlie_mentions = charlie_mention_rec
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::MentionsExtra::parse)
+        .expect("charlie mentions preserved after SyncScope::Group");
+    assert!(charlie_mentions.all);
+    assert_eq!(
+        charlie_mentions.user_ids,
+        vec![id_to_hex(&bob_uid), id_to_hex(&charlie_uid)]
+    );
+
+    // Sibling poll / ack / sticker cards MUST still parse cleanly on Charlie.
+    let charlie_poll = charlie_reborn
+        .storage()
+        .get_message(m_poll.msg_id.clone())
+        .await
+        .unwrap()
+        .expect("charlie poll");
+    assert!(
+        charlie_poll
+            .extra_json
+            .as_deref()
+            .and_then(lm_core::PollCardExtra::parse)
+            .is_some()
+    );
+
+    let charlie_ack = charlie_reborn
+        .storage()
+        .get_message(m_ack.msg_id.clone())
+        .await
+        .unwrap()
+        .expect("charlie ack");
+    assert!(
+        charlie_ack
+            .extra_json
+            .as_deref()
+            .and_then(lm_core::AckNoticeExtra::parse)
+            .is_some()
+    );
+
+    let charlie_sticker = charlie_reborn
+        .storage()
+        .get_message(m_sticker.msg_id.clone())
+        .await
+        .unwrap()
+        .expect("charlie sticker");
+    assert!(
+        charlie_sticker
+            .extra_json
+            .as_deref()
+            .and_then(lm_core::StickerExtra::parse)
+            .is_some()
+    );
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+    charlie_reborn.shutdown().await;
+}

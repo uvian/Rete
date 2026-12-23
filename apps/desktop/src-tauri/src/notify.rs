@@ -63,6 +63,7 @@ pub struct NotificationDispatchInput {
     pub preview: String,
     pub is_file_offer: bool,
     pub is_muted: bool,
+    pub is_mention_override: bool,
     pub timestamp_ms: i64,
     pub thumb_data_url: Option<String>,
 }
@@ -144,10 +145,34 @@ pub fn mask_notification_if_needed(
     }
 }
 
-/// Routes an incoming message or file offer through foreground suppression, mute checks,
-/// busy/DND downgrade, sound playback, and the active visual notification mode.
+/// Evaluates whether an incoming notification should dispatch past per-conversation mute state.
+///
+/// Group `@me` / `@all` mentions may pierce `conv.is_muted`, while global `DoNotDisturb`
+/// presence, `silent` mode, and anti-peep/AppLock masking remain strictly respected.
+pub fn evaluate_notification_dispatch(
+    is_muted: bool,
+    is_mention_override: bool,
+    desktop_notify: bool,
+    notify_style: &str,
+    notify_sound: bool,
+    presence: PresenceStatus,
+) -> Option<(&'static str, bool)> {
+    if is_muted && !is_mention_override {
+        return None;
+    }
+    Some(resolve_effective_notification_policy(
+        desktop_notify,
+        notify_style,
+        notify_sound,
+        presence,
+    ))
+}
+
+/// Routes an incoming message or file offer through foreground suppression, mute checks
+/// (allowing group `@me` / `@all` mentions to bypass per-conversation mute), busy/DND downgrade,
+/// sound playback, and the active visual notification mode.
 pub fn dispatch_desktop_notification(app: &AppHandle, input: NotificationDispatchInput) {
-    if input.is_muted {
+    if input.is_muted && !input.is_mention_override {
         return;
     }
     if is_actively_viewing_conversation(app, &input.conv_id) {
@@ -158,12 +183,16 @@ pub fn dispatch_desktop_notification(app: &AppHandle, input: NotificationDispatc
     let cfg = state.config_snapshot();
     let presence = state.core.presence();
 
-    let (effective_style, should_play_sound) = resolve_effective_notification_policy(
+    let Some((effective_style, should_play_sound)) = evaluate_notification_dispatch(
+        input.is_muted,
+        input.is_mention_override,
         cfg.notifications.desktop_notify,
         &cfg.notifications.notify_style,
         cfg.notifications.notify_sound,
         presence,
-    );
+    ) else {
+        return;
+    };
 
     if should_play_sound {
         crate::system_win::play_message_sound();
@@ -559,5 +588,67 @@ mod tests {
         assert!(!file_offer.preview.contains("标书底价"));
         assert_eq!(file_offer.preview, "发来一个文件传输请求");
         assert!(file_offer.thumb_data_url.is_none());
+    }
+
+    #[test]
+    fn muted_group_mention_bypasses_mute_but_respects_dnd_and_masking() {
+        // Normal message in muted group stays completely suppressed.
+        assert_eq!(
+            evaluate_notification_dispatch(
+                true,
+                false,
+                true,
+                "popup",
+                true,
+                PresenceStatus::Online
+            ),
+            None
+        );
+
+        // @me / @all in muted group bypasses conversation mute when Online.
+        assert_eq!(
+            evaluate_notification_dispatch(
+                true,
+                true,
+                true,
+                "popup",
+                true,
+                PresenceStatus::Online
+            ),
+            Some(("popup", true))
+        );
+
+        // Even with @me / @all, global DoNotDisturb presence keeps notification silent.
+        assert_eq!(
+            evaluate_notification_dispatch(
+                true,
+                true,
+                true,
+                "popup",
+                true,
+                PresenceStatus::DoNotDisturb
+            ),
+            Some(("silent", false))
+        );
+
+        // Anti-peep masking still hides mention prefix & content when locked or hide_preview is on.
+        let mut mention_dto = DesktopNotificationDto {
+            id: "m-mention".to_string(),
+            conv_id: "grp:team".to_string(),
+            conv_type: "group".to_string(),
+            title: "项目群".to_string(),
+            sender_name: "李四".to_string(),
+            avatar_hash: None,
+            preview: "[有人@你] 李四: @我 报价已更新".to_string(),
+            masked: false,
+            is_file_offer: false,
+            merged_count: 1,
+            timestamp_ms: 2000,
+            auto_dismiss_ms: 5000,
+            thumb_data_url: None,
+        };
+        mask_notification_if_needed(&mut mention_dto, false, true);
+        assert!(mention_dto.masked);
+        assert_eq!(mention_dto.preview, "发来一条新消息");
     }
 }

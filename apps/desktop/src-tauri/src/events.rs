@@ -799,12 +799,12 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                 sender_name.clone()
             };
 
-            let raw_preview = format_notification_message_preview(message);
-            let preview = if conv_type == "group" {
-                format!("{sender_name}: {raw_preview}")
-            } else {
-                raw_preview
-            };
+            let (preview, is_mention_override) = format_group_message_notification_preview(
+                message,
+                &conv_type,
+                &sender_name,
+                &local_uid_hex,
+            );
 
             if matches!(message.msg_type, MessageType::Image | MessageType::File) {
                 let now_ms = std::time::SystemTime::now()
@@ -842,6 +842,7 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                     preview,
                     is_file_offer: false,
                     is_muted,
+                    is_mention_override,
                     timestamp_ms: message.effective_sort_ts(),
                     thumb_data_url: None,
                 },
@@ -950,6 +951,7 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
                     preview: format!("[文件] {file_name}（待确认接收）"),
                     is_file_offer: true,
                     is_muted,
+                    is_mention_override: false,
                     timestamp_ms: now_ms,
                     thumb_data_url: None,
                 },
@@ -1181,6 +1183,7 @@ async fn handle_received_file_completed_notification(
             preview,
             is_file_offer: false,
             is_muted,
+            is_mention_override: false,
             timestamp_ms: now_ms,
             thumb_data_url,
         },
@@ -1232,6 +1235,32 @@ fn truncate_single_line(raw: &str, max_chars: usize) -> String {
     } else {
         head
     }
+}
+
+fn format_group_message_notification_preview(
+    message: &MessageRecord,
+    conv_type: &str,
+    sender_name: &str,
+    local_uid_hex: &str,
+) -> (String, bool) {
+    let raw_preview = format_notification_message_preview(message);
+    if conv_type != "group" {
+        return (raw_preview, false);
+    }
+    let mention_kind = lm_core::MentionsExtra::mention_kind_for(
+        message.extra_json.as_deref(),
+        local_uid_hex,
+        &message.sender_uid,
+    );
+    let prefix = match mention_kind {
+        Some("me") => "[有人@你] ",
+        Some("all") => "[@所有人] ",
+        _ => "",
+    };
+    (
+        format!("{prefix}{sender_name}: {raw_preview}"),
+        mention_kind.is_some(),
+    )
 }
 
 fn format_notification_message_preview(msg: &MessageRecord) -> String {
@@ -1418,5 +1447,70 @@ mod tests {
         assert!(deduper.mark_if_new("msg:m-image-1", now_ms));
         assert!(deduper.mark_if_new("tf-image-1", now_ms + 50));
         assert!(!deduper.mark_if_new("msg:m-image-1", now_ms + 50));
+    }
+
+    #[test]
+    fn group_mention_notification_preview_prefixes_and_priority() {
+        let local_uid = [0x11u8; 32];
+        let local_hex = id_to_hex(&local_uid);
+        let sender_uid = [0x22u8; 32];
+        let sender_hex = id_to_hex(&sender_uid);
+        let other_uid = [0x33u8; 32];
+
+        let make_msg = |sender: &str, extra: Option<String>| MessageRecord {
+            msg_id: "m1".to_string(),
+            conv_id: "grp:g1".to_string(),
+            sender_uid: sender.to_string(),
+            sender_did: sender.to_string(),
+            msg_type: MessageType::Text,
+            content: "请核对今日图纸".to_string(),
+            reply_to_id: None,
+            status: MessageStatus::Delivered,
+            created_at: 1000,
+            sort_ts: 1000,
+            extra_json: extra,
+        };
+
+        // Normal group message: no override, no prefix.
+        let (preview, override_mute) =
+            format_group_message_notification_preview(&make_msg(&sender_hex, None), "group", "张三", &local_hex);
+        assert_eq!(preview, "张三: 请核对今日图纸");
+        assert!(!override_mute);
+
+        // @所有人 only: [@所有人] prefix + mute override.
+        let all_extra =
+            lm_core::MentionsExtra::merge_into_extra_json(None, &[other_uid], true, &sender_uid);
+        let (preview, override_mute) = format_group_message_notification_preview(
+            &make_msg(&sender_hex, all_extra),
+            "group",
+            "张三",
+            &local_hex,
+        );
+        assert_eq!(preview, "[@所有人] 张三: 请核对今日图纸");
+        assert!(override_mute);
+
+        // Both @me and @所有人: [有人@你] takes precedence.
+        let both_extra =
+            lm_core::MentionsExtra::merge_into_extra_json(None, &[local_uid], true, &sender_uid);
+        let (preview, override_mute) = format_group_message_notification_preview(
+            &make_msg(&sender_hex, both_extra.clone()),
+            "group",
+            "张三",
+            &local_hex,
+        );
+        assert_eq!(preview, "[有人@你] 张三: 请核对今日图纸");
+        assert!(override_mute);
+
+        // Self-sent @所有人 never triggers override or prefix for the sender.
+        let self_all =
+            lm_core::MentionsExtra::merge_into_extra_json(None, &[], true, &local_uid);
+        let (preview, override_mute) = format_group_message_notification_preview(
+            &make_msg(&local_hex, self_all),
+            "group",
+            "我",
+            &local_hex,
+        );
+        assert_eq!(preview, "我: 请核对今日图纸");
+        assert!(!override_mute);
     }
 }

@@ -30,6 +30,8 @@ import {
   buildReplyPreviewFromMessage,
   type PendingPasteImage,
 } from "./chatHelpers";
+import type { MentionCandidate } from "./mentionHelpers";
+import { MentionPopover } from "./MentionPopover";
 
 interface ChatComposerProps {
   conversation: ConversationDto;
@@ -51,10 +53,16 @@ interface ChatComposerProps {
   nudgeText: string;
   nudgeBusy: boolean;
   pendingPaste: PendingPasteImage | null;
+  mentionOpen: boolean;
+  mentionCandidates: MentionCandidate[];
+  mentionActiveIndex: number;
+  onMentionHoverIndex: (index: number) => void;
+  onSelectMention: (candidate: MentionCandidate) => void;
+  onUpdateMentionFromCaret: (text: string, caret: number | null) => void;
   onCancelPaste: () => void;
   onConfirmPaste: (payload: PendingPasteImage) => Promise<void>;
   onComposerResizeStart: (e: ReactPointerEvent<HTMLDivElement>) => void;
-  onInputChange: (next: string) => void;
+  onInputChange: (next: string, caret?: number | null) => void;
   onInputKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
   onPaste: (e: ClipboardEvent<HTMLTextAreaElement>) => Promise<void>;
   onSubmit: () => Promise<void>;
@@ -95,6 +103,12 @@ export function ChatComposer({
   nudgeText,
   nudgeBusy,
   pendingPaste,
+  mentionOpen,
+  mentionCandidates,
+  mentionActiveIndex,
+  onMentionHoverIndex,
+  onSelectMention,
+  onUpdateMentionFromCaret,
   onCancelPaste,
   onConfirmPaste,
   onComposerResizeStart,
@@ -122,6 +136,14 @@ export function ChatComposer({
     <>
       {/* Resizable Borderless Full-Bleed Composer */}
       <footer className="relative z-20 shrink-0 border-t border-[var(--lm-divider)] bg-[var(--lm-canvas-bg)]">
+        <MentionPopover
+          open={mentionOpen}
+          candidates={mentionCandidates}
+          activeIndex={mentionActiveIndex}
+          onHoverIndex={onMentionHoverIndex}
+          onSelect={onSelectMention}
+        />
+
         {/* Draggable Top Resize Handle */}
         <div
           role="separator"
@@ -427,7 +449,31 @@ export function ChatComposer({
           <textarea
             ref={textareaRef}
             value={inputText}
-            onChange={(e) => onInputChange(e.target.value)}
+            onChange={(e) =>
+              onInputChange(e.target.value, e.target.selectionStart)
+            }
+            onClick={(e) => {
+              const el = e.currentTarget;
+              if (el.selectionStart === el.selectionEnd) {
+                onUpdateMentionFromCaret(el.value, el.selectionStart);
+              }
+            }}
+            onKeyUp={(e) => {
+              if (
+                mentionOpen &&
+                (e.key === "ArrowUp" ||
+                  e.key === "ArrowDown" ||
+                  e.key === "Enter" ||
+                  e.key === "Tab" ||
+                  e.key === "Escape")
+              ) {
+                return;
+              }
+              const el = e.currentTarget;
+              if (el.selectionStart === el.selectionEnd) {
+                onUpdateMentionFromCaret(el.value, el.selectionStart);
+              }
+            }}
             onKeyDown={onInputKeyDown}
             onPaste={(e) => void onPaste(e)}
             style={{

@@ -48,8 +48,8 @@ pub use share::{
     verify_share_passcode,
 };
 pub use state::{
-    AckEntry, AckNoticeExtra, JielongEntry, MAX_STICKER_BYTES, PollCardExtra, PollMode,
-    PollOptionItem, PollVoteEntry, StickerExtra,
+    AckEntry, AckNoticeExtra, JielongEntry, MAX_MENTIONS, MAX_STICKER_BYTES, MENTIONS_EXTRA_KEY,
+    MentionsExtra, PollCardExtra, PollMode, PollOptionItem, PollVoteEntry, StickerExtra,
 };
 pub use update::{UpdateDownloadPhase, UpdateStatusSnapshot, VerifiedLocalRelease};
 

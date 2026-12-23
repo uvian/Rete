@@ -238,6 +238,8 @@ pub struct ConversationDto {
     pub last_msg_preview: String,
     pub last_msg_at: i64,
     pub draft_content: Option<String>,
+    pub has_unread_mention: bool,
+    pub unread_mention_type: Option<String>,
 }
 
 impl ConversationDto {
@@ -261,7 +263,22 @@ impl ConversationDto {
             last_msg_preview,
             last_msg_at: rec.last_msg_at,
             draft_content,
+            has_unread_mention: false,
+            unread_mention_type: None,
         }
+    }
+
+    pub fn with_unread_mention(mut self, mention_type: Option<String>) -> Self {
+        if self.unread_count > 0
+            && let Some(kind) = mention_type
+        {
+            self.has_unread_mention = true;
+            self.unread_mention_type = Some(kind);
+        } else {
+            self.has_unread_mention = false;
+            self.unread_mention_type = None;
+        }
+        self
     }
 }
 
@@ -605,6 +622,8 @@ pub struct MessageDto {
     pub raffle_card: Option<RaffleCardDto>,
     pub reply_to_id: Option<String>,
     pub reply_preview: Option<ReplyPreviewDto>,
+    pub mentions: Vec<String>,
+    pub mention_all: bool,
     pub status: MessageStatus,
     /// Display & monotonic local sorting timestamp (UTC ms on this device).
     pub created_at: i64,
@@ -646,6 +665,12 @@ impl MessageDto {
                     local_path,
                 }
             });
+        let (mentions, mention_all) = rec
+            .extra_json
+            .as_deref()
+            .and_then(lm_core::MentionsExtra::parse)
+            .map(|m| (m.user_ids, m.all))
+            .unwrap_or_default();
         let created_at = rec.effective_sort_ts();
         let origin_created_at = rec.created_at;
         Self {
@@ -663,6 +688,8 @@ impl MessageDto {
             raffle_card,
             reply_to_id: rec.reply_to_id,
             reply_preview,
+            mentions,
+            mention_all,
             status: rec.status,
             created_at,
             origin_created_at,
@@ -1147,4 +1174,49 @@ pub struct DiagnosticExportDto {
     pub output_path: String,
     pub files_included: usize,
     pub total_bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversation_dto_unread_mention_clears_when_unread_is_zero() {
+        let rec_unread = ConversationRecord {
+            conv_id: "grp:team".to_string(),
+            conv_type: ConversationType::Group,
+            title: "项目群".to_string(),
+            is_pinned: false,
+            is_muted: true,
+            unread_count: 3,
+            last_msg_id: None,
+            last_msg_at: 1000,
+            is_hidden: false,
+        };
+        let dto_me = ConversationDto::from_record(rec_unread.clone(), "hi".into(), None)
+            .with_unread_mention(Some("me".to_string()));
+        assert!(dto_me.has_unread_mention);
+        assert_eq!(dto_me.unread_mention_type.as_deref(), Some("me"));
+
+        let dto_all = ConversationDto::from_record(rec_unread, "hi".into(), None)
+            .with_unread_mention(Some("all".to_string()));
+        assert!(dto_all.has_unread_mention);
+        assert_eq!(dto_all.unread_mention_type.as_deref(), Some("all"));
+
+        let rec_read = ConversationRecord {
+            conv_id: "grp:team".to_string(),
+            conv_type: ConversationType::Group,
+            title: "项目群".to_string(),
+            is_pinned: false,
+            is_muted: true,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 1000,
+            is_hidden: false,
+        };
+        let dto_cleared = ConversationDto::from_record(rec_read, "hi".into(), None)
+            .with_unread_mention(Some("me".to_string()));
+        assert!(!dto_cleared.has_unread_mention);
+        assert_eq!(dto_cleared.unread_mention_type, None);
+    }
 }

@@ -1,11 +1,60 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use lm_core::{SELF_CONV_ID, SendMessageReport, dm_conv_id, hex_to_id, id_to_hex};
+use lm_core::{LimesCore, SELF_CONV_ID, SendMessageReport, dm_conv_id, hex_to_id, id_to_hex};
 use lm_net::PeerRoute;
-use lm_storage::{ConversationRecord, ConversationType, DraftRecord};
+use lm_storage::{ConversationRecord, ConversationType, DraftRecord, MessageStatus, MessageType};
 use tauri::{AppHandle, State};
 use tracing::{debug, warn};
+
+async fn compute_unread_mention_type(
+    core: &LimesCore,
+    conv: &ConversationRecord,
+    self_uid_hex: &str,
+) -> Option<String> {
+    if conv.unread_count <= 0 || conv.conv_type != ConversationType::Group {
+        return None;
+    }
+    let target_count = conv.unread_count as usize;
+    let fetch_limit = target_count.saturating_add(20).clamp(20, 200);
+    // Note: `storage.list_messages` returns rows ordered newest-first (`ORDER BY sort_ts DESC, msg_id DESC`).
+    let recent = core
+        .storage()
+        .list_messages(conv.conv_id.clone(), None, fetch_limit)
+        .await
+        .ok()?;
+    let mut checked_incoming = 0usize;
+    let mut saw_all = false;
+    for msg in &recent {
+        if msg.sender_uid == self_uid_hex
+            || msg.status == MessageStatus::Recalled
+            || msg.msg_type == MessageType::System
+        {
+            continue;
+        }
+        if let Some(kind) = lm_core::MentionsExtra::mention_kind_for(
+            msg.extra_json.as_deref(),
+            self_uid_hex,
+            &msg.sender_uid,
+        ) {
+            if kind == "me" {
+                return Some("me".to_string());
+            }
+            if kind == "all" {
+                saw_all = true;
+            }
+        }
+        checked_incoming += 1;
+        if checked_incoming >= target_count {
+            break;
+        }
+    }
+    if saw_all {
+        Some("all".to_string())
+    } else {
+        None
+    }
+}
 
 use super::{
     best_peer_display_name, build_network_status_inner, build_peer_name_map,
@@ -122,11 +171,11 @@ pub async fn get_workbench_snapshot(
             });
         }
 
-        conversations.push(ConversationDto::from_record(
-            conv,
-            last_msg_preview,
-            draft_content,
-        ));
+        let unread_mention_type = compute_unread_mention_type(core, &conv, &self_uid_hex).await;
+        conversations.push(
+            ConversationDto::from_record(conv, last_msg_preview, draft_content)
+                .with_unread_mention(unread_mention_type),
+        );
     }
 
     let group_records = core.storage().list_groups().await.map_err(err_str)?;
@@ -300,11 +349,12 @@ pub async fn open_group_conversation(
         .flatten()
         .map(|d| d.content);
 
-    Ok(ConversationDto::from_record(
-        conv,
-        last_msg_preview,
-        draft_content,
-    ))
+    let self_uid_hex = id_to_hex(&core.user_id());
+    let unread_mention_type = compute_unread_mention_type(core, &conv, &self_uid_hex).await;
+    Ok(
+        ConversationDto::from_record(conv, last_msg_preview, draft_content)
+            .with_unread_mention(unread_mention_type),
+    )
 }
 
 #[tauri::command]

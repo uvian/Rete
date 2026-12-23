@@ -55,6 +55,7 @@ export function AppModals({
   workbenchOcrTarget,
   onCloseOcrTarget,
   onInsertTextToActiveChat,
+  onMentionMemberInGroup,
   onRefreshSnapshot,
   onLoadConversationMessages,
   onSelectConversation,
@@ -95,6 +96,11 @@ export function AppModals({
   workbenchOcrTarget: OcrTargetRequest | null;
   onCloseOcrTarget: () => void;
   onInsertTextToActiveChat: (text: string) => void;
+  onMentionMemberInGroup?: (
+    convId: string,
+    userId: string,
+    displayName: string,
+  ) => void;
   onRefreshSnapshot: () => Promise<void>;
   onLoadConversationMessages: (
     convId: string,
@@ -155,6 +161,16 @@ export function AppModals({
               await onLoadConversationMessages(activeConvId, false);
             }
           }}
+          onMentionMember={
+            onMentionMemberInGroup
+              ? (userId, displayName) =>
+                  onMentionMemberInGroup(
+                    managedGroup.conv_id,
+                    userId,
+                    displayName,
+                  )
+              : undefined
+          }
           onNotify={onNotify}
         />
       ) : null}

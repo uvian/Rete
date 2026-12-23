@@ -9,7 +9,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, UploadCloud } from "lucide-react";
+import { ArrowDown, AtSign, UploadCloud } from "lucide-react";
 import { getWallpaperPresetStyle } from "../lib/appearance";
 import {
   formatDateDivider,
@@ -45,6 +45,7 @@ import {
   ChatActiveWallpaperLayer,
   ChatIdleView,
 } from "./chat/ChatWallpaperLayer";
+import { ContextMenu } from "./ui/ContextMenu";
 import { useChatComposer } from "./chat/useChatComposer";
 import { useChatDragDrop } from "./chat/useChatDragDrop";
 import { useChatWallpaper } from "./chat/useChatWallpaper";
@@ -57,6 +58,7 @@ export const ChatPane = memo(function ChatPane({
   peersById,
   group,
   selfUserId,
+  selfDisplayName = "",
   selfAvatarHash,
   messages,
   draft,
@@ -96,6 +98,8 @@ export const ChatPane = memo(function ChatPane({
   onOpenManagePhrases,
   pendingInsertText,
   onConsumePendingInsert,
+  pendingMention,
+  onConsumePendingMention,
   onSendFiles,
   onSendPastedImage,
   customStickers,
@@ -140,6 +144,12 @@ export const ChatPane = memo(function ChatPane({
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const [msgContextMenu, setMsgContextMenu] =
     useState<MessageContextMenuState | null>(null);
+  const [avatarContextMenu, setAvatarContextMenu] = useState<{
+    userId: string;
+    displayName: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [contextReactionExpanded, setContextReactionExpanded] = useState(false);
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
   const [phrasePopoverOpen, setPhrasePopoverOpen] = useState(false);
@@ -180,9 +190,14 @@ export const ChatPane = memo(function ChatPane({
 
   const composer = useChatComposer({
     conversation,
+    group,
+    peersById,
+    selfUserId,
     activeConvIdRef,
     pendingInsertText,
     onConsumePendingInsert,
+    pendingMention,
+    onConsumePendingMention,
     onSendText,
     onSendAckNotice,
     onSendSticker,
@@ -213,6 +228,9 @@ export const ChatPane = memo(function ChatPane({
     handlePickFolder,
     handleInsertEmojiAtCursor,
     handleSendStickerClick,
+    insertMentionMember,
+    resetMentionState,
+    updateMentionFromCaret,
   } = composer;
 
   const {
@@ -340,6 +358,7 @@ export const ChatPane = memo(function ChatPane({
     if (activeConvIdRef.current !== convId) {
       flushPendingDraft();
       stopTypingNow();
+      resetMentionState();
       activeConvIdRef.current = convId;
       setInputText(draft?.content ?? "");
       if (draft?.reply_to_id) {
@@ -357,6 +376,7 @@ export const ChatPane = memo(function ChatPane({
       setPeerPopoverOpen(false);
       setWallpaperPopoverOpen(false);
       setMsgContextMenu(null);
+      setAvatarContextMenu(null);
       setContextReactionExpanded(false);
       setEmojiPickerOpen(false);
       setPhrasePopoverOpen(false);
@@ -388,6 +408,7 @@ export const ChatPane = memo(function ChatPane({
     messagesById,
     flushPendingDraft,
     stopTypingNow,
+    resetMentionState,
     setInputText,
     setReplyTo,
     pendingReplyDraftIdRef,
@@ -871,12 +892,31 @@ export const ChatPane = memo(function ChatPane({
       const selectedText = window.getSelection()?.toString().trim() ?? "";
       setContextReactionExpanded(false);
       setFloatingReaction(null);
+      setAvatarContextMenu(null);
       setMsgContextMenu({
         msgId: msg.msg_id,
         transferId,
         x: e.clientX,
         y: e.clientY,
         selectedText,
+      });
+    },
+    [],
+  );
+
+  const handleOpenAvatarContextMenu = useCallback(
+    (
+      e: ReactMouseEvent<HTMLElement>,
+      userId: string,
+      displayName: string,
+    ) => {
+      setMsgContextMenu(null);
+      setFloatingReaction(null);
+      setAvatarContextMenu({
+        userId,
+        displayName,
+        x: e.clientX,
+        y: e.clientY,
       });
     },
     [],
@@ -902,6 +942,7 @@ export const ChatPane = memo(function ChatPane({
           persistDraftDebounced(convId, inputTextRef.current, msg.msg_id);
           requestAnimationFrame(() => textareaRef.current?.focus());
         },
+        onMentionMember: insertMentionMember,
         onNotify,
         onOpenForward,
         onSetOcrTarget: setOcrTarget,
@@ -920,6 +961,7 @@ export const ChatPane = memo(function ChatPane({
       msgContextMenu,
       selfUserId,
       persistDraftDebounced,
+      insertMentionMember,
       onNotify,
       onOpenForward,
       onSaveMessageAsSticker,
@@ -1146,6 +1188,7 @@ export const ChatPane = memo(function ChatPane({
                           group={group}
                           groupTargetCount={groupTargetCount}
                           selfUserId={selfUserId}
+                          selfDisplayName={selfDisplayName}
                           selfAvatarHash={selfAvatarHash}
                           peersById={peersById}
                           replyPreview={replyPreview}
@@ -1162,6 +1205,8 @@ export const ChatPane = memo(function ChatPane({
                           floatingReactionMsgId={floatingReaction?.msgId ?? null}
                           conversationImages={conversationImages}
                           onOpenMessageContextMenu={handleOpenMessageContextMenu}
+                          onMentionMember={insertMentionMember}
+                          onOpenAvatarContextMenu={handleOpenAvatarContextMenu}
                           onOpenGroupReadStatus={onOpenGroupReadStatus}
                           onNotify={onNotify}
                           onJumpToMessage={jumpToMessage}
@@ -1254,6 +1299,12 @@ export const ChatPane = memo(function ChatPane({
           nudgeText={nudgeText}
           nudgeBusy={nudgeBusy}
           pendingPaste={pendingPaste}
+          mentionOpen={composer.mentionOpen}
+          mentionCandidates={composer.mentionCandidates}
+          mentionActiveIndex={composer.mentionActiveIndex}
+          onMentionHoverIndex={composer.setMentionActiveIndex}
+          onSelectMention={composer.selectMentionCandidate}
+          onUpdateMentionFromCaret={updateMentionFromCaret}
           onCancelPaste={() => setPendingPaste(null)}
           onConfirmPaste={async (payload) => {
             setPendingPaste(null);
@@ -1264,8 +1315,13 @@ export const ChatPane = memo(function ChatPane({
             );
           }}
           onComposerResizeStart={composer.handleComposerResizeStart}
-          onInputChange={(next) => {
+          onInputChange={(rawNext, rawCaret) => {
+            const { text: next, caret } = composer.sanitizeLeakedEnterNewline(
+              rawNext,
+              rawCaret,
+            );
             setInputText(next);
+            updateMentionFromCaret(next, caret);
             persistDraftDebounced(
               conversation.conv_id,
               next,
@@ -1383,6 +1439,35 @@ export const ChatPane = memo(function ChatPane({
           setMsgContextMenu(null);
           setContextReactionExpanded(false);
         }}
+      />
+
+      <ContextMenu
+        open={avatarContextMenu !== null}
+        x={avatarContextMenu?.x ?? 0}
+        y={avatarContextMenu?.y ?? 0}
+        groups={
+          avatarContextMenu
+            ? [
+                {
+                  id: "avatar-mention",
+                  items: [
+                    {
+                      id: "mention-ta",
+                      label: "@TA",
+                      icon: AtSign,
+                      onSelect: () => {
+                        insertMentionMember(
+                          avatarContextMenu.userId,
+                          avatarContextMenu.displayName,
+                        );
+                      },
+                    },
+                  ],
+                },
+              ]
+            : []
+        }
+        onClose={() => setAvatarContextMenu(null)}
       />
     </div>
   );

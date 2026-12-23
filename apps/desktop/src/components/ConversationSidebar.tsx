@@ -260,6 +260,14 @@ export function ConversationSidebar({
                 typingList && typingList.length > 0
                   ? formatTypingLabel(typingList, conv.conv_type === "group")
                   : "";
+              const mentionBadgeLabel =
+                conv.unread_count > 0 && conv.has_unread_mention
+                  ? conv.unread_mention_type === "me"
+                    ? "[有人@我]"
+                    : conv.unread_mention_type === "all"
+                      ? "[@所有人]"
+                      : null
+                  : null;
 
               return (
                 <div
@@ -345,6 +353,11 @@ export function ConversationSidebar({
                                 [草稿]
                               </span>
                             ) : null}
+                            {mentionBadgeLabel ? (
+                              <span className="shrink-0 font-medium text-[#F54A45]">
+                                {mentionBadgeLabel}
+                              </span>
+                            ) : null}
                             <span className="inline-flex min-w-0 items-center gap-1 truncate font-medium text-[var(--lm-brand-text)]">
                               <TypingDots />
                               <span className="truncate">{typingLabel}</span>
@@ -355,10 +368,26 @@ export function ConversationSidebar({
                             <span className="mr-1 font-medium text-[#F54A45]">
                               [草稿]
                             </span>
+                            {mentionBadgeLabel ? (
+                              <span className="mr-1 font-medium text-[#F54A45]">
+                                {mentionBadgeLabel}
+                              </span>
+                            ) : null}
                             <EmojiText text={conv.draft_content} />
                           </>
                         ) : conv.last_msg_preview ? (
-                          <EmojiText text={conv.last_msg_preview} />
+                          <>
+                            {mentionBadgeLabel ? (
+                              <span className="mr-1 font-medium text-[#F54A45]">
+                                {mentionBadgeLabel}
+                              </span>
+                            ) : null}
+                            <EmojiText text={conv.last_msg_preview} />
+                          </>
+                        ) : mentionBadgeLabel ? (
+                          <span className="font-medium text-[#F54A45]">
+                            {mentionBadgeLabel}
+                          </span>
                         ) : conv.conv_type === "self_chat" ? (
                           "跨设备互传文件、图片与备忘"
                         ) : (
@@ -377,7 +406,7 @@ export function ConversationSidebar({
                         {conv.unread_count > 0 ? (
                           <span
                             className={`inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-medium text-white tabular-nums ${
-                              conv.is_muted
+                              conv.is_muted && !conv.has_unread_mention
                                 ? "bg-[#BBBFD0] dark:bg-[#525660]"
                                 : "bg-[#F54A45]"
                             }`}

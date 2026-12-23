@@ -168,7 +168,13 @@ export function App() {
     id: number;
     text: string;
   } | null>(null);
+  const [pendingMention, setPendingMention] = useState<{
+    id: number;
+    userId: string;
+    displayName: string;
+  } | null>(null);
   const insertTextSeqRef = useRef(1);
+  const mentionSeqRef = useRef(1);
   const [groupReadModal, setGroupReadModal] = useState<{
     loading: boolean;
     status: GroupReadStatusDto | null;
@@ -653,6 +659,22 @@ export function App() {
     [notify],
   );
 
+  const handleMentionMemberInGroup = useCallback(
+    (convId: string, userId: string, displayName: string) => {
+      if (activeConvIdRef.current !== convId) {
+        setActiveConvId(convId);
+      }
+      setActiveTab("messages");
+      setCompactView("detail");
+      setPendingMention({
+        id: mentionSeqRef.current++,
+        userId,
+        displayName,
+      });
+    },
+    [],
+  );
+
   const peersById = useMemo(() => {
     const map = new Map<string, PeerDto>();
     for (const p of snapshot?.peers ?? []) map.set(p.user_id, p);
@@ -812,6 +834,7 @@ export function App() {
                   peersById={peersById}
                   group={activeGroup}
                   selfUserId={snapshot.self_profile.user_id}
+                  selfDisplayName={snapshot.self_profile.display_name}
                   selfAvatarHash={snapshot.self_profile.avatar_hash}
                   messages={
                     activeConvId ? (messagesByConv[activeConvId] ?? []) : []
@@ -880,6 +903,8 @@ export function App() {
                   }}
                   pendingInsertText={pendingInsertText}
                   onConsumePendingInsert={() => setPendingInsertText(null)}
+                  pendingMention={pendingMention}
+                  onConsumePendingMention={() => setPendingMention(null)}
                   onSendFiles={chatActions.handleSendFiles}
                   onSendPastedImage={chatActions.handleSendPastedImage}
                   customStickers={workbench.customStickers}
@@ -1185,6 +1210,7 @@ export function App() {
         workbenchOcrTarget={workbenchOcrTarget}
         onCloseOcrTarget={() => setWorkbenchOcrTarget(null)}
         onInsertTextToActiveChat={handleInsertTextToActiveChat}
+        onMentionMemberInGroup={handleMentionMemberInGroup}
         onRefreshSnapshot={convData.refreshSnapshot}
         onLoadConversationMessages={convData.loadConversationMessages}
         onSelectConversation={selectConversation}

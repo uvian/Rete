@@ -119,6 +119,8 @@ export interface ConversationDto {
   last_msg_preview: string;
   last_msg_at: number;
   draft_content: string | null;
+  has_unread_mention: boolean;
+  unread_mention_type: "me" | "all" | null;
 }
 
 export interface GroupMemberDto {
@@ -365,6 +367,8 @@ export interface MessageDto {
   raffle_card: RaffleCardDto | null;
   reply_to_id: string | null;
   reply_preview: ReplyPreviewDto | null;
+  mentions: string[];
+  mention_all: boolean;
   status: MessageStatus;
   created_at: number;
   origin_created_at?: number;

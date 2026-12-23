@@ -30,6 +30,7 @@ import {
   StickerBubble,
 } from "./ChatCards";
 import { getBubbleRadiusClass, TelegramBubbleTail } from "./chatHelpers";
+import { MentionEmojiText } from "./MentionPopover";
 
 interface ReactionRect {
   left: number;
@@ -46,6 +47,7 @@ interface ChatMessageRowProps {
   group: GroupDto | null;
   groupTargetCount: number;
   selfUserId: string;
+  selfDisplayName?: string;
   selfAvatarHash: string | null;
   peersById: Map<string, PeerDto>;
   replyPreview: ReplyPreviewDto | null;
@@ -63,6 +65,12 @@ interface ChatMessageRowProps {
     e: ReactMouseEvent<HTMLElement>,
     msg: MessageDto,
     transferId?: string | null,
+  ) => void;
+  onMentionMember?: (userId: string, displayName: string) => void;
+  onOpenAvatarContextMenu?: (
+    e: ReactMouseEvent<HTMLElement>,
+    userId: string,
+    displayName: string,
   ) => void;
   onOpenGroupReadStatus: (groupId: string, msgId: string) => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
@@ -103,6 +111,7 @@ export function ChatMessageRow({
   group,
   groupTargetCount,
   selfUserId,
+  selfDisplayName = "",
   selfAvatarHash,
   peersById,
   replyPreview,
@@ -117,6 +126,8 @@ export function ChatMessageRow({
   floatingReactionMsgId,
   conversationImages,
   onOpenMessageContextMenu,
+  onMentionMember,
+  onOpenAvatarContextMenu,
   onOpenGroupReadStatus,
   onNotify,
   onJumpToMessage,
@@ -204,6 +215,31 @@ export function ChatMessageRow({
     >
       {groupedWithPrev ? (
         <div className="w-8 shrink-0" aria-hidden="true" />
+      ) : conversation.conv_type === "group" && !isSelf && onMentionMember ? (
+        <Tooltip label={`点击 @${msg.sender_name}`} side="top">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onMentionMember(msg.sender_uid, msg.sender_name);
+            }}
+            onContextMenu={(e) => {
+              if (!onOpenAvatarContextMenu) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenAvatarContextMenu(e, msg.sender_uid, msg.sender_name);
+            }}
+            className="inline-flex shrink-0 rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/35 focus:outline-none"
+            aria-label={`@${msg.sender_name}`}
+          >
+            <Avatar
+              name={msg.sender_name}
+              avatarHash={peersById.get(msg.sender_uid)?.avatar_hash ?? null}
+              size="sm"
+              variant="user"
+            />
+          </button>
+        </Tooltip>
       ) : (
         <Avatar
           name={msg.sender_name}
@@ -358,7 +394,15 @@ export function ChatMessageRow({
                       ) : null}
 
                       <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
-                        <EmojiText text={msg.content} />
+                        <MentionEmojiText
+                          text={msg.content}
+                          mentions={msg.mentions}
+                          mentionAll={msg.mention_all}
+                          selfUserId={selfUserId}
+                          selfDisplayName={selfDisplayName}
+                          peersById={peersById}
+                          group={group}
+                        />
                       </p>
                     </div>
                   </div>

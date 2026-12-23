@@ -1964,6 +1964,13 @@ impl SharedCoreState {
             }
         }
 
+        extra_json = MentionsExtra::merge_into_extra_json(
+            extra_json,
+            &msg.mentions,
+            msg.mention_all,
+            &msg.sender_uid,
+        );
+
         MessageRecord {
             msg_id: msg.msg_id.clone(),
             conv_id,
@@ -1984,6 +1991,12 @@ impl SharedCoreState {
         let sender_uid = hex_to_id(&rec.sender_uid).ok()?;
         let sender_did = hex_to_id(&rec.sender_did).ok()?;
         let group_id = rec.conv_id.strip_prefix("grp:").map(ToString::to_string);
+        let (raw_mentions, mention_all) = rec
+            .extra_json
+            .as_deref()
+            .map(MentionsExtra::parse_wire)
+            .unwrap_or_default();
+        let mentions = MentionsExtra::sanitize_wire_uids(&raw_mentions, &sender_uid);
         Some(ChatMessage {
             msg_id: rec.msg_id.clone(),
             conv_id: rec.conv_id.clone(),
@@ -1993,8 +2006,8 @@ impl SharedCoreState {
             msg_type: msg_type_to_kind(rec.msg_type),
             content: rec.content.clone(),
             reply_to_id: rec.reply_to_id.clone(),
-            mentions: Vec::new(),
-            mention_all: false,
+            mentions,
+            mention_all,
             is_auto_reply: false,
             created_at_ms: rec.created_at.max(0) as u64,
         })
@@ -2047,6 +2060,154 @@ impl SharedCoreState {
 
 /// Maximum accepted raw sticker payload size (2 MiB, fits safely under Stream 0x01 4 MiB frame cap).
 pub const MAX_STICKER_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum number of deduplicated `@` user mentions stored and forwarded per group message.
+pub const MAX_MENTIONS: usize = 64;
+
+/// JSON key nested inside `messages.extra_json` for group `@` mentions.
+pub const MENTIONS_EXTRA_KEY: &str = "limes_mentions";
+
+/// Backward-compatible structured `@` mention payload nested under `{"limes_mentions": ...}` in
+/// `messages.extra_json`. Coexists safely with sticker / ack / poll / raffle JSON objects.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MentionsExtra {
+    #[serde(default)]
+    pub user_ids: Vec<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+impl MentionsExtra {
+    /// Filters invalid (`[0u8; 32]`) and self (`sender_uid`) IDs, deduplicates while preserving
+    /// order, and caps the result at [`MAX_MENTIONS`].
+    pub fn sanitize_wire_uids(mentions: &[UserId], sender_uid: &UserId) -> Vec<UserId> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for &uid in mentions {
+            if uid == [0u8; 32] || uid == *sender_uid {
+                continue;
+            }
+            if seen.insert(uid) {
+                out.push(uid);
+                if out.len() >= MAX_MENTIONS {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Constructs a sanitized [`MentionsExtra`] from wire fields, or `None` if empty.
+    pub fn from_wire(mentions: &[UserId], mention_all: bool, sender_uid: &UserId) -> Option<Self> {
+        let sanitized = Self::sanitize_wire_uids(mentions, sender_uid);
+        if sanitized.is_empty() && !mention_all {
+            return None;
+        }
+        Some(Self {
+            user_ids: sanitized.iter().map(id_to_hex).collect(),
+            all: mention_all,
+        })
+    }
+
+    /// Parses and sanitizes `limes_mentions` from a message's `extra_json` string.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let nested = value.get(MENTIONS_EXTRA_KEY)?;
+        let parsed: Self = serde_json::from_value(nested.clone()).ok()?;
+        let mut user_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for raw_hex in parsed.user_ids {
+            if let Ok(uid) = hex_to_id(raw_hex.trim())
+                && uid != [0u8; 32]
+                && seen.insert(uid)
+            {
+                user_ids.push(id_to_hex(&uid));
+                if user_ids.len() >= MAX_MENTIONS {
+                    break;
+                }
+            }
+        }
+        if user_ids.is_empty() && !parsed.all {
+            None
+        } else {
+            Some(Self {
+                user_ids,
+                all: parsed.all,
+            })
+        }
+    }
+
+    /// Decodes `limes_mentions` back into wire `(Vec<UserId>, bool)`.
+    pub fn parse_wire(raw: &str) -> (Vec<UserId>, bool) {
+        let Some(parsed) = Self::parse(raw) else {
+            return (Vec::new(), false);
+        };
+        let uids = parsed
+            .user_ids
+            .iter()
+            .filter_map(|hex| hex_to_id(hex).ok())
+            .collect();
+        (uids, parsed.all)
+    }
+
+    /// Safely inserts or merges `limes_mentions` into an optional `extra_json` object without
+    /// disturbing existing sticker / ack / poll / raffle fields.
+    ///
+    /// Returns `existing` unchanged if there are no valid mentions and `!mention_all`, or if an
+    /// existing non-object string is present.
+    pub fn merge_into_extra_json(
+        existing: Option<String>,
+        mentions: &[UserId],
+        mention_all: bool,
+        sender_uid: &UserId,
+    ) -> Option<String> {
+        let Some(extra) = Self::from_wire(mentions, mention_all, sender_uid) else {
+            return existing;
+        };
+        let Ok(extra_val) = serde_json::to_value(&extra) else {
+            return existing;
+        };
+        match existing {
+            None => {
+                let mut map = serde_json::Map::with_capacity(1);
+                map.insert(MENTIONS_EXTRA_KEY.to_string(), extra_val);
+                serde_json::to_string(&serde_json::Value::Object(map)).ok()
+            }
+            Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(serde_json::Value::Object(mut map)) => {
+                    map.insert(MENTIONS_EXTRA_KEY.to_string(), extra_val);
+                    serde_json::to_string(&serde_json::Value::Object(map)).ok()
+                }
+                _ => Some(raw),
+            },
+        }
+    }
+
+    /// Evaluates whether a message targets `local_uid_hex` directly (`Some("me")`) or via
+    /// `@所有人` (`Some("all")`). Direct `@me` takes precedence over `@所有人`; self-sent
+    /// messages never trigger a mention badge/override for their own sender.
+    pub fn mention_kind_for(
+        extra_json: Option<&str>,
+        local_uid_hex: &str,
+        sender_uid_hex: &str,
+    ) -> Option<&'static str> {
+        if sender_uid_hex.eq_ignore_ascii_case(local_uid_hex) {
+            return None;
+        }
+        let extra = extra_json.and_then(Self::parse)?;
+        if extra
+            .user_ids
+            .iter()
+            .any(|uid| uid.eq_ignore_ascii_case(local_uid_hex))
+        {
+            Some("me")
+        } else if extra.all {
+            Some("all")
+        } else {
+            None
+        }
+    }
+}
 
 /// Structured JSON metadata persisted in `messages.extra_json` for custom sticker messages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3075,5 +3236,102 @@ mod multi_device_policy_tests {
         for key in roundtrip.per_device_auto_receive.keys() {
             assert_eq!(key, &key.to_ascii_lowercase(), "keys must be lowercase hex");
         }
+    }
+
+    #[test]
+    fn mentions_extra_sanitizes_merges_and_preserves_cards() {
+        let sender: UserId = [0x01; 32];
+        let bob: UserId = [0x02; 32];
+        let charlie: UserId = [0x03; 32];
+        let zero: UserId = [0u8; 32];
+
+        // Deduplicates, removes sender and zero UID, caps at 64.
+        let mut raw_mentions = vec![sender, zero, bob, bob, charlie];
+        for i in 10u8..90 {
+            let mut u = [0u8; 32];
+            u[0] = i;
+            raw_mentions.push(u);
+        }
+        let sanitized = MentionsExtra::sanitize_wire_uids(&raw_mentions, &sender);
+        assert_eq!(sanitized.len(), MAX_MENTIONS);
+        assert!(!sanitized.contains(&sender));
+        assert!(!sanitized.contains(&zero));
+        assert_eq!(sanitized[0], bob);
+        assert_eq!(sanitized[1], charlie);
+
+        // Plain message with no mentions stays None.
+        assert_eq!(
+            MentionsExtra::merge_into_extra_json(None, &[], false, &sender),
+            None
+        );
+        assert_eq!(
+            MentionsExtra::merge_into_extra_json(None, &[sender, zero], false, &sender),
+            None
+        );
+
+        // Merging into empty creates {"limes_mentions":{"user_ids":[...],"all":true}}.
+        let merged = MentionsExtra::merge_into_extra_json(None, &[bob, charlie], true, &sender)
+            .expect("merged json");
+        let parsed = MentionsExtra::parse(&merged).expect("parse mentions");
+        assert!(parsed.all);
+        assert_eq!(parsed.user_ids, vec![id_to_hex(&bob), id_to_hex(&charlie)]);
+        assert!(StickerExtra::parse(&merged).is_none());
+        assert!(AckNoticeExtra::parse(&merged).is_none());
+        assert!(PollCardExtra::parse(&merged).is_none());
+        assert!(RaffleCardExtra::parse(&merged).is_none());
+
+        // Priority: direct @me > @all, and sender never sees own mention alert.
+        assert_eq!(
+            MentionsExtra::mention_kind_for(Some(&merged), &id_to_hex(&bob), &id_to_hex(&sender)),
+            Some("me")
+        );
+        let dave: UserId = [0x04; 32];
+        assert_eq!(
+            MentionsExtra::mention_kind_for(Some(&merged), &id_to_hex(&dave), &id_to_hex(&sender)),
+            Some("all")
+        );
+        assert_eq!(
+            MentionsExtra::mention_kind_for(
+                Some(&merged),
+                &id_to_hex(&sender),
+                &id_to_hex(&sender)
+            ),
+            None
+        );
+
+        // Coexists safely with existing card JSON objects without breaking card parsers.
+        let poll_json = serde_json::to_string(&PollCardExtra {
+            kind: "poll".to_string(),
+            mode: PollMode::Single,
+            title: "评审时间".to_string(),
+            description: String::new(),
+            options: vec![PollOptionItem {
+                id: "opt_1".to_string(),
+                label: "上午".to_string(),
+            }],
+            closed: false,
+            closed_at: 0,
+            votes: BTreeMap::new(),
+            entries: BTreeMap::new(),
+        })
+        .expect("serialize poll");
+        let coexisting =
+            MentionsExtra::merge_into_extra_json(Some(poll_json), &[bob], false, &sender)
+                .expect("coexisting json");
+        assert!(PollCardExtra::parse(&coexisting).is_some());
+        let (wire_uids, wire_all) = MentionsExtra::parse_wire(&coexisting);
+        assert_eq!(wire_uids, vec![bob]);
+        assert!(!wire_all);
+
+        // Non-object string is preserved untouched.
+        assert_eq!(
+            MentionsExtra::merge_into_extra_json(
+                Some("legacy-text".to_string()),
+                &[bob],
+                false,
+                &sender
+            ),
+            Some("legacy-text".to_string())
+        );
     }
 }

@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
@@ -13,19 +14,35 @@ import type {
   ConversationDto,
   CustomStickerDto,
   DroppedItemInfoDto,
+  GroupDto,
   MessageDto,
+  PeerDto,
 } from "../../types/limes";
 import {
   COMPOSER_HEIGHT_STORAGE_KEY,
   getInitialComposerHeight,
   type PendingPasteImage,
 } from "./chatHelpers";
+import {
+  buildMentionCandidates,
+  detectMentionTrigger,
+  extractActiveMentions,
+  findDeletableMentionTagStart,
+  type MentionCandidate,
+  type MentionTrigger,
+  type TrackedMention,
+} from "./mentionHelpers";
 
 export function useChatComposer({
   conversation,
+  group,
+  peersById,
+  selfUserId,
   activeConvIdRef,
   pendingInsertText,
   onConsumePendingInsert,
+  pendingMention,
+  onConsumePendingMention,
   onSendText,
   onSendAckNotice,
   onSendSticker,
@@ -34,13 +51,20 @@ export function useChatComposer({
   sendMode,
 }: {
   conversation: ConversationDto | null;
+  group: GroupDto | null;
+  peersById: Map<string, PeerDto>;
+  selfUserId: string;
   activeConvIdRef: RefObject<string | null>;
   pendingInsertText: { id: number; text: string } | null;
   onConsumePendingInsert: () => void;
+  pendingMention?: { id: number; userId: string; displayName: string } | null;
+  onConsumePendingMention?: () => void;
   onSendText: (
     convId: string,
     text: string,
     replyToId: string | null,
+    mentions?: string[],
+    mentionAll?: boolean,
   ) => Promise<boolean>;
   onSendAckNotice: (
     convId: string,
@@ -76,10 +100,20 @@ export function useChatComposer({
   const [pendingPaste, setPendingPaste] = useState<PendingPasteImage | null>(
     null,
   );
+  const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(
+    null,
+  );
+  const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const inputTextRef = useRef(inputText);
   inputTextRef.current = inputText;
+  const trackedMentionsRef = useRef<TrackedMention[]>([]);
+  const dismissedMentionStartRef = useRef<number | null>(null);
+  const justSelectedMentionOnEnterRef = useRef<{
+    baseText: string;
+    caret: number;
+  } | null>(null);
   const draftTimerRef = useRef<number | null>(null);
   const pendingDraftRef = useRef<{
     convId: string;
@@ -233,6 +267,194 @@ export function useChatComposer({
     persistDraftDebounced,
   ]);
 
+  const isGroupChat = conversation?.conv_type === "group" && group !== null;
+  const mentionCandidates = useMemo(
+    () =>
+      isGroupChat && mentionTrigger
+        ? buildMentionCandidates(
+            group,
+            peersById,
+            selfUserId,
+            mentionTrigger.query,
+          )
+        : [],
+    [isGroupChat, group, peersById, selfUserId, mentionTrigger],
+  );
+  const mentionOpen = isGroupChat && mentionTrigger !== null;
+
+  useEffect(() => {
+    setMentionActiveIndex((cur) => {
+      if (mentionCandidates.length === 0) return 0;
+      return Math.min(cur, mentionCandidates.length - 1);
+    });
+  }, [mentionCandidates.length]);
+
+  const resetMentionState = useCallback(() => {
+    trackedMentionsRef.current = [];
+    dismissedMentionStartRef.current = null;
+    setMentionTrigger(null);
+    setMentionActiveIndex(0);
+  }, []);
+
+  const dismissMentionPopover = useCallback(() => {
+    if (mentionTrigger) {
+      dismissedMentionStartRef.current = mentionTrigger.start;
+    }
+    setMentionTrigger(null);
+    setMentionActiveIndex(0);
+  }, [mentionTrigger]);
+
+  const updateMentionFromCaret = useCallback(
+    (text: string, caret: number | null | undefined) => {
+      if (!isGroupChat) {
+        if (mentionTrigger) setMentionTrigger(null);
+        return;
+      }
+      const resolvedCaret = caret ?? text.length;
+      const next = detectMentionTrigger(text, resolvedCaret);
+      if (!next) {
+        dismissedMentionStartRef.current = null;
+        setMentionTrigger(null);
+        setMentionActiveIndex(0);
+        return;
+      }
+      if (dismissedMentionStartRef.current === next.start) {
+        setMentionTrigger(null);
+        return;
+      }
+      dismissedMentionStartRef.current = null;
+      setMentionTrigger((prev) => {
+        if (!prev || prev.start !== next.start || prev.query !== next.query) {
+          setMentionActiveIndex(0);
+        }
+        return next;
+      });
+    },
+    [isGroupChat, mentionTrigger],
+  );
+
+  const trackMentionEntry = useCallback(
+    (userId: string, displayName: string) => {
+      const cleanName = displayName.trim();
+      if (!userId || !cleanName || userId === selfUserId) return;
+      const existing = trackedMentionsRef.current;
+      if (
+        !existing.some(
+          (e) => e.userId === userId && e.displayName === cleanName,
+        )
+      ) {
+        trackedMentionsRef.current = [
+          ...existing,
+          { userId, displayName: cleanName },
+        ];
+      }
+    },
+    [selfUserId],
+  );
+
+  const selectMentionCandidate = useCallback(
+    (candidate: MentionCandidate, viaEnter = false) => {
+      if (!conversation || !mentionTrigger) return;
+      const cur = inputTextRef.current;
+      const tag =
+        candidate.kind === "all"
+          ? "@所有人 "
+          : `@${candidate.displayName} `;
+      if (candidate.kind === "member") {
+        trackMentionEntry(candidate.userId, candidate.displayName);
+      }
+      const afterRaw = cur.slice(mentionTrigger.end);
+      const after = afterRaw.startsWith(" ") ? afterRaw.slice(1) : afterRaw;
+      const next = `${cur.slice(0, mentionTrigger.start)}${tag}${after}`;
+      const nextCaret = mentionTrigger.start + tag.length;
+      justSelectedMentionOnEnterRef.current = viaEnter
+        ? { baseText: next, caret: nextCaret }
+        : null;
+      dismissedMentionStartRef.current = null;
+      setMentionTrigger(null);
+      setMentionActiveIndex(0);
+      setInputText(next);
+      persistDraftDebounced(conversation.conv_id, next, replyTo?.msg_id ?? null);
+      notifyTypingActivity(conversation.conv_id, next);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+    },
+    [
+      conversation,
+      mentionTrigger,
+      notifyTypingActivity,
+      persistDraftDebounced,
+      replyTo?.msg_id,
+      trackMentionEntry,
+    ],
+  );
+
+  const insertMentionMember = useCallback(
+    (userId: string, displayName: string) => {
+      if (!conversation || conversation.conv_type !== "group") return;
+      const cleanName = displayName.trim();
+      if (!cleanName || userId === selfUserId) return;
+      trackMentionEntry(userId, cleanName);
+      const el = textareaRef.current;
+      const cur = inputTextRef.current;
+      const start = el?.selectionStart ?? cur.length;
+      const end = el?.selectionEnd ?? cur.length;
+      const prevChar = start > 0 ? cur[start - 1] : "";
+      const needsLeadingSpace =
+        Boolean(prevChar) &&
+        prevChar !== "_" &&
+        !/[\s\p{P}]/u.test(prevChar);
+      const afterRaw = cur.slice(end);
+      const after = afterRaw.startsWith(" ") ? afterRaw.slice(1) : afterRaw;
+      const insert = `${needsLeadingSpace ? " " : ""}@${cleanName} `;
+      const next = `${cur.slice(0, start)}${insert}${after}`;
+      const nextCaret = start + insert.length;
+      dismissedMentionStartRef.current = null;
+      setMentionTrigger(null);
+      setMentionActiveIndex(0);
+      setInputText(next);
+      persistDraftDebounced(conversation.conv_id, next, replyTo?.msg_id ?? null);
+      notifyTypingActivity(conversation.conv_id, next);
+      requestAnimationFrame(() => {
+        const target = textareaRef.current;
+        if (target) {
+          target.focus();
+          target.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+    },
+    [
+      conversation,
+      notifyTypingActivity,
+      persistDraftDebounced,
+      replyTo?.msg_id,
+      selfUserId,
+      trackMentionEntry,
+    ],
+  );
+
+  // Insert `@成员 ` pushed from external group surfaces (e.g. GroupManageModal member list)
+  useEffect(() => {
+    if (!pendingMention || !conversation) return;
+    if (conversation.conv_type !== "group") {
+      onConsumePendingMention?.();
+      return;
+    }
+    const { userId, displayName } = pendingMention;
+    onConsumePendingMention?.();
+    insertMentionMember(userId, displayName);
+  }, [
+    pendingMention,
+    conversation,
+    onConsumePendingMention,
+    insertMentionMember,
+  ]);
+
   const handleSubmit = async () => {
     if (!conversation) return;
     const targetConvId = conversation.conv_id;
@@ -254,7 +476,21 @@ export function useChatComposer({
           setAckTitle("");
         }
       } else {
-        ok = await onSendText(targetConvId, trimmed, replyTo?.msg_id ?? null);
+        const { mentions, mentionAll } =
+          conversation.conv_type === "group"
+            ? extractActiveMentions(
+                trimmed,
+                trackedMentionsRef.current,
+                selfUserId,
+              )
+            : { mentions: [], mentionAll: false };
+        ok = await onSendText(
+          targetConvId,
+          trimmed,
+          replyTo?.msg_id ?? null,
+          mentions,
+          mentionAll,
+        );
       }
       if (ok && activeConvIdRef.current === targetConvId) {
         if (draftTimerRef.current !== null) {
@@ -264,6 +500,7 @@ export function useChatComposer({
         pendingDraftRef.current = null;
         pendingReplyDraftIdRef.current = null;
         stopTypingNow();
+        resetMentionState();
         setInputText("");
         setReplyTo(null);
         onSaveDraftLocal(targetConvId, "", null);
@@ -276,8 +513,88 @@ export function useChatComposer({
     }
   };
 
+  const sanitizeLeakedEnterNewline = useCallback(
+    (next: string, caret: number | null | undefined): { text: string; caret: number | null | undefined } => {
+      const guard = justSelectedMentionOnEnterRef.current;
+      if (!guard) return { text: next, caret };
+      justSelectedMentionOnEnterRef.current = null;
+      const expectedWithNewline = `${guard.baseText.slice(0, guard.caret)}\n${guard.baseText.slice(guard.caret)}`;
+      const expectedWithTrailingNewline = `${guard.baseText}\n`;
+      if (next === expectedWithNewline || next === expectedWithTrailingNewline) {
+        requestAnimationFrame(() => {
+          textareaRef.current?.setSelectionRange(guard.caret, guard.caret);
+        });
+        return { text: guard.baseText, caret: guard.caret };
+      }
+      return { text: next, caret };
+    },
+    [],
+  );
+
   const handleInputKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    // Any fresh keydown means a subsequent newline is genuine user input (e.g. Shift+Enter).
+    justSelectedMentionOnEnterRef.current = null;
+    if (mentionOpen) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        dismissMentionPopover();
+        return;
+      }
+      if (mentionCandidates.length > 0) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          setMentionActiveIndex((i) => (i + 1) % mentionCandidates.length);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          setMentionActiveIndex(
+            (i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length,
+          );
+          return;
+        }
+        if (e.key === "Enter" || e.key === "Tab") {
+          e.preventDefault();
+          e.stopPropagation();
+          const chosen =
+            mentionCandidates[mentionActiveIndex] ?? mentionCandidates[0];
+          if (chosen) selectMentionCandidate(chosen, e.key === "Enter");
+          return;
+        }
+      }
+    }
+    if (e.key === "Backspace" && isGroupChat && conversation) {
+      const el = e.currentTarget;
+      const selStart = el.selectionStart ?? 0;
+      const selEnd = el.selectionEnd ?? 0;
+      if (selStart === selEnd && selStart > 0) {
+        const tagStart = findDeletableMentionTagStart(
+          inputText,
+          selStart,
+          trackedMentionsRef.current,
+        );
+        if (tagStart !== null) {
+          e.preventDefault();
+          const next = `${inputText.slice(0, tagStart)}${inputText.slice(selStart)}`;
+          setInputText(next);
+          setMentionTrigger(null);
+          persistDraftDebounced(
+            conversation.conv_id,
+            next,
+            replyTo?.msg_id ?? null,
+          );
+          notifyTypingActivity(conversation.conv_id, next);
+          requestAnimationFrame(() => {
+            const target = textareaRef.current;
+            if (target) {
+              target.setSelectionRange(tagStart, tagStart);
+            }
+          });
+          return;
+        }
+      }
+    }
     if (e.key === "Escape") {
       if (replyTo) {
         e.preventDefault();
@@ -540,5 +857,14 @@ export function useChatComposer({
     handleComposerResizeStart,
     handleInsertEmojiAtCursor,
     handleSendStickerClick,
+    mentionOpen,
+    mentionCandidates,
+    mentionActiveIndex,
+    setMentionActiveIndex,
+    updateMentionFromCaret,
+    selectMentionCandidate,
+    insertMentionMember,
+    resetMentionState,
+    sanitizeLeakedEnterNewline,
   };
 }

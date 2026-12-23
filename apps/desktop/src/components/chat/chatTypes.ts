@@ -20,6 +20,7 @@ export interface ChatPaneProps {
   peersById: Map<string, PeerDto>;
   group: GroupDto | null;
   selfUserId: string;
+  selfDisplayName?: string;
   selfAvatarHash: string | null;
   messages: MessageDto[];
   draft: DraftDto | undefined;
@@ -49,6 +50,8 @@ export interface ChatPaneProps {
     convId: string,
     text: string,
     replyToId: string | null,
+    mentions?: string[],
+    mentionAll?: boolean,
   ) => Promise<boolean>;
   onSendAckNotice: (
     convId: string,
@@ -80,6 +83,8 @@ export interface ChatPaneProps {
   onOpenManagePhrases: () => void;
   pendingInsertText: { id: number; text: string } | null;
   onConsumePendingInsert: () => void;
+  pendingMention?: { id: number; userId: string; displayName: string } | null;
+  onConsumePendingMention?: () => void;
   onSendFiles: (convId: string, paths: string[]) => Promise<void>;
   onSendPastedImage: (
     convId: string,

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useEscapeClose } from "../lib/useEscapeClose";
 import {
   AlertTriangle,
+  AtSign,
   CalendarSearch,
   Check,
   FileText,
@@ -521,6 +522,7 @@ interface GroupManageModalProps {
   initialTab?: "announcement" | "members";
   onClose: () => void;
   onUpdated: () => Promise<void>;
+  onMentionMember?: (userId: string, displayName: string) => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
 }
 
@@ -531,6 +533,7 @@ export function GroupManageModal({
   initialTab = "announcement",
   onClose,
   onUpdated,
+  onMentionMember,
   onNotify,
 }: GroupManageModalProps) {
   const [tab, setTab] = useState<"announcement" | "members">(initialTab);
@@ -700,50 +703,69 @@ export function GroupManageModal({
         ) : (
           <div className="space-y-4 p-5">
             <div className="max-h-60 space-y-1 overflow-y-auto">
-              {group.members.map((m) => (
+              {group.members.map((m) => {
+                const peer = peers.find((p) => p.user_id === m.user_id);
+                const memberName = peer ? peerLabel(peer) : m.display_name;
+                return (
                 <div
                   key={m.user_id}
-                  className="flex items-center justify-between rounded-md bg-[var(--lm-surface)] px-3 py-2 text-xs"
+                  className="flex items-center justify-between gap-2 rounded-md bg-[var(--lm-surface)] px-3 py-2 text-xs"
                 >
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex min-w-0 items-center gap-2.5">
                     <Avatar
-                      name={m.display_name}
-                      avatarHash={
-                        peers.find((p) => p.user_id === m.user_id)?.avatar_hash ??
-                        null
-                      }
+                      name={memberName}
+                      avatarHash={peer?.avatar_hash ?? null}
                       size="sm"
+                      online={peer?.is_online ?? false}
+                      presence={peer?.presence ?? "online"}
+                      showPresenceDot={Boolean(peer)}
                     />
-                    <span className="font-medium text-[var(--lm-text-primary)]">
-                      {m.display_name}
+                    <span className="truncate font-medium text-[var(--lm-text-primary)]">
+                      {memberName}
                     </span>
                     {m.role === "owner" ? (
-                      <span className="rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-brand-text)]">
+                      <span className="shrink-0 rounded bg-[var(--lm-brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--lm-brand-text)]">
                         群主
                       </span>
                     ) : null}
                   </div>
-                  {isOwner && m.user_id !== selfUserId ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setSelectedMembers((prev) =>
-                          prev.includes(m.user_id)
-                            ? prev.filter((id) => id !== m.user_id)
-                            : [...prev, m.user_id],
-                        )
-                      }
-                      className={`shrink-0 text-[11px] font-medium ${
-                        selectedMembers.includes(m.user_id)
-                          ? "text-[#D83931] hover:underline dark:text-[#FF827D]"
-                          : "text-[#1D7F14] hover:underline dark:text-[#6CD368]"
-                      }`}
-                    >
-                      {selectedMembers.includes(m.user_id) ? "移出" : "撤销"}
-                    </button>
-                  ) : null}
+                  <div className="flex shrink-0 items-center gap-2">
+                    {onMentionMember && m.user_id !== selfUserId ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onMentionMember(m.user_id, memberName);
+                          onClose();
+                        }}
+                        className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-brand-soft)]"
+                      >
+                        <AtSign size={11} strokeWidth={1.75} />
+                        @TA
+                      </button>
+                    ) : null}
+                    {isOwner && m.user_id !== selfUserId ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedMembers((prev) =>
+                            prev.includes(m.user_id)
+                              ? prev.filter((id) => id !== m.user_id)
+                              : [...prev, m.user_id],
+                          )
+                        }
+                        className={`shrink-0 text-[11px] font-medium ${
+                          selectedMembers.includes(m.user_id)
+                            ? "text-[#D83931] hover:underline dark:text-[#FF827D]"
+                            : "text-[#1D7F14] hover:underline dark:text-[#6CD368]"
+                        }`}
+                      >
+                        {selectedMembers.includes(m.user_id) ? "移出" : "撤销"}
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
 
             {isOwner && selectablePeers.length > 0 ? (

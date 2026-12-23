@@ -236,6 +236,13 @@ impl LimesCore {
         let now_ms = now_unix_ms();
         let local_uid = self.user_id();
         let local_did = self.device_id();
+        let sanitized_mentions = MentionsExtra::sanitize_wire_uids(&mentions, &local_uid);
+        let extra_json = MentionsExtra::merge_into_extra_json(
+            None,
+            &sanitized_mentions,
+            mention_all,
+            &local_uid,
+        );
         let sort_ts = self.state.next_sort_ts(&group.conv_id, now_ms as i64).await;
         let msg_id = ulid::Ulid::new().to_string();
 
@@ -250,7 +257,7 @@ impl LimesCore {
             status: MessageStatus::Sent,
             created_at: now_ms as i64,
             sort_ts,
-            extra_json: None,
+            extra_json,
         };
         self.state.storage.insert_message(rec, None).await?;
 
@@ -263,7 +270,7 @@ impl LimesCore {
             msg_type: MessageKind::Text,
             content: text,
             reply_to_id,
-            mentions,
+            mentions: sanitized_mentions,
             mention_all,
             is_auto_reply: false,
             created_at_ms: now_ms,
