@@ -1571,8 +1571,8 @@ pub fn run_scrolling_capture(
     let state_ptr = (&mut *state) as *mut ScrollingSessionState;
 
     let pad = (6.0 * state.layout.scale).round() as i32;
-    let border_title: Vec<u16> = "Limes Scroll Border\0".encode_utf16().collect();
-    let panel_title: Vec<u16> = "Limes Scroll Control\0".encode_utf16().collect();
+    let border_title: Vec<u16> = "Rete Scroll Border\0".encode_utf16().collect();
+    let panel_title: Vec<u16> = "Rete Scroll Control\0".encode_utf16().collect();
 
     // SAFETY: Creates the click-through highlight border window and compact side preview panel.
     let border_hwnd = unsafe {

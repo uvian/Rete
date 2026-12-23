@@ -13,7 +13,17 @@ use tiny_skia::{
 };
 
 use super::geometry::{ResizeHandle, ScreenRect, hit_test_resize_handle};
-use super::text_gdi::{TextColor, draw_text_onto_pixmap, measure_text};
+use super::text_gdi::{
+    TextColor, draw_edit_text_onto_pixmap, draw_text_onto_pixmap, measure_text_edit_control,
+};
+
+/// Shared horizontal wrap-width cap and inline EDIT padding constants ensuring live editing
+/// and committed `Annotation::Text` rendering wrap identically with zero layout jump on commit.
+pub const TEXT_EDIT_EDGE_PAD_PX: i32 = 4;
+pub const TEXT_EDIT_MARGIN_X_PX: i32 = 6;
+pub const TEXT_EDIT_PAD_Y_PX: i32 = 4;
+pub const TEXT_MIN_WRAP_WIDTH_PX: i32 = 60;
+pub const TEXT_MAX_WRAP_WIDTH_PX: i32 = 480;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnotationTool {
@@ -581,6 +591,11 @@ pub struct AnnotationHistory {
     redo_stack: Vec<Vec<Annotation>>,
     merge_key: Option<HistoryMergeKey>,
     merge_time: Option<Instant>,
+    /// Monotonically incremented whenever `items` changes (for offscreen cache invalidation).
+    rev: u64,
+    /// When only a single index has been mutated since `base_rev`, stores `(index, base_rev)`
+    /// so an offscreen cache that excluded `index` can stay valid across drag/resize bursts.
+    single_edit_streak: Option<(usize, u64)>,
 }
 
 fn diff_representative(before: &[Annotation], after: &[Annotation]) -> Option<Annotation> {
@@ -644,9 +659,15 @@ impl AnnotationHistory {
         if before == self.items {
             return false;
         }
+        let changed_idx = find_single_changed_index(&before, &self.items);
         self.push_undo_frame(before);
         self.redo_stack.clear();
         self.break_merge();
+        if let Some(idx) = changed_idx {
+            self.record_single_edit(idx);
+        } else {
+            self.record_structural_change();
+        }
         true
     }
 
@@ -671,6 +692,7 @@ impl AnnotationHistory {
         if before == self.items {
             return false;
         }
+        let changed_idx = find_single_changed_index(&before, &self.items);
         let key = HistoryMergeKey { index, kind };
         let can_merge = self.merge_key == Some(key)
             && self
@@ -692,6 +714,47 @@ impl AnnotationHistory {
             self.merge_key = Some(key);
             self.merge_time = Some(now);
         }
+        if let Some(idx) = changed_idx {
+            self.record_single_edit(idx);
+        } else {
+            self.record_structural_change();
+        }
+        true
+    }
+
+    fn record_structural_change(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+        self.single_edit_streak = None;
+    }
+
+    fn record_single_edit(&mut self, index: usize) {
+        let prev_rev = self.rev;
+        self.rev = self.rev.wrapping_add(1);
+        self.single_edit_streak = match self.single_edit_streak {
+            Some((prev_idx, base)) if prev_idx == index => Some((index, base)),
+            _ => Some((index, prev_rev)),
+        };
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.rev
+    }
+
+    pub fn single_edit_streak(&self) -> Option<(usize, u64)> {
+        self.single_edit_streak
+    }
+
+    /// Updates a single annotation in place without recording an Undo snapshot (used during live
+    /// dragging), while advancing the revision streak for exact cache coherence.
+    pub fn set_item_unrecorded(&mut self, index: usize, next: Annotation) -> bool {
+        let Some(slot) = self.items.get_mut(index) else {
+            return false;
+        };
+        if *slot == next {
+            return false;
+        }
+        *slot = next;
+        self.record_single_edit(index);
         true
     }
 
@@ -740,6 +803,7 @@ impl AnnotationHistory {
         let rep = diff_representative(&old, &self.items);
         self.push_redo_frame(old);
         self.break_merge();
+        self.record_structural_change();
         rep
     }
 
@@ -749,6 +813,7 @@ impl AnnotationHistory {
         let rep = diff_representative(&old, &self.items);
         self.push_undo_frame(old);
         self.break_merge();
+        self.record_structural_change();
         rep
     }
 
@@ -758,6 +823,10 @@ impl AnnotationHistory {
 
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    pub fn clear_redo(&mut self) {
+        self.redo_stack.clear();
     }
 
     #[cfg(test)]
@@ -774,6 +843,7 @@ impl AnnotationHistory {
         &self.items
     }
 
+    #[cfg(test)]
     pub fn items_mut(&mut self) -> &mut [Annotation] {
         &mut self.items
     }
@@ -783,6 +853,7 @@ impl AnnotationHistory {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.break_merge();
+        self.record_structural_change();
     }
 
     /// Computes the next auto-incrementing badge number (`1, 2, 3...`).
@@ -814,7 +885,24 @@ impl AnnotationHistory {
     }
 }
 
-/// Computes the padded bounding box of a `Text` annotation in annotation space using GDI `measure_text`.
+fn find_single_changed_index(before: &[Annotation], after: &[Annotation]) -> Option<usize> {
+    if before.len() != after.len() {
+        return None;
+    }
+    let mut found = None;
+    for (i, (b, a)) in before.iter().zip(after.iter()).enumerate() {
+        if b != a {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
+/// Computes the padded bounding box of a `Text` annotation in annotation space using GDI
+/// `DT_EDITCONTROL | DT_WORDBREAK` metrics matching both the live editor and committed rendering.
 pub fn text_annotation_bounds(
     origin: (f32, f32),
     content: &str,
@@ -827,9 +915,9 @@ pub fn text_annotation_bounds(
         22.0
     };
     let fpx = safe_fs.round().clamp(12.0, 288.0) as i32;
-    let (tw, th) = measure_text(content, fpx, false, clip_max_width);
-    let pad_x = 6i32;
-    let pad_y = 4i32;
+    let (tw, th) = measure_text_edit_control(content, fpx, false, clip_max_width);
+    let pad_x = TEXT_EDIT_MARGIN_X_PX;
+    let pad_y = TEXT_EDIT_PAD_Y_PX;
     let x = origin.0.round() as i32;
     let y = origin.1.round() as i32;
     ScreenRect::new(
@@ -840,8 +928,21 @@ pub fn text_annotation_bounds(
     )
 }
 
+/// Shared text wrap-width calculation matching the live inline `EDIT` control's inner width
+/// (`clip.right - edge_pad - margin_x - origin.x`), capped at `TEXT_MAX_WRAP_WIDTH_PX`.
 pub fn text_max_width_for_clip(origin: (f32, f32), clip_rect: Option<ScreenRect>) -> Option<i32> {
-    clip_rect.map(|clip| (clip.right - origin.0.round() as i32 - 4).max(60))
+    Some(
+        clip_rect
+            .map(|clip| {
+                clip.right
+                    .saturating_sub(TEXT_EDIT_EDGE_PAD_PX)
+                    .saturating_sub(TEXT_EDIT_MARGIN_X_PX)
+                    .saturating_sub(origin.0.round() as i32)
+                    .max(TEXT_MIN_WRAP_WIDTH_PX)
+            })
+            .unwrap_or(TEXT_MAX_WRAP_WIDTH_PX)
+            .min(TEXT_MAX_WRAP_WIDTH_PX),
+    )
 }
 
 /// Snaps the vector from `anchor` to `moving` to the nearest 15° angle increment (used when holding `Shift`).
@@ -1324,11 +1425,16 @@ pub fn render_annotation(
             let x = (origin.0 - origin_x as f32).round() as i32;
             let y = (origin.1 - origin_y as f32).round() as i32;
             let fpx = font_size.round().clamp(12.0, 288.0) as i32;
-            let max_w = (clip_local.right - x - 4).max(60);
+            let max_w = clip_local
+                .right
+                .saturating_sub(TEXT_EDIT_EDGE_PAD_PX)
+                .saturating_sub(TEXT_EDIT_MARGIN_X_PX)
+                .saturating_sub(x)
+                .clamp(TEXT_MIN_WRAP_WIDTH_PX, TEXT_MAX_WRAP_WIDTH_PX);
 
             // Subtle dark shadow behind very light text so white annotations stay legible.
             if color.is_very_light() {
-                draw_text_onto_pixmap(
+                draw_edit_text_onto_pixmap(
                     pixmap,
                     content,
                     x + 1,
@@ -1342,10 +1448,9 @@ pub fn render_annotation(
                         a: 185,
                     },
                     Some(max_w),
-                    None,
                 );
             }
-            draw_text_onto_pixmap(
+            draw_edit_text_onto_pixmap(
                 pixmap,
                 content,
                 x,
@@ -1354,7 +1459,6 @@ pub fn render_annotation(
                 false,
                 color.to_text_color(),
                 Some(max_w),
-                None,
             );
         }
     }
@@ -1606,6 +1710,163 @@ fn point_near_polyline(px: f32, py: f32, pts: &[(f32, f32)], r_sq: f32) -> bool 
         }
     }
     false
+}
+
+/// Incrementally applies a single mosaic dot or segment (`seg_pts`: length 1 or 2) by sampling
+/// strictly from the pristine read-only `source` pixmap and writing masked output into `dst`.
+/// Reading from `source` guarantees Box Blur never double-blurs overlapping segments.
+/// Returns the exact local ROI modified inside `dst`, if any.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_mosaic_segment_from_source(
+    source: &Pixmap,
+    dst: &mut Pixmap,
+    mode: MosaicMode,
+    brush_radius: f32,
+    block_size: u32,
+    seg_pts: &[(f32, f32)],
+    origin_x: i32,
+    origin_y: i32,
+) -> Option<ScreenRect> {
+    if seg_pts.is_empty() || source.width() != dst.width() || source.height() != dst.height() {
+        return None;
+    }
+
+    let pw = dst.width() as i32;
+    let ph = dst.height() as i32;
+    let clip_local = ScreenRect::new(0, 0, pw, ph);
+    let r = brush_radius.max(3.0);
+    let r_sq = r * r;
+    let bs = block_size.max(4) as i32;
+
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    let local_pts: Vec<(f32, f32)> = seg_pts
+        .iter()
+        .map(|&(vx, vy)| {
+            let lx = vx - origin_x as f32;
+            let ly = vy - origin_y as f32;
+            min_x = min_x.min(lx - r);
+            min_y = min_y.min(ly - r);
+            max_x = max_x.max(lx + r);
+            max_y = max_y.max(ly + r);
+            (lx, ly)
+        })
+        .collect();
+
+    let x0 = (min_x.floor() as i32).max(clip_local.left);
+    let y0 = (min_y.floor() as i32).max(clip_local.top);
+    let x1 = (max_x.ceil() as i32).min(clip_local.right);
+    let y1 = (max_y.ceil() as i32).min(clip_local.bottom);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+
+    let src_data = source.data();
+    let dst_data = dst.data_mut();
+
+    match mode {
+        MosaicMode::Pixelate => {
+            let bx_start = (x0 / bs) * bs;
+            let by_start = (y0 / bs) * bs;
+            let mut dirty = ScreenRect::default();
+
+            let mut by = by_start;
+            while by < y1 {
+                let mut bx = bx_start;
+                while bx < x1 {
+                    let cx = bx as f32 + bs as f32 * 0.5;
+                    let cy = by as f32 + bs as f32 * 0.5;
+                    if point_near_polyline(cx, cy, &local_pts, r_sq) {
+                        let rx0 = bx.max(clip_local.left);
+                        let ry0 = by.max(clip_local.top);
+                        let rx1 = (bx + bs).min(clip_local.right);
+                        let ry1 = (by + bs).min(clip_local.bottom);
+                        if rx0 < rx1 && ry0 < ry1 {
+                            let mut sum_r = 0u64;
+                            let mut sum_g = 0u64;
+                            let mut sum_b = 0u64;
+                            let mut sum_a = 0u64;
+                            let mut count = 0u64;
+                            for py in ry0..ry1 {
+                                let row = (py * pw) as usize;
+                                for px in rx0..rx1 {
+                                    let idx = (row + px as usize) * 4;
+                                    sum_r += u64::from(src_data[idx]);
+                                    sum_g += u64::from(src_data[idx + 1]);
+                                    sum_b += u64::from(src_data[idx + 2]);
+                                    sum_a += u64::from(src_data[idx + 3]);
+                                    count += 1;
+                                }
+                            }
+                            if let Some(avg_r) = sum_r.checked_div(count) {
+                                let avg_r = avg_r as u8;
+                                let avg_g = sum_g.checked_div(count).unwrap_or(0) as u8;
+                                let avg_b = sum_b.checked_div(count).unwrap_or(0) as u8;
+                                let avg_a = sum_a.checked_div(count).unwrap_or(255) as u8;
+                                for py in ry0..ry1 {
+                                    let row = (py * pw) as usize;
+                                    for px in rx0..rx1 {
+                                        let idx = (row + px as usize) * 4;
+                                        dst_data[idx] = avg_r;
+                                        dst_data[idx + 1] = avg_g;
+                                        dst_data[idx + 2] = avg_b;
+                                        dst_data[idx + 3] = avg_a;
+                                    }
+                                }
+                                dirty = dirty.union(ScreenRect::new(rx0, ry0, rx1, ry1));
+                            }
+                        }
+                    }
+                    bx += bs;
+                }
+                by += bs;
+            }
+            if dirty.is_empty() { None } else { Some(dirty) }
+        }
+        MosaicMode::Blur => {
+            let blur_r = (bs / 2).clamp(3, 24);
+            // Expand read halo by `2 * blur_r` so the 2-pass box blur matches full-stroke borders smoothly.
+            let pad_x0 = (x0 - blur_r * 2).max(0);
+            let pad_y0 = (y0 - blur_r * 2).max(0);
+            let pad_x1 = (x1 + blur_r * 2).min(pw);
+            let pad_y1 = (y1 + blur_r * 2).min(ph);
+            let roi_w = (pad_x1 - pad_x0) as usize;
+            let roi_h = (pad_y1 - pad_y0) as usize;
+            if roi_w == 0 || roi_h == 0 {
+                return None;
+            }
+
+            let mut roi = vec![0u8; roi_w * roi_h * 4];
+            for ry in 0..roi_h {
+                let sy = (pad_y0 as usize) + ry;
+                let src_off = (sy * (pw as usize) + (pad_x0 as usize)) * 4;
+                let dst_off = ry * roi_w * 4;
+                roi[dst_off..dst_off + roi_w * 4]
+                    .copy_from_slice(&src_data[src_off..src_off + roi_w * 4]);
+            }
+
+            let mut tmp = vec![0u8; roi.len()];
+            for _ in 0..2 {
+                box_blur_h(&roi, &mut tmp, roi_w, roi_h, blur_r as usize);
+                box_blur_v(&tmp, &mut roi, roi_w, roi_h, blur_r as usize);
+            }
+
+            for py in y0..y1 {
+                let ry = (py - pad_y0) as usize;
+                for px in x0..x1 {
+                    if point_near_polyline(px as f32 + 0.5, py as f32 + 0.5, &local_pts, r_sq) {
+                        let rx = (px - pad_x0) as usize;
+                        let s_idx = (ry * roi_w + rx) * 4;
+                        let d_idx = ((py as usize) * (pw as usize) + (px as usize)) * 4;
+                        dst_data[d_idx..d_idx + 4].copy_from_slice(&roi[s_idx..s_idx + 4]);
+                    }
+                }
+            }
+            Some(ScreenRect::new(x0, y0, x1, y1))
+        }
+    }
 }
 
 /// Exports the cropped selection region with all committed annotations rendered cleanly into
@@ -2270,5 +2531,71 @@ mod tests {
         );
         assert_eq!(sq.width(), sq.height());
         assert_eq!(sq.width(), 180);
+    }
+
+    #[test]
+    fn incremental_mosaic_segment_blur_avoids_double_blur_and_reports_tight_roi() {
+        let mut src = Pixmap::new(128, 128).expect("src");
+        for y in 0..128 {
+            for x in 0..128 {
+                let idx = (y * 128 + x) * 4;
+                let v = if ((x / 2) + (y / 2)) % 2 == 0 {
+                    255u8
+                } else {
+                    0u8
+                };
+                src.data_mut()[idx..idx + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let mut dst_inc = src.clone();
+        let pts = [(30.0f32, 64.0), (42.0, 64.0), (54.0, 64.0), (66.0, 64.0)];
+        let roi0 = apply_mosaic_segment_from_source(
+            &src,
+            &mut dst_inc,
+            MosaicMode::Blur,
+            14.0,
+            12,
+            &pts[0..1],
+            0,
+            0,
+        )
+        .expect("dot roi");
+        assert!(roi0.width() < 40 && roi0.height() < 40);
+
+        for i in 1..pts.len() {
+            let roi = apply_mosaic_segment_from_source(
+                &src,
+                &mut dst_inc,
+                MosaicMode::Blur,
+                14.0,
+                12,
+                &pts[i - 1..=i],
+                0,
+                0,
+            )
+            .expect("segment roi");
+            assert!(roi.width() < 60 && roi.height() < 40);
+        }
+
+        // Re-applying an identical overlapping segment from pristine `src` must yield identical pixels.
+        let snapshot_before = dst_inc.data().to_vec();
+        let _ = apply_mosaic_segment_from_source(
+            &src,
+            &mut dst_inc,
+            MosaicMode::Blur,
+            14.0,
+            12,
+            &pts[1..=2],
+            0,
+            0,
+        );
+        assert_eq!(dst_inc.data(), snapshot_before.as_slice());
+
+        // Far corner outside stroke remains bit-identical to `src`.
+        let corner = (120 * 128 + 120) * 4;
+        assert_eq!(
+            &dst_inc.data()[corner..corner + 4],
+            &src.data()[corner..corner + 4]
+        );
     }
 }

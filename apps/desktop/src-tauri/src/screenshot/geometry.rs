@@ -94,6 +94,36 @@ impl ScreenRect {
             self.bottom.saturating_add(dy),
         )
     }
+
+    /// Returns the smallest bounding rectangle containing both `self` and `other`.
+    /// Empty rectangles act as the identity element.
+    pub fn union(&self, other: ScreenRect) -> ScreenRect {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return *self;
+        }
+        ScreenRect::new(
+            self.left.min(other.left),
+            self.top.min(other.top),
+            self.right.max(other.right),
+            self.bottom.max(other.bottom),
+        )
+    }
+
+    /// Expands a non-empty rectangle outward by `pad` pixels on every side using saturating math.
+    pub const fn inflate(&self, pad: i32) -> ScreenRect {
+        if self.is_empty() || pad <= 0 {
+            return *self;
+        }
+        ScreenRect::new(
+            self.left.saturating_sub(pad),
+            self.top.saturating_sub(pad),
+            self.right.saturating_add(pad),
+            self.bottom.saturating_add(pad),
+        )
+    }
 }
 
 /// Physical bounds & DPI metadata for one display monitor.

@@ -323,6 +323,46 @@ pub fn copy_pixmap_rgba_to_bgra(pixmap: &Pixmap, dst_bgra: &mut [u8]) {
     }
 }
 
+/// Copies a sub-rectangle (in pixmap-local pixel coordinates) of a premultiplied-RGBA
+/// `tiny_skia::Pixmap` into the matching region of an identically sized 32bpp BGRA DIB buffer.
+pub fn copy_pixmap_rgba_to_bgra_rect(pixmap: &Pixmap, dst_bgra: &mut [u8], rect: ScreenRect) {
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let clipped = rect.clamp_to(ScreenRect::new(0, 0, pw, ph));
+    if clipped.is_empty() {
+        return;
+    }
+    let src = pixmap.data();
+    let Some(expected) = (pw as usize)
+        .checked_mul(ph as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return;
+    };
+    if src.len() < expected || dst_bgra.len() < expected {
+        return;
+    }
+    let stride = (pw as usize) * 4;
+    let x0 = (clipped.left as usize) * 4;
+    let x1 = (clipped.right as usize) * 4;
+    for y in clipped.top..clipped.bottom {
+        let row_off = (y as usize) * stride;
+        let s_row = &src[row_off + x0..row_off + x1];
+        let d_row = &mut dst_bgra[row_off + x0..row_off + x1];
+        for (s, d) in s_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(d_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+    }
+}
+
 /// Reusable zero-leak GDI region capturer for high-frequency scrolling screenshot sampling.
 ///
 /// Allocates a single memory DC + 32bpp top-down DIB section matching `rect` once, then performs

@@ -212,6 +212,10 @@ struct PinWindowState {
     callback: PinActionCallback,
 }
 
+fn default_pin_file_name(ts: &str) -> String {
+    format!("Rete_贴图_{ts}.png")
+}
+
 impl PinWindowState {
     fn scaled_image_dims(&self) -> (u32, u32) {
         let sw = ((self.orig_w as f32) * self.scale)
@@ -478,7 +482,7 @@ impl PinWindowState {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let ts = lm_storage::format_timestamp_local(now_ms, 480).replace(['-', ':', ' '], "");
-        let default_name = format!("Limes_贴图_{ts}.png");
+        let default_name = default_pin_file_name(&ts);
         if let Some(path) = show_native_save_png_dialog(self.hwnd, &default_name) {
             match std::fs::write(&path, &png_bytes) {
                 Ok(()) => (self.callback)(PinCallbackAction::SavedFile {
@@ -819,7 +823,7 @@ fn create_pin_window_on_thread(req: PinCreateRequest) {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let title_w: Vec<u16> = "Limes Pin\0".encode_utf16().collect();
+    let title_w: Vec<u16> = "Rete Pin\0".encode_utf16().collect();
 
     // SAFETY: Registers pin window class once per process.
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -979,4 +983,17 @@ fn run_pin_manager_loop(ready_tx: std::sync::mpsc::SyncSender<Result<u32, String
         }
     }
     PIN_MANAGER_TID.store(0, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_pin_filename_uses_rete_prefix() {
+        let name = default_pin_file_name("20261223170000");
+        assert!(name.starts_with("Rete_贴图_"));
+        assert!(name.ends_with(".png"));
+        assert!(!name.contains("Limes"));
+    }
 }
