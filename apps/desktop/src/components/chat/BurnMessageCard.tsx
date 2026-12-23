@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Eye, Flame, Loader2 } from "lucide-react";
 import { isTauriRuntime, limesApi } from "../../lib/ipc";
 import type { BurnCardDto, MessageDto } from "../../types/limes";
@@ -125,12 +125,17 @@ export function BurnMessageCard({
     };
   }, [shouldLoadImage, msg.msg_id, burn.revealed_at_ms]);
 
-  // Immediately clear ephemeral image src once destroyed.
+  // Immediately clear ephemeral image src and re-measure virtualized row height once destroyed.
+  const prevDestroyedRef = useRef(isDestroyed);
   useEffect(() => {
     if (isDestroyed && imageSrc) {
       setImageSrc(null);
     }
-  }, [isDestroyed, imageSrc]);
+    if (!prevDestroyedRef.current && isDestroyed) {
+      onMediaLoaded(msg.msg_id);
+    }
+    prevDestroyedRef.current = isDestroyed;
+  }, [isDestroyed, imageSrc, msg.msg_id, onMediaLoaded]);
 
   if (isDestroyed) {
     return (
@@ -206,7 +211,11 @@ export function BurnMessageCard({
       >
         {/* Content area */}
         {burn.is_image ? (
-          <div className="p-1.5">
+          <div
+            onCopy={(e) => e.preventDefault()}
+            onDragStart={(e) => e.preventDefault()}
+            className="p-1.5 select-none"
+          >
             {imageSrc ? (
               <button
                 type="button"
@@ -230,10 +239,12 @@ export function BurnMessageCard({
           </div>
         ) : (
           <div
+            onCopy={(e) => e.preventDefault()}
+            onDragStart={(e) => e.preventDefault()}
             style={{ fontSize: "var(--lm-chat-font-size)" }}
-            className="px-3.5 pt-[8px] pb-[6px] leading-[1.55] whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--lm-text-primary)] select-none"
+            className="px-3.5 pt-[8px] pb-[6px] leading-[1.55] whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--lm-text-primary)] select-none [&_img]:select-none"
           >
-            <EmojiText text={msg.content} />
+            <EmojiText text={msg.content} selectable={false} />
           </div>
         )}
 

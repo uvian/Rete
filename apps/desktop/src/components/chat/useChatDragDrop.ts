@@ -5,10 +5,12 @@ import type { DroppedItemInfoDto } from "../../types/limes";
 
 export function useChatDragDrop({
   convId,
+  disabled = false,
   onDropItems,
   onNotify,
 }: {
   convId: string | null;
+  disabled?: boolean;
   onDropItems: (items: DroppedItemInfoDto[]) => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
 }) {
@@ -38,7 +40,7 @@ export function useChatDragDrop({
   const { isDragging, setIsDragging } = useDropZone({
     id: "chat-pane",
     priority: 50,
-    enabled: isTauriRuntime() && Boolean(convId),
+    enabled: isTauriRuntime() && Boolean(convId) && !disabled,
     onDropPaths: handleDropPaths,
   });
 

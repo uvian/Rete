@@ -574,6 +574,61 @@ export function useCoreEventSubscription({
           break;
         }
         case "burn_state_updated": {
+          try {
+            const parsed = JSON.parse(ev.extra_json) as {
+              limes_burn?: {
+                ttl_secs?: number;
+                revealed_at_ms?: number | null;
+                expires_at_ms?: number | null;
+                burned?: boolean;
+                media_mime?: string | null;
+                media_size?: number | null;
+              };
+            };
+            const b = parsed?.limes_burn;
+            if (b && typeof b.ttl_secs === "number") {
+              const nowMs = Date.now();
+              const expired =
+                !b.burned &&
+                typeof b.expires_at_ms === "number" &&
+                nowMs >= b.expires_at_ms;
+              ctx.setMessagesByConv((prev) => {
+                const list = prev[ev.conv_id];
+                if (!list) return prev;
+                let changed = false;
+                const next = list.map((m) => {
+                  if (m.msg_id !== ev.msg_id) return m;
+                  changed = true;
+                  const nextBurned = Boolean(
+                    m.burn_card?.burned || b.burned || expired,
+                  );
+                  return {
+                    ...m,
+                    content: nextBurned ? "" : m.content,
+                    extra_json: ev.extra_json,
+                    burn_card: {
+                      ttl_secs: b.ttl_secs!,
+                      revealed_at_ms:
+                        b.revealed_at_ms ?? m.burn_card?.revealed_at_ms ?? null,
+                      expires_at_ms:
+                        b.expires_at_ms ?? m.burn_card?.expires_at_ms ?? null,
+                      burned: nextBurned,
+                      is_image: m.burn_card?.is_image ?? m.msg_type === "image",
+                      media_mime: nextBurned
+                        ? null
+                        : (b.media_mime ?? m.burn_card?.media_mime ?? null),
+                      media_size: nextBurned
+                        ? null
+                        : (b.media_size ?? m.burn_card?.media_size ?? null),
+                    },
+                  };
+                });
+                return changed ? { ...prev, [ev.conv_id]: next } : prev;
+              });
+            }
+          } catch {
+            // Ignore malformed burn metadata and rely on DB refresh below.
+          }
           h.scheduleSnapshotRefresh();
           if (ctx.activeConvIdRef.current === ev.conv_id) {
             void h.loadConversationMessages(ev.conv_id, false);

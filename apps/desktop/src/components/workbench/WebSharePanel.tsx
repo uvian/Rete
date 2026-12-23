@@ -190,19 +190,33 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
 
       const queued = pendingFilesRef.current;
       if (queued.length > 0) {
-        try {
-          const withFiles = await limesApi.webShareAddFiles(
-            queued.map((item) => item.path),
-          );
-          setStatus(withFiles);
-          setPendingFiles([]);
+        const addedPaths: string[] = [];
+        const skippedNames: string[] = [];
+        let latestStatus = next;
+        for (const item of queued) {
+          try {
+            latestStatus = await limesApi.webShareAddFiles([item.path]);
+            addedPaths.push(item.path);
+          } catch {
+            skippedNames.push(item.name);
+          }
+        }
+        setStatus(latestStatus);
+        setPendingFiles([]);
+        if (skippedNames.length > 0 && addedPaths.length > 0) {
+          const preview = skippedNames.slice(0, 3).join("、");
           onNotify(
-            `扫码传文件服务已开启，已自动加入 ${queued.length} 个待分享文件`,
-          );
-        } catch (err) {
-          onNotify(
-            `扫码传文件服务已开启，但自动加入待分享文件失败：${String(err)}`,
+            `扫码传文件服务已开启，已加入 ${addedPaths.length} 个文件；已跳过 ${skippedNames.length} 个已删除或无法读取的文件（${preview}${skippedNames.length > 3 ? " 等" : ""}）`,
             "error",
+          );
+        } else if (skippedNames.length > 0) {
+          onNotify(
+            `扫码传文件服务已开启，但待分享队列中的 ${skippedNames.length} 个文件均已删除或无法读取，请重新添加`,
+            "error",
+          );
+        } else {
+          onNotify(
+            `扫码传文件服务已开启，已自动加入 ${addedPaths.length} 个待分享文件`,
           );
         }
       } else {
@@ -389,13 +403,12 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
     enabled: isTauriRuntime() && !dropZoneSuspended,
     ignoreOpenModals: true,
     preferFilePathsFirst: true,
-    allowEditableKeydownFallback: false,
     onPastePaths: async (paths) => {
       await handleIncomingPaths(paths);
     },
     onPasteImage: async (image) => {
       if (image.blob.size > MAX_PASTE_IMAGE_BYTES) {
-        onNotify("剪贴板图片超过 25 MB，请保存为文件后添加", "error");
+        onNotify("剪贴板图片超过 20 MB，请保存为文件后添加", "error");
         return;
       }
       const buf = await image.blob.arrayBuffer();

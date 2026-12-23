@@ -7,6 +7,7 @@ interface EmojiGlyphProps {
   size?: number | "em";
   className?: string;
   title?: string;
+  selectable?: boolean;
 }
 
 /**
@@ -19,6 +20,7 @@ export const EmojiGlyph = memo(function EmojiGlyph({
   size = 18,
   className = "",
   title,
+  selectable = true,
 }: EmojiGlyphProps) {
   const src = getEmojiSvgSrc(emoji);
   const isInlineEm = size === "em";
@@ -55,7 +57,7 @@ export const EmojiGlyph = memo(function EmojiGlyph({
       }
       className={
         isInlineEm
-          ? `mx-[0.06em] inline-block align-[-0.22em] select-text ${className}`
+          ? `mx-[0.06em] inline-block align-[-0.22em] ${selectable ? "select-text" : "select-none"} ${className}`
           : `inline-block shrink-0 align-middle select-none ${className}`
       }
     />
@@ -64,13 +66,17 @@ export const EmojiGlyph = memo(function EmojiGlyph({
 
 interface EmojiTextProps {
   text: string;
+  selectable?: boolean;
 }
 
 /**
  * Parses inline Unicode emojis in plain text and renders matched emojis with offline `<EmojiGlyph />`
  * while preserving plain Unicode text segments verbatim (zero extra DOM nodes when no emoji exists).
  */
-export const EmojiText = memo(function EmojiText({ text }: EmojiTextProps) {
+export const EmojiText = memo(function EmojiText({
+  text,
+  selectable = true,
+}: EmojiTextProps) {
   const parts = useMemo(() => {
     if (!text) return null;
     // Fast-path ASCII-only strings (no emoji can be pure ASCII).
@@ -108,7 +114,12 @@ export const EmojiText = memo(function EmojiText({ text }: EmojiTextProps) {
     <>
       {parts.map((part, idx) =>
         part.type === "emoji" ? (
-          <EmojiGlyph key={`em-${idx}`} emoji={part.value} size="em" />
+          <EmojiGlyph
+            key={`em-${idx}`}
+            emoji={part.value}
+            size="em"
+            selectable={selectable}
+          />
         ) : (
           <Fragment key={`tx-${idx}`}>{part.value}</Fragment>
         ),

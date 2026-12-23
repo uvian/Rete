@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import { isTauriRuntime, limesApi } from "../lib/ipc";
 
 export interface ExtractedClipboardImage {
@@ -6,7 +6,7 @@ export interface ExtractedClipboardImage {
   fileName: string;
 }
 
-export const MAX_PASTE_IMAGE_BYTES = 25 * 1024 * 1024;
+export const MAX_PASTE_IMAGE_BYTES = 20 * 1024 * 1024;
 
 export function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -93,7 +93,7 @@ export function useClipboardPasteFiles({
   enabled,
   ignoreOpenModals = true,
   preferFilePathsFirst = true,
-  allowEditableKeydownFallback = false,
+  allowedEditableElement,
   onPasteImage,
   onPastePaths,
   onTryNativeImageFallback,
@@ -101,7 +101,7 @@ export function useClipboardPasteFiles({
   enabled: boolean;
   ignoreOpenModals?: boolean;
   preferFilePathsFirst?: boolean;
-  allowEditableKeydownFallback?: boolean;
+  allowedEditableElement?: RefObject<HTMLElement | null>;
   onPasteImage?: (image: ExtractedClipboardImage) => Promise<void> | void;
   onPastePaths: (paths: string[]) => Promise<void> | void;
   onTryNativeImageFallback?: () => Promise<void> | void;
@@ -133,6 +133,11 @@ export function useClipboardPasteFiles({
     };
 
     const canHandleNow = () => !ignoreOpenModals || !hasOpenModalDialog();
+    const isTargetAllowedEditable = (target: EventTarget | null) => {
+      const el = allowedEditableElement?.current;
+      if (!el || !(target instanceof Node)) return false;
+      return target === el || el.contains(target);
+    };
 
     const onPasteCapture = (e: ClipboardEvent) => {
       pasteSeenForSeq = true;
@@ -140,25 +145,20 @@ export function useClipboardPasteFiles({
       if (!canHandleNow() || handling) return;
 
       const editable = isEditableElement(e.target);
+      // Never hijack editable inputs/textareas in capture phase; ChatPane's textarea owns its own
+      // `onPaste`, and `onKeyDown` handles WebView2 Explorer-copy fallback via `allowedEditableElement`.
+      if (editable) return;
+
       const hasText = hasClipboardTextData(e.clipboardData);
 
-      // Inside editable text boxes with text payload, never intercept native text paste.
-      if (editable && hasText) return;
-      // When a dedicated editable paste handler owns textboxes (e.g. ChatPane composer),
-      // skip window-level handling on editable targets here.
-      if (editable && allowEditableKeydownFallback) return;
+      // Prefer text paste when clipboard carries both text and image (e.g. Excel / Word / web copies).
+      if (hasText) return;
 
+      // Synchronously prevent default when we are certain this paste carries non-text image payload.
       const image = extractClipboardImage(e.clipboardData);
-
-      // Synchronously prevent default only when we are certain this paste carries non-text image
-      // payload on a surface that should consume it.
-      if (image && !hasText && !preferFilePathsFirst) {
-        e.preventDefault();
-      } else if (image && !hasText && editable) {
+      if (image && !preferFilePathsFirst) {
         e.preventDefault();
       }
-
-      if (hasText && editable) return;
 
       const run = async () => {
         handling = true;
@@ -177,8 +177,6 @@ export function useClipboardPasteFiles({
             return;
           }
 
-          if (hasText) return;
-
           if (!preferFilePathsFirst && isTauriRuntime()) {
             const paths = await limesApi.readClipboardFilePaths();
             if (disposed || !canHandleNow()) return;
@@ -190,7 +188,6 @@ export function useClipboardPasteFiles({
 
           if (
             isTauriRuntime() &&
-            !editable &&
             callbacksRef.current.onTryNativeImageFallback
           ) {
             await callbacksRef.current.onTryNativeImageFallback();
@@ -218,7 +215,7 @@ export function useClipboardPasteFiles({
       if (!canHandleNow()) return;
 
       const editable = isEditableElement(e.target);
-      if (editable && !allowEditableKeydownFallback) return;
+      if (editable && !isTargetAllowedEditable(e.target)) return;
 
       const seq = ++keydownSeq;
       pasteSeenForSeq = false;
@@ -264,6 +261,6 @@ export function useClipboardPasteFiles({
     enabled,
     ignoreOpenModals,
     preferFilePathsFirst,
-    allowEditableKeydownFallback,
+    allowedEditableElement,
   ]);
 }

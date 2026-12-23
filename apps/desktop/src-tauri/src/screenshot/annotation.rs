@@ -16,7 +16,7 @@ use tiny_skia::{
 
 use super::geometry::{ResizeHandle, ScreenRect, hit_test_resize_handle};
 use super::text_gdi::{
-    TextColor, draw_edit_text_onto_pixmap_styled, draw_text_onto_pixmap,
+    MAX_FONT_SIZE_PX, TextColor, draw_edit_text_onto_pixmap_styled, draw_text_onto_pixmap,
     measure_text_edit_control_styled,
 };
 
@@ -1164,7 +1164,7 @@ pub fn text_annotation_bounds(
     } else {
         22.0
     };
-    let fpx = safe_fs.round().clamp(12.0, 288.0) as i32;
+    let fpx = safe_fs.round().clamp(12.0, MAX_FONT_SIZE_PX as f32) as i32;
     let (tw, th) = measure_text_edit_control_styled(content, fpx, bold, italic, clip_max_width);
     let pad_x = TEXT_EDIT_MARGIN_X_PX;
     let pad_y = TEXT_EDIT_PAD_Y_PX;
@@ -1891,7 +1891,7 @@ pub fn render_annotation_with_base(
             }
             let x = (origin.0 - origin_x as f32).round() as i32;
             let y = (origin.1 - origin_y as f32).round() as i32;
-            let fpx = font_size.round().clamp(12.0, 288.0) as i32;
+            let fpx = font_size.round().clamp(12.0, MAX_FONT_SIZE_PX as f32) as i32;
             let max_w = clip_local
                 .right
                 .saturating_sub(TEXT_EDIT_EDGE_PAD_PX)

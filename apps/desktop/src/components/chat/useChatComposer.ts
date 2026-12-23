@@ -98,7 +98,8 @@ export function useChatComposer({
   onNotify: (msg: string, tone?: "info" | "error") => void;
   sendMode: "enter" | "ctrl_enter";
 }) {
-  const [inputText, setInputText] = useState("");
+  const [normalInputText, setNormalInputTextState] = useState("");
+  const [burnInputText, setBurnInputText] = useState("");
   const [replyTo, setReplyTo] = useState<MessageDto | null>(null);
   const [sending, setSending] = useState(false);
   const [composerHeight, setComposerHeight] = useState<number>(
@@ -107,7 +108,7 @@ export function useChatComposer({
   const [resizingComposer, setResizingComposer] = useState(false);
   const [ackMode, setAckMode] = useState(false);
   const [ackTitle, setAckTitle] = useState("");
-  const [burnMode, setBurnMode] = useState(false);
+  const [burnMode, setBurnModeState] = useState(false);
   const [burnTtlSecs, setBurnTtlSecs] = useState(30);
   const [pendingDropItems, setPendingDropItems] = useState<
     DroppedItemInfoDto[] | null
@@ -122,8 +123,30 @@ export function useChatComposer({
 
   const dropZoneSuspended = useDropZoneSuspended();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const burnModeRef = useRef(burnMode);
+  burnModeRef.current = burnMode;
+  const normalInputTextRef = useRef(normalInputText);
+  normalInputTextRef.current = normalInputText;
+  const burnInputTextRef = useRef(burnInputText);
+  burnInputTextRef.current = burnInputText;
+  const inputText = burnMode ? burnInputText : normalInputText;
   const inputTextRef = useRef(inputText);
   inputTextRef.current = inputText;
+
+  const setNormalInputText = useCallback((next: string) => {
+    normalInputTextRef.current = next;
+    setNormalInputTextState(next);
+  }, []);
+
+  const setInputText = useCallback((next: string) => {
+    if (burnModeRef.current) {
+      burnInputTextRef.current = next;
+      setBurnInputText(next);
+    } else {
+      normalInputTextRef.current = next;
+      setNormalInputTextState(next);
+    }
+  }, []);
   const trackedMentionsRef = useRef<TrackedMention[]>([]);
   const dismissedMentionStartRef = useRef<number | null>(null);
   const justSelectedMentionOnEnterRef = useRef<{
@@ -145,6 +168,14 @@ export function useChatComposer({
   const resizeCleanupRef = useRef<(() => void) | null>(null);
 
   const flushPendingDraft = useCallback(() => {
+    if (burnModeRef.current) {
+      if (draftTimerRef.current !== null) {
+        window.clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = null;
+      }
+      pendingDraftRef.current = null;
+      return;
+    }
     if (draftTimerRef.current !== null) {
       window.clearTimeout(draftTimerRef.current);
       draftTimerRef.current = null;
@@ -159,6 +190,26 @@ export function useChatComposer({
         });
     }
   }, []);
+
+  const setBurnMode = useCallback(
+    (nextOrUpdater: boolean | ((prev: boolean) => boolean)) => {
+      const prev = burnModeRef.current;
+      const next =
+        typeof nextOrUpdater === "function"
+          ? nextOrUpdater(prev)
+          : nextOrUpdater;
+      if (next === prev) return;
+      if (next) {
+        // Persist any pending normal draft BEFORE entering burn mode so it is never lost or overwritten.
+        flushPendingDraft();
+      }
+      burnModeRef.current = next;
+      burnInputTextRef.current = "";
+      setBurnInputText("");
+      setBurnModeState(next);
+    },
+    [flushPendingDraft],
+  );
 
   const sendTypingSignal = useCallback((convId: string, isTyping: boolean) => {
     if (!isTauriRuntime()) return;
@@ -236,6 +287,7 @@ export function useChatComposer({
 
   const persistDraftDebounced = useCallback(
     (convId: string, content: string, replyId: string | null) => {
+      if (burnModeRef.current) return;
       pendingDraftRef.current = { convId, content, replyId };
       onSaveDraftLocal(convId, content, replyId);
       if (draftTimerRef.current !== null) {
@@ -243,6 +295,10 @@ export function useChatComposer({
       }
       draftTimerRef.current = window.setTimeout(() => {
         draftTimerRef.current = null;
+        if (burnModeRef.current) {
+          pendingDraftRef.current = null;
+          return;
+        }
         const pending = pendingDraftRef.current;
         if (!pending || pending.convId !== convId) return;
         pendingDraftRef.current = null;
@@ -267,7 +323,9 @@ export function useChatComposer({
     const end = ta?.selectionEnd ?? cur.length;
     const next = `${cur.slice(0, start)}${textToInsert}${cur.slice(end)}`;
     setInputText(next);
-    persistDraftDebounced(conversation.conv_id, next, replyTo?.msg_id ?? null);
+    if (!burnModeRef.current) {
+      persistDraftDebounced(conversation.conv_id, next, replyTo?.msg_id ?? null);
+    }
     requestAnimationFrame(() => {
       if (textareaRef.current) {
         const pos = start + textToInsert.length;
@@ -281,6 +339,7 @@ export function useChatComposer({
     replyTo,
     onConsumePendingInsert,
     persistDraftDebounced,
+    setInputText,
   ]);
 
   const isGroupChat = conversation?.conv_type === "group" && group !== null;
@@ -474,18 +533,16 @@ export function useChatComposer({
   const handleSubmit = async () => {
     if (!conversation) return;
     const targetConvId = conversation.conv_id;
-    const trimmed = inputText.trim();
+    const isBurnSubmit = burnModeRef.current && conversation.conv_type === "dm";
+    const trimmed = (
+      isBurnSubmit ? burnInputTextRef.current : normalInputTextRef.current
+    ).trim();
     if (!trimmed || sending) return;
     setSending(true);
     let ok = false;
     try {
-      if (burnMode && conversation.conv_type === "dm") {
-        ok = await onSendBurnText(
-          targetConvId,
-          trimmed,
-          burnTtlSecs,
-          replyTo?.msg_id ?? null,
-        );
+      if (isBurnSubmit) {
+        ok = await onSendBurnText(targetConvId, trimmed, burnTtlSecs, null);
       } else if (ackMode) {
         await onSendAckNotice(
           targetConvId,
@@ -516,17 +573,23 @@ export function useChatComposer({
         );
       }
       if (ok && activeConvIdRef.current === targetConvId) {
-        if (draftTimerRef.current !== null) {
-          window.clearTimeout(draftTimerRef.current);
-          draftTimerRef.current = null;
-        }
-        pendingDraftRef.current = null;
-        pendingReplyDraftIdRef.current = null;
         stopTypingNow();
-        resetMentionState();
-        setInputText("");
-        setReplyTo(null);
-        onSaveDraftLocal(targetConvId, "", null);
+        if (isBurnSubmit) {
+          // Keep the conversation's normal draft and reply target completely intact.
+          burnInputTextRef.current = "";
+          setBurnInputText("");
+        } else {
+          if (draftTimerRef.current !== null) {
+            window.clearTimeout(draftTimerRef.current);
+            draftTimerRef.current = null;
+          }
+          pendingDraftRef.current = null;
+          pendingReplyDraftIdRef.current = null;
+          resetMentionState();
+          setNormalInputText("");
+          setReplyTo(null);
+          onSaveDraftLocal(targetConvId, "", null);
+        }
         requestAnimationFrame(() => textareaRef.current?.focus());
       }
     } catch {
@@ -619,6 +682,11 @@ export function useChatComposer({
       }
     }
     if (e.key === "Escape") {
+      if (burnMode) {
+        e.preventDefault();
+        setBurnMode(false);
+        return;
+      }
       if (replyTo) {
         e.preventDefault();
         setReplyTo(null);
@@ -632,11 +700,6 @@ export function useChatComposer({
         e.preventDefault();
         setAckMode(false);
         setAckTitle("");
-        return;
-      }
-      if (burnMode) {
-        e.preventDefault();
-        setBurnMode(false);
         return;
       }
     }
@@ -654,7 +717,7 @@ export function useChatComposer({
   const openPasteImagePreview = useCallback(
     async (blob: File, fileName: string, targetConvId: string) => {
       if (blob.size > MAX_PASTE_IMAGE_BYTES) {
-        onNotify("剪贴板图片超过 25 MB，请保存后通过发送文件传输", "error");
+        onNotify("剪贴板图片超过 20 MB，请保存后通过发送文件传输", "error");
         return;
       }
       try {
@@ -698,10 +761,11 @@ export function useChatComposer({
     const image = extractClipboardImage(e.clipboardData);
     const plainText = e.clipboardData?.getData("text/plain") ?? "";
 
-    // Keep native plain-text paste completely untouched.
-    if (!image && plainText.length > 0) return;
+    // Keep native plain-text paste untouched, and prefer text when clipboard contains both
+    // text and image (e.g. Excel / Word / web rich text copies).
+    if (plainText.length > 0) return;
 
-    // Synchronously prevent default when clipboard carries image data.
+    // Synchronously prevent default when clipboard carries image data without text.
     if (image) {
       e.preventDefault();
     }
@@ -735,7 +799,7 @@ export function useChatComposer({
       !pendingDropItems,
     ignoreOpenModals: true,
     preferFilePathsFirst: true,
-    allowEditableKeydownFallback: true,
+    allowedEditableElement: textareaRef,
     onPasteImage: async (image) => {
       if (!conversation) return;
       await openPasteImagePreview(
@@ -861,11 +925,13 @@ export function useChatComposer({
         const end = el.selectionEnd ?? inputText.length;
         const next = `${inputText.slice(0, start)}${emoji}${inputText.slice(end)}`;
         setInputText(next);
-        persistDraftDebounced(
-          conversation.conv_id,
-          next,
-          replyTo?.msg_id ?? null,
-        );
+        if (!burnModeRef.current) {
+          persistDraftDebounced(
+            conversation.conv_id,
+            next,
+            replyTo?.msg_id ?? null,
+          );
+        }
         requestAnimationFrame(() => {
           el.focus();
           const caret = start + emoji.length;
@@ -874,19 +940,25 @@ export function useChatComposer({
       } else {
         const next = `${inputText}${emoji}`;
         setInputText(next);
-        persistDraftDebounced(
-          conversation.conv_id,
-          next,
-          replyTo?.msg_id ?? null,
-        );
+        if (!burnModeRef.current) {
+          persistDraftDebounced(
+            conversation.conv_id,
+            next,
+            replyTo?.msg_id ?? null,
+          );
+        }
       }
     },
-    [conversation, inputText, persistDraftDebounced, replyTo?.msg_id],
+    [conversation, inputText, persistDraftDebounced, replyTo?.msg_id, setInputText],
   );
 
   const handleSendStickerClick = useCallback(
     async (sticker: CustomStickerDto) => {
       if (!conversation || sendingStickerRef.current) return;
+      if (burnModeRef.current) {
+        onNotify("阅后即焚模式仅支持文字和图片，请关闭后再发送", "error");
+        return;
+      }
       const targetConvId = conversation.conv_id;
       sendingStickerRef.current = true;
       try {
@@ -898,18 +970,26 @@ export function useChatComposer({
         if (ok && activeConvIdRef.current === targetConvId) {
           setReplyTo(null);
           pendingReplyDraftIdRef.current = null;
-          onSaveDraftLocal(targetConvId, inputTextRef.current, null);
+          onSaveDraftLocal(targetConvId, normalInputTextRef.current, null);
         }
       } finally {
         sendingStickerRef.current = false;
       }
     },
-    [activeConvIdRef, conversation, onSaveDraftLocal, onSendSticker, replyTo?.msg_id],
+    [
+      activeConvIdRef,
+      conversation,
+      onNotify,
+      onSaveDraftLocal,
+      onSendSticker,
+      replyTo?.msg_id,
+    ],
   );
 
   return {
     inputText,
     setInputText,
+    setNormalInputText,
     inputTextRef,
     replyTo,
     setReplyTo,

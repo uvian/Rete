@@ -175,7 +175,7 @@ export function ChatComposer({
           />
         </div>
 
-        {replyTo ? (() => {
+        {replyTo && !(burnMode && conversation.conv_type === "dm") ? (() => {
           const composerReply = buildReplyPreviewFromMessage(replyTo);
           return (
             <div className="flex items-center justify-between gap-2.5 border-b border-[var(--lm-border-subtle)] bg-[var(--lm-canvas-subtle)] px-4 py-2 text-xs">

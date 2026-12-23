@@ -309,21 +309,36 @@ export function ChatMessageRow({
             }`}
           >
             {msg.burn_card ? (
-              <BurnMessageCard
-                msg={msg}
-                burn={msg.burn_card}
-                isSelf={isSelf}
-                showTail={!groupedWithPrev}
-                radiusClass={getBubbleRadiusClass(
-                  isSelf,
-                  groupedWithPrev,
-                  groupedWithNext,
-                )}
-                metaFooter={renderMetaFooter("card")}
-                onRevealBurn={onRevealBurn}
-                onOpenBurnLightbox={onOpenBurnLightbox}
-                onMediaLoaded={onMediaLoaded}
-              />
+              <div
+                className={`flex min-w-0 max-w-full flex-col ${
+                  isSelf ? "items-end" : "items-start"
+                }`}
+              >
+                {msg.reply_to_id && replyPreview ? (
+                  <div className="w-full max-w-[300px]">
+                    <ReplyQuoteCard
+                      replyToId={msg.reply_to_id}
+                      preview={replyPreview}
+                      onJump={handleReplyJump}
+                    />
+                  </div>
+                ) : null}
+                <BurnMessageCard
+                  msg={msg}
+                  burn={msg.burn_card}
+                  isSelf={isSelf}
+                  showTail={!groupedWithPrev}
+                  radiusClass={getBubbleRadiusClass(
+                    isSelf,
+                    groupedWithPrev,
+                    groupedWithNext,
+                  )}
+                  metaFooter={renderMetaFooter("card")}
+                  onRevealBurn={onRevealBurn}
+                  onOpenBurnLightbox={onOpenBurnLightbox}
+                  onMediaLoaded={onMediaLoaded}
+                />
+              </div>
             ) : msg.ack_card ? (
               <div
                 className={`flex min-w-0 max-w-full flex-col ${

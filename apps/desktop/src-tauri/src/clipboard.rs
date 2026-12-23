@@ -21,8 +21,10 @@ use crate::state::DesktopAppState;
 
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 256 * 1024;
 const MAX_CLIPBOARD_IMAGE_DIM: u32 = 1920;
+const MAX_CLIPBOARD_DIB_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CLIPBOARD_DIB_PIXELS: u64 = 64_000_000;
 pub const MAX_CLIPBOARD_FILE_PATHS: usize = 200;
-pub const MAX_CLIPBOARD_SHARE_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_CLIPBOARD_SHARE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const CLIPBOARD_SHARE_FILE_PREFIX: &str = "Rete_剪贴板_";
 pub const CLIPBOARD_SHARE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const CLIPBOARD_SHARE_REL_DIR: &str = "tmp/clipboard_share";
@@ -113,8 +115,9 @@ mod win_impl {
     use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
     use super::{
-        CapturedClipboard, MAX_CLIPBOARD_FILE_PATHS, MAX_CLIPBOARD_IMAGE_DIM,
-        MAX_CLIPBOARD_SHARE_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, filter_clipboard_file_paths,
+        CapturedClipboard, MAX_CLIPBOARD_DIB_BYTES, MAX_CLIPBOARD_DIB_PIXELS,
+        MAX_CLIPBOARD_FILE_PATHS, MAX_CLIPBOARD_IMAGE_DIM, MAX_CLIPBOARD_SHARE_IMAGE_BYTES,
+        MAX_CLIPBOARD_TEXT_BYTES, filter_clipboard_file_paths,
     };
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -190,7 +193,10 @@ mod win_impl {
         false
     }
 
-    fn dib_to_png(dib_bytes: &[u8], max_dim: Option<u32>) -> Option<(Vec<u8>, u32, u32)> {
+    pub(super) fn dib_to_png(
+        dib_bytes: &[u8],
+        max_dim: Option<u32>,
+    ) -> Option<(Vec<u8>, u32, u32)> {
         if dib_bytes.len() < 40 {
             return None;
         }
@@ -203,8 +209,14 @@ mod win_impl {
         let raw_h = i32::from_le_bytes([dib_bytes[8], dib_bytes[9], dib_bytes[10], dib_bytes[11]]);
         let abs_w = raw_w.unsigned_abs();
         let abs_h = raw_h.unsigned_abs();
+        let pixel_count = u64::from(abs_w).checked_mul(u64::from(abs_h))?;
         // Guard against malformed or RLE-compressed BMP decompression bombs.
-        if abs_w == 0 || abs_h == 0 || abs_w > 16_384 || abs_h > 16_384 {
+        if abs_w == 0
+            || abs_h == 0
+            || abs_w > 16_384
+            || abs_h > 16_384
+            || pixel_count > MAX_CLIPBOARD_DIB_PIXELS
+        {
             return None;
         }
         let bit_count = u16::from_le_bytes([dib_bytes[14], dib_bytes[15]]);
@@ -288,7 +300,7 @@ mod win_impl {
                 let ptr = unsafe { GlobalLock(handle) };
                 if !ptr.is_null() {
                     let size = unsafe { GlobalSize(handle) };
-                    let copied = if (40..=32 * 1024 * 1024).contains(&size) {
+                    let copied = if (40..=MAX_CLIPBOARD_DIB_BYTES).contains(&size) {
                         // SAFETY: `ptr` is locked for `size` bytes.
                         Some(unsafe { std::slice::from_raw_parts(ptr as *const u8, size) }.to_vec())
                     } else {
@@ -406,7 +418,7 @@ mod win_impl {
                 let ptr = unsafe { GlobalLock(handle) };
                 if !ptr.is_null() {
                     let size = unsafe { GlobalSize(handle) };
-                    let copied = if (40..=32 * 1024 * 1024).contains(&size) {
+                    let copied = if (40..=MAX_CLIPBOARD_DIB_BYTES).contains(&size) {
                         // SAFETY: `ptr` is locked for `size` bytes.
                         Some(unsafe { std::slice::from_raw_parts(ptr as *const u8, size) }.to_vec())
                     } else {
@@ -418,6 +430,11 @@ mod win_impl {
                     if let Some(dib) = copied
                         && let Some((png_bytes, _, _)) = dib_to_png(&dib, None)
                     {
+                        if png_bytes.len() > MAX_CLIPBOARD_SHARE_IMAGE_BYTES {
+                            return Err(
+                                "剪贴板图片超过 20 MB 限制，请保存为本地文件后发送".to_string()
+                            );
+                        }
                         return Ok(png_bytes);
                     }
                 }
@@ -646,7 +663,7 @@ pub fn save_clipboard_image_bytes_to_dir(
         return Err("剪贴板图片内容为空".to_string());
     }
     if bytes.len() > MAX_CLIPBOARD_SHARE_IMAGE_BYTES {
-        return Err("剪贴板图片超过 25 MB 限制，请保存为本地文件后发送".to_string());
+        return Err("剪贴板图片超过 20 MB 限制，请保存为本地文件后发送".to_string());
     }
     let ext = detect_image_ext(bytes)
         .ok_or_else(|| "剪贴板内容不是受支持的图片格式（支持 PNG/JPG/WebP/GIF/BMP）".to_string())?;
@@ -983,5 +1000,31 @@ mod tests {
         assert_eq!(detect_image_ext(b"BM1234"), Some("bmp"));
         assert_eq!(detect_image_ext(b"MZ\x90\x00"), None);
         assert_eq!(detect_image_ext(b""), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dib_to_png_rejects_pixel_count_bomb_and_allows_valid_dib() {
+        // 10000 x 10000 = 100,000,000 pixels > 64,000,000 cap (each dim < 16,384).
+        let mut bomb = vec![0u8; 44];
+        bomb[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+        bomb[4..8].copy_from_slice(&10_000i32.to_le_bytes()); // biWidth
+        bomb[8..12].copy_from_slice(&10_000i32.to_le_bytes()); // biHeight
+        bomb[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+        bomb[14..16].copy_from_slice(&8u16.to_le_bytes()); // biBitCount
+        bomb[16..20].copy_from_slice(&1u32.to_le_bytes()); // BI_RLE8
+        assert!(win_impl::dib_to_png(&bomb, None).is_none());
+
+        // Minimal valid 1x1 32bpp BI_RGB DIB must still decode cleanly.
+        let mut valid = vec![0u8; 44];
+        valid[0..4].copy_from_slice(&40u32.to_le_bytes());
+        valid[4..8].copy_from_slice(&1i32.to_le_bytes());
+        valid[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        valid[12..14].copy_from_slice(&1u16.to_le_bytes());
+        valid[14..16].copy_from_slice(&32u16.to_le_bytes());
+        valid[40..44].copy_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
+        let (png, w, h) = win_impl::dib_to_png(&valid, None).expect("valid 1x1 dib");
+        assert_eq!((w, h), (1, 1));
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
     }
 }

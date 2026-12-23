@@ -239,6 +239,7 @@ pub fn run() {
             commands::chat::send_burn_pasted_image,
             commands::chat::reveal_burn_message,
             commands::chat::read_burn_image,
+            commands::chat::set_active_burn_mode,
             commands::workbench::list_custom_stickers,
             commands::workbench::upload_custom_sticker,
             commands::workbench::save_message_image_as_sticker,
@@ -390,9 +391,7 @@ pub fn run() {
             clipboard::spawn_clipboard_monitor(app_handle.clone());
 
             // Start periodic idle reaper for lazy-loaded PP-OCRv4 ONNX sessions (10 min default).
-            commands::spawn_ocr_idle_reaper(Arc::clone(
-                &app.state::<DesktopAppState>().ocr_engine,
-            ));
+            commands::spawn_ocr_idle_reaper(Arc::clone(&app.state::<DesktopAppState>().ocr_engine));
 
             // Set up persistent system tray menu & click-to-rebuild behavior.
             setup_tray(&app_handle)?;

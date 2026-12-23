@@ -106,6 +106,7 @@ async fn load_bounded_image_bytes(
 
     if let Some(raw_path) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(raw_path);
+        super::reject_if_in_burn_media_dir(&state.data_dir, &p)?;
         let meta = tokio::fs::metadata(&p)
             .await
             .map_err(|_| format!("图片文件不存在：{}", p.display()))?;
@@ -207,7 +208,9 @@ pub async fn recognize_image_ocr(
             }
             bytes
         } else if let Some(p) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            read_bounded_image_bytes(PathBuf::from(p)).await?
+            let path_buf = PathBuf::from(p);
+            super::reject_if_in_burn_media_dir(&state.data_dir, &path_buf)?;
+            read_bounded_image_bytes(path_buf).await?
         } else {
             return Err("请指定需要识别的本地图片".to_string());
         };

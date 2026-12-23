@@ -16,9 +16,7 @@ use crate::clipboard::{
     read_clipboard_image_png as native_read_clipboard_image_png, save_clipboard_image_bytes_to_dir,
     write_png_to_system_clipboard_with_seq, write_text_to_system_clipboard_with_seq,
 };
-use crate::dto::{
-    ClipboardEntryDto, ClipboardMonitorStatusDto, CustomStickerDto, QuickPhraseDto,
-};
+use crate::dto::{ClipboardEntryDto, ClipboardMonitorStatusDto, CustomStickerDto, QuickPhraseDto};
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::state::DesktopAppState;
 
@@ -134,7 +132,6 @@ async fn store_sticker_bytes_inner(
 
     Ok(sticker_record_to_dto(saved))
 }
-
 
 #[tauri::command]
 pub async fn list_custom_stickers(
@@ -282,7 +279,6 @@ pub async fn read_cas_media_by_hash(
     read_avatar_by_hash(state, hash).await
 }
 
-
 fn clip_record_to_dto(rec: ClipboardHistoryRecord) -> ClipboardEntryDto {
     ClipboardEntryDto {
         entry_id: rec.entry_id,
@@ -374,12 +370,46 @@ pub async fn set_clipboard_entry_pinned(
     entry_id: String,
     pinned: bool,
 ) -> Result<bool, String> {
-    state
-        .core
-        .storage()
-        .set_clipboard_pinned(entry_id, pinned)
+    let storage = state.core.storage();
+    let entry = storage
+        .get_clipboard_entry(entry_id.clone())
         .await
-        .map_err(err_str)
+        .map_err(err_str)?;
+    let updated = storage
+        .set_clipboard_pinned(entry_id.clone(), pinned)
+        .await
+        .map_err(err_str)?;
+    if updated
+        && let Some(rec) = entry
+        && let Some(hash) = rec.cas_hash.filter(|h| !h.trim().is_empty())
+    {
+        if pinned {
+            let _ = storage.set_cas_pinned(hash, true).await.map_err(err_str)?;
+        } else {
+            let other_pinned_clip = storage
+                .list_clipboard_history(None, Some(ClipboardContentKind::Image), 10_000)
+                .await
+                .map_err(err_str)?
+                .into_iter()
+                .any(|c| {
+                    c.is_pinned && c.entry_id != entry_id && c.cas_hash.as_deref() == Some(&hash)
+                });
+            let used_by_sticker = if other_pinned_clip {
+                false
+            } else {
+                storage
+                    .list_custom_stickers()
+                    .await
+                    .map_err(err_str)?
+                    .into_iter()
+                    .any(|s| s.cas_hash == hash)
+            };
+            if !other_pinned_clip && !used_by_sticker {
+                let _ = storage.set_cas_pinned(hash, false).await.map_err(err_str)?;
+            }
+        }
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -471,7 +501,12 @@ pub async fn copy_plain_text(
 }
 
 #[tauri::command]
-pub async fn read_clipboard_file_paths() -> Result<Vec<String>, String> {
+pub async fn read_clipboard_file_paths(
+    state: State<'_, DesktopAppState>,
+) -> Result<Vec<String>, String> {
+    if state.core.app_lock_status().locked {
+        return Err("应用已锁定".to_string());
+    }
     tokio::task::spawn_blocking(native_read_clipboard_file_paths)
         .await
         .map_err(err_str)?
@@ -483,6 +518,9 @@ pub async fn save_clipboard_image_temp(
     bytes: Option<Vec<u8>>,
     file_name: Option<String>,
 ) -> Result<String, String> {
+    if state.core.app_lock_status().locked {
+        return Err("应用已锁定".to_string());
+    }
     let data_dir = state.data_dir.clone();
     let tz_offset_minutes = state.config_snapshot().general.tz_offset_minutes;
     let saved = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {

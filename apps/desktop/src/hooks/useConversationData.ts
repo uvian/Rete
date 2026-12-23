@@ -248,7 +248,12 @@ export function useConversationData({
               (m) =>
                 m.sender_uid !== selfUid &&
                 m.status !== "recalled" &&
-                m.msg_type !== "system",
+                m.msg_type !== "system" &&
+                !(
+                  m.burn_card &&
+                  !m.burn_card.burned &&
+                  m.burn_card.revealed_at_ms === null
+                ),
             );
             const conv = snapshotRef.current?.conversations.find(
               (c) => c.conv_id === convId,

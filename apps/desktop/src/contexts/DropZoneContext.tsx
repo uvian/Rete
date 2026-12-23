@@ -40,6 +40,11 @@ const NOOP_CTX: DropZoneContextValue = {
   getActiveDraggingId: () => null,
 };
 
+function hasOpenModalDialog(): boolean {
+  if (typeof document === "undefined") return false;
+  return Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+}
+
 const DropZoneContext = createContext<DropZoneContextValue>(NOOP_CTX);
 
 /**
@@ -72,9 +77,12 @@ export function DropZoneProvider({
 
   const resolveTopZone = useCallback((): DropZoneEntry | null => {
     if (suspendedRef.current) return null;
+    const modalOpen = hasOpenModalDialog();
     let best: DropZoneEntry | null = null;
     for (const entry of entriesRef.current.values()) {
       if (!entry.enabled) continue;
+      // When any modal dialog is open, suspend background drop zones (< 100) so files never leak behind dialogs.
+      if (modalOpen && entry.priority < 100) continue;
       if (
         !best ||
         entry.priority > best.priority ||
@@ -171,8 +179,13 @@ export function DropZoneProvider({
       const entry = entriesRef.current.get(id);
       if (!entry) return;
       if (entry.priority === priority && entry.enabled === enabled) return;
+      const becameEnabled = !entry.enabled && enabled;
       entry.priority = priority;
       entry.enabled = enabled;
+      if (becameEnabled) {
+        // Bump recency order when re-enabling so pre-mounted modals win same-priority ties.
+        entry.order = seqRef.current++;
+      }
       if (isDragOverRef.current || activeDraggingIdRef.current === id) {
         syncHighlight();
       }

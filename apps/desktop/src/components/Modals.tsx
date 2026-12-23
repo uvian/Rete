@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useDropZone } from "../contexts/DropZoneContext";
+import { useDropZone, useDropZoneSuspended } from "../contexts/DropZoneContext";
 import {
   isNoClipboardImageError,
   MAX_PASTE_IMAGE_BYTES,
@@ -52,6 +52,7 @@ export function BroadcastModal({
   onSent,
   onNotify,
 }: BroadcastModalProps) {
+  const dropZoneSuspended = useDropZoneSuspended();
   const candidates = useMemo(
     () => peers.filter((p) => !p.is_self && !p.is_blocked),
     [peers],
@@ -145,23 +146,22 @@ export function BroadcastModal({
   const { isDragging: isModalDragging } = useDropZone({
     id: "broadcast-modal",
     priority: 100,
-    enabled: isTauriRuntime(),
+    enabled: isTauriRuntime() && !dropZoneSuspended,
     onDropPaths: (paths) => {
       void applyIncomingPaths(paths);
     },
   });
 
   useClipboardPasteFiles({
-    enabled: isTauriRuntime() && mode === "file" && !sending,
+    enabled: isTauriRuntime() && mode === "file" && !sending && !dropZoneSuspended,
     ignoreOpenModals: false,
     preferFilePathsFirst: true,
-    allowEditableKeydownFallback: false,
     onPastePaths: async (paths) => {
       await applyIncomingPaths(paths);
     },
     onPasteImage: async (image) => {
       if (image.blob.size > MAX_PASTE_IMAGE_BYTES) {
-        onNotify("剪贴板图片超过 25 MB，请保存为文件后选择", "error");
+        onNotify("剪贴板图片超过 20 MB，请保存为文件后选择", "error");
         return;
       }
       const buf = await image.blob.arrayBuffer();

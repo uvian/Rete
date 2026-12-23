@@ -235,6 +235,7 @@ export const ChatPane = memo(function ChatPane({
   const {
     inputText,
     setInputText,
+    setNormalInputText,
     inputTextRef,
     replyTo,
     setReplyTo,
@@ -279,9 +280,24 @@ export const ChatPane = memo(function ChatPane({
 
   const { isDragging, setIsDragging } = useChatDragDrop({
     convId: conversation?.conv_id ?? null,
+    disabled: Boolean(pendingDropItems || pendingPaste),
     onDropItems: setPendingDropItems,
     onNotify,
   });
+
+  // Keep native screenshot "Send to current chat" aware of active single-chat burn mode.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const convId = conversation?.conv_id ?? null;
+    if (burnMode && convId?.startsWith("dm:")) {
+      void limesApi.setActiveBurnMode(convId, burnTtlSecs).catch(() => {});
+    } else {
+      void limesApi.setActiveBurnMode(null, null).catch(() => {});
+    }
+    return () => {
+      void limesApi.setActiveBurnMode(null, null).catch(() => {});
+    };
+  }, [burnMode, burnTtlSecs, conversation?.conv_id]);
 
   useEffect(() => {
     return () => {
@@ -390,7 +406,8 @@ export const ChatPane = memo(function ChatPane({
       stopTypingNow();
       resetMentionState();
       activeConvIdRef.current = convId;
-      setInputText(draft?.content ?? "");
+      setBurnMode(false);
+      setNormalInputText(draft?.content ?? "");
       if (draft?.reply_to_id) {
         const hit = messagesById.get(draft.reply_to_id) ?? null;
         setReplyTo(hit);
@@ -443,6 +460,7 @@ export const ChatPane = memo(function ChatPane({
     stopTypingNow,
     resetMentionState,
     setInputText,
+    setNormalInputText,
     setReplyTo,
     pendingReplyDraftIdRef,
     setAckMode,
@@ -1471,11 +1489,13 @@ export const ChatPane = memo(function ChatPane({
             );
             setInputText(next);
             updateMentionFromCaret(next, caret);
-            persistDraftDebounced(
-              conversation.conv_id,
-              next,
-              replyTo?.msg_id ?? null,
-            );
+            if (!burnMode) {
+              persistDraftDebounced(
+                conversation.conv_id,
+                next,
+                replyTo?.msg_id ?? null,
+              );
+            }
             notifyTypingActivity(conversation.conv_id, next);
           }}
           onInputKeyDown={composer.handleInputKeyDown}
@@ -1484,7 +1504,9 @@ export const ChatPane = memo(function ChatPane({
           onCancelReply={() => {
             setReplyTo(null);
             pendingReplyDraftIdRef.current = null;
-            persistDraftDebounced(conversation.conv_id, inputText, null);
+            if (!burnMode) {
+              persistDraftDebounced(conversation.conv_id, inputText, null);
+            }
             requestAnimationFrame(() => textareaRef.current?.focus());
           }}
           onToggleEmojiPicker={() => {
@@ -1517,8 +1539,20 @@ export const ChatPane = memo(function ChatPane({
           onCloseNudgePopover={() => setNudgePopoverOpen(false)}
           onNudgeTextChange={setNudgeText}
           onSendNudge={handleSendNudge}
-          onOpenCreatePoll={() => setCreatePollOpen(true)}
-          onOpenCreateRaffle={() => setCreateRaffleOpen(true)}
+          onOpenCreatePoll={() => {
+            if (burnMode) {
+              onNotify("阅后即焚模式仅支持文字和图片，请关闭后再发送", "error");
+              return;
+            }
+            setCreatePollOpen(true);
+          }}
+          onOpenCreateRaffle={() => {
+            if (burnMode) {
+              onNotify("阅后即焚模式仅支持文字和图片，请关闭后再发送", "error");
+              return;
+            }
+            setCreateRaffleOpen(true);
+          }}
           onToggleAckMode={() =>
             setAckMode((v) => {
               const next = !v;
@@ -1610,7 +1644,9 @@ export const ChatPane = memo(function ChatPane({
         replyTo={replyTo}
         onClearReplyAfterCard={() => {
           setReplyTo(null);
-          onSaveDraftLocal(conversation.conv_id, inputText, null);
+          if (!burnMode) {
+            onSaveDraftLocal(conversation.conv_id, inputText, null);
+          }
         }}
         floatingReaction={floatingReaction}
         messagesById={messagesById}

@@ -66,8 +66,9 @@ use super::icons::{
     stroke_rounded_rect,
 };
 use super::text_gdi::{
-    TextColor, draw_text_onto_pixmap, draw_text_onto_pixmap_styled,
-    measure_font_line_height_styled, measure_text, measure_text_edit_control_styled,
+    MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX, TextColor, draw_text_onto_pixmap,
+    draw_text_onto_pixmap_styled, measure_font_line_height_styled, measure_text,
+    measure_text_edit_control_styled,
 };
 
 const OVERLAY_CLASS_NAME: &str = "LimesNativeScreenshotOverlayV1";
@@ -674,7 +675,7 @@ struct OverlayState {
     prev_hover_text_dirty: Option<ScreenRect>,
     prev_hover_eraser_dirty: Option<ScreenRect>,
     prev_draft_dirty: Option<ScreenRect>,
-    /// Tracks a just-committed single-click `Number` badge or 1-point `Mosaic` dot
+    /// Tracks a just-committed single-click `Number` badge or 1-point `Mosaic` / `Pen` dot
     /// `(history_index, vx, vy, timestamp)` so a follow-up double-click targeting an
     /// existing `Text` annotation rolls back the accidental stamp cleanly.
     last_single_click_stamp: Option<(usize, i32, i32, Instant)>,
@@ -1581,7 +1582,10 @@ impl OverlayState {
             ed.outline = self.text_outline;
 
             if !ed.hwnd.is_null() {
-                let fpx = next_font_size.round().clamp(9.0, 200.0) as i32;
+                let fpx = next_font_size
+                    .round()
+                    .clamp(MIN_FONT_SIZE_PX as f32, MAX_FONT_SIZE_PX as f32)
+                    as i32;
                 let fw_weight = if ed.bold { 700 } else { 400 };
                 let fdw_italic = u32::from(ed.italic);
                 if font_changed {
@@ -1703,7 +1707,10 @@ impl OverlayState {
         {
             let old_dirty = ed.chrome_dirty_rect(s, mon.bounds);
             let old_box = (ed.origin_x, ed.origin_y, ed.width, ed.height);
-            let fpx = ed.font_size.round().clamp(9.0, 200.0) as i32;
+            let fpx =
+                ed.font_size
+                    .round()
+                    .clamp(MIN_FONT_SIZE_PX as f32, MAX_FONT_SIZE_PX as f32) as i32;
             let text = ed.read_text();
             let avail_inner_w =
                 compute_inline_text_wrap_width(ed.anchor_x, selection, max_wrap_cap);
@@ -2270,7 +2277,9 @@ impl OverlayState {
             return;
         }
         let mon = self.active_monitor_for_selection();
-        let fpx = font_size.round().clamp(9.0, 200.0) as i32;
+        let fpx = font_size
+            .round()
+            .clamp(MIN_FONT_SIZE_PX as f32, MAX_FONT_SIZE_PX as f32) as i32;
         let max_wrap_cap = self.max_inline_text_wrap_cap();
         let avail_inner_w = compute_inline_text_wrap_width(anchor_x, self.selection, max_wrap_cap);
         let line_h = measure_font_line_height_styled(fpx, bold, italic);
@@ -2891,11 +2900,12 @@ impl OverlayState {
                     .data_mut()
                     .copy_from_slice(&sv.pixmap.data()[src_off..src_off + copy_bytes]);
 
+                let clean_base = Some((&sv.pixmap, 0, 0));
                 for (idx, ann) in self.history.items().iter().enumerate() {
                     if Some(idx) == target_key.excluded_index {
                         continue;
                     }
-                    render_annotation(&mut slice, ann, 0, vis_y0, None);
+                    render_annotation_with_base(&mut slice, clean_base, ann, 0, vis_y0, None);
                 }
 
                 let dst_data = cache_pixmap.data_mut();
@@ -3545,7 +3555,7 @@ impl OverlayState {
                 .inflate((18.0 * s).round() as i32)
         });
         let cur_sel_ann_dirty = self
-            .live_excluded_index()
+            .selected_index
             .and_then(|idx| self.history.items().get(idx))
             .and_then(|ann| self.annotation_dirty_rect_local(ann));
         let cur_hover_text_dirty = self
@@ -4368,7 +4378,14 @@ impl OverlayState {
             other => {
                 if let Some(local_box) = self.annotation_dirty_rect_local(&other) {
                     let inset = (12.0 * s).round() as i32;
-                    let r = local_box.inflate(-inset.min(local_box.width() / 4));
+                    let ix = inset.min(local_box.width() / 4);
+                    let iy = inset.min(local_box.height() / 4);
+                    let r = ScreenRect::new(
+                        local_box.left + ix,
+                        local_box.top + iy,
+                        local_box.right - ix,
+                        local_box.bottom - iy,
+                    );
                     if r.width() >= 4 && r.height() >= 4 {
                         fill_rounded_rect(
                             &mut self.frame_pixmap,
@@ -6002,14 +6019,15 @@ impl OverlayState {
                     if valid {
                         let is_vector =
                             !matches!(draft, Annotation::Mosaic { .. } | Annotation::Eraser { .. });
-                        let is_single_mosaic_dot = matches!(
+                        let is_single_click_stamp = matches!(
                             &draft,
-                            Annotation::Mosaic { points, .. } if points.len() == 1
+                            Annotation::Mosaic { points, .. } | Annotation::Pen { points, .. }
+                                if points.len() == 1
                         );
                         self.draft_mosaic_cache = None;
                         self.history.push(draft);
                         let pushed_idx = self.history.items().len().checked_sub(1);
-                        if is_single_mosaic_dot {
+                        if is_single_click_stamp {
                             self.last_single_click_stamp =
                                 pushed_idx.map(|idx| (idx, vx, vy, Instant::now()));
                         } else {
@@ -6792,7 +6810,11 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         .as_ref()
                         .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
                     if let Some(ed) = &mut state.inline_text {
-                        let fpx = ed.font_size.round().clamp(9.0, 200.0) as i32;
+                        let fpx = ed
+                            .font_size
+                            .round()
+                            .clamp(MIN_FONT_SIZE_PX as f32, MAX_FONT_SIZE_PX as f32)
+                            as i32;
                         let line_h = measure_font_line_height_styled(fpx, ed.bold, ed.italic);
                         let desired_x = vx - offset_x;
                         let desired_y = vy - offset_y;
@@ -6810,6 +6832,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         ed.anchor_y = bounds.origin_y;
                         ed.origin_x = bounds.origin_x;
                         ed.origin_y = bounds.origin_y;
+                        ed.width = bounds.width;
                         if !ed.hwnd.is_null() {
                             let edit_h = (ed.height - TEXT_EDIT_PAD_Y_PX * 2).max(line_h.max(16));
                             unsafe {
@@ -6821,6 +6844,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                     edit_h,
                                     1,
                                 );
+                                OverlayState::apply_edit_margins(ed.hwnd);
                             }
                         }
                     }
@@ -8953,5 +8977,147 @@ mod tests {
         let later = Instant::now() + Duration::from_millis(600);
         assert!(!state.rollback_recent_single_click_if_matching(0, tcx, tcy, later));
         assert_eq!(state.history.items().len(), 2);
+        let _ = state.history.undo();
+        state.history.clear_redo();
+
+        // Case 5: Holding Pen (or Highlighter) tool — 1-point dot committed on mouse-up, follow-up
+        // double-click on existing text rolls it back cleanly with zero residual 1px dot.
+        state.active_tool = Some(AnnotationTool::Pen);
+        state.mode = InteractionMode::DrawingAnnotation;
+        state.active_draft = Some(Annotation::Pen {
+            kind: PenKind::Normal,
+            color: ANNOTATION_PALETTE[0],
+            stroke_width: 3.5,
+            points: vec![(tcx as f32, tcy as f32)],
+        });
+        state.handle_left_button_up(tcx, tcy);
+        assert_eq!(state.history.items().len(), 2);
+        assert_eq!(
+            state.resolve_double_click_action(tcx, tcy),
+            DoubleClickAction::EditText(0)
+        );
+        assert!(state.rollback_recent_single_click_if_matching(0, tcx, tcy, Instant::now()));
+        assert_eq!(state.history.items(), std::slice::from_ref(&text_ann));
+        assert!(!state.history.can_redo());
+        assert!(state.last_single_click_stamp.is_none());
+    }
+
+    #[test]
+    fn stitched_review_committed_cache_preserves_eraser_stroke() {
+        let img_w = 400u32;
+        let img_h = 300u32;
+        let mut rgba = vec![0u8; (img_w as usize) * (img_h as usize) * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            // Distinct light-slate base color.
+            px.copy_from_slice(&[240, 244, 248, 255]);
+        }
+        let mon = MonitorInfo {
+            bounds: ScreenRect::new(0, 0, 800, 600),
+            work_area: ScreenRect::new(0, 0, 800, 600),
+            dpi: 96,
+        };
+        let mut state = OverlayState::new_stitched_review(rgba, img_w, img_h, mon, None)
+            .expect("stitched review state");
+        state.history.push(Annotation::Shape {
+            kind: ShapeKind::Rect,
+            style: ShapeStyle::Filled,
+            rect: ScreenRect::new(100, 80, 260, 200),
+            color: RgbaColor::rgb(229, 57, 53),
+            stroke_width: 3.0,
+        });
+        state.history.push(Annotation::Eraser {
+            brush_radius: 20.0,
+            points: vec![(180.0, 140.0)],
+        });
+        state.dirty = true;
+        state.render_frame();
+
+        let cache = state
+            .committed_sel_cache
+            .as_ref()
+            .expect("committed cache built");
+        let idx = (140usize * (cache.pixmap.width() as usize) + 180usize) * 4;
+        let erased_px = &cache.pixmap.data()[idx..idx + 4];
+        assert_eq!(
+            erased_px,
+            &[240, 244, 248, 255],
+            "stitched review committed cache must restore pristine base pixels under eraser stroke"
+        );
+    }
+
+    #[test]
+    fn selected_annotation_dirty_rect_persists_after_later_eraser_stroke() {
+        let mut state = make_synthetic_overlay(vec![]);
+        let sel = ScreenRect::new(60, 50, 740, 500);
+        state.selection = Some(sel);
+        state.mode = InteractionMode::Ready;
+        state.recompute_bars();
+
+        state.history.push(Annotation::Shape {
+            kind: ShapeKind::Rect,
+            style: ShapeStyle::Outline,
+            rect: ScreenRect::new(120, 100, 320, 240),
+            color: ANNOTATION_PALETTE[0],
+            stroke_width: 3.5,
+        });
+        state.history.push(Annotation::Eraser {
+            brush_radius: 16.0,
+            points: vec![(150.0, 100.0)],
+        });
+        state.select_annotation(0);
+        assert_eq!(
+            state.live_excluded_index(),
+            None,
+            "annotation followed by eraser stays inside stack cache"
+        );
+
+        state.dirty = true;
+        state.render_frame();
+        assert!(
+            state.prev_selected_ann_dirty.is_some(),
+            "cur_sel_ann_dirty must track selected_index so handles render even after an eraser stroke"
+        );
+        // Verify a crisp white/brand handle pixel is drawn at the top-left corner of the shape.
+        let idx = (100usize * (state.frame_pixmap.width() as usize) + 120usize) * 4;
+        let corner_px = &state.frame_pixmap.data()[idx..idx + 4];
+        assert_eq!(
+            corner_px,
+            &[255, 255, 255, 255],
+            "selection resize handle should still be visible at shape corner"
+        );
+    }
+
+    #[test]
+    fn object_eraser_hover_hint_shrinks_tightly_around_target() {
+        let mut state = make_synthetic_overlay(vec![]);
+        let sel = ScreenRect::new(40, 40, 760, 520);
+        state.selection = Some(sel);
+        state.mode = InteractionMode::Ready;
+        state.active_tool = Some(AnnotationTool::Eraser);
+        state.eraser_mode = EraserMode::Object;
+        state.recompute_bars();
+        state.history.push(Annotation::Shape {
+            kind: ShapeKind::Rect,
+            style: ShapeStyle::Outline,
+            rect: ScreenRect::new(200, 180, 340, 280),
+            color: ANNOTATION_PALETTE[5],
+            stroke_width: 3.0,
+        });
+        state.hovered_eraser_index = Some(0);
+        state.dirty = true;
+        state.render_frame();
+
+        // Outer padding corner (far from the shape edge) must remain clear of the red tint.
+        let dirty_box = state
+            .annotation_dirty_rect_local(&state.history.items()[0])
+            .expect("dirty box");
+        let far_x = (dirty_box.left + 2) as usize;
+        let far_y = (dirty_box.top + 2) as usize;
+        let far_px =
+            &state.frame_pixmap.data()[(far_y * 800 + far_x) * 4..(far_y * 800 + far_x) * 4 + 4];
+        assert_eq!(
+            far_px[0], far_px[2],
+            "shrunk object-eraser hint must not paint crimson tint into outer padding ({far_px:?})"
+        );
     }
 }

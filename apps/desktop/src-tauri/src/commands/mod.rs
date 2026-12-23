@@ -13,7 +13,8 @@ pub mod workbench;
 
 // Keep internal cross-module helper paths (`crate::commands::*`) stable for callers outside `commands/`.
 pub(crate) use files::{
-    load_image_thumbnail_data_url, normalize_windows_shell_path_str, send_single_path_to_conv,
+    load_image_thumbnail_data_url, normalize_windows_shell_path_str, reject_if_in_burn_media_dir,
+    send_single_path_to_conv,
 };
 pub(crate) use screenshot::spawn_ocr_idle_reaper;
 pub(crate) use settings::build_auto_reply_config;
@@ -293,7 +294,6 @@ pub(super) async fn list_all_transfers_inner(core: &LimesCore) -> Result<Vec<Tra
     out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
     Ok(out)
 }
-
 
 // ---------------------------------------------------------------------------
 // 2. Conversations & Messages

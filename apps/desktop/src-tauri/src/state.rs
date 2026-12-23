@@ -123,6 +123,7 @@ pub struct DesktopAppState {
     pub notify_hovered: Arc<AtomicBool>,
     pub recent_notified_transfers: Mutex<RecentTransferDeduper>,
     pub active_conv_id: Mutex<Option<String>>,
+    pub active_burn_mode: Mutex<Option<(String, u32)>>,
     pub tray_blinking: Arc<AtomicBool>,
     pub tray_blink_running: Arc<AtomicBool>,
     pub tray_has_unread: Arc<AtomicBool>,
@@ -253,6 +254,7 @@ impl DesktopAppState {
             notify_hovered: Arc::new(AtomicBool::new(false)),
             recent_notified_transfers: Mutex::new(RecentTransferDeduper::default()),
             active_conv_id: Mutex::new(None),
+            active_burn_mode: Mutex::new(None),
             tray_blinking: Arc::new(AtomicBool::new(false)),
             tray_blink_running: Arc::new(AtomicBool::new(false)),
             tray_has_unread: Arc::new(AtomicBool::new(false)),
@@ -379,6 +381,13 @@ impl DesktopAppState {
     }
 
     pub fn set_active_conv_id(&self, conv_id: Option<String>) {
+        if let Ok(mut guard) = self.active_burn_mode.lock()
+            && guard
+                .as_ref()
+                .is_some_and(|(cid, _)| conv_id.as_deref() != Some(cid.as_str()))
+        {
+            *guard = None;
+        }
         if let Ok(mut guard) = self.active_conv_id.lock() {
             *guard = conv_id;
         }
@@ -386,6 +395,16 @@ impl DesktopAppState {
 
     pub fn get_active_conv_id(&self) -> Option<String> {
         self.active_conv_id.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_active_burn_mode(&self, mode: Option<(String, u32)>) {
+        if let Ok(mut guard) = self.active_burn_mode.lock() {
+            *guard = mode;
+        }
+    }
+
+    pub fn get_active_burn_mode(&self) -> Option<(String, u32)> {
+        self.active_burn_mode.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn set_pending_navigation(&self, conv_id: Option<String>) {

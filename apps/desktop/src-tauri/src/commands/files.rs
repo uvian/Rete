@@ -676,10 +676,84 @@ pub async fn open_local_file(path: String) -> Result<(), String> {
     .map_err(err_str)?
 }
 
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let cleaned = normalize_windows_shell_path_str(&path.to_string_lossy());
+    let mut out = PathBuf::new();
+    for comp in Path::new(&cleaned).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return lexical_normalize_path(&canon);
+    }
+    let lex = lexical_normalize_path(path);
+    let mut tail = Vec::new();
+    let mut cur = Some(lex.as_path());
+    while let Some(c) = cur {
+        if let Ok(canon) = std::fs::canonicalize(c) {
+            let mut resolved = lexical_normalize_path(&canon);
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return resolved;
+        }
+        if let Some(name) = c.file_name() {
+            tail.push(name.to_os_string());
+            cur = c.parent();
+        } else {
+            break;
+        }
+    }
+    lex
+}
+
+/// Rejects any path that resolves inside `<data_dir>/burn_media` (including case variants on
+/// Windows, extended `\\?\` prefixes, `..` traversal, and symlinks/junctions pointing inside).
+pub(crate) fn reject_if_in_burn_media_dir(data_dir: &Path, path: &Path) -> Result<(), String> {
+    let burn_root = canonicalize_or_normalize(&data_dir.join("burn_media"));
+    let candidate = canonicalize_or_normalize(path);
+
+    #[cfg(target_os = "windows")]
+    let is_inside = {
+        let root_comps: Vec<String> = burn_root
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let cand_comps: Vec<String> = candidate
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        !root_comps.is_empty()
+            && cand_comps.len() >= root_comps.len()
+            && cand_comps[..root_comps.len()] == root_comps[..]
+    };
+    #[cfg(not(target_os = "windows"))]
+    let is_inside = candidate.starts_with(&burn_root);
+
+    if is_inside {
+        return Err("阅后即焚受保护媒体不支持此操作".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub async fn read_image_preview(path: String) -> Result<String, String> {
+pub async fn read_image_preview(
+    state: State<'_, DesktopAppState>,
+    path: String,
+) -> Result<String, String> {
+    let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         let p = PathBuf::from(&path);
+        reject_if_in_burn_media_dir(&data_dir, &p)?;
         if !p.is_file() {
             return Err(format!("图片文件不存在: {path}"));
         }
@@ -706,10 +780,7 @@ pub(crate) async fn load_image_thumbnail_data_url(
     max_dim: u32,
 ) -> Result<String, String> {
     // Defense-in-depth: never generate or persist disk/RAM thumbnails for burn-after-reading media.
-    let burn_dir = state.data_dir.join("burn_media");
-    if p.starts_with(&burn_dir) {
-        return Err("阅后即焚图片不支持生成缩略图缓存".to_string());
-    }
+    reject_if_in_burn_media_dir(&state.data_dir, &p)?;
     let dim = max_dim.clamp(64, 1024);
     let path_display = p.to_string_lossy().into_owned();
     let meta = tokio::fs::metadata(&p)
@@ -885,16 +956,22 @@ pub async fn read_avatar_by_hash(
 }
 
 #[tauri::command]
-pub async fn save_image_copy(source_path: String, dest_path: String) -> Result<(), String> {
+pub async fn save_image_copy(
+    state: State<'_, DesktopAppState>,
+    source_path: String,
+    dest_path: String,
+) -> Result<(), String> {
     let dest_trimmed = dest_path.trim().to_string();
     if dest_trimmed.is_empty() {
         return Err("请选择保存位置".to_string());
     }
     let src = resolve_input_path(&source_path);
+    reject_if_in_burn_media_dir(&state.data_dir, &src)?;
     if !src.is_file() {
         return Err("原图片文件不存在，可能已被移动或删除".to_string());
     }
     let dest = PathBuf::from(&dest_trimmed);
+    reject_if_in_burn_media_dir(&state.data_dir, &dest)?;
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -905,7 +982,6 @@ pub async fn save_image_copy(source_path: String, dest_path: String) -> Result<(
         .map(|_| ())
         .map_err(err_str)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -992,6 +1068,59 @@ mod tests {
                 .as_deref()
                 .is_some_and(|p| p.starts_with(r"\\?\UNC\server\share\"))
         );
+    }
+
+    #[test]
+    fn burn_media_path_guard_blocks_traversal_case_and_prefix_variants() {
+        let base = if Path::new("D:\\").exists() {
+            PathBuf::from("D:\\Cache\\limes\\test-tmp")
+        } else {
+            std::env::temp_dir().join("limes-test-tmp")
+        };
+        let data_dir = base.join(format!("burn-guard-{}", ulid::Ulid::new()));
+        let burn_dir = data_dir.join("burn_media");
+        let sibling_dir = data_dir.join("burn_media_other");
+        let safe_dir = data_dir.join("PastedMedia");
+        std::fs::create_dir_all(burn_dir.join("sub")).expect("create burn_media");
+        std::fs::create_dir_all(&sibling_dir).expect("create sibling");
+        std::fs::create_dir_all(&safe_dir).expect("create safe");
+
+        let direct = burn_dir.join("secret.png");
+        std::fs::write(&direct, b"x").expect("write secret");
+        assert!(reject_if_in_burn_media_dir(&data_dir, &direct).is_err());
+        assert!(reject_if_in_burn_media_dir(&data_dir, &burn_dir).is_err());
+        assert!(reject_if_in_burn_media_dir(&data_dir, &burn_dir.join("missing.png")).is_err());
+        assert!(
+            reject_if_in_burn_media_dir(&data_dir, &burn_dir.join("sub").join("a.png")).is_err()
+        );
+        assert!(
+            reject_if_in_burn_media_dir(
+                &data_dir,
+                &safe_dir.join("..").join("burn_media").join("secret.png")
+            )
+            .is_err()
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let upper = format!(r"{}\BURN_MEDIA\SECRET.PNG", data_dir.display());
+            assert!(reject_if_in_burn_media_dir(&data_dir, Path::new(&upper)).is_err());
+            let ext = format!(r"\\?\{}", direct.display());
+            assert!(reject_if_in_burn_media_dir(&data_dir, Path::new(&ext)).is_err());
+        }
+
+        // Sibling directory with shared prefix and regular media dirs must stay allowed.
+        assert!(reject_if_in_burn_media_dir(&data_dir, &sibling_dir.join("ok.png")).is_ok());
+        assert!(reject_if_in_burn_media_dir(&data_dir, &safe_dir.join("ok.png")).is_ok());
+        assert!(
+            reject_if_in_burn_media_dir(
+                &data_dir,
+                &burn_dir.join("..").join("PastedMedia").join("ok.png")
+            )
+            .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[tokio::test]

@@ -418,6 +418,7 @@ impl RegionCapturer {
                 .and_then(|n| n.checked_mul(4))
                 .ok_or_else(|| {
                     DeleteDC(mem_dc);
+                    ReleaseDC(std::ptr::null_mut(), screen_dc);
                     "滚动抓帧尺寸溢出".to_string()
                 })?;
 

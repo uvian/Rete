@@ -15,6 +15,12 @@ const MAX_MASK_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SINGLE_MASK_PIXELS: usize = 1024 * 512;
 const MAX_MEASURE_CACHE_ENTRIES: usize = 256;
 
+/// Shared physical pixel font-size bounds used consistently across GDI measurement,
+/// rasterization, inline Win32 `EDIT` controls, and committed `Annotation::Text` rendering
+/// (covers `72dp` at up to `400%` DPI scaling).
+pub const MIN_FONT_SIZE_PX: i32 = 9;
+pub const MAX_FONT_SIZE_PX: i32 = 288;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextColor {
     pub r: u8,
@@ -197,7 +203,7 @@ pub fn measure_font_line_height_styled(font_px: i32, bold: bool, italic: bool) -
         OUT_DEFAULT_PRECIS, SelectObject, TEXTMETRICW,
     };
 
-    let clamped_px = font_px.clamp(9, 200);
+    let clamped_px = font_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
     if let Ok(Some(cached)) = TEXT_MEASURE_CACHE.try_with(|c| {
         c.borrow()
             .line_heights
@@ -265,7 +271,7 @@ pub fn measure_font_line_height_styled(font_px: i32, bold: bool, italic: bool) -
 
 #[cfg(not(target_os = "windows"))]
 pub fn measure_font_line_height_styled(font_px: i32, _bold: bool, _italic: bool) -> i32 {
-    ((font_px.clamp(9, 200) as f32) * 1.35).round() as i32
+    ((font_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX) as f32) * 1.35).round() as i32
 }
 
 #[cfg(target_os = "windows")]
@@ -284,7 +290,7 @@ fn measure_text_internal(
         DeleteObject, DrawTextW, FF_DONTCARE, FW_BOLD, FW_NORMAL, OUT_DEFAULT_PRECIS, SelectObject,
     };
 
-    let clamped_px = font_px.clamp(9, 200);
+    let clamped_px = font_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
     if text.is_empty() {
         let lh = if edit_control {
             measure_font_line_height_styled(clamped_px, bold, italic)
@@ -450,7 +456,7 @@ fn rasterize_alpha_mask(
         TRANSPARENT,
     };
 
-    let clamped_px = font_px.clamp(9, 200);
+    let clamped_px = font_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
     let norm_max_w = max_width.map(|w| w.max(1));
     let (box_w, box_h) = if let Some((cw, ch)) = centered_in {
         (cw.max(4), ch.max(4))
@@ -619,7 +625,7 @@ fn draw_text_onto_pixmap_internal(
 
     let key = TextMaskCacheKey {
         text: text.to_string(),
-        font_px: font_px.clamp(9, 200),
+        font_px: font_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX),
         bold,
         italic,
         max_width: max_width.map(|w| w.max(1)),

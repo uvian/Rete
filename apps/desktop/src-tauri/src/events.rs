@@ -268,7 +268,33 @@ fn route_summary(route: &Route) -> (UiConnectionKind, String) {
     }
 }
 
+fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn sanitize_burn_extra_json(extra_json: &str, now_ms: i64) -> (String, Option<lm_core::BurnExtra>) {
+    let Some(mut burn) = lm_core::BurnExtra::parse(extra_json) else {
+        return (extra_json.to_string(), None);
+    };
+    if burn.burned || burn.is_expired_at(now_ms) {
+        burn.burned = true;
+        burn.media_mime = None;
+        burn.media_size = None;
+    }
+    // Never leak internal `burn_media/` filenames over IPC.
+    burn.media_file = None;
+    let sanitized = burn.to_extra_json().unwrap_or_else(|_| "{}".to_string());
+    (sanitized, Some(burn))
+}
+
 fn map_core_event(ev: CoreEvent, local_uid_hex: &str) -> Option<UiCoreEvent> {
+    map_core_event_at(ev, local_uid_hex, current_unix_ms())
+}
+
+fn map_core_event_at(ev: CoreEvent, local_uid_hex: &str, now_ms: i64) -> Option<UiCoreEvent> {
     match ev {
         CoreEvent::PeerDiscovered {
             user_id,
@@ -364,14 +390,14 @@ fn map_core_event(ev: CoreEvent, local_uid_hex: &str) -> Option<UiCoreEvent> {
             mut message,
             is_auto_reply,
         } => {
-            if let Some(burn) = message
-                .extra_json
-                .as_deref()
-                .and_then(lm_core::BurnExtra::parse)
-            {
-                let is_self = message.sender_uid.eq_ignore_ascii_case(local_uid_hex);
-                if burn.burned || (!is_self && burn.revealed_at_ms.is_none()) {
-                    message.content.clear();
+            if let Some(raw_extra) = message.extra_json.as_deref() {
+                let (sanitized, burn_opt) = sanitize_burn_extra_json(raw_extra, now_ms);
+                if let Some(burn) = burn_opt {
+                    let is_self = message.sender_uid.eq_ignore_ascii_case(local_uid_hex);
+                    if burn.burned || (!is_self && burn.revealed_at_ms.is_none()) {
+                        message.content.clear();
+                    }
+                    message.extra_json = Some(sanitized);
                 }
             }
             Some(UiCoreEvent::MessageReceived {
@@ -425,11 +451,14 @@ fn map_core_event(ev: CoreEvent, local_uid_hex: &str) -> Option<UiCoreEvent> {
             conv_id,
             msg_id,
             extra_json,
-        } => Some(UiCoreEvent::BurnStateUpdated {
-            conv_id,
-            msg_id,
-            extra_json,
-        }),
+        } => {
+            let (extra_json, _) = sanitize_burn_extra_json(&extra_json, now_ms);
+            Some(UiCoreEvent::BurnStateUpdated {
+                conv_id,
+                msg_id,
+                extra_json,
+            })
+        }
         CoreEvent::MessageBurned {
             conv_id,
             msg_id,
@@ -1556,5 +1585,110 @@ mod tests {
         );
         assert_eq!(preview, "我: 请核对今日图纸");
         assert!(!override_mute);
+    }
+
+    #[test]
+    fn map_core_event_strips_burn_media_file_and_shields_plaintext() {
+        let local_hex = id_to_hex(&[0x11u8; 32]);
+        let peer_hex = id_to_hex(&[0x22u8; 32]);
+        let now_ms = 100_000;
+
+        let make_burn_extra = |revealed: Option<i64>, expires: Option<i64>, burned: bool| {
+            lm_core::BurnExtra {
+                ttl_secs: 30,
+                revealed_at_ms: revealed,
+                expires_at_ms: expires,
+                burned,
+                media_file: Some("secret_internal.png".to_string()),
+                media_mime: Some("image/png".to_string()),
+                media_size: Some(4096),
+            }
+            .to_extra_json()
+            .expect("serialize burn extra")
+        };
+
+        let make_msg = |sender: &str, content: &str, extra: String| MessageRecord {
+            msg_id: "m_burn".to_string(),
+            conv_id: format!("dm:{peer_hex}"),
+            sender_uid: sender.to_string(),
+            sender_did: sender.to_string(),
+            msg_type: MessageType::Image,
+            content: content.to_string(),
+            reply_to_id: None,
+            status: MessageStatus::Delivered,
+            created_at: now_ms,
+            sort_ts: now_ms,
+            extra_json: Some(extra),
+        };
+
+        // Incoming unrevealed: strips media_file and clears content.
+        let ev = CoreEvent::MessageReceived {
+            message: make_msg(&peer_hex, "secret text", make_burn_extra(None, None, false)),
+            is_auto_reply: false,
+        };
+        let Some(UiCoreEvent::MessageReceived { message, .. }) =
+            map_core_event_at(ev, &local_hex, now_ms)
+        else {
+            panic!("expected MessageReceived");
+        };
+        assert!(message.content.is_empty());
+        let parsed = lm_core::BurnExtra::parse(message.extra_json.as_deref().expect("extra"))
+            .expect("parse burn");
+        assert!(parsed.media_file.is_none());
+        assert!(!parsed.burned);
+
+        // Self-sent unrevealed & unexpired: keeps content, still strips media_file.
+        let ev = CoreEvent::MessageReceived {
+            message: make_msg(&local_hex, "my note", make_burn_extra(None, None, false)),
+            is_auto_reply: false,
+        };
+        let Some(UiCoreEvent::MessageReceived { message, .. }) =
+            map_core_event_at(ev, &local_hex, now_ms)
+        else {
+            panic!("expected MessageReceived");
+        };
+        assert_eq!(message.content, "my note");
+        let parsed = lm_core::BurnExtra::parse(message.extra_json.as_deref().expect("extra"))
+            .expect("parse burn");
+        assert!(parsed.media_file.is_none());
+
+        // Self-sent but expired: clears content, marks burned, strips media_file/mime/size.
+        let ev = CoreEvent::MessageReceived {
+            message: make_msg(
+                &local_hex,
+                "expired note",
+                make_burn_extra(Some(now_ms - 40_000), Some(now_ms - 1), false),
+            ),
+            is_auto_reply: false,
+        };
+        let Some(UiCoreEvent::MessageReceived { message, .. }) =
+            map_core_event_at(ev, &local_hex, now_ms)
+        else {
+            panic!("expected MessageReceived");
+        };
+        assert!(message.content.is_empty());
+        let parsed = lm_core::BurnExtra::parse(message.extra_json.as_deref().expect("extra"))
+            .expect("parse burn");
+        assert!(parsed.burned);
+        assert!(parsed.media_file.is_none());
+        assert!(parsed.media_mime.is_none());
+        assert!(parsed.media_size.is_none());
+
+        // BurnStateUpdated expired: strips media_file, marks burned, clears mime/size.
+        let ev = CoreEvent::BurnStateUpdated {
+            conv_id: format!("dm:{peer_hex}"),
+            msg_id: "m_burn".to_string(),
+            extra_json: make_burn_extra(Some(now_ms - 31_000), Some(now_ms - 10), false),
+        };
+        let Some(UiCoreEvent::BurnStateUpdated { extra_json, .. }) =
+            map_core_event_at(ev, &local_hex, now_ms)
+        else {
+            panic!("expected BurnStateUpdated");
+        };
+        let parsed = lm_core::BurnExtra::parse(&extra_json).expect("parse burn");
+        assert!(parsed.burned);
+        assert!(parsed.media_file.is_none());
+        assert!(parsed.media_mime.is_none());
+        assert!(parsed.media_size.is_none());
     }
 }

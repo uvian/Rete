@@ -649,7 +649,7 @@ pub struct MessageDto {
 impl MessageDto {
     #[allow(clippy::too_many_arguments)]
     pub fn from_record(
-        mut rec: MessageRecord,
+        rec: MessageRecord,
         sender_name: String,
         self_uid_hex: &str,
         read_count: usize,
@@ -661,28 +661,75 @@ impl MessageDto {
         raffle_card: Option<RaffleCardDto>,
         cas_dir: &std::path::Path,
     ) -> Self {
-        let burn_card = rec
-            .extra_json
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        Self::from_record_at(
+            rec,
+            sender_name,
+            self_uid_hex,
+            read_count,
+            transfers,
+            reply_preview,
+            reactions,
+            ack_card,
+            poll_card,
+            raffle_card,
+            cas_dir,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_record_at(
+        mut rec: MessageRecord,
+        sender_name: String,
+        self_uid_hex: &str,
+        read_count: usize,
+        transfers: Vec<TransferDto>,
+        reply_preview: Option<ReplyPreviewDto>,
+        reactions: Vec<MessageReactionDto>,
+        ack_card: Option<AckNoticeCardDto>,
+        poll_card: Option<PollCardDto>,
+        raffle_card: Option<RaffleCardDto>,
+        cas_dir: &std::path::Path,
+        now_ms: i64,
+    ) -> Self {
+        let mut sanitized_extra_json = rec.extra_json.take();
+        let burn_card = sanitized_extra_json
             .as_deref()
             .and_then(lm_core::BurnExtra::parse)
-            .map(|b| BurnCardDto {
-                ttl_secs: b.ttl_secs,
-                revealed_at_ms: b.revealed_at_ms,
-                expires_at_ms: b.expires_at_ms,
-                burned: b.burned,
-                is_image: rec.msg_type == MessageType::Image,
-                media_mime: b.media_mime,
-                media_size: b.media_size,
+            .map(|mut b| {
+                let is_burned_or_expired = b.burned || b.is_expired_at(now_ms);
+                if is_burned_or_expired {
+                    b.burned = true;
+                    b.media_mime = None;
+                    b.media_size = None;
+                }
+                // Never leak internal `burn_media/` filenames over IPC.
+                b.media_file = None;
+                if let Ok(stripped) = b.to_extra_json() {
+                    sanitized_extra_json = Some(stripped);
+                }
+                BurnCardDto {
+                    ttl_secs: b.ttl_secs,
+                    revealed_at_ms: b.revealed_at_ms,
+                    expires_at_ms: b.expires_at_ms,
+                    burned: is_burned_or_expired,
+                    is_image: rec.msg_type == MessageType::Image,
+                    media_mime: b.media_mime,
+                    media_size: b.media_size,
+                }
             });
-        // Defense-in-depth: never send burned or unrevealed receiver plaintext over IPC.
+        // Defense-in-depth: never send burned, expired, or unrevealed receiver plaintext over IPC.
         if let Some(ref burn) = burn_card {
             let is_self = rec.sender_uid.eq_ignore_ascii_case(self_uid_hex);
             if burn.burned || (!is_self && burn.revealed_at_ms.is_none()) {
                 rec.content.clear();
             }
         }
-        let sticker = rec
-            .extra_json
+        let sticker = sanitized_extra_json
             .as_deref()
             .and_then(lm_core::StickerExtra::parse)
             .map(|s| {
@@ -698,8 +745,7 @@ impl MessageDto {
                     local_path,
                 }
             });
-        let (mentions, mention_all) = rec
-            .extra_json
+        let (mentions, mention_all) = sanitized_extra_json
             .as_deref()
             .and_then(lm_core::MentionsExtra::parse)
             .map(|m| (m.user_ids, m.all))
@@ -714,7 +760,7 @@ impl MessageDto {
             sender_name,
             msg_type: rec.msg_type,
             content: rec.content,
-            extra_json: rec.extra_json,
+            extra_json: sanitized_extra_json,
             sticker,
             ack_card,
             poll_card,
@@ -1252,5 +1298,82 @@ mod tests {
             .with_unread_mention(Some("me".to_string()));
         assert!(!dto_cleared.has_unread_mention);
         assert_eq!(dto_cleared.unread_mention_type, None);
+    }
+
+    #[test]
+    fn message_dto_shields_expired_burn_plaintext_and_strips_media_file() {
+        let burn_extra = lm_core::BurnExtra {
+            ttl_secs: 30,
+            revealed_at_ms: Some(1_000),
+            expires_at_ms: Some(31_000),
+            burned: false,
+            media_file: Some("msg_secret.png".to_string()),
+            media_mime: Some("image/png".to_string()),
+            media_size: Some(2048),
+        };
+        let rec = MessageRecord {
+            msg_id: "m_burn".to_string(),
+            conv_id: "dm:peer".to_string(),
+            sender_uid: "self".to_string(),
+            sender_did: "dev".to_string(),
+            msg_type: MessageType::Text,
+            content: "机密文本".to_string(),
+            reply_to_id: None,
+            status: MessageStatus::Delivered,
+            created_at: 1_000,
+            sort_ts: 1_000,
+            extra_json: Some(burn_extra.to_extra_json().expect("serialize burn")),
+        };
+
+        // Before expiry: sender keeps plaintext, yet `media_file` is always stripped.
+        let active = MessageDto::from_record_at(
+            rec.clone(),
+            "我".to_string(),
+            "self",
+            0,
+            vec![],
+            None,
+            vec![],
+            None,
+            None,
+            None,
+            std::path::Path::new("."),
+            30_999,
+        );
+        assert_eq!(active.content, "机密文本");
+        assert!(!active.burn_card.as_ref().expect("burn").burned);
+        assert!(
+            active
+                .extra_json
+                .as_deref()
+                .is_some_and(|s| !s.contains("media_file") && !s.contains("msg_secret.png"))
+        );
+
+        // At/after expiry (during 500ms background reaper window): plaintext & media metadata scrubbed immediately.
+        let expired = MessageDto::from_record_at(
+            rec,
+            "我".to_string(),
+            "self",
+            0,
+            vec![],
+            None,
+            vec![],
+            None,
+            None,
+            None,
+            std::path::Path::new("."),
+            31_000,
+        );
+        assert!(expired.content.is_empty());
+        let card = expired.burn_card.expect("burn card");
+        assert!(card.burned);
+        assert!(card.media_mime.is_none());
+        assert!(card.media_size.is_none());
+        assert!(
+            expired
+                .extra_json
+                .as_deref()
+                .is_some_and(|s| !s.contains("media_file"))
+        );
     }
 }

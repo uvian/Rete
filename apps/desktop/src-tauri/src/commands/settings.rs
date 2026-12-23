@@ -140,7 +140,6 @@ pub(crate) fn settings_dto_from_config(
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // 3. App Lock & 24-Char One-Time Recovery Code
 // ---------------------------------------------------------------------------
@@ -1261,6 +1260,10 @@ pub async fn import_backup_merge(
         .merge_backup(PathBuf::from(backup_path), clean_pass)
         .await
         .map_err(err_str)?;
+
+    // Rescan merged burn-after-reading messages so expired entries destroy immediately and active
+    // countdowns resume in the background reaper.
+    state.core.rescan_pending_burns().await;
 
     Ok(BackupMergeDto {
         merged_peers: report.merged_peers,

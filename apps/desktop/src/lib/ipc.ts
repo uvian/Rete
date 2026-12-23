@@ -429,6 +429,16 @@ export const limesApi = {
     return invoke<string>("read_burn_image", { msgId });
   },
 
+  setActiveBurnMode(
+    convId: string | null,
+    ttlSecs: number | null,
+  ): Promise<void> {
+    return invoke<void>("set_active_burn_mode", {
+      convId,
+      ttlSecs,
+    });
+  },
+
   // --- Fix-4: Telegram-Style Reactions & Offline Custom Sticker Library ---
 
   toggleMessageReaction(msgId: string, emoji: string): Promise<boolean> {

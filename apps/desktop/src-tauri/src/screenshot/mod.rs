@@ -513,6 +513,79 @@ fn dispatch_rgba_to_active_chat(app: &AppHandle, rgba: &[u8], width: u32, height
             .filter(|id| !id.trim().is_empty())
             .unwrap_or_else(|| SELF_CONV_ID.to_string());
 
+        if let Some(uid_hex) = conv_id.strip_prefix("dm:")
+            && let Some((burn_conv_id, ttl_secs)) = state.get_active_burn_mode()
+            && burn_conv_id == conv_id
+        {
+            let Ok(uid) = lm_core::hex_to_id(uid_hex) else {
+                emit_notice(&app_handle, "无效的阅后即焚会话标识".to_string(), "error");
+                return;
+            };
+            let (prepared, ext) = match tokio::task::spawn_blocking(move || {
+                crate::commands::chat::compress_burn_image_if_needed(png_bytes)
+            })
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    emit_notice(&app_handle, format!("处理阅后即焚截图失败：{err}"), "error");
+                    return;
+                }
+                Err(err) => {
+                    emit_notice(&app_handle, format!("处理阅后即焚截图失败：{err}"), "error");
+                    return;
+                }
+            };
+            let burn_dir = state.core.storage().layout().burn_media_dir();
+            if let Err(err) = tokio::fs::create_dir_all(&burn_dir).await {
+                emit_notice(
+                    &app_handle,
+                    format!("创建阅后即焚临时目录失败：{err}"),
+                    "error",
+                );
+                return;
+            }
+            let staging = burn_dir.join(format!("tmp_{}.{}", ulid::Ulid::new(), ext));
+            if let Err(err) = tokio::fs::write(&staging, &prepared).await {
+                emit_notice(
+                    &app_handle,
+                    format!("保存阅后即焚截图临时文件失败：{err}"),
+                    "error",
+                );
+                return;
+            }
+            let res = state
+                .core
+                .send_burn_image_to_user(uid, staging.clone(), ttl_secs, None)
+                .await;
+            let _ = tokio::fs::remove_file(&staging).await;
+            match res {
+                Ok(report) => {
+                    if report.queued_offline {
+                        let _ = app_handle.emit(
+                            CORE_EVENT_CHANNEL,
+                            UiCoreEvent::MessageStatusUpdated {
+                                msg_id: report.msg_id,
+                                conv_id: report.conv_id,
+                                status: lm_storage::MessageStatus::Sent,
+                            },
+                        );
+                    }
+                    let _ = ensure_main_window(&app_handle);
+                    emit_notice(
+                        &app_handle,
+                        format!("阅后即焚截图已发送（{width}×{height}，查看后 {ttl_secs} 秒销毁）"),
+                        "info",
+                    );
+                }
+                Err(err) => {
+                    warn!(%err, %conv_id, "failed sending burn screenshot to conversation");
+                    emit_notice(&app_handle, format!("发送阅后即焚截图失败：{err}"), "error");
+                }
+            }
+            return;
+        }
+
         let staging_dir = state.data_dir.join("PastedMedia");
         if let Err(err) = tokio::fs::create_dir_all(&staging_dir).await {
             emit_notice(&app_handle, format!("创建图片暂存目录失败：{err}"), "error");
