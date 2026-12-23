@@ -69,7 +69,9 @@ impl LimesCore {
         .await
     }
 
-    async fn enqueue_local_only_self_file(
+    /// Records a single file in `SELF_CONV_ID` locally, computes its BLAKE3 hash asynchronously,
+    /// finalizes it as `Send/Done`, and pushes `FileTransferMetaSync` to online own devices.
+    pub async fn enqueue_local_only_self_file(
         &self,
         file_path: PathBuf,
     ) -> Result<QueuedTransferInfo, CoreError> {
@@ -202,6 +204,8 @@ impl LimesCore {
             let _ = updated;
             st_bg.emit(CoreEvent::FileTransferCompleted {
                 transfer_id: bg_tid.clone(),
+                conv_id: Some(bg_conv_id.clone()),
+                msg_id: Some(bg_msg_id.clone()),
                 direction: TransferDirection::Send,
                 file_name: bg_file_name.clone(),
                 rel_path: String::new(),
@@ -595,6 +599,8 @@ impl LimesCore {
                 };
                 st_bg.emit(CoreEvent::FileTransferCompleted {
                     transfer_id: updated.transfer_id.clone(),
+                    conv_id: Some(bg_conv_id.clone()),
+                    msg_id: Some(bg_msg_id.clone()),
                     direction: TransferDirection::Send,
                     file_name: entry.file_name.clone(),
                     rel_path: entry.rel_path.clone(),
@@ -1238,6 +1244,7 @@ pub(crate) async fn run_outbound_send_job_with_token(
         Ok(res) => {
             let done_ts = now_unix_ms() as i64;
             let hash_hex = id_to_hex(&res.blake3_file_hash);
+            let mut completed_conv_id: Option<String> = None;
             if let Ok(Some(mut ft)) = state
                 .storage
                 .get_file_transfer(job.transfer_id.clone())
@@ -1253,19 +1260,18 @@ pub(crate) async fn run_outbound_send_job_with_token(
                     ft.total_size = res.total_size;
                 }
                 let _ = state.storage.upsert_file_transfer(ft.clone()).await;
-                if !is_system_transfer_msg_id(&ft.msg_id) {
-                    let st_meta = Arc::clone(state);
-                    tokio::spawn(async move {
-                        let Ok(Some(msg)) = st_meta.storage.get_message(ft.msg_id.clone()).await
-                        else {
-                            return;
-                        };
-                        if let Some(item) =
-                            build_file_transfer_meta_item(&st_meta, &msg, &ft, None).await
-                        {
-                            push_file_transfer_meta_to_own_devices(st_meta, vec![item]).await;
-                        }
-                    });
+                if let Ok(Some(msg)) = state.storage.get_message(ft.msg_id.clone()).await {
+                    completed_conv_id = Some(msg.conv_id.clone());
+                    if !is_system_transfer_msg_id(&ft.msg_id) {
+                        let st_meta = Arc::clone(state);
+                        tokio::spawn(async move {
+                            if let Some(item) =
+                                build_file_transfer_meta_item(&st_meta, &msg, &ft, None).await
+                            {
+                                push_file_transfer_meta_to_own_devices(st_meta, vec![item]).await;
+                            }
+                        });
+                    }
                 }
             } else {
                 let _ = state
@@ -1281,6 +1287,13 @@ pub(crate) async fn run_outbound_send_job_with_token(
                     .storage
                     .mark_transfer_has_remote_copy(job.transfer_id.clone(), done_ts)
                     .await;
+                completed_conv_id = state
+                    .storage
+                    .get_message(job.msg_id.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|m| m.conv_id);
             }
             let _ = state
                 .storage
@@ -1288,6 +1301,8 @@ pub(crate) async fn run_outbound_send_job_with_token(
                 .await;
             state.emit(CoreEvent::FileTransferCompleted {
                 transfer_id: job.transfer_id,
+                conv_id: completed_conv_id,
+                msg_id: Some(job.msg_id),
                 direction: TransferDirection::Send,
                 file_name: res.file_name,
                 rel_path: job.rel_path,
@@ -1557,31 +1572,53 @@ pub(super) async fn request_incoming_file_with_state(
         .collect();
 
     // Ordered multi-source candidate list (deduplicated, excluding local device):
-    // Tier 1: own other online devices (Primary > others, Desktop > Android, Direct > Relayed).
-    // Tier 2: persisted `file_transfers.peer_did` if online.
-    // Tier 3: immutable original `messages.sender_did` if online (enables cross-source fallback
-    //         even after an interrupted pull rewrote `file_transfers.peer_did`).
+    // 1. Original sender device (`messages.sender_did`) if it is another online own device.
+    // 2. Own other online device marked `completed == true` in `claimed_transfers`.
+    // 3. Remaining own other online devices (Primary > others, Desktop > Android, Direct > Relayed).
+    // 4. Persisted `file_transfers.peer_did` if online.
+    // 5. External original `messages.sender_did` if online.
+    let msg_opt = if !rec.msg_id.trim().is_empty() {
+        state
+            .storage
+            .get_message(rec.msg_id.clone())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let msg_sender_did = msg_opt
+        .as_ref()
+        .and_then(|m| hex_to_id(&m.sender_did).ok())
+        .filter(|did| *did != local_did);
+    let own_online = state.own_other_online_devices();
+    let own_online_set: HashSet<DeviceId> = own_online.iter().copied().collect();
+    let completed_claim_did = state.completed_claim_device(&transfer_id);
+
     let mut candidates = Vec::new();
-    for did in state.own_other_online_devices() {
+    let mut push_candidate = |did: DeviceId| {
         if did != local_did && online_routes.contains(&did) && !candidates.contains(&did) {
             candidates.push(did);
         }
-    }
-    if let Ok(rec_peer_did) = hex_to_id(&rec.peer_did)
-        && rec_peer_did != local_did
-        && online_routes.contains(&rec_peer_did)
-        && !candidates.contains(&rec_peer_did)
+    };
+    if let Some(sender_did) = msg_sender_did
+        && own_online_set.contains(&sender_did)
     {
-        candidates.push(rec_peer_did);
+        push_candidate(sender_did);
     }
-    if !rec.msg_id.trim().is_empty()
-        && let Ok(Some(msg)) = state.storage.get_message(rec.msg_id.clone()).await
-        && let Ok(sender_did) = hex_to_id(&msg.sender_did)
-        && sender_did != local_did
-        && online_routes.contains(&sender_did)
-        && !candidates.contains(&sender_did)
+    if let Some(claim_did) = completed_claim_did
+        && own_online_set.contains(&claim_did)
     {
-        candidates.push(sender_did);
+        push_candidate(claim_did);
+    }
+    for did in &own_online {
+        push_candidate(*did);
+    }
+    if let Ok(rec_peer_did) = hex_to_id(&rec.peer_did) {
+        push_candidate(rec_peer_did);
+    }
+    if let Some(sender_did) = msg_sender_did {
+        push_candidate(sender_did);
     }
 
     if candidates.is_empty() {
@@ -1589,6 +1626,7 @@ pub(super) async fn request_incoming_file_with_state(
             "暂无在线的可用文件来源设备（己方已收设备与原发送方均不在线）".to_string(),
         ));
     }
+    let origin_online = msg_sender_did.is_some_and(|d| online_routes.contains(&d));
 
     let has_partial_progress =
         !is_redownload && (!rec.chunk_bitmap.is_empty() || rec.transferred > 0);
@@ -1620,8 +1658,10 @@ pub(super) async fn request_incoming_file_with_state(
             .await;
     }
 
-    let mut last_error: Option<String> = None;
+    let mut err_tracker = PullErrorTracker::new(origin_online);
     for candidate_did in candidates {
+        let is_origin = msg_sender_did == Some(candidate_did);
+        let is_own_sibling = own_online_set.contains(&candidate_did);
         // Authorize incoming Stream 0x02 offer BEFORE sending FilePullRequest to avoid races,
         // pinning expected size and BLAKE3 digest to block bait-and-switch responses.
         state.register_authorized_pull_expected(
@@ -1671,31 +1711,90 @@ pub(super) async fn request_incoming_file_with_state(
                 ..
             })))) => {
                 state.remove_authorized_pull(&transfer_id);
-                last_error = Some(reason);
+                err_tracker.record_rejection(reason, is_origin, is_own_sibling);
             }
             Ok(Ok(None)) => {
                 state.remove_authorized_pull(&transfer_id);
-                last_error = Some("对方当前版本暂不支持按需拉取，请让发送端重新发送".to_string());
+                err_tracker.record_error(
+                    3,
+                    "对方当前版本暂不支持按需拉取，请让发送端重新发送".to_string(),
+                );
             }
             Ok(Ok(other)) => {
                 state.remove_authorized_pull(&transfer_id);
-                last_error = Some(format!("来源设备返回异常响应：{other:?}"));
+                err_tracker.record_error(3, format!("来源设备返回异常响应：{other:?}"));
             }
             Ok(Err(err)) => {
                 state.remove_authorized_pull(&transfer_id);
-                last_error = Some(format!("连接来源设备失败：{err}"));
+                err_tracker.record_error(3, format!("连接来源设备失败：{err}"));
             }
             Err(_) => {
                 state.remove_authorized_pull(&transfer_id);
-                last_error = Some("请求来源设备超时（5 秒）".to_string());
+                err_tracker.record_error(3, "请求来源设备超时（5 秒）".to_string());
             }
         }
     }
 
     rollback_failed_file_pull(state, &transfer_id, &prev_record).await;
-    Err(CoreError::InvalidArgument(last_error.unwrap_or_else(
-        || "暂无在线的可用文件来源设备（己方已收设备与原发送方均不在线）".to_string(),
-    )))
+    Err(CoreError::InvalidArgument(err_tracker.into_message()))
+}
+
+const INCOMPLETE_SIBLING_ERR: &str = "该设备尚未接收完成该文件";
+const MISSING_RECORD_ERR: &str = "发送端未找到该文件传输记录";
+
+#[derive(Debug)]
+pub(crate) struct PullErrorTracker {
+    origin_online: bool,
+    saw_incomplete_own_sibling: bool,
+    best: Option<(u8, String)>,
+}
+
+impl PullErrorTracker {
+    pub(crate) fn new(origin_online: bool) -> Self {
+        Self {
+            origin_online,
+            saw_incomplete_own_sibling: false,
+            best: None,
+        }
+    }
+
+    pub(crate) fn record_rejection(
+        &mut self,
+        reason: String,
+        is_origin: bool,
+        is_own_sibling: bool,
+    ) {
+        if reason == INCOMPLETE_SIBLING_ERR {
+            if is_own_sibling {
+                self.saw_incomplete_own_sibling = true;
+            }
+            self.record_error(1, reason);
+        } else if reason == MISSING_RECORD_ERR {
+            let prio = if is_origin { 3 } else { 2 };
+            self.record_error(prio, reason);
+        } else {
+            self.record_error(4, reason);
+        }
+    }
+
+    pub(crate) fn record_error(&mut self, priority: u8, message: String) {
+        match &self.best {
+            Some((cur_prio, _)) if *cur_prio >= priority => {}
+            _ => self.best = Some((priority, message)),
+        }
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        if self.saw_incomplete_own_sibling
+            && !self.origin_online
+            && self.best.as_ref().is_none_or(|(prio, _)| *prio <= 2)
+        {
+            return "原发送设备不在线，且其他在线设备尚未下载该文件".to_string();
+        }
+        self.best.map(|(_, msg)| msg).unwrap_or_else(|| {
+            "暂无在线的可用文件来源设备（己方已收设备与原发送方均不在线）".to_string()
+        })
+    }
 }
 
 pub(crate) async fn finalize_local_only_self_transfer(

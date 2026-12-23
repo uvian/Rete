@@ -879,6 +879,18 @@ impl SharedCoreState {
         guard.contains_key(transfer_id)
     }
 
+    /// Returns the device ID recorded as having completed receiving `transfer_id`, if any.
+    pub fn completed_claim_device(&self, transfer_id: &str) -> Option<DeviceId> {
+        let guard = match self.claimed_transfers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard
+            .get(transfer_id)
+            .filter(|entry| entry.completed)
+            .map(|entry| entry.claimed_by_device_id)
+    }
+
     /// Returns all currently reachable, non-revoked online own devices (same `UserID`, different `DeviceID`).
     pub fn own_other_online_devices(&self) -> Vec<DeviceId> {
         let uid = self.local_user_id();

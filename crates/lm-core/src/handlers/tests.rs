@@ -1626,4 +1626,360 @@ mod review1_tests {
             other => panic!("unexpected event for group typing: {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn session1_pull_auth_allows_same_account_sibling_and_rejects_cross_account_eve() {
+        let dir_a = TestDir::new("s1-pull-auth-a");
+        let dir_b = TestDir::new("s1-pull-auth-b");
+        let dir_e = TestDir::new("s1-pull-auth-e");
+        let (state_a, alice) = make_state(&dir_a.0, "Alice");
+        let (_state_b, bob) = make_state(&dir_b.0, "Bob");
+        let (_state_e, eve) = make_state(&dir_e.0, "Eve");
+
+        let src_file = dir_a.0.join("report.pdf");
+        std::fs::write(&src_file, b"report bytes for bob").expect("write report");
+
+        let dm_bob = dm_conv_id(&bob.user_id());
+        state_a
+            .ensure_conversation_for_id(&dm_bob, 1_000)
+            .await
+            .expect("ensure dm bob");
+        state_a
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_dm_bob".to_string(),
+                    conv_id: dm_bob,
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::File,
+                    content: "report.pdf".to_string(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: 1_000,
+                    sort_ts: 1_000,
+                    extra_json: None,
+                },
+                Some("report.pdf".to_string()),
+            )
+            .await
+            .expect("insert dm msg");
+        state_a
+            .storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: "tf_dm_bob".to_string(),
+                msg_id: "m_dm_bob".to_string(),
+                direction: TransferDirection::Send,
+                peer_did: id_to_hex(&bob.device_id()),
+                file_name: "report.pdf".to_string(),
+                rel_path: String::new(),
+                total_size: 20,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                blake3_hash: Some(id_to_hex(&[0x11; 32])),
+                local_path: src_file.to_string_lossy().into_owned(),
+                chunk_bitmap: Vec::new(),
+                transferred: 20,
+                state: TransferState::Done,
+                updated_at: 1_000,
+                has_remote_copy: true,
+            })
+            .await
+            .expect("upsert dm transfer");
+
+        // Same-account sibling C must be authorized (reaching `网络引擎未就绪` with no net attached).
+        let sibling_c_peer = ControlHandshakeInfo {
+            peer_user_id: alice.user_id(),
+            peer_device_id: [0xCC; 32],
+            peer_cert: alice.device_cert(),
+            app_version: "0.1.1".to_string(),
+            capability_flags: lm_proto::CAP_DEFAULT_DESKTOP,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+        let sibling_resp = handle_incoming_file_pull_request(
+            &state_a,
+            &sibling_c_peer,
+            FilePullRequest {
+                transfer_id: "tf_dm_bob".to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(sibling_resp, FilePullResponse::Rejected { ref reason, .. } if reason.contains("网络引擎未就绪")),
+            "same-account sibling must pass authorization for Send dm:<B> record, got {sibling_resp:?}"
+        );
+
+        // Cross-account non-participant Eve must remain strictly rejected.
+        let eve_peer = ControlHandshakeInfo {
+            peer_user_id: eve.user_id(),
+            peer_device_id: eve.device_id(),
+            peer_cert: eve.device_cert(),
+            app_version: "0.1.1".to_string(),
+            capability_flags: lm_proto::CAP_DEFAULT_DESKTOP,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+        let eve_resp = handle_incoming_file_pull_request(
+            &state_a,
+            &eve_peer,
+            FilePullRequest {
+                transfer_id: "tf_dm_bob".to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(eve_resp, FilePullResponse::Rejected { ref reason, .. } if reason == "无权拉取该文件"),
+            "cross-account Eve must be rejected, got {eve_resp:?}"
+        );
+    }
+
+    #[test]
+    fn session1_pull_error_tracker_preserves_diagnostic_reason_and_offline_origin_message() {
+        use crate::engine::PullErrorTracker;
+
+        // Strong origin error must never be overwritten by unreceived sibling error.
+        let mut t1 = PullErrorTracker::new(true);
+        t1.record_rejection("发送端原文件已移动或删除".to_string(), true, true);
+        t1.record_rejection("该设备尚未接收完成该文件".to_string(), false, true);
+        assert_eq!(t1.into_message(), "发送端原文件已移动或删除");
+
+        // Canceled reason also beats unreceived sibling even when reported later.
+        let mut t2 = PullErrorTracker::new(true);
+        t2.record_rejection("该设备尚未接收完成该文件".to_string(), false, true);
+        t2.record_rejection("发送端已取消该文件传输".to_string(), true, false);
+        assert_eq!(t2.into_message(), "发送端已取消该文件传输");
+
+        // Origin offline + online siblings incomplete/missing -> clear accurate hint.
+        let mut t3 = PullErrorTracker::new(false);
+        t3.record_rejection("该设备尚未接收完成该文件".to_string(), false, true);
+        t3.record_rejection("发送端未找到该文件传输记录".to_string(), false, true);
+        assert_eq!(
+            t3.into_message(),
+            "原发送设备不在线，且其他在线设备尚未下载该文件"
+        );
+    }
+
+    #[tokio::test]
+    async fn session1_file_meta_sync_and_offer_policy_increment_unread_once_for_colleague() {
+        let dir_a = TestDir::new("s1-unread-a");
+        let dir_b = TestDir::new("s1-unread-b");
+        let (state_base, alice) = make_state(&dir_a.0, "Alice");
+        let (_state_b, bob) = make_state(&dir_b.0, "Bob");
+        let mut cfg = state_base.config.clone();
+        cfg.file_policy.auto_accept_max_bytes_override = Some(10);
+        cfg.file_policy.manual_confirm_wait_timeout = std::time::Duration::ZERO;
+        let state_a = Arc::new(SharedCoreState {
+            config: cfg.clone(),
+            storage: state_base.storage.clone(),
+            identity: RwLock::new(
+                CoreIdentity::load_or_create(
+                    &dir_a.0.join("identity.key"),
+                    "Alice",
+                    "Dept",
+                    "PC",
+                    DeviceType::Desktop,
+                )
+                .expect("reload alice"),
+            ),
+            profile: RwLock::new(state_base.profile.read().expect("read profile").clone()),
+            network_id: RwLock::new(String::new()),
+            network_hash: RwLock::new(lm_crypto::derive_network_hash("")),
+            blocked_users: RwLock::new(HashSet::new()),
+            revoked_devices: RwLock::new(HashSet::new()),
+            pending_revocations: RwLock::new(HashSet::new()),
+            device_to_user: RwLock::new(HashMap::new()),
+            verified_device_to_user: RwLock::new(HashMap::new()),
+            peer_user_pks: RwLock::new(HashMap::new()),
+            group_meta_cache: RwLock::new(HashMap::new()),
+            active_pairing: Mutex::new(None),
+            nudge_sent_cooldown: Mutex::new(HashMap::new()),
+            nudge_recv_cooldown: Mutex::new(HashMap::new()),
+            auto_reply_cfg: RwLock::new(cfg.auto_reply.clone()),
+            file_policy: RwLock::new(cfg.file_policy.clone()),
+            multi_device_file_policy: RwLock::new(
+                lm_storage::MultiDeviceFileSettingsConfig::default(),
+            ),
+            effective_primary_device: RwLock::new(None),
+            claimed_transfers: Mutex::new(HashMap::new()),
+            max_sort_ts_by_conv: Mutex::new(HashMap::new()),
+            allow_nudge: AtomicBool::new(cfg.allow_nudge),
+            send_read_receipts: AtomicBool::new(cfg.send_read_receipts),
+            auto_reply_cooldown: Mutex::new(HashMap::new()),
+            pending_transfers: Mutex::new(HashMap::new()),
+            authorized_pulls: Mutex::new(HashMap::new()),
+            active_transfer_stops: Mutex::new(HashMap::new()),
+            canceled_transfers: Mutex::new(HashSet::new()),
+            raffle_lock: tokio::sync::Mutex::new(()),
+            update_manager: Mutex::new(UpdateManagerState::new(
+                cfg.app_version.clone(),
+                cfg.update_target_platform.clone(),
+                &[],
+            )),
+            share_manager: Mutex::new(ShareManagerState::default()),
+            clock_authority: RwLock::new(crate::clock::LocalClockAuthority::new_for_device(
+                DeviceType::Desktop,
+            )),
+            app_locked: AtomicBool::new(false),
+            events_tx: state_base.events_tx.clone(),
+            outbox_wake_tx: state_base.outbox_wake_tx.clone(),
+            send_queue_tx: state_base.send_queue_tx.clone(),
+            net: RwLock::new(None),
+        });
+        state_a.register_verified_device_user(alice.device_id(), alice.user_id());
+
+        let now_ms = now_unix_ms();
+        let own_sibling_did: DeviceId = [0x77; 32];
+        let own_peer = ControlHandshakeInfo {
+            peer_user_id: alice.user_id(),
+            peer_device_id: own_sibling_did,
+            peer_cert: alice.device_cert(),
+            app_version: "0.1.1".to_string(),
+            capability_flags: lm_proto::CAP_MULTI_DEVICE_FILE_PULL,
+            presence: PresenceStatus::Online,
+            profile_version: 1,
+        };
+        let bob_conv = dm_conv_id(&bob.user_id());
+
+        // 1. Fresh colleague FileTransferMetaSync increments unread once; duplicate does not double.
+        let item_fresh = lm_proto::FileTransferMetaItem {
+            transfer_id: "tf_colleague_fresh".to_string(),
+            msg_id: "m_colleague_fresh".to_string(),
+            conv_id: bob_conv.clone(),
+            sender_uid: bob.user_id(),
+            sender_did: bob.device_id(),
+            origin_peer_did: bob.device_id(),
+            file_name: "spec.pdf".to_string(),
+            rel_path: String::new(),
+            total_size: 4096,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            blake3_hash: Some([0x22; 32]),
+            created_at_ms: now_ms,
+        };
+        handle_incoming_file_transfer_meta_sync(
+            &state_a,
+            &own_peer,
+            FileTransferMetaSync {
+                items: vec![item_fresh.clone()],
+            },
+        )
+        .await;
+        handle_incoming_file_transfer_meta_sync(
+            &state_a,
+            &own_peer,
+            FileTransferMetaSync {
+                items: vec![item_fresh],
+            },
+        )
+        .await;
+        assert_eq!(
+            state_a
+                .storage
+                .get_conversation(bob_conv.clone())
+                .await
+                .expect("get bob conv")
+                .expect("bob conv exists")
+                .unread_count,
+            1
+        );
+
+        // 2. Historical colleague FileTransferMetaSync must NOT bump unread.
+        handle_incoming_file_transfer_meta_sync(
+            &state_a,
+            &own_peer,
+            FileTransferMetaSync {
+                items: vec![lm_proto::FileTransferMetaItem {
+                    transfer_id: "tf_colleague_hist".to_string(),
+                    msg_id: "m_colleague_hist".to_string(),
+                    conv_id: bob_conv.clone(),
+                    sender_uid: bob.user_id(),
+                    sender_did: bob.device_id(),
+                    origin_peer_did: bob.device_id(),
+                    file_name: "old.pdf".to_string(),
+                    rel_path: String::new(),
+                    total_size: 2048,
+                    chunk_size: DEFAULT_CHUNK_SIZE,
+                    blake3_hash: Some([0x33; 32]),
+                    created_at_ms: now_ms.saturating_sub(3_600_000),
+                }],
+            },
+        )
+        .await;
+        assert_eq!(
+            state_a
+                .storage
+                .get_conversation(bob_conv.clone())
+                .await
+                .expect("get bob conv after hist")
+                .expect("bob conv exists")
+                .unread_count,
+            1
+        );
+
+        // 3. Own-account FileTransferMetaSync (sender_uid == local_uid) must NOT bump unread.
+        handle_incoming_file_transfer_meta_sync(
+            &state_a,
+            &own_peer,
+            FileTransferMetaSync {
+                items: vec![lm_proto::FileTransferMetaItem {
+                    transfer_id: "tf_self_note".to_string(),
+                    msg_id: "m_self_note".to_string(),
+                    conv_id: SELF_CONV_ID.to_string(),
+                    sender_uid: alice.user_id(),
+                    sender_did: own_sibling_did,
+                    origin_peer_did: own_sibling_did,
+                    file_name: "self.txt".to_string(),
+                    rel_path: String::new(),
+                    total_size: 128,
+                    chunk_size: DEFAULT_CHUNK_SIZE,
+                    blake3_hash: Some([0x55; 32]),
+                    created_at_ms: now_ms,
+                }],
+            },
+        )
+        .await;
+        assert_eq!(
+            state_a
+                .storage
+                .get_conversation(SELF_CONV_ID.to_string())
+                .await
+                .expect("get self conv")
+                .expect("self conv exists")
+                .unread_count,
+            0
+        );
+
+        // 4. Large colleague offer in CoreFileOfferPolicy increments unread once; second file with
+        //    the same msg_id (folder) does NOT double-increment.
+        state_a.register_verified_device_user(bob.device_id(), bob.user_id());
+        let policy = CoreFileOfferPolicy::new(Arc::clone(&state_a));
+        for tid in ["tf_big_1", "tf_big_2"] {
+            let offer = FileOffer {
+                transfer_id: tid.to_string(),
+                msg_id: "m_big_folder".to_string(),
+                file_id: tid.to_string(),
+                file_name: format!("{tid}.bin"),
+                rel_path: format!("Folder/{tid}.bin"),
+                size: 1024,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                blake3_file_hash: [0x44; 32],
+                is_cas_media: false,
+                mime_type: "application/octet-stream".to_string(),
+            };
+            let decision = policy
+                .decide_offer(bob.device_id(), &offer, &dir_a.0.join(tid), false)
+                .await;
+            assert!(matches!(decision, FileOfferDecision::Reject { .. }));
+        }
+        assert_eq!(
+            state_a
+                .storage
+                .get_conversation(bob_conv)
+                .await
+                .expect("get bob conv after big offer")
+                .expect("bob conv exists")
+                .unread_count,
+            2,
+            "unread should increase from 1 to 2 for one new folder msg_id"
+        );
+    }
 }

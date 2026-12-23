@@ -7355,6 +7355,301 @@ async fn step3_concurrent_sibling_pull_while_send_transferring_succeeds_read_onl
     phone_c.shutdown().await;
 }
 
+#[tokio::test]
+async fn session1_sibling_pulls_sent_dm_file_from_sender_and_eve_rejected() {
+    use lm_proto::{CAP_ON_DEMAND_FILE_PULL, FilePullRequest, FilePullResponse};
+
+    let (dirs, pc_a, pc_b, phone_c, bob_opt) = start_three_device_cluster("s1-dm-pull", true).await;
+    let bob = bob_opt.expect("bob colleague node");
+
+    // Start a separate cross-account node Eve on the same simulated LAN segment.
+    let eve_dir = TempDir::new("s1-dm-pull-eve");
+    let eve_port = reserve_free_udp_ports(1)[0];
+    let eve_sub = SimulatedSubnet::with_port(
+        "step3lan",
+        Ipv4Addr::new(192, 168, 92, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        eve_port,
+    )
+    .with_targets(vec![pc_a.discovery_addr()]);
+    let eve_cfg = fast_loopback_config(
+        eve_dir.path(),
+        "Eve",
+        "Eve-PC",
+        DeviceType::Desktop,
+        eve_sub,
+    );
+    let eve = LimesCore::start(eve_cfg).await.expect("start eve");
+    eve.add_manual_peer(pc_a.quic_addr())
+        .await
+        .expect("eve connects directly to pc_a");
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            !eve.online_devices_for_user(pc_a.user_id()).is_empty()
+        })
+        .await,
+        "eve should see pc_a online"
+    );
+
+    let payload = b"alice-sent-to-bob-shared-with-siblings".repeat(64);
+    let expected_hash = blake3_hash(&payload);
+    let src_file = dirs[0].path().join("dm_to_bob.pdf");
+    std::fs::write(&src_file, &payload).expect("write source");
+
+    let mut a_ev = pc_a.subscribe();
+    let mut b_ev = pc_b.subscribe();
+    let mut c_ev = phone_c.subscribe();
+    let mut bob_ev = bob.subscribe();
+
+    let queued = pc_a
+        .enqueue_file_send(bob.user_id(), src_file)
+        .await
+        .expect("pc_a send file to bob");
+
+    // Wait for both Bob (recipient) and PC A (sender) to finish sending.
+    let bob_path = wait_event(&mut bob_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            local_path,
+            ..
+        } if transfer_id == queued.transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        blake3_hash(&std::fs::read(&bob_path).unwrap()),
+        expected_hash
+    );
+    let _ = wait_event(&mut a_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted { transfer_id, .. }
+            if transfer_id == queued.transfer_id =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // Wait for both sibling devices (PC B & Phone C) to receive PendingManual metadata cards.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let b_has = pc_b
+            .storage()
+            .get_file_transfer(queued.transfer_id.clone())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.state == TransferState::PendingManual);
+        let c_has = phone_c
+            .storage()
+            .get_file_transfer(queued.transfer_id.clone())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.state == TransferState::PendingManual);
+        if b_has && c_has {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "siblings must receive PendingManual cards (b={b_has}, c={c_has})"
+        );
+        sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Cross-account Eve must be rejected when requesting pc_a's dm:<bob> file.
+    let eve_reply = eve
+        .net()
+        .unwrap()
+        .send_control_frame_to_peer_if_capable(
+            pc_a.device_id(),
+            CAP_ON_DEMAND_FILE_PULL,
+            ControlFrame::FilePullRequest(FilePullRequest {
+                transfer_id: queued.transfer_id.clone(),
+            }),
+            true,
+        )
+        .await
+        .expect("eve send pull request");
+    assert!(
+        matches!(
+            eve_reply,
+            Some(ControlFrame::FilePullResponse(FilePullResponse::Rejected { ref reason, .. }))
+                if reason == "无权拉取该文件"
+        ),
+        "Eve must be rejected from pulling dm:<bob>, got {eve_reply:?}"
+    );
+
+    // 2. Sibling Phone C requests on-demand download while sibling PC B is still PendingManual:
+    //    must prioritize original sender PC A and succeed.
+    phone_c
+        .request_incoming_file(queued.transfer_id.clone(), None)
+        .await
+        .expect("phone_c on-demand pull must prioritize pc_a and succeed");
+    let c_path = wait_event(&mut c_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            local_path,
+            ..
+        } if transfer_id == queued.transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert_eq!(blake3_hash(&std::fs::read(&c_path).unwrap()), expected_hash);
+
+    // 3. Direct FilePullRequest from sibling PC B to PC A must be Accepted and deliver the file.
+    let b_reply = pc_b
+        .net()
+        .unwrap()
+        .send_control_frame_to_peer_if_capable(
+            pc_a.device_id(),
+            CAP_ON_DEMAND_FILE_PULL,
+            ControlFrame::FilePullRequest(FilePullRequest {
+                transfer_id: queued.transfer_id.clone(),
+            }),
+            true,
+        )
+        .await
+        .expect("pc_b send pull request");
+    assert!(
+        matches!(
+            b_reply,
+            Some(ControlFrame::FilePullResponse(
+                FilePullResponse::Accepted { .. }
+            ))
+        ),
+        "same-account sibling pc_b must be Accepted by pc_a, got {b_reply:?}"
+    );
+    let b_path = wait_event(&mut b_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            local_path,
+            ..
+        } if transfer_id == queued.transfer_id => Some(local_path),
+        _ => None,
+    })
+    .await;
+    assert_eq!(blake3_hash(&std::fs::read(&b_path).unwrap()), expected_hash);
+
+    eve.shutdown().await;
+    bob.shutdown().await;
+    pc_a.shutdown().await;
+    pc_b.shutdown().await;
+    phone_c.shutdown().await;
+}
+
+#[tokio::test]
+async fn session1_receive_colleague_image_unhides_conv_increments_unread_and_sends_read_receipt() {
+    use lm_core::dm_conv_id;
+    use lm_storage::{ConversationRecord, ConversationType, MessageStatus, TransferDirection};
+
+    let (dirs, pc_a, pc_b, phone_c, bob_opt) =
+        start_three_device_cluster("s1-img-read", true).await;
+    let bob = bob_opt.expect("bob colleague node");
+    let bob_uid = bob.user_id();
+    let bob_conv_on_a = dm_conv_id(&bob_uid);
+
+    // Pre-create a hidden conversation on PC A simulating a user who hid Bob's chat earlier.
+    pc_a.storage()
+        .upsert_conversation(ConversationRecord {
+            conv_id: bob_conv_on_a.clone(),
+            conv_type: ConversationType::Dm,
+            title: "Bob".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 1_000,
+            is_hidden: true,
+        })
+        .await
+        .expect("seed hidden dm conv on pc_a");
+
+    let img_bytes = b"\x89PNG\r\n\x1a\nfake-png-content-for-read-receipt";
+    let img_path = dirs[3].path().join("snapshot.png");
+    std::fs::write(&img_path, img_bytes).expect("write image file");
+
+    let mut a_ev = pc_a.subscribe();
+    let mut bob_ev = bob.subscribe();
+
+    let queued = bob
+        .enqueue_file_send_to_device(
+            pc_a.device_id(),
+            img_path,
+            Some(dm_conv_id(&pc_a.user_id())),
+        )
+        .await
+        .expect("bob send image to pc_a");
+
+    let (ev_conv_id, ev_msg_id) = wait_event(&mut a_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::FileTransferCompleted {
+            transfer_id,
+            conv_id,
+            msg_id,
+            direction: TransferDirection::Recv,
+            ..
+        } if transfer_id == queued.transfer_id => Some((conv_id, msg_id)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(ev_conv_id.as_deref(), Some(bob_conv_on_a.as_str()));
+    assert_eq!(ev_msg_id.as_deref(), Some(queued.msg_id.as_str()));
+
+    let conv_after_recv = pc_a
+        .storage()
+        .get_conversation(bob_conv_on_a.clone())
+        .await
+        .expect("get conv on pc_a")
+        .expect("conv exists on pc_a");
+    assert_eq!(
+        conv_after_recv.unread_count, 1,
+        "receiving colleague image over Stream 0x02 must increment unread_count to 1"
+    );
+    assert!(
+        !conv_after_recv.is_hidden,
+        "receiving colleague image over Stream 0x02 must unhide hidden conversation"
+    );
+
+    pc_a.mark_messages_read(bob_conv_on_a.clone(), vec![queued.msg_id.clone()])
+        .await
+        .expect("mark image read on pc_a");
+    let conv_after_read = pc_a
+        .storage()
+        .get_conversation(bob_conv_on_a)
+        .await
+        .expect("get conv after read")
+        .expect("conv exists");
+    assert_eq!(conv_after_read.unread_count, 0);
+
+    let got_receipt = wait_event(&mut bob_ev, Duration::from_secs(8), |ev| match ev {
+        CoreEvent::ReadReceiptReceived { msg_ids, .. }
+            if msg_ids.iter().any(|id| id == &queued.msg_id) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(got_receipt, ());
+
+    let bob_msg = bob
+        .storage()
+        .get_message(queued.msg_id)
+        .await
+        .expect("get bob msg")
+        .expect("bob msg exists");
+    assert_eq!(
+        bob_msg.status,
+        MessageStatus::Read,
+        "sender's image message status must upgrade to MessageStatus::Read"
+    );
+
+    bob.shutdown().await;
+    pc_a.shutdown().await;
+    pc_b.shutdown().await;
+    phone_c.shutdown().await;
+}
+
 trait TestOwnDeviceCountExt {
     fn own_other_online_devices_count(&self) -> usize;
 }

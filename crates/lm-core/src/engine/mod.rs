@@ -7,6 +7,8 @@ mod share_and_update;
 mod sync_and_presence;
 
 #[cfg(test)]
+pub(crate) use files::PullErrorTracker;
+#[cfg(test)]
 pub(crate) use files::finalize_local_only_self_transfer;
 pub(crate) use files::{
     SendStopGuard, request_incoming_file_auto, run_outbound_send_job_with_token,
@@ -1058,6 +1060,8 @@ pub(super) async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent)
                 if let Ok(mut mgr) = state.share_manager.lock() {
                     mgr.remove_requested_download(&result.transfer_id);
                 }
+                let mut completed_conv_id: Option<String> = None;
+                let mut completed_msg_id: Option<String> = None;
                 // Heal any Stream 0x02 placeholder message BEFORE emitting FileTransferCompleted
                 // so UI refreshes immediately observe the real conversation (e.g. SELF_CONV_ID or
                 // dm:<peer_uid>) with no lingering dm:<peer_did> ghost conversation.
@@ -1113,8 +1117,16 @@ pub(super) async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent)
                                     .await
                                 {
                                     Ok(true) => {
-                                        msg.conv_id = target_conv_id;
+                                        msg.conv_id = target_conv_id.clone();
                                         msg.sender_uid = sender_uid_hex;
+                                        if uid != state.local_user_id()
+                                            && target_conv_id != SHARE_CABINET_CONV_ID
+                                        {
+                                            let _ = state
+                                                .storage
+                                                .increment_unread(target_conv_id, 1)
+                                                .await;
+                                        }
                                     }
                                     Ok(false) => {}
                                     Err(err) => {
@@ -1127,6 +1139,9 @@ pub(super) async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent)
                                 }
                             }
                         }
+
+                        completed_conv_id = Some(msg.conv_id.clone());
+                        completed_msg_id = Some(msg.msg_id.clone());
 
                         let st_meta = Arc::clone(state);
                         let claim_tid = ft.transfer_id.clone();
@@ -1161,6 +1176,8 @@ pub(super) async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent)
                 }
                 state.emit(CoreEvent::FileTransferCompleted {
                     transfer_id: result.transfer_id,
+                    conv_id: completed_conv_id,
+                    msg_id: completed_msg_id,
                     direction: TransferDirection::Recv,
                     file_name: result.file_name,
                     rel_path: String::new(),

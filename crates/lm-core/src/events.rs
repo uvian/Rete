@@ -186,6 +186,8 @@ pub enum CoreEvent {
     FileTransferProgress(TransferProgress),
     FileTransferCompleted {
         transfer_id: String,
+        conv_id: Option<String>,
+        msg_id: Option<String>,
         direction: TransferDirection,
         file_name: String,
         rel_path: String,

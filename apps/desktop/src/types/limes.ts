@@ -651,6 +651,8 @@ export type UiCoreEvent =
   | {
       type: "file_transfer_completed";
       transfer_id: string;
+      conv_id: string | null;
+      msg_id: string | null;
       direction: TransferDirection;
       file_name: string;
       rel_path: string;

@@ -3,10 +3,7 @@ use std::time::UNIX_EPOCH;
 
 use base64::Engine as _;
 use lm_core::{LimesCore, SELF_CONV_ID, TransferCleanupScope, id_to_hex};
-use lm_storage::{
-    FileTransferRecord, MessageRecord, MessageStatus, MessageType, TransferDirection,
-    TransferState, sanitize_file_name,
-};
+use lm_storage::{MessageRecord, MessageStatus, MessageType, sanitize_file_name};
 use tauri::State;
 use tracing::warn;
 
@@ -106,6 +103,13 @@ pub async fn inspect_dropped_paths(paths: Vec<String>) -> Result<Vec<DroppedItem
 
 async fn record_local_self_file(core: &LimesCore, path: &Path) -> Result<(), String> {
     let meta = tokio::fs::metadata(path).await.map_err(err_str)?;
+    if meta.is_file() {
+        return core
+            .enqueue_local_only_self_file(path.to_path_buf())
+            .await
+            .map(|_| ())
+            .map_err(err_str);
+    }
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -113,41 +117,30 @@ async fn record_local_self_file(core: &LimesCore, path: &Path) -> Result<(), Str
         .to_string();
     let now_ms = now_unix_ms();
     let msg_id = ulid::Ulid::new().to_string();
-    let transfer_id = ulid::Ulid::new().to_string();
     let self_uid = id_to_hex(&core.user_id());
     let self_did = id_to_hex(&core.device_id());
-    let msg_type = if meta.is_dir() {
-        MessageType::Folder
-    } else if is_image_file_name(&name) {
-        MessageType::Image
-    } else {
-        MessageType::File
-    };
+    let msg_type = MessageType::Folder;
 
-    let content = if meta.is_dir() {
-        let dir_path = path.to_path_buf();
-        let inspected = tokio::task::spawn_blocking(move || inspect_path_blocking(&dir_path))
-            .await
-            .map_err(err_str)??;
-        serde_json::json!({
-            "folder_name": inspected.name,
-            "total_files": inspected.file_count,
-            "total_bytes": inspected.total_bytes,
-            "local_path": inspected.path,
-        })
-        .to_string()
-    } else {
-        name.clone()
-    };
+    let dir_path = path.to_path_buf();
+    let inspected = tokio::task::spawn_blocking(move || inspect_path_blocking(&dir_path))
+        .await
+        .map_err(err_str)??;
+    let content = serde_json::json!({
+        "folder_name": inspected.name,
+        "total_files": inspected.file_count,
+        "total_bytes": inspected.total_bytes,
+        "local_path": inspected.path,
+    })
+    .to_string();
 
     ensure_self_conversation_exists(core).await?;
     core.storage()
         .insert_message_monotonic(
             MessageRecord {
-                msg_id: msg_id.clone(),
+                msg_id,
                 conv_id: SELF_CONV_ID.to_string(),
                 sender_uid: self_uid,
-                sender_did: self_did.clone(),
+                sender_did: self_did,
                 msg_type,
                 content,
                 reply_to_id: None,
@@ -156,33 +149,10 @@ async fn record_local_self_file(core: &LimesCore, path: &Path) -> Result<(), Str
                 sort_ts: now_ms,
                 extra_json: None,
             },
-            Some(name.clone()),
+            Some(name),
         )
         .await
         .map_err(err_str)?;
-
-    if meta.is_file() {
-        core.storage()
-            .upsert_file_transfer(FileTransferRecord {
-                transfer_id,
-                msg_id,
-                direction: TransferDirection::Send,
-                peer_did: self_did,
-                file_name: name,
-                rel_path: String::new(),
-                total_size: meta.len(),
-                chunk_size: lm_proto::DEFAULT_CHUNK_SIZE,
-                blake3_hash: None,
-                local_path: path.to_string_lossy().into_owned(),
-                chunk_bitmap: Vec::new(),
-                transferred: meta.len(),
-                state: TransferState::Done,
-                updated_at: now_ms,
-                has_remote_copy: false,
-            })
-            .await
-            .map_err(err_str)?;
-    }
     Ok(())
 }
 
@@ -977,7 +947,9 @@ pub async fn save_image_copy(source_path: String, dest_path: String) -> Result<(
 mod tests {
     use super::*;
     use crate::commands::format_reply_summary;
-    use lm_storage::{ConversationRecord, ConversationType};
+    use lm_storage::{
+        ConversationRecord, ConversationType, FileTransferRecord, TransferDirection, TransferState,
+    };
 
     fn sample_msg(msg_type: MessageType, content: &str, status: MessageStatus) -> MessageRecord {
         MessageRecord {

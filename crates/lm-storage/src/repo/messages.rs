@@ -562,8 +562,10 @@ pub fn heal_placeholder_file_message(
 
     tx.execute(
         "UPDATE conversations
-         SET last_msg_id = ?1, last_msg_at = ?2
-         WHERE conv_id = ?3 AND (last_msg_id IS NULL OR last_msg_at <= ?2)",
+         SET last_msg_id = CASE WHEN last_msg_id IS NULL OR last_msg_at <= ?2 THEN ?1 ELSE last_msg_id END,
+             last_msg_at = CASE WHEN last_msg_id IS NULL OR last_msg_at <= ?2 THEN ?2 ELSE last_msg_at END,
+             is_hidden = 0
+         WHERE conv_id = ?3",
         params![msg_id, sort_ts, target_conv_id],
     )?;
 

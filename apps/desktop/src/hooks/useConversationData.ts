@@ -234,32 +234,33 @@ export function useConversationData({
 
         if (markRead) {
           const selfUid = selfUidRef.current;
-          const conv = snapshotRef.current?.conversations.find(
-            (c) => c.conv_id === convId,
-          );
-          const hasConvUnread = (conv?.unread_count ?? 0) > 0;
-          const shouldMark =
-            hasConvUnread || Boolean(opts?.specificUnreadIds?.length);
-          if (selfUid && shouldMark) {
+          if (selfUid) {
             let markedSet = markedReadIdsRef.current.get(convId);
             if (!markedSet) {
               markedSet = new Set<string>();
               markedReadIdsRef.current.set(convId, markedSet);
             }
-            const candidateIds =
+            const specificSet =
               opts?.specificUnreadIds && opts.specificUnreadIds.length > 0
-                ? opts.specificUnreadIds
-                : fresh
-                    .filter(
-                      (m) =>
-                        m.sender_uid !== selfUid &&
-                        m.status !== "recalled" &&
-                        m.msg_type !== "system",
-                    )
-                    .slice(-50)
-                    .map((m) => m.msg_id);
+                ? new Set(opts.specificUnreadIds)
+                : null;
+            const incomingMessages = fresh.filter(
+              (m) =>
+                m.sender_uid !== selfUid &&
+                m.status !== "recalled" &&
+                m.msg_type !== "system",
+            );
+            const conv = snapshotRef.current?.conversations.find(
+              (c) => c.conv_id === convId,
+            );
+            const hasConvUnread = (conv?.unread_count ?? 0) > 0;
+            const candidateIds = specificSet
+              ? incomingMessages
+                  .filter((m) => specificSet.has(m.msg_id))
+                  .map((m) => m.msg_id)
+              : incomingMessages.slice(-50).map((m) => m.msg_id);
             const toMark = candidateIds.filter((id) => !markedSet!.has(id));
-            if (toMark.length > 0) {
+            if (toMark.length > 0 || (hasConvUnread && !specificSet)) {
               for (const id of toMark) markedSet.add(id);
               void limesApi
                 .markConversationRead(convId, toMark)

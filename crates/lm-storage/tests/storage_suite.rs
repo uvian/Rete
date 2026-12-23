@@ -2678,6 +2678,155 @@ async fn heal_placeholder_file_message_moves_fts_updates_last_msg_and_cleans_gho
 }
 
 #[tokio::test]
+async fn heal_placeholder_file_message_unhides_hidden_target_conversation() {
+    let tmp = TestDir::new("heal-placeholder-unhide");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    let colleague_uid = "33".repeat(32);
+    let colleague_did = "44".repeat(32);
+    let ghost_conv = format!("dm:{colleague_did}");
+    let target_conv = format!("dm:{colleague_uid}");
+
+    // Case 1: Target conversation is hidden with an older last_msg_at (<= healed sort_ts).
+    storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: target_conv.clone(),
+            conv_type: ConversationType::Dm,
+            title: "Bob".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 1_000,
+            is_hidden: true,
+        })
+        .await
+        .expect("upsert hidden target");
+    storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: ghost_conv.clone(),
+            conv_type: ConversationType::Dm,
+            title: colleague_did[..12].to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 0,
+            is_hidden: false,
+        })
+        .await
+        .expect("upsert ghost");
+    storage
+        .insert_message(
+            MessageRecord {
+                msg_id: "msg_unhide_1".to_string(),
+                conv_id: ghost_conv.clone(),
+                sender_uid: colleague_did.clone(),
+                sender_did: colleague_did.clone(),
+                msg_type: MessageType::File,
+                content: "photo.png".to_string(),
+                reply_to_id: None,
+                status: MessageStatus::Delivered,
+                created_at: 2_000,
+                sort_ts: 2_000,
+                extra_json: None,
+            },
+            Some("photo.png".to_string()),
+        )
+        .await
+        .expect("insert placeholder 1");
+    assert!(
+        storage
+            .heal_placeholder_file_message(
+                "msg_unhide_1".to_string(),
+                target_conv.clone(),
+                colleague_uid.clone(),
+            )
+            .await
+            .expect("heal 1")
+    );
+    let after1 = storage
+        .get_conversation(target_conv.clone())
+        .await
+        .expect("get target 1")
+        .expect("target 1 exists");
+    assert!(!after1.is_hidden, "healed message must unhide target conv");
+    assert_eq!(after1.last_msg_id.as_deref(), Some("msg_unhide_1"));
+    assert_eq!(after1.last_msg_at, 2_000);
+
+    // Case 2: Target conversation is hidden with a NEWER last_msg_at (> healed sort_ts).
+    // Healing must still unhide it without regressing last_msg_id/last_msg_at.
+    storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: target_conv.clone(),
+            conv_type: ConversationType::Dm,
+            title: "Bob".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: Some("msg_newer".to_string()),
+            last_msg_at: 9_000,
+            is_hidden: true,
+        })
+        .await
+        .expect("re-hide target with newer timestamp");
+    storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: ghost_conv.clone(),
+            conv_type: ConversationType::Dm,
+            title: colleague_did[..12].to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 0,
+            is_hidden: false,
+        })
+        .await
+        .expect("re-upsert ghost");
+    storage
+        .insert_message(
+            MessageRecord {
+                msg_id: "msg_unhide_2".to_string(),
+                conv_id: ghost_conv,
+                sender_uid: colleague_did.clone(),
+                sender_did: colleague_did,
+                msg_type: MessageType::File,
+                content: "photo2.png".to_string(),
+                reply_to_id: None,
+                status: MessageStatus::Delivered,
+                created_at: 3_000,
+                sort_ts: 3_000,
+                extra_json: None,
+            },
+            Some("photo2.png".to_string()),
+        )
+        .await
+        .expect("insert placeholder 2");
+    assert!(
+        storage
+            .heal_placeholder_file_message(
+                "msg_unhide_2".to_string(),
+                target_conv.clone(),
+                colleague_uid,
+            )
+            .await
+            .expect("heal 2")
+    );
+    let after2 = storage
+        .get_conversation(target_conv)
+        .await
+        .expect("get target 2")
+        .expect("target 2 exists");
+    assert!(
+        !after2.is_hidden,
+        "healed message must unhide even when target last_msg_at is newer"
+    );
+    assert_eq!(after2.last_msg_id.as_deref(), Some("msg_newer"));
+    assert_eq!(after2.last_msg_at, 9_000);
+}
+
+#[tokio::test]
 async fn schema_v2_to_v3_upgrade_backup_and_has_remote_copy_mappings() {
     let tmp_v2 = TestDir::new("v2-upgrade-v3");
     let layout = lm_storage::DataDirLayout::new(tmp_v2.path());

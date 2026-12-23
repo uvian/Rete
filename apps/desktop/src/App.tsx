@@ -186,10 +186,11 @@ export function App() {
   selfUidRef.current = snapshot?.self_profile.user_id ?? "";
   const activeTabRef = useRef<NavTab>(activeTab);
   activeTabRef.current = activeTab;
-  const isLockedRef = useRef(false);
-  isLockedRef.current = Boolean(
+  const isAppLocked = Boolean(
     snapshot?.app_lock.enabled && snapshot?.app_lock.locked,
   );
+  const isLockedRef = useRef(false);
+  isLockedRef.current = isAppLocked;
   const markedReadIdsRef = useRef<Map<string, Set<string>>>(new Map());
   const draftLocalEditAtRef = useRef<Map<string, number>>(new Map());
   const groupReadSeqRef = useRef(0);
@@ -467,9 +468,65 @@ export function App() {
 
   useEffect(() => {
     if (activeConvId && historyWindowConvId !== activeConvId) {
-      void convData.loadConversationMessages(activeConvId, true);
+      const canMarkRead =
+        activeTabRef.current === "messages" &&
+        !isLockedRef.current &&
+        document.hasFocus() &&
+        !document.hidden;
+      void convData.loadConversationMessages(activeConvId, canMarkRead);
     }
   }, [activeConvId, historyWindowConvId, convData.loadConversationMessages]);
+
+  const wasBlockedFromReadingRef = useRef(false);
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const isViewBlocked = isAppLocked || activeTab !== "messages";
+    const becameUnblocked = !isViewBlocked && wasBlockedFromReadingRef.current;
+    wasBlockedFromReadingRef.current = isViewBlocked;
+
+    const flushActiveReadReceipts = () => {
+      const cid = activeConvIdRef.current;
+      if (
+        !cid ||
+        activeTabRef.current !== "messages" ||
+        isLockedRef.current ||
+        historyWindowConvIdRef.current === cid ||
+        !document.hasFocus() ||
+        document.hidden
+      ) {
+        return;
+      }
+      const selfUid = selfUidRef.current;
+      if (!selfUid) return;
+      const list = messagesByConvRef.current[cid] ?? [];
+      const conv = snapshotRef.current?.conversations.find(
+        (c) => c.conv_id === cid,
+      );
+      const markedSet = markedReadIdsRef.current.get(cid);
+      const hasUnmarkedIncoming = list
+        .slice(-50)
+        .some(
+          (m) =>
+            m.sender_uid !== selfUid &&
+            m.status !== "recalled" &&
+            m.msg_type !== "system" &&
+            !(markedSet?.has(m.msg_id) ?? false),
+        );
+      if ((conv?.unread_count ?? 0) > 0 || hasUnmarkedIncoming) {
+        void convData.loadConversationMessages(cid, true);
+      }
+    };
+
+    window.addEventListener("focus", flushActiveReadReceipts);
+    document.addEventListener("visibilitychange", flushActiveReadReceipts);
+    if (becameUnblocked) {
+      flushActiveReadReceipts();
+    }
+    return () => {
+      window.removeEventListener("focus", flushActiveReadReceipts);
+      document.removeEventListener("visibilitychange", flushActiveReadReceipts);
+    };
+  }, [activeTab, isAppLocked, convData.loadConversationMessages]);
 
   useEffect(() => {
     if (
@@ -529,6 +586,8 @@ export function App() {
   useCoreEventSubscription({
     coreHandlersRef,
     activeConvIdRef,
+    activeTabRef,
+    isLockedRef,
     historyWindowConvIdRef,
     selfUidRef,
     peersByIdRef,

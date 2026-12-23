@@ -7,6 +7,7 @@ import type {
   DraftDto,
   LiveTransferProgress,
   MessageDto,
+  NavTab,
   PeerDto,
   UiCoreEvent,
   UpdateStatusDto,
@@ -38,6 +39,8 @@ export interface CoreEventHandlers {
 export function useCoreEventSubscription({
   coreHandlersRef,
   activeConvIdRef,
+  activeTabRef,
+  isLockedRef,
   historyWindowConvIdRef,
   selfUidRef,
   peersByIdRef,
@@ -75,6 +78,8 @@ export function useCoreEventSubscription({
 }: {
   coreHandlersRef: RefObject<CoreEventHandlers>;
   activeConvIdRef: RefObject<string | null>;
+  activeTabRef: RefObject<NavTab>;
+  isLockedRef: RefObject<boolean>;
   historyWindowConvIdRef: RefObject<string | null>;
   selfUidRef: RefObject<string>;
   peersByIdRef: RefObject<Map<string, PeerDto>>;
@@ -117,6 +122,8 @@ export function useCoreEventSubscription({
   const refsRef = useRef({
     coreHandlersRef,
     activeConvIdRef,
+    activeTabRef,
+    isLockedRef,
     historyWindowConvIdRef,
     selfUidRef,
     peersByIdRef,
@@ -155,6 +162,8 @@ export function useCoreEventSubscription({
   refsRef.current = {
     coreHandlersRef,
     activeConvIdRef,
+    activeTabRef,
+    isLockedRef,
     historyWindowConvIdRef,
     selfUidRef,
     peersByIdRef,
@@ -260,6 +269,11 @@ export function useCoreEventSubscription({
       if (!active) return;
       const ctx = refsRef.current;
       const h = ctx.coreHandlersRef.current;
+      const isWindowActivelyFocused = () =>
+        document.hasFocus() &&
+        !document.hidden &&
+        !ctx.isLockedRef.current &&
+        ctx.activeTabRef.current === "messages";
 
       switch (ev.type) {
         case "file_transfer_progress": {
@@ -281,8 +295,9 @@ export function useCoreEventSubscription({
               ev.message.sender_uid !== ctx.selfUidRef.current &&
               ev.message.status !== "recalled" &&
               ev.message.msg_type !== "system";
-            void h.loadConversationMessages(ev.message.conv_id, isIncoming, {
-              specificUnreadIds: isIncoming ? [ev.message.msg_id] : undefined,
+            const markRead = isIncoming && isWindowActivelyFocused();
+            void h.loadConversationMessages(ev.message.conv_id, markRead, {
+              specificUnreadIds: markRead ? [ev.message.msg_id] : undefined,
             });
           }
           break;
@@ -401,8 +416,22 @@ export function useCoreEventSubscription({
             );
           }
           h.scheduleSnapshotRefresh();
-          if (ctx.activeConvIdRef.current) {
-            void h.loadConversationMessages(ctx.activeConvIdRef.current, false);
+          const activeCid = ctx.activeConvIdRef.current;
+          if (activeCid) {
+            const isIncoming =
+              Boolean(ev.peer_user_id) &&
+              ev.peer_user_id !== ctx.selfUidRef.current;
+            const markRead =
+              isIncoming &&
+              isWindowActivelyFocused() &&
+              (activeCid === `dm:${ev.peer_user_id}` ||
+                activeCid.startsWith("grp:"));
+            void h.loadConversationMessages(activeCid, markRead, {
+              specificUnreadIds:
+                markRead && activeCid === `dm:${ev.peer_user_id}`
+                  ? [ev.msg_id]
+                  : undefined,
+            });
           }
           break;
         }
@@ -454,8 +483,17 @@ export function useCoreEventSubscription({
             `${ev.direction === "send" ? "发送完成" : "接收完成"}：${ev.file_name}`,
           );
           h.scheduleSnapshotRefresh();
-          if (ctx.activeConvIdRef.current) {
-            void h.loadConversationMessages(ctx.activeConvIdRef.current, false);
+          const activeCid = ctx.activeConvIdRef.current;
+          if (activeCid && (!ev.conv_id || ev.conv_id === activeCid)) {
+            const markRead =
+              ev.direction === "recv" &&
+              ev.conv_id === activeCid &&
+              activeCid !== "self" &&
+              isWindowActivelyFocused();
+            void h.loadConversationMessages(activeCid, markRead, {
+              specificUnreadIds:
+                markRead && ev.msg_id ? [ev.msg_id] : undefined,
+            });
           }
           break;
         }

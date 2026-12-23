@@ -171,6 +171,8 @@ pub enum UiCoreEvent {
     },
     FileTransferCompleted {
         transfer_id: String,
+        conv_id: Option<String>,
+        msg_id: Option<String>,
         direction: TransferDirection,
         file_name: String,
         rel_path: String,
@@ -517,6 +519,8 @@ fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
         }),
         CoreEvent::FileTransferCompleted {
             transfer_id,
+            conv_id,
+            msg_id,
             direction,
             file_name,
             rel_path,
@@ -525,6 +529,8 @@ fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
             instant_matched,
         } => Some(UiCoreEvent::FileTransferCompleted {
             transfer_id,
+            conv_id,
+            msg_id,
             direction,
             file_name,
             rel_path,

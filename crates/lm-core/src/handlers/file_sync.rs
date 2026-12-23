@@ -754,6 +754,17 @@ pub(super) async fn handle_incoming_file_transfer_meta_sync(
             }
         }
 
+        if !is_historical_meta
+            && (newly_inserted_msg.is_some() || healed_msg.is_some())
+            && item.sender_uid != state.local_user_id()
+            && item.conv_id != lm_storage::SHARE_CABINET_CONV_ID
+        {
+            let _ = state
+                .storage
+                .increment_unread(item.conv_id.clone(), 1)
+                .await;
+        }
+
         // Avoid emitting both FileOfferPending and MessageReceived for the same item, since
         // desktop treats both as separate OS notifications for colleague files and both desktop
         // and Android already refresh conversations/messages on FileOfferPending.
@@ -1124,6 +1135,11 @@ async fn is_requester_authorized_for_transfer(
     peer: &ControlHandshakeInfo,
     rec: &FileTransferRecord,
 ) -> bool {
+    if peer.peer_user_id == state.local_user_id() && peer.peer_device_id != state.local_device_id()
+    {
+        return true;
+    }
+
     let peer_did_hex = id_to_hex(&peer.peer_device_id);
     if rec.peer_did.eq_ignore_ascii_case(&peer_did_hex) {
         return true;
@@ -1280,6 +1296,7 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
             let sender_uid_hex = peer_uid
                 .map(|u| id_to_hex(&u))
                 .unwrap_or_else(|| peer_did_hex.clone());
+            let mut inserted_or_healed = false;
             if state
                 .storage
                 .get_message(offer.msg_id.clone())
@@ -1289,12 +1306,12 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                 .is_none()
             {
                 let sort_ts = state.next_sort_ts(&conv_id, now_ms).await;
-                let _ = state
+                if let Ok(true) = state
                     .storage
                     .insert_message(
                         MessageRecord {
                             msg_id: offer.msg_id.clone(),
-                            conv_id,
+                            conv_id: conv_id.clone(),
                             sender_uid: sender_uid_hex,
                             sender_did: peer_did_hex.clone(),
                             msg_type: if offer.rel_path.is_empty() {
@@ -1311,12 +1328,27 @@ impl FileOfferPolicy for CoreFileOfferPolicy {
                         },
                         Some(offer.file_name.clone()),
                     )
-                    .await;
-            } else if peer_uid.is_some() {
-                let _ = state
+                    .await
+                {
+                    inserted_or_healed = true;
+                }
+            } else if peer_uid.is_some()
+                && let Ok(true) = state
                     .storage
-                    .heal_placeholder_file_message(offer.msg_id.clone(), conv_id, sender_uid_hex)
-                    .await;
+                    .heal_placeholder_file_message(
+                        offer.msg_id.clone(),
+                        conv_id.clone(),
+                        sender_uid_hex,
+                    )
+                    .await
+            {
+                inserted_or_healed = true;
+            }
+            if inserted_or_healed
+                && peer_uid.is_some_and(|uid| uid != local_uid)
+                && conv_id != lm_storage::SHARE_CABINET_CONV_ID
+            {
+                let _ = state.storage.increment_unread(conv_id, 1).await;
             }
 
             let pending_ft = FileTransferRecord {
