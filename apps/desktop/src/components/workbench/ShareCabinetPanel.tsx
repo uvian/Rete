@@ -29,9 +29,11 @@ import {
   Search,
   Square,
   Trash2,
+  UploadCloud,
   Users,
   X,
 } from "lucide-react";
+import { useDropZone } from "../../contexts/DropZoneContext";
 import {
   CONNECTION_META,
   formatBytes,
@@ -265,6 +267,56 @@ export function ShareCabinetPanel({
 
   useEscapeClose(Boolean(editor) && !savingEditor, () => setEditor(null));
   useEscapeClose(Boolean(pendingDelete), () => setPendingDelete(null));
+
+  const handleEditorDropPaths = useCallback(
+    async (paths: string[]) => {
+      if (!editor || savingEditor || paths.length === 0 || !isTauriRuntime()) {
+        return;
+      }
+      try {
+        const inspected = await limesApi.inspectDroppedPaths(paths);
+        const dirs = inspected.filter((item) => item.is_dir);
+        if (dirs.length === 0) {
+          onNotify("共享柜仅支持拖入本地文件夹，请拖入文件夹", "error");
+          return;
+        }
+        const firstDir = dirs[0];
+        const folderName =
+          firstDir.name ||
+          firstDir.path
+            .replace(/[\\/]+$/, "")
+            .split(/[\\/]/)
+            .pop() ||
+          "共享文件夹";
+        setEditor((prev) =>
+          prev
+            ? {
+                ...prev,
+                rootPath: firstDir.path,
+                name: prev.name.trim() ? prev.name : folderName,
+              }
+            : prev,
+        );
+        onNotify(
+          dirs.length > 1
+            ? `已填入首个文件夹「${folderName}」`
+            : `已填入共享文件夹「${folderName}」`,
+        );
+      } catch (err) {
+        onNotify(`读取拖入路径失败：${String(err)}`, "error");
+      }
+    },
+    [editor, onNotify, savingEditor],
+  );
+
+  const { isDragging: isEditorDragging } = useDropZone({
+    id: "share-cabinet-editor-modal",
+    priority: 100,
+    enabled: isTauriRuntime() && Boolean(editor),
+    onDropPaths: (paths) => {
+      void handleEditorDropPaths(paths);
+    },
+  });
 
   const resetRemoteBrowserState = useCallback(() => {
     browseSeqRef.current += 1;
@@ -1379,8 +1431,23 @@ export function ShareCabinetPanel({
               aria-modal="true"
               aria-label={editor.shareId ? "编辑共享柜设置" : "添加只读共享文件夹"}
               onClick={(e) => e.stopPropagation()}
-              className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
+              className="relative flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
             >
+              {isEditorDragging && !savingEditor ? (
+                <div className="pointer-events-none absolute inset-3 z-20 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-[var(--lm-brand)] bg-[var(--lm-brand-soft)]/94 backdrop-blur-xs">
+                  <UploadCloud
+                    size={30}
+                    strokeWidth={1.75}
+                    className="mb-2 text-[var(--lm-brand-text)]"
+                  />
+                  <p className="text-sm font-medium text-[var(--lm-text-primary)]">
+                    松开鼠标填入共享文件夹路径
+                  </p>
+                  <p className="mt-1 text-xs text-[var(--lm-text-secondary)]">
+                    请拖入单个本地文件夹
+                  </p>
+                </div>
+              ) : null}
               <div className="flex items-center justify-between border-b border-[var(--lm-border-subtle)] px-5 py-3.5">
                 <h3 className="text-sm font-semibold text-[var(--lm-text-primary)]">
                   {editor.shareId ? "编辑共享柜设置" : "添加只读共享文件夹"}
@@ -1418,6 +1485,9 @@ export function ShareCabinetPanel({
                       {pickingDir ? "选择中..." : "更改"}
                     </button>
                   </div>
+                  <p className="text-[11px] text-[var(--lm-text-muted)]">
+                    支持直接将本地文件夹拖入此窗口
+                  </p>
                 </div>
 
                 {/* Display Name */}

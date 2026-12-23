@@ -306,6 +306,8 @@ pub fn run() {
             commands::workbench::clear_clipboard_history,
             commands::workbench::copy_clipboard_entry,
             commands::workbench::copy_plain_text,
+            commands::workbench::read_clipboard_file_paths,
+            commands::workbench::save_clipboard_image_temp,
             commands::workbench::send_clipboard_image_to_conversation,
             commands::workbench::list_quick_phrases,
             commands::workbench::list_quick_phrase_categories,

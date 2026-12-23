@@ -485,6 +485,20 @@ export const limesApi = {
     return invoke<void>("copy_plain_text", { text });
   },
 
+  readClipboardFilePaths(): Promise<string[]> {
+    return invoke<string[]>("read_clipboard_file_paths");
+  },
+
+  saveClipboardImageTemp(payload?: {
+    bytes?: number[] | null;
+    fileName?: string | null;
+  }): Promise<string> {
+    return invoke<string>("save_clipboard_image_temp", {
+      bytes: payload?.bytes ?? null,
+      fileName: payload?.fileName ?? null,
+    });
+  },
+
   sendClipboardImageToConversation(
     convId: string,
     entryId: string,

@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useDropZone } from "../contexts/DropZoneContext";
+import {
+  isNoClipboardImageError,
+  MAX_PASTE_IMAGE_BYTES,
+  useClipboardPasteFiles,
+} from "../hooks/useClipboardPasteFiles";
 import { useEscapeClose } from "../lib/useEscapeClose";
 import {
   AlertTriangle,
@@ -13,11 +19,12 @@ import {
   RefreshCw,
   Search,
   Send,
+  UploadCloud,
   Users,
   X,
 } from "lucide-react";
 import { formatBytes, formatShortTime, peerLabel } from "../lib/format";
-import { limesApi } from "../lib/ipc";
+import { isTauriRuntime, limesApi } from "../lib/ipc";
 import type {
   BroadcastResultDto,
   ConversationDto,
@@ -83,6 +90,91 @@ export function BroadcastModal({
       onNotify(`选择文件失败：${String(err)}`, "error");
     }
   };
+
+  const applyIncomingPaths = useCallback(
+    async (paths: string[]) => {
+      if (sending || paths.length === 0 || !isTauriRuntime()) return;
+      if (mode !== "file") {
+        onNotify("当前为文字模式，请切换到「群发文件」后再拖入文件");
+        return;
+      }
+      try {
+        const inspected = await limesApi.inspectDroppedPaths(paths);
+        const files = inspected.filter((item) => !item.is_dir);
+        if (files.length === 0) {
+          onNotify("暂不支持群发文件夹，请拖入或粘贴单个文件", "error");
+          return;
+        }
+        const chosen = files[0];
+        setFilePath(chosen.path);
+        if (files.length > 1) {
+          onNotify(`批量群发每次支持 1 个文件，已自动选中「${chosen.name}」`);
+        } else {
+          onNotify(`已选中待群发文件「${chosen.name}」`);
+        }
+      } catch (err) {
+        onNotify(`读取文件信息失败：${String(err)}`, "error");
+      }
+    },
+    [mode, onNotify, sending],
+  );
+
+  const applyPastedTempImage = useCallback(
+    async (
+      bytes?: number[] | null,
+      fileName?: string | null,
+      silentIfMissing = false,
+    ) => {
+      if (sending || mode !== "file" || !isTauriRuntime()) return;
+      try {
+        const savedPath = await limesApi.saveClipboardImageTemp({
+          bytes: bytes ?? null,
+          fileName: fileName ?? null,
+        });
+        setFilePath(savedPath);
+        const label = savedPath.split(/[\\/]/).pop() || "剪贴板图片";
+        onNotify(`已保存剪贴板图片「${label}」并填入群发文件`);
+      } catch (err) {
+        if (silentIfMissing && isNoClipboardImageError(err)) return;
+        onNotify(`保存剪贴板图片失败：${String(err)}`, "error");
+      }
+    },
+    [mode, onNotify, sending],
+  );
+
+  const { isDragging: isModalDragging } = useDropZone({
+    id: "broadcast-modal",
+    priority: 100,
+    enabled: isTauriRuntime(),
+    onDropPaths: (paths) => {
+      void applyIncomingPaths(paths);
+    },
+  });
+
+  useClipboardPasteFiles({
+    enabled: isTauriRuntime() && mode === "file" && !sending,
+    ignoreOpenModals: false,
+    preferFilePathsFirst: true,
+    allowEditableKeydownFallback: false,
+    onPastePaths: async (paths) => {
+      await applyIncomingPaths(paths);
+    },
+    onPasteImage: async (image) => {
+      if (image.blob.size > MAX_PASTE_IMAGE_BYTES) {
+        onNotify("剪贴板图片超过 25 MB，请保存为文件后选择", "error");
+        return;
+      }
+      const buf = await image.blob.arrayBuffer();
+      await applyPastedTempImage(
+        Array.from(new Uint8Array(buf)),
+        image.fileName,
+        false,
+      );
+    },
+    onTryNativeImageFallback: async () => {
+      await applyPastedTempImage(null, null, true);
+    },
+  });
 
   const handleSend = async () => {
     if (selected.length === 0) return;
@@ -262,28 +354,58 @@ export function BroadcastModal({
                 className="flex-1 resize-none rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] p-3 text-xs leading-relaxed text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none"
               />
             ) : (
-              <div className="flex flex-1 flex-col items-center justify-center rounded-md border border-dashed border-[var(--lm-border)] bg-[var(--lm-surface)] p-4 text-center">
-                <FileUp
-                  size={22}
-                  strokeWidth={1.75}
-                  className="mb-2 text-[var(--lm-brand-text)]"
-                />
-                {filePath ? (
-                  <p className="mb-3 max-w-full truncate font-mono text-xs text-[var(--lm-text-primary)]">
-                    {filePath}
-                  </p>
+              <div
+                className={`relative flex flex-1 flex-col items-center justify-center rounded-md border border-dashed p-4 text-center transition ${
+                  isModalDragging && !sending
+                    ? "border-2 border-[var(--lm-brand)] bg-[var(--lm-brand-soft)]"
+                    : "border-[var(--lm-border)] bg-[var(--lm-surface)]"
+                }`}
+              >
+                {isModalDragging && !sending ? (
+                  <div className="pointer-events-none flex flex-col items-center">
+                    <UploadCloud
+                      size={26}
+                      strokeWidth={1.75}
+                      className="mb-2 text-[var(--lm-brand-text)]"
+                    />
+                    <p className="text-xs font-medium text-[var(--lm-text-primary)]">
+                      松开鼠标设为待群发文件
+                    </p>
+                    <p className="mt-1 text-[11px] text-[var(--lm-text-secondary)]">
+                      支持单个本地文件
+                    </p>
+                  </div>
                 ) : (
-                  <p className="mb-3 text-xs text-[var(--lm-text-muted)]">
-                    选择本地文件，分别加入每位在线同事的独立传输队列
-                  </p>
+                  <>
+                    <FileUp
+                      size={22}
+                      strokeWidth={1.75}
+                      className="mb-2 text-[var(--lm-brand-text)]"
+                    />
+                    {filePath ? (
+                      <p
+                        title={filePath}
+                        className="mb-3 max-w-full truncate font-mono text-xs text-[var(--lm-text-primary)]"
+                      >
+                        {filePath}
+                      </p>
+                    ) : (
+                      <p className="mb-3 text-xs text-[var(--lm-text-muted)]">
+                        选择本地文件，分别加入每位在线同事的独立传输队列
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handlePickFile()}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-3 text-xs font-medium text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)]"
+                    >
+                      选择本地文件...
+                    </button>
+                    <p className="mt-2.5 text-[11px] text-[var(--lm-text-muted)]">
+                      支持拖拽文件至此，或按 Ctrl+V 粘贴文件 / 截图
+                    </p>
+                  </>
                 )}
-                <button
-                  type="button"
-                  onClick={() => void handlePickFile()}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] px-3 text-xs font-medium text-[var(--lm-text-primary)] hover:bg-[var(--lm-hover)]"
-                >
-                  选择本地文件...
-                </button>
               </div>
             )}
 

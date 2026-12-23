@@ -12,6 +12,8 @@ use tracing::debug;
 
 use super::{err_str, files::read_avatar_by_hash, now_unix_ms, send_single_path_to_conv};
 use crate::clipboard::{
+    read_clipboard_file_paths as native_read_clipboard_file_paths,
+    read_clipboard_image_png as native_read_clipboard_image_png, save_clipboard_image_bytes_to_dir,
     write_png_to_system_clipboard_with_seq, write_text_to_system_clipboard_with_seq,
 };
 use crate::dto::{
@@ -466,6 +468,39 @@ pub async fn copy_plain_text(
     tokio::task::spawn_blocking(move || write_text_to_system_clipboard_with_seq(&self_seq, &text))
         .await
         .map_err(err_str)?
+}
+
+#[tauri::command]
+pub async fn read_clipboard_file_paths() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(native_read_clipboard_file_paths)
+        .await
+        .map_err(err_str)?
+}
+
+#[tauri::command]
+pub async fn save_clipboard_image_temp(
+    state: State<'_, DesktopAppState>,
+    bytes: Option<Vec<u8>>,
+    file_name: Option<String>,
+) -> Result<String, String> {
+    let data_dir = state.data_dir.clone();
+    let tz_offset_minutes = state.config_snapshot().general.tz_offset_minutes;
+    let saved = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let image_bytes = match bytes {
+            Some(buf) if !buf.is_empty() => buf,
+            _ => native_read_clipboard_image_png()?,
+        };
+        save_clipboard_image_bytes_to_dir(
+            &data_dir,
+            &image_bytes,
+            file_name.as_deref(),
+            std::time::SystemTime::now(),
+            tz_offset_minutes,
+        )
+    })
+    .await
+    .map_err(err_str)??;
+    Ok(saved.to_string_lossy().into_owned())
 }
 
 #[tauri::command]

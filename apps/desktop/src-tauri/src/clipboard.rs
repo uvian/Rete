@@ -7,6 +7,7 @@
 //! - Persists deduplicated text & PNG-compressed CAS images via `lm-storage` (`clipboard_history` +
 //!   SQLite FTS5 `clipboard_history_fts`), capped at 100 non-pinned items.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +21,11 @@ use crate::state::DesktopAppState;
 
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 256 * 1024;
 const MAX_CLIPBOARD_IMAGE_DIM: u32 = 1920;
+pub const MAX_CLIPBOARD_FILE_PATHS: usize = 200;
+pub const MAX_CLIPBOARD_SHARE_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+pub const CLIPBOARD_SHARE_FILE_PREFIX: &str = "Rete_剪贴板_";
+pub const CLIPBOARD_SHARE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const CLIPBOARD_SHARE_REL_DIR: &str = "tmp/clipboard_share";
 
 fn now_unix_ms() -> i64 {
     SystemTime::now()
@@ -103,9 +109,13 @@ mod win_impl {
     use windows_sys::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
-    use windows_sys::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+    use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+    use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
-    use super::{CapturedClipboard, MAX_CLIPBOARD_IMAGE_DIM, MAX_CLIPBOARD_TEXT_BYTES};
+    use super::{
+        CapturedClipboard, MAX_CLIPBOARD_FILE_PATHS, MAX_CLIPBOARD_IMAGE_DIM,
+        MAX_CLIPBOARD_SHARE_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, filter_clipboard_file_paths,
+    };
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -180,7 +190,7 @@ mod win_impl {
         false
     }
 
-    fn dib_to_png(dib_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    fn dib_to_png(dib_bytes: &[u8], max_dim: Option<u32>) -> Option<(Vec<u8>, u32, u32)> {
         if dib_bytes.len() < 40 {
             return None;
         }
@@ -225,16 +235,12 @@ mod win_impl {
         bmp.extend_from_slice(dib_bytes);
 
         let img = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp).ok()?;
-        let resized =
-            if img.width() > MAX_CLIPBOARD_IMAGE_DIM || img.height() > MAX_CLIPBOARD_IMAGE_DIM {
-                img.resize(
-                    MAX_CLIPBOARD_IMAGE_DIM,
-                    MAX_CLIPBOARD_IMAGE_DIM,
-                    image::imageops::FilterType::Triangle,
-                )
-            } else {
-                img
-            };
+        let resized = match max_dim {
+            Some(limit) if img.width() > limit || img.height() > limit => {
+                img.resize(limit, limit, image::imageops::FilterType::Triangle)
+            }
+            _ => img,
+        };
         let rgba = resized.to_rgba8();
         let (w, h) = (rgba.width(), rgba.height());
         let mut png_bytes = Vec::new();
@@ -292,7 +298,8 @@ mod win_impl {
                         GlobalUnlock(handle);
                     }
                     if let Some(dib) = copied
-                        && let Some((png_bytes, width, height)) = dib_to_png(&dib)
+                        && let Some((png_bytes, width, height)) =
+                            dib_to_png(&dib, Some(MAX_CLIPBOARD_IMAGE_DIM))
                     {
                         return Some(CapturedClipboard::ImagePng {
                             png_bytes,
@@ -305,6 +312,119 @@ mod win_impl {
         }
 
         None
+    }
+
+    /// Reads local file/folder paths from Windows clipboard `CF_HDROP`.
+    /// Returns `Ok(vec![])` when the clipboard does not hold a file drop list.
+    pub fn read_file_paths() -> Result<Vec<String>, String> {
+        let _guard = open_clipboard_retry()?;
+        // SAFETY: Clipboard is open on this thread.
+        if unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP)) } == 0 {
+            return Ok(Vec::new());
+        }
+        // SAFETY: Clipboard is open and CF_HDROP is available; do NOT call `DragFinish` on
+        // clipboard-owned handles.
+        let handle = unsafe { GetClipboardData(u32::from(CF_HDROP)) };
+        if handle.is_null() {
+            return Ok(Vec::new());
+        }
+        let hdrop = handle as HDROP;
+        // SAFETY: Querying count with `iFile = u32::MAX` and null buffer per Win32 spec.
+        let total = unsafe { DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0) };
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        // Query a bounded margin above MAX_CLIPBOARD_FILE_PATHS in case leading entries no longer exist.
+        let scan_limit = (total as usize).min(MAX_CLIPBOARD_FILE_PATHS.saturating_mul(2));
+        let mut raw_paths = Vec::with_capacity(scan_limit.min(MAX_CLIPBOARD_FILE_PATHS));
+        for idx in 0..scan_limit {
+            let Ok(idx_u32) = u32::try_from(idx) else {
+                break;
+            };
+            // SAFETY: Query required character count (excluding null terminator).
+            let char_len = unsafe { DragQueryFileW(hdrop, idx_u32, std::ptr::null_mut(), 0) };
+            if char_len == 0 || char_len > 32_768 {
+                continue;
+            }
+            let buf_len = (char_len as usize).saturating_add(1);
+            let mut buf = vec![0u16; buf_len];
+            let Ok(buf_len_u32) = u32::try_from(buf_len) else {
+                continue;
+            };
+            // SAFETY: `buf` is allocated with `char_len + 1` UTF-16 code units.
+            let copied = unsafe { DragQueryFileW(hdrop, idx_u32, buf.as_mut_ptr(), buf_len_u32) };
+            if copied == 0 {
+                continue;
+            }
+            let valid_len = (copied as usize).min(buf.len());
+            raw_paths.push(String::from_utf16_lossy(&buf[..valid_len]));
+        }
+        Ok(filter_clipboard_file_paths(
+            raw_paths,
+            MAX_CLIPBOARD_FILE_PATHS,
+        ))
+    }
+
+    /// Reads an image from the Windows clipboard without downscaling (prefers registered `"PNG"`
+    /// format for lossless alpha fidelity, falling back to `CF_DIB`).
+    pub fn read_image_png_full() -> Result<Vec<u8>, String> {
+        let _guard = open_clipboard_retry()?;
+
+        // 1. Prefer registered lossless "PNG" format when available.
+        let png_name = to_wide_null("PNG");
+        // SAFETY: Null-terminated UTF-16 format name passed to Win32 `RegisterClipboardFormatW`.
+        let fmt_png = unsafe { RegisterClipboardFormatW(png_name.as_ptr()) };
+        if fmt_png != 0 && unsafe { IsClipboardFormatAvailable(fmt_png) } != 0 {
+            let handle = unsafe { GetClipboardData(fmt_png) };
+            if !handle.is_null() {
+                let ptr = unsafe { GlobalLock(handle) };
+                if !ptr.is_null() {
+                    let size = unsafe { GlobalSize(handle) };
+                    let copied = if (8..=MAX_CLIPBOARD_SHARE_IMAGE_BYTES).contains(&size) {
+                        // SAFETY: `ptr` is locked for `size` bytes.
+                        Some(unsafe { std::slice::from_raw_parts(ptr as *const u8, size) }.to_vec())
+                    } else {
+                        None
+                    };
+                    unsafe {
+                        GlobalUnlock(handle);
+                    }
+                    if let Some(png_bytes) = copied
+                        && png_bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+                    {
+                        return Ok(png_bytes);
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback to standard `CF_DIB` encoded to lossless PNG at full resolution.
+        // SAFETY: Clipboard is open on this thread.
+        if unsafe { IsClipboardFormatAvailable(u32::from(CF_DIB)) } != 0 {
+            let handle = unsafe { GetClipboardData(u32::from(CF_DIB)) };
+            if !handle.is_null() {
+                let ptr = unsafe { GlobalLock(handle) };
+                if !ptr.is_null() {
+                    let size = unsafe { GlobalSize(handle) };
+                    let copied = if (40..=32 * 1024 * 1024).contains(&size) {
+                        // SAFETY: `ptr` is locked for `size` bytes.
+                        Some(unsafe { std::slice::from_raw_parts(ptr as *const u8, size) }.to_vec())
+                    } else {
+                        None
+                    };
+                    unsafe {
+                        GlobalUnlock(handle);
+                    }
+                    if let Some(dib) = copied
+                        && let Some((png_bytes, _, _)) = dib_to_png(&dib, None)
+                    {
+                        return Ok(png_bytes);
+                    }
+                }
+            }
+        }
+
+        Err("剪贴板中没有可用的图片内容".to_string())
     }
 
     pub fn write_text(text: &str) -> Result<u32, String> {
@@ -359,6 +479,12 @@ mod win_impl {
     pub fn read_current_clipboard(_ignore_sensitive: bool) -> Option<CapturedClipboard> {
         None
     }
+    pub fn read_file_paths() -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    pub fn read_image_png_full() -> Result<Vec<u8>, String> {
+        Err("当前系统暂不支持读取系统剪贴板图片".to_string())
+    }
     pub fn write_text(_text: &str) -> Result<u32, String> {
         Err("当前系统暂不支持本地剪贴板写入".to_string())
     }
@@ -387,6 +513,179 @@ pub fn write_png_to_system_clipboard_with_seq(
     let seq = win_impl::write_png_as_dib(png_bytes)?;
     self_seq.store(seq, Ordering::Release);
     Ok(())
+}
+
+/// Filters, deduplicates, validates existence, and bounds clipboard file drop paths.
+pub fn filter_clipboard_file_paths(raw_paths: Vec<String>, max_count: usize) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in raw_paths {
+        if out.len() >= max_count {
+            break;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            continue;
+        }
+        if !Path::new(trimmed).exists() {
+            continue;
+        }
+        let owned = trimmed.to_string();
+        if seen.insert(owned.clone()) {
+            out.push(owned);
+        }
+    }
+    out
+}
+
+/// Reads local file/folder paths from Windows clipboard `CF_HDROP`.
+/// Returns `Ok(vec![])` when the clipboard does not contain files.
+pub fn read_clipboard_file_paths() -> Result<Vec<String>, String> {
+    win_impl::read_file_paths()
+}
+
+/// Reads an image directly from the Windows clipboard (`PNG` or `CF_DIB`) at full resolution.
+pub fn read_clipboard_image_png() -> Result<Vec<u8>, String> {
+    win_impl::read_image_png_full()
+}
+
+fn detect_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+    {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.starts_with(b"BM") {
+        Some("bmp")
+    } else {
+        None
+    }
+}
+
+fn resolve_clipboard_share_dir(data_dir: &Path) -> PathBuf {
+    let mut dir = data_dir.to_path_buf();
+    for segment in CLIPBOARD_SHARE_REL_DIR.split('/') {
+        dir.push(segment);
+    }
+    dir
+}
+
+fn format_compact_timestamp(now: SystemTime, tz_offset_minutes: i32) -> String {
+    let now_ms = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let formatted = lm_storage::format_timestamp_local(now_ms, tz_offset_minutes);
+    // "YYYY-MM-DD HH:MM:SS" -> "YYYYMMDD_HHMMSS"
+    let mut out = String::with_capacity(15);
+    for ch in formatted.chars() {
+        match ch {
+            '-' | ':' => {}
+            ' ' => out.push('_'),
+            c => out.push(c),
+        }
+    }
+    if out.is_empty() {
+        "00000000_000000".to_string()
+    } else {
+        out
+    }
+}
+
+/// Removes staged clipboard share files older than `max_age` from `dir`.
+/// Only removes regular files created with [`CLIPBOARD_SHARE_FILE_PREFIX`].
+pub fn cleanup_old_clipboard_share_files(dir: &Path, now: SystemTime, max_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() || ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(CLIPBOARD_SHARE_FILE_PREFIX) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age > max_age)
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Validates and persists clipboard image bytes under `<data_dir>/tmp/clipboard_share/` as
+/// `Rete_剪贴板_{YYYYMMDD_HHMMSS}_{suffix}.{ext}`, cleaning up files older than 24 hours.
+pub fn save_clipboard_image_bytes_to_dir(
+    data_dir: &Path,
+    bytes: &[u8],
+    _file_name: Option<&str>,
+    now: SystemTime,
+    tz_offset_minutes: i32,
+) -> Result<PathBuf, String> {
+    if bytes.is_empty() {
+        return Err("剪贴板图片内容为空".to_string());
+    }
+    if bytes.len() > MAX_CLIPBOARD_SHARE_IMAGE_BYTES {
+        return Err("剪贴板图片超过 25 MB 限制，请保存为本地文件后发送".to_string());
+    }
+    let ext = detect_image_ext(bytes)
+        .ok_or_else(|| "剪贴板内容不是受支持的图片格式（支持 PNG/JPG/WebP/GIF/BMP）".to_string())?;
+
+    let share_dir = resolve_clipboard_share_dir(data_dir);
+    std::fs::create_dir_all(&share_dir).map_err(|e| format!("创建剪贴板暂存目录失败：{e}"))?;
+
+    let removed = cleanup_old_clipboard_share_files(&share_dir, now, CLIPBOARD_SHARE_MAX_AGE);
+    if removed > 0 {
+        debug!(removed, "cleaned expired clipboard share temp files");
+    }
+
+    let stamp = format_compact_timestamp(now, tz_offset_minutes);
+    use std::io::Write;
+    for _ in 0..16 {
+        let ulid_str = ulid::Ulid::new().to_string().to_ascii_lowercase();
+        let suffix_start = ulid_str.len().saturating_sub(6);
+        let suffix = &ulid_str[suffix_start..];
+        let file_name = format!("{CLIPBOARD_SHARE_FILE_PREFIX}{stamp}_{suffix}.{ext}");
+        let target = share_dir.join(&file_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&target);
+                    return Err(format!("写入剪贴板暂存图片失败：{err}"));
+                }
+                return Ok(target);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("创建剪贴板暂存图片失败：{err}")),
+        }
+    }
+
+    Err("生成剪贴板暂存文件名失败，请稍后重试".to_string())
 }
 
 /// Spawns the lightweight background OS clipboard history watcher.
@@ -520,6 +819,15 @@ pub fn spawn_clipboard_monitor(app: AppHandle) {
 mod tests {
     use super::*;
 
+    fn make_temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "limes_clipboard_test_{tag}_{}",
+            ulid::Ulid::new().to_string().to_ascii_lowercase()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
     #[test]
     fn sensitive_filter_skips_secrets_without_blocking_normal_office_text() {
         assert!(is_likely_sensitive_text(
@@ -539,5 +847,141 @@ mod tests {
             "https://intranet.local/docs/report_2026.pdf"
         ));
         assert!(!is_likely_sensitive_text("Hello team, please review v2.3"));
+    }
+
+    #[test]
+    fn save_clipboard_image_temp_names_safely_and_cleans_expired_files() {
+        let data_dir = make_temp_test_dir("save_and_clean");
+        let share_dir = data_dir.join("tmp").join("clipboard_share");
+        std::fs::create_dir_all(&share_dir).expect("create share dir");
+
+        let now = SystemTime::now();
+        // Minimal valid 1x1 PNG header payload for staging test.
+        let png_bytes = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R',
+        ];
+
+        // Seed an expired staged file (> 24h) and an unrelated user file.
+        let expired_path = share_dir.join("Rete_剪贴板_20260101_010101_old123.png");
+        let unrelated_path = share_dir.join("keep_me.txt");
+        std::fs::write(&expired_path, b"old").expect("write expired");
+        std::fs::write(&unrelated_path, b"keep").expect("write unrelated");
+        let old_time = now
+            .checked_sub(Duration::from_secs(25 * 60 * 60))
+            .expect("old time");
+        std::fs::File::options()
+            .write(true)
+            .open(&expired_path)
+            .expect("open expired")
+            .set_modified(old_time)
+            .expect("set old mtime");
+        std::fs::File::options()
+            .write(true)
+            .open(&unrelated_path)
+            .expect("open unrelated")
+            .set_modified(old_time)
+            .expect("set old mtime on unrelated");
+
+        // Attempt path traversal via `file_name` — must be strictly ignored.
+        let saved1 = save_clipboard_image_bytes_to_dir(
+            &data_dir,
+            &png_bytes,
+            Some(r"..\..\evil.exe"),
+            now,
+            480,
+        )
+        .expect("save first image");
+        let saved2 = save_clipboard_image_bytes_to_dir(
+            &data_dir,
+            &png_bytes,
+            Some("screenshot.png"),
+            now,
+            480,
+        )
+        .expect("save second image");
+
+        assert_ne!(saved1, saved2, "concurrent saves must not collide");
+        for path in [&saved1, &saved2] {
+            assert_eq!(path.parent(), Some(share_dir.as_path()));
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .expect("utf8 filename");
+            assert!(name.starts_with(CLIPBOARD_SHARE_FILE_PREFIX));
+            assert!(name.ends_with(".png"));
+            assert!(!name.contains(".."));
+            assert!(!name.contains("evil"));
+            assert_eq!(std::fs::read(path).expect("read saved"), png_bytes);
+        }
+
+        // Expired staged image removed; unrelated file preserved.
+        assert!(!expired_path.exists());
+        assert!(unrelated_path.exists());
+
+        // Rejects empty and non-image payloads.
+        assert!(save_clipboard_image_bytes_to_dir(&data_dir, &[], None, now, 480).is_err());
+        assert!(
+            save_clipboard_image_bytes_to_dir(&data_dir, b"not-an-image", None, now, 480).is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn filter_clipboard_file_paths_handles_empty_missing_dups_and_cap() {
+        let dir = make_temp_test_dir("hdrop_filter");
+        let file_a = dir.join("doc_a.txt");
+        let sub_dir = dir.join("folder_b");
+        std::fs::write(&file_a, b"a").expect("write file_a");
+        std::fs::create_dir_all(&sub_dir).expect("create sub_dir");
+
+        let a_str = file_a.to_string_lossy().into_owned();
+        let b_str = sub_dir.to_string_lossy().into_owned();
+        let missing_str = dir
+            .join("does_not_exist.pdf")
+            .to_string_lossy()
+            .into_owned();
+
+        // Empty list returns empty.
+        assert!(filter_clipboard_file_paths(vec![], 200).is_empty());
+
+        // Filters blanks, NULs, missing paths, deduplicates, and preserves folders.
+        let filtered = filter_clipboard_file_paths(
+            vec![
+                "".to_string(),
+                "   ".to_string(),
+                format!("{a_str}\0bad"),
+                missing_str,
+                a_str.clone(),
+                a_str.clone(),
+                b_str.clone(),
+            ],
+            200,
+        );
+        assert_eq!(filtered, vec![a_str.clone(), b_str.clone()]);
+
+        // Enforces upper bound cap.
+        let mut many = Vec::new();
+        for idx in 0..5 {
+            let p = dir.join(format!("item_{idx}.txt"));
+            std::fs::write(&p, b"x").expect("write item");
+            many.push(p.to_string_lossy().into_owned());
+        }
+        let capped = filter_clipboard_file_paths(many, 3);
+        assert_eq!(capped.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_image_ext_handles_supported_formats_and_rejects_noise() {
+        assert_eq!(detect_image_ext(&[0x89, b'P', b'N', b'G']), Some("png"));
+        assert_eq!(detect_image_ext(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("jpg"));
+        assert_eq!(detect_image_ext(b"RIFF1234WEBPxxxx"), Some("webp"));
+        assert_eq!(detect_image_ext(b"GIF89a..."), Some("gif"));
+        assert_eq!(detect_image_ext(b"BM1234"), Some("bmp"));
+        assert_eq!(detect_image_ext(b"MZ\x90\x00"), None);
+        assert_eq!(detect_image_ext(b""), None);
     }
 }

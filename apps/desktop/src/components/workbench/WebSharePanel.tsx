@@ -14,7 +14,15 @@ import {
   RefreshCw,
   Smartphone,
   Trash2,
+  UploadCloud,
+  X,
 } from "lucide-react";
+import { useDropZone, useDropZoneSuspended } from "../../contexts/DropZoneContext";
+import {
+  isNoClipboardImageError,
+  MAX_PASTE_IMAGE_BYTES,
+  useClipboardPasteFiles,
+} from "../../hooks/useClipboardPasteFiles";
 import { formatBytes } from "../../lib/format";
 import { isTauriRuntime, limesApi } from "../../lib/ipc";
 import type { NetworkStatusDto, WebShareStatusDto } from "../../types/limes";
@@ -27,6 +35,17 @@ interface WebSharePanelProps {
 const TTL_OPTIONS = [10, 15, 30, 60];
 const LIMIT_MB_OPTIONS = [100, 512, 1024];
 
+interface PendingShareFile {
+  path: string;
+  name: string;
+  sizeBytes: number;
+}
+
+function fileNameFromPath(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
 function formatCountdown(secs: number): string {
   const safe = Math.max(0, Math.floor(secs));
   const m = Math.floor(safe / 60);
@@ -35,7 +54,10 @@ function formatCountdown(secs: number): string {
 }
 
 export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
+  const dropZoneSuspended = useDropZoneSuspended();
   const [status, setStatus] = useState<WebShareStatusDto | null>(null);
+  const statusRef = useRef<WebShareStatusDto | null>(null);
+  statusRef.current = status;
   const [busy, setBusy] = useState(false);
   const [ttlMinutes, setTtlMinutes] = useState(15);
   const [maxUploadMb, setMaxUploadMb] = useState(512);
@@ -46,6 +68,9 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
   const [removingFileIds, setRemovingFileIds] = useState<Set<string>>(() => new Set());
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [localCountdown, setLocalCountdown] = useState(0);
+  const [pendingFiles, setPendingFiles] = useState<PendingShareFile[]>([]);
+  const pendingFilesRef = useRef<PendingShareFile[]>([]);
+  pendingFilesRef.current = pendingFiles;
 
   useEffect(() => {
     selectedIpRef.current = selectedIp;
@@ -162,7 +187,27 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
       setStatus(next);
       setLocalCountdown(next.remaining_secs);
       if (next.selected_ip) setSelectedIp(next.selected_ip);
-      onNotify("扫码传文件服务已开启，手机扫码即可互传");
+
+      const queued = pendingFilesRef.current;
+      if (queued.length > 0) {
+        try {
+          const withFiles = await limesApi.webShareAddFiles(
+            queued.map((item) => item.path),
+          );
+          setStatus(withFiles);
+          setPendingFiles([]);
+          onNotify(
+            `扫码传文件服务已开启，已自动加入 ${queued.length} 个待分享文件`,
+          );
+        } catch (err) {
+          onNotify(
+            `扫码传文件服务已开启，但自动加入待分享文件失败：${String(err)}`,
+            "error",
+          );
+        }
+      } else {
+        onNotify("扫码传文件服务已开启，手机扫码即可互传");
+      }
     } catch (err) {
       onNotify(String(err), "error");
     } finally {
@@ -209,6 +254,161 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
       onNotify(String(err), "error");
     }
   };
+
+  const enqueueShareFiles = useCallback(
+    async (
+      items: PendingShareFile[],
+      opts?: { fromClipboardImage?: boolean },
+    ) => {
+      if (items.length === 0) return;
+      const uniqueMap = new Map<string, PendingShareFile>();
+      for (const item of items) {
+        if (item.path && !uniqueMap.has(item.path)) {
+          uniqueMap.set(item.path, item);
+        }
+      }
+      const uniqueItems = Array.from(uniqueMap.values());
+      if (uniqueItems.length === 0) return;
+
+      if (statusRef.current?.active && isTauriRuntime()) {
+        setAddingFiles(true);
+        try {
+          const next = await limesApi.webShareAddFiles(
+            uniqueItems.map((f) => f.path),
+          );
+          setStatus(next);
+          onNotify(
+            opts?.fromClipboardImage
+              ? "已将剪贴板图片加入手机下载列表"
+              : `已添加 ${uniqueItems.length} 个文件供手机下载`,
+          );
+        } catch (err) {
+          onNotify(String(err), "error");
+        } finally {
+          setAddingFiles(false);
+        }
+        return;
+      }
+
+      const seen = new Set(pendingFilesRef.current.map((p) => p.path));
+      const additions = uniqueItems.filter((item) => !seen.has(item.path));
+
+      if (additions.length === 0) {
+        onNotify("所选文件已在待分享队列中");
+        return;
+      }
+
+      pendingFilesRef.current = [...pendingFilesRef.current, ...additions];
+      setPendingFiles((prev) => {
+        const existing = new Set(prev.map((p) => p.path));
+        const merged = additions.filter((item) => !existing.has(item.path));
+        return merged.length > 0 ? [...prev, ...merged] : prev;
+      });
+
+      onNotify(
+        opts?.fromClipboardImage
+          ? "已将剪贴板图片暂存至待分享队列，开启后自动加入"
+          : `已暂存 ${additions.length} 个文件至待分享队列，开启后自动加入`,
+      );
+    },
+    [onNotify],
+  );
+
+  const handleIncomingPaths = useCallback(
+    async (rawPaths: string[]) => {
+      if (rawPaths.length === 0 || !isTauriRuntime()) return;
+      try {
+        const inspected = await limesApi.inspectDroppedPaths(rawPaths);
+        const files = inspected.filter((item) => !item.is_dir);
+        const hasDirs = inspected.some((item) => item.is_dir);
+        if (hasDirs) {
+          if (files.length === 0) {
+            onNotify(
+              "暂不支持直接分享文件夹，请拖入单个或多个文件",
+              "error",
+            );
+            return;
+          }
+          onNotify("已跳过文件夹（暂不支持直接分享文件夹，请拖入单个或多个文件）");
+        }
+        if (files.length === 0) return;
+        await enqueueShareFiles(
+          files.map((f) => ({
+            path: f.path,
+            name: f.name,
+            sizeBytes: f.total_bytes,
+          })),
+        );
+      } catch (err) {
+        onNotify(`读取文件信息失败：${String(err)}`, "error");
+      }
+    },
+    [enqueueShareFiles, onNotify],
+  );
+
+  const handlePastedTempImage = useCallback(
+    async (bytes?: number[] | null, fileName?: string | null, silentIfMissing = false) => {
+      if (!isTauriRuntime()) return;
+      try {
+        const savedPath = await limesApi.saveClipboardImageTemp({
+          bytes: bytes ?? null,
+          fileName: fileName ?? null,
+        });
+        let sizeBytes = bytes?.length ?? 0;
+        let name = fileNameFromPath(savedPath);
+        try {
+          const [meta] = await limesApi.inspectDroppedPaths([savedPath]);
+          if (meta) {
+            name = meta.name;
+            sizeBytes = meta.total_bytes;
+          }
+        } catch {
+          // Non-fatal; fallback to derived filename.
+        }
+        await enqueueShareFiles([{ path: savedPath, name, sizeBytes }], {
+          fromClipboardImage: true,
+        });
+      } catch (err) {
+        if (silentIfMissing && isNoClipboardImageError(err)) return;
+        onNotify(`保存剪贴板图片失败：${String(err)}`, "error");
+      }
+    },
+    [enqueueShareFiles, onNotify],
+  );
+
+  const { isDragging } = useDropZone({
+    id: "web-share-panel",
+    priority: 50,
+    enabled: isTauriRuntime(),
+    onDropPaths: (paths) => {
+      void handleIncomingPaths(paths);
+    },
+  });
+
+  useClipboardPasteFiles({
+    enabled: isTauriRuntime() && !dropZoneSuspended,
+    ignoreOpenModals: true,
+    preferFilePathsFirst: true,
+    allowEditableKeydownFallback: false,
+    onPastePaths: async (paths) => {
+      await handleIncomingPaths(paths);
+    },
+    onPasteImage: async (image) => {
+      if (image.blob.size > MAX_PASTE_IMAGE_BYTES) {
+        onNotify("剪贴板图片超过 25 MB，请保存为文件后添加", "error");
+        return;
+      }
+      const buf = await image.blob.arrayBuffer();
+      await handlePastedTempImage(
+        Array.from(new Uint8Array(buf)),
+        image.fileName,
+        false,
+      );
+    },
+    onTryNativeImageFallback: async () => {
+      await handlePastedTempImage(null, null, true);
+    },
+  });
 
   const handleAddFiles = async () => {
     if (addingFiles) return;
@@ -281,9 +481,30 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
 
   const availableIps = status?.available_ips ?? [];
   const isActive = Boolean(status?.active);
+  const totalPendingBytes = pendingFiles.reduce(
+    (sum, item) => sum + item.sizeBytes,
+    0,
+  );
 
   return (
-    <div className="mx-auto max-w-4xl space-y-5 pb-6">
+    <div className="relative mx-auto max-w-4xl space-y-5 pb-6">
+      {isDragging ? (
+        <div className="pointer-events-none fixed inset-6 z-40 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-[var(--lm-brand)] bg-[var(--lm-brand-soft)]/92 backdrop-blur-xs">
+          <UploadCloud
+            size={32}
+            strokeWidth={1.75}
+            className="mb-2 text-[var(--lm-brand-text)]"
+          />
+          <p className="text-sm font-medium text-[var(--lm-text-primary)]">
+            {isActive ? "松开鼠标添加到扫码分享" : "松开鼠标加入待分享队列"}
+          </p>
+          <p className="mt-1 text-xs text-[var(--lm-text-secondary)]">
+            {isActive
+              ? "支持单个或多个文件，添加后手机扫码立即可下"
+              : "开启扫码传文件后将自动加入手机下载列表"}
+          </p>
+        </div>
+      ) : null}
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
@@ -434,8 +655,78 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
             )}
           </div>
 
+          {pendingFiles.length > 0 ? (
+            <div className="space-y-2.5 rounded-lg border border-[var(--lm-brand)]/30 bg-[var(--lm-brand-soft)]/60 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2 text-xs">
+                  <FileUp
+                    size={15}
+                    strokeWidth={1.75}
+                    className="shrink-0 text-[var(--lm-brand-text)]"
+                  />
+                  <span className="font-medium text-[var(--lm-text-primary)]">
+                    待分享队列（{pendingFiles.length} 个文件）
+                  </span>
+                  <span className="text-[11px] text-[var(--lm-text-muted)] tabular-nums">
+                    {formatBytes(totalPendingBytes)}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busy || availableIps.length === 0}
+                    onClick={() => void handleStart()}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--lm-brand)]/35 bg-[var(--lm-surface-elevated)] px-2.5 text-[11px] font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-hover)] disabled:opacity-50"
+                  >
+                    <QrCode size={12} strokeWidth={1.75} />
+                    开启并加入
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingFiles([])}
+                    className="inline-flex h-7 items-center rounded-md px-2 text-[11px] font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                  >
+                    清空
+                  </button>
+                </div>
+              </div>
+              <div className="max-h-32 space-y-1 overflow-y-auto pr-0.5">
+                {pendingFiles.map((file) => (
+                  <div
+                    key={file.path}
+                    className="flex min-w-0 items-center justify-between gap-2 rounded-md bg-[var(--lm-surface-elevated)]/90 px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="min-w-0 flex-1 truncate text-[var(--lm-text-primary)]" title={file.path}>
+                      {file.name}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="text-[11px] text-[var(--lm-text-muted)] tabular-nums">
+                        {formatBytes(file.sizeBytes)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingFiles((prev) =>
+                            prev.filter((item) => item.path !== file.path),
+                          )
+                        }
+                        aria-label={`移除 ${file.name}`}
+                        className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--lm-text-muted)] hover:bg-rose-500/10 hover:text-rose-500"
+                      >
+                        <X size={12} strokeWidth={1.75} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
           <div className="rounded-lg bg-[var(--lm-surface)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--lm-text-muted)]">
             开启后会生成一次性局域网二维码，手机与电脑处于同一局域网即可直接上传照片、文档到接收目录，或下载电脑端添加的文件；关闭后链接立即失效。
+            <span className="mt-1 block text-[11px] text-[var(--lm-text-secondary)]">
+              支持拖拽文件至此，或按 Ctrl+V 粘贴文件 / 截图（未开启时将暂存至待分享队列）
+            </span>
           </div>
         </div>
       ) : (
@@ -521,26 +812,31 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
           <div className="flex min-w-0 flex-col gap-4 lg:col-span-7">
             {/* Desktop -> Phone */}
             <section className="flex min-w-0 flex-col gap-3 rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  <Laptop
-                    size={16}
-                    strokeWidth={1.75}
-                    className="shrink-0 text-[var(--lm-brand-text)]"
-                  />
-                  <h3 className="truncate text-[13px] font-semibold text-[var(--lm-text-primary)]">
-                    电脑发给手机（供扫码下载）
-                  </h3>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Laptop
+                      size={16}
+                      strokeWidth={1.75}
+                      className="shrink-0 text-[var(--lm-brand-text)]"
+                    />
+                    <h3 className="truncate text-[13px] font-semibold text-[var(--lm-text-primary)]">
+                      电脑发给手机（供扫码下载）
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={addingFiles}
+                    onClick={() => void handleAddFiles()}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[var(--lm-brand)] px-3 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
+                  >
+                    <Plus size={14} strokeWidth={1.75} />
+                    {addingFiles ? "添加中..." : "添加文件"}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  disabled={addingFiles}
-                  onClick={() => void handleAddFiles()}
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[var(--lm-brand)] px-3 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
-                >
-                  <Plus size={14} strokeWidth={1.75} />
-                  {addingFiles ? "添加中..." : "添加文件"}
-                </button>
+                <p className="pl-6 text-[11px] text-[var(--lm-text-muted)]">
+                  支持拖拽文件至此，或按 Ctrl+V 粘贴文件 / 截图
+                </p>
               </div>
 
               {status?.shared_files.length ? (

@@ -9,6 +9,12 @@ import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
+import { useDropZoneSuspended } from "../../contexts/DropZoneContext";
+import {
+  extractClipboardImage,
+  MAX_PASTE_IMAGE_BYTES,
+  useClipboardPasteFiles,
+} from "../../hooks/useClipboardPasteFiles";
 import { isTauriRuntime, limesApi } from "../../lib/ipc";
 import type {
   ConversationDto,
@@ -105,6 +111,7 @@ export function useChatComposer({
   );
   const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
 
+  const dropZoneSuspended = useDropZoneSuspended();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const inputTextRef = useRef(inputText);
   inputTextRef.current = inputText;
@@ -623,51 +630,104 @@ export function useChatComposer({
     }
   };
 
+  const openPasteImagePreview = useCallback(
+    async (blob: File, fileName: string, targetConvId: string) => {
+      if (blob.size > MAX_PASTE_IMAGE_BYTES) {
+        onNotify("剪贴板图片超过 25 MB，请保存后通过发送文件传输", "error");
+        return;
+      }
+      try {
+        const buf = await blob.arrayBuffer();
+        if (activeConvIdRef.current !== targetConvId) return;
+        const bytes = Array.from(new Uint8Array(buf));
+        const previewUrl = URL.createObjectURL(blob);
+        setPendingPaste({
+          fileName,
+          previewUrl,
+          bytes,
+          sizeBytes: blob.size,
+        });
+      } catch (err) {
+        onNotify(`读取剪贴板图片失败：${String(err)}`, "error");
+      }
+    },
+    [activeConvIdRef, onNotify],
+  );
+
+  const inspectAndOpenDropPaths = useCallback(
+    async (paths: string[], targetConvId: string) => {
+      if (paths.length === 0) return;
+      try {
+        const inspected = await limesApi.inspectDroppedPaths(paths);
+        if (inspected.length > 0 && activeConvIdRef.current === targetConvId) {
+          setPendingDropItems(inspected);
+        }
+      } catch (err) {
+        if (activeConvIdRef.current === targetConvId) {
+          onNotify(`读取剪贴板文件信息失败：${String(err)}`, "error");
+        }
+      }
+    },
+    [activeConvIdRef, onNotify],
+  );
+
   const handlePaste = async (e: ClipboardEvent<HTMLTextAreaElement>) => {
     if (!conversation) return;
     const targetConvId = conversation.conv_id;
-    const items = e.clipboardData?.items;
-    if (!items) return;
+    const image = extractClipboardImage(e.clipboardData);
+    const plainText = e.clipboardData?.getData("text/plain") ?? "";
 
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
-      if (item.kind === "file" && item.type.startsWith("image/")) {
-        e.preventDefault();
-        const blob = item.getAsFile();
-        if (!blob) return;
-        if (blob.size > 25 * 1024 * 1024) {
-          onNotify("剪贴板图片超过 25 MB，请保存后通过发送文件传输", "error");
+    // Keep native plain-text paste completely untouched.
+    if (!image && plainText.length > 0) return;
+
+    // Synchronously prevent default when clipboard carries image data.
+    if (image) {
+      e.preventDefault();
+    }
+
+    if (isTauriRuntime()) {
+      try {
+        const paths = await limesApi.readClipboardFilePaths();
+        if (activeConvIdRef.current !== targetConvId) return;
+        if (paths.length > 0) {
+          await inspectAndOpenDropPaths(paths, targetConvId);
           return;
         }
-        const rawSub = item.type.split("/")[1]?.toLowerCase() ?? "png";
-        const ext =
-          rawSub === "jpeg"
-            ? "jpg"
-            : rawSub.includes("svg")
-              ? "svg"
-              : rawSub.replace(/[^a-z0-9]/g, "") || "png";
-        const fileName = `screenshot_${new Date()
-          .toISOString()
-          .replace(/[:.]/g, "-")
-          .slice(0, 19)}.${ext}`;
-        try {
-          const buf = await blob.arrayBuffer();
-          if (activeConvIdRef.current !== targetConvId) return;
-          const bytes = Array.from(new Uint8Array(buf));
-          const previewUrl = URL.createObjectURL(blob);
-          setPendingPaste({
-            fileName,
-            previewUrl,
-            bytes,
-            sizeBytes: blob.size,
-          });
-        } catch (err) {
-          onNotify(`读取剪贴板图片失败：${String(err)}`, "error");
+      } catch (err) {
+        if (!image && activeConvIdRef.current === targetConvId) {
+          onNotify(`读取剪贴板文件失败：${String(err)}`, "error");
+          return;
         }
-        return;
       }
     }
+
+    if (image && activeConvIdRef.current === targetConvId) {
+      await openPasteImagePreview(image.blob, image.fileName, targetConvId);
+    }
   };
+
+  useClipboardPasteFiles({
+    enabled:
+      Boolean(conversation) &&
+      !dropZoneSuspended &&
+      !pendingPaste &&
+      !pendingDropItems,
+    ignoreOpenModals: true,
+    preferFilePathsFirst: true,
+    allowEditableKeydownFallback: true,
+    onPasteImage: async (image) => {
+      if (!conversation) return;
+      await openPasteImagePreview(
+        image.blob,
+        image.fileName,
+        conversation.conv_id,
+      );
+    },
+    onPastePaths: async (paths) => {
+      if (!conversation) return;
+      await inspectAndOpenDropPaths(paths, conversation.conv_id);
+    },
+  });
 
   const handlePickFiles = useCallback(async () => {
     if (!conversation || pickingRef.current) return;

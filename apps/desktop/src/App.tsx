@@ -26,6 +26,7 @@ import type { SettingsCategory } from "./components/SettingsPane";
 import type { WorkbenchSection } from "./components/ToolsPane";
 import type { UnifiedSearchTab } from "./components/UnifiedSearchModal";
 import { WindowControls } from "./components/WindowControls";
+import { DropZoneProvider } from "./contexts/DropZoneContext";
 import { useAppUpdates } from "./hooks/useAppUpdates";
 import { useChatActions } from "./hooks/useChatActions";
 import { useCollabCardsActions } from "./hooks/useCollabCardsActions";
@@ -762,6 +763,7 @@ export function App() {
     : null;
 
   return (
+    <DropZoneProvider suspended={isAppLocked}>
     <div className="flex h-screen w-screen flex-row overflow-hidden bg-[var(--lm-canvas-bg)] text-[var(--lm-text-primary)]">
       {/* Full-height L1 navigation rail extending to the very top edge */}
       <NavRail
@@ -1245,6 +1247,7 @@ export function App() {
 
       <AppToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
+    </DropZoneProvider>
   );
 }
 
