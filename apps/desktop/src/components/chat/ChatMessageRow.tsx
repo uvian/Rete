@@ -10,7 +10,6 @@ import type {
   ReplyPreviewDto,
   TransferDto,
 } from "../../types/limes";
-import type { AvatarPreviewTarget } from "../AvatarPreviewModal";
 import { AckNoticeCard, LiveRaffleCard, PollJielongCard } from "../CollabCards";
 import type { LightboxImageItem } from "../ImageLightbox";
 import { Avatar } from "../ui/Avatar";
@@ -44,7 +43,6 @@ interface ChatMessageRowProps {
   groupTargetCount: number;
   selfUserId: string;
   selfDisplayName?: string;
-  selfDepartment?: string;
   selfAvatarHash: string | null;
   peersById: Map<string, PeerDto>;
   replyPreview: ReplyPreviewDto | null;
@@ -57,19 +55,24 @@ interface ChatMessageRowProps {
   dismissedTransferIds?: ReadonlySet<string>;
   busyTransferIds: ReadonlySet<string>;
   floatingReactionMsgId: string | null;
+  avatarPopoverOpen?: boolean;
   conversationImages: LightboxImageItem[];
   onOpenMessageContextMenu: (
     e: ReactMouseEvent<HTMLElement>,
     msg: MessageDto,
     transferId?: string | null,
   ) => void;
-  onMentionMember?: (userId: string, displayName: string) => void;
+  onOpenAvatarProfile: (
+    anchorEl: HTMLElement,
+    senderUid: string,
+    senderName: string,
+    isSelf: boolean,
+  ) => void;
   onOpenAvatarContextMenu?: (
     e: ReactMouseEvent<HTMLElement>,
     userId: string,
     displayName: string,
   ) => void;
-  onPreviewAvatar?: (target: AvatarPreviewTarget) => void;
   onOpenGroupReadStatus: (groupId: string, msgId: string) => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
   onJumpToMessage: (msgId: string) => void;
@@ -110,7 +113,6 @@ export function ChatMessageRow({
   groupTargetCount,
   selfUserId,
   selfDisplayName = "",
-  selfDepartment = "",
   selfAvatarHash,
   peersById,
   replyPreview,
@@ -123,11 +125,11 @@ export function ChatMessageRow({
   dismissedTransferIds,
   busyTransferIds,
   floatingReactionMsgId,
+  avatarPopoverOpen = false,
   conversationImages,
   onOpenMessageContextMenu,
-  onMentionMember,
+  onOpenAvatarProfile,
   onOpenAvatarContextMenu,
-  onPreviewAvatar,
   onOpenGroupReadStatus,
   onNotify,
   onJumpToMessage,
@@ -204,16 +206,12 @@ export function ChatMessageRow({
   const senderAvatarHash = isSelf
     ? selfAvatarHash
     : (senderPeer?.avatar_hash ?? null);
-  const senderAvatarDisplayName = isSelf
-    ? selfDisplayName || msg.sender_name
-    : msg.sender_name;
-  const senderAvatarSubtitle = isSelf
-    ? selfDepartment || null
-    : senderPeer?.department || null;
-
-  const canPreviewAvatar = Boolean(senderAvatarHash && onPreviewAvatar);
   const isGroupPeerAvatar =
-    conversation.conv_type === "group" && !isSelf && Boolean(onMentionMember);
+    conversation.conv_type === "group" && !isSelf;
+  const avatarTooltipLabel = isSelf ? "查看个人名片" : "查看状态与连接详情";
+  const avatarAriaLabel = isSelf
+    ? "查看个人名片"
+    : `查看 ${msg.sender_name} 的状态与连接详情`;
 
   const renderMetaFooter = (
     variant: "inline" | "overlay" | "sticker" | "card",
@@ -244,17 +242,22 @@ export function ChatMessageRow({
     >
       {groupedWithPrev ? (
         <div className="w-8 shrink-0" aria-hidden="true" />
-      ) : canPreviewAvatar && senderAvatarHash && onPreviewAvatar ? (
-        <Tooltip label="查看高清头像" side="top">
+      ) : (
+        <Tooltip
+          label={avatarTooltipLabel}
+          side="top"
+          disabled={avatarPopoverOpen}
+        >
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onPreviewAvatar({
-                avatarHash: senderAvatarHash,
-                displayName: senderAvatarDisplayName,
-                subtitle: senderAvatarSubtitle,
-              });
+              onOpenAvatarProfile(
+                e.currentTarget,
+                msg.sender_uid,
+                msg.sender_name,
+                isSelf,
+              );
             }}
             onContextMenu={(e) => {
               if (!isGroupPeerAvatar || !onOpenAvatarContextMenu) return;
@@ -262,8 +265,8 @@ export function ChatMessageRow({
               e.stopPropagation();
               onOpenAvatarContextMenu(e, msg.sender_uid, msg.sender_name);
             }}
-            className="inline-flex shrink-0 cursor-pointer rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/35 focus:outline-none"
-            aria-label={`查看 ${senderAvatarDisplayName} 的高清头像`}
+            className="inline-flex shrink-0 cursor-pointer rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/25 focus:outline-none"
+            aria-label={avatarAriaLabel}
           >
             <Avatar
               name={msg.sender_name}
@@ -273,38 +276,6 @@ export function ChatMessageRow({
             />
           </button>
         </Tooltip>
-      ) : isGroupPeerAvatar && onMentionMember ? (
-        <Tooltip label={`点击 @${msg.sender_name}`} side="top">
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onMentionMember(msg.sender_uid, msg.sender_name);
-            }}
-            onContextMenu={(e) => {
-              if (!onOpenAvatarContextMenu) return;
-              e.preventDefault();
-              e.stopPropagation();
-              onOpenAvatarContextMenu(e, msg.sender_uid, msg.sender_name);
-            }}
-            className="inline-flex shrink-0 cursor-pointer rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/35 focus:outline-none"
-            aria-label={`@${msg.sender_name}`}
-          >
-            <Avatar
-              name={msg.sender_name}
-              avatarHash={senderAvatarHash}
-              size="sm"
-              variant="user"
-            />
-          </button>
-        </Tooltip>
-      ) : (
-        <Avatar
-          name={msg.sender_name}
-          avatarHash={senderAvatarHash}
-          size="sm"
-          variant={conversation.conv_type === "self_chat" ? "self" : "user"}
-        />
       )}
 
       <div

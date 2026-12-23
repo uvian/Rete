@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
+  type RefObject,
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, AtSign, UploadCloud } from "lucide-react";
@@ -15,6 +16,7 @@ import {
   formatDateDivider,
   isImageName,
   localDayKey,
+  peerLabel,
 } from "../lib/format";
 import { getCachedThumbnail } from "../lib/imageThumbCache";
 import { isTauriRuntime, limesApi } from "../lib/ipc";
@@ -45,6 +47,11 @@ import {
   ChatActiveWallpaperLayer,
   ChatIdleView,
 } from "./chat/ChatWallpaperLayer";
+import {
+  USER_PROFILE_POPOVER_CLASS,
+  UserProfilePopoverCard,
+} from "./chat/UserProfilePopoverCard";
+import { AnchoredPopover } from "./ui/AnchoredPopover";
 import { ContextMenu } from "./ui/ContextMenu";
 import { useChatComposer } from "./chat/useChatComposer";
 import { useChatDragDrop } from "./chat/useChatDragDrop";
@@ -57,6 +64,7 @@ export const ChatPane = memo(function ChatPane({
   peer,
   peersById,
   group,
+  selfProfile = null,
   selfUserId,
   selfDisplayName = "",
   selfDepartment = "",
@@ -152,6 +160,16 @@ export const ChatPane = memo(function ChatPane({
     x: number;
     y: number;
   } | null>(null);
+  const [msgAvatarPopover, setMsgAvatarPopover] = useState<{
+    anchorEl: HTMLElement;
+    senderUid: string;
+    senderName: string;
+    isSelf: boolean;
+  } | null>(null);
+  const msgAvatarAnchorRef = useMemo<RefObject<HTMLElement | null>>(
+    () => ({ current: msgAvatarPopover?.anchorEl ?? null }),
+    [msgAvatarPopover?.anchorEl],
+  );
   const [contextReactionExpanded, setContextReactionExpanded] = useState(false);
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
   const [phrasePopoverOpen, setPhrasePopoverOpen] = useState(false);
@@ -379,6 +397,7 @@ export const ChatPane = memo(function ChatPane({
       setWallpaperPopoverOpen(false);
       setMsgContextMenu(null);
       setAvatarContextMenu(null);
+      setMsgAvatarPopover(null);
       setContextReactionExpanded(false);
       setEmojiPickerOpen(false);
       setPhrasePopoverOpen(false);
@@ -641,6 +660,7 @@ export const ChatPane = memo(function ChatPane({
     isNearBottomRef.current = true;
     setUnreadBelowCount(0);
     setShowScrollBottomBtn(false);
+    setMsgAvatarPopover((cur) => (cur ? null : cur));
     if (scrollBottomRafRef.current !== null) {
       cancelAnimationFrame(scrollBottomRafRef.current);
     }
@@ -736,6 +756,7 @@ export const ChatPane = memo(function ChatPane({
   ]);
 
   const handleStreamScroll = useCallback(() => {
+    setMsgAvatarPopover((cur) => (cur ? null : cur));
     const el = scrollParentRef.current;
     if (!el || !conversation) return;
 
@@ -883,6 +904,12 @@ export const ChatPane = memo(function ChatPane({
     }
   };
 
+  useEffect(() => {
+    if (msgAvatarPopover && !msgAvatarPopover.anchorEl.isConnected) {
+      setMsgAvatarPopover(null);
+    }
+  }, [msgAvatarPopover, messages]);
+
   const handleOpenMessageContextMenu = useCallback(
     (
       e: ReactMouseEvent<HTMLElement>,
@@ -895,6 +922,7 @@ export const ChatPane = memo(function ChatPane({
       setContextReactionExpanded(false);
       setFloatingReaction(null);
       setAvatarContextMenu(null);
+      setMsgAvatarPopover(null);
       setMsgContextMenu({
         msgId: msg.msg_id,
         transferId,
@@ -902,6 +930,30 @@ export const ChatPane = memo(function ChatPane({
         y: e.clientY,
         selectedText,
       });
+    },
+    [],
+  );
+
+  const handleOpenAvatarProfile = useCallback(
+    (
+      anchorEl: HTMLElement,
+      senderUid: string,
+      senderName: string,
+      isSelf: boolean,
+    ) => {
+      setMsgContextMenu(null);
+      setAvatarContextMenu(null);
+      setFloatingReaction(null);
+      setPeerPopoverOpen(false);
+      setWallpaperPopoverOpen(false);
+      setEmojiPickerOpen(false);
+      setPhrasePopoverOpen(false);
+      setNudgePopoverOpen(false);
+      setMsgAvatarPopover((cur) =>
+        cur && cur.anchorEl === anchorEl
+          ? null
+          : { anchorEl, senderUid, senderName, isSelf },
+      );
     },
     [],
   );
@@ -914,6 +966,7 @@ export const ChatPane = memo(function ChatPane({
     ) => {
       setMsgContextMenu(null);
       setFloatingReaction(null);
+      setMsgAvatarPopover(null);
       setAvatarContextMenu({
         userId,
         displayName,
@@ -1010,6 +1063,11 @@ export const ChatPane = memo(function ChatPane({
   const hasActiveWallpaper =
     effectiveWallpaper !== "none" &&
     (wallpaperPresetStyle !== null || wallpaperImageUrl !== null);
+  const msgPopoverPeer =
+    msgAvatarPopover && !msgAvatarPopover.isSelf
+      ? (peersById.get(msgAvatarPopover.senderUid) ??
+        (peer?.user_id === msgAvatarPopover.senderUid ? peer : null))
+      : null;
 
   return (
     <div className="relative flex min-w-0 flex-1 overflow-hidden bg-[var(--lm-canvas-bg)]">
@@ -1035,6 +1093,7 @@ export const ChatPane = memo(function ChatPane({
           peerPopoverOpen={peerPopoverOpen}
           onTogglePeerPopover={() => {
             setWallpaperPopoverOpen(false);
+            setMsgAvatarPopover(null);
             setPeerPopoverOpen((v) => !v);
           }}
           onClosePeerPopover={() => setPeerPopoverOpen(false)}
@@ -1045,6 +1104,7 @@ export const ChatPane = memo(function ChatPane({
             setPhrasePopoverOpen(false);
             setNudgePopoverOpen(false);
             setPeerPopoverOpen(false);
+            setMsgAvatarPopover(null);
             setWallpaperPopoverOpen((v) => !v);
           }}
           onCloseWallpaperPopover={() => setWallpaperPopoverOpen(false)}
@@ -1198,7 +1258,6 @@ export const ChatPane = memo(function ChatPane({
                           groupTargetCount={groupTargetCount}
                           selfUserId={selfUserId}
                           selfDisplayName={selfDisplayName}
-                          selfDepartment={selfDepartment}
                           selfAvatarHash={selfAvatarHash}
                           peersById={peersById}
                           replyPreview={replyPreview}
@@ -1213,11 +1272,11 @@ export const ChatPane = memo(function ChatPane({
                           dismissedTransferIds={dismissedTransferIds}
                           busyTransferIds={busyTransferIds}
                           floatingReactionMsgId={floatingReaction?.msgId ?? null}
+                          avatarPopoverOpen={msgAvatarPopover !== null}
                           conversationImages={conversationImages}
                           onOpenMessageContextMenu={handleOpenMessageContextMenu}
-                          onMentionMember={insertMentionMember}
+                          onOpenAvatarProfile={handleOpenAvatarProfile}
                           onOpenAvatarContextMenu={handleOpenAvatarContextMenu}
-                          onPreviewAvatar={onPreviewAvatar}
                           onOpenGroupReadStatus={onOpenGroupReadStatus}
                           onNotify={onNotify}
                           onJumpToMessage={jumpToMessage}
@@ -1239,6 +1298,7 @@ export const ChatPane = memo(function ChatPane({
                           onRejectTransfer={onRejectTransfer}
                           onCancelTransfer={onCancelTransfer}
                           onToggleFloatingReaction={(msgId, rect) => {
+                            setMsgAvatarPopover(null);
                             setFloatingReaction((cur) =>
                               cur?.msgId === msgId ? null : { msgId, rect },
                             );
@@ -1353,12 +1413,14 @@ export const ChatPane = memo(function ChatPane({
             setPhrasePopoverOpen(false);
             setNudgePopoverOpen(false);
             setWallpaperPopoverOpen(false);
+            setMsgAvatarPopover(null);
             setEmojiPickerOpen((v) => !v);
           }}
           onTogglePhrasePopover={() => {
             setEmojiPickerOpen(false);
             setNudgePopoverOpen(false);
             setWallpaperPopoverOpen(false);
+            setMsgAvatarPopover(null);
             setPhrasePopoverOpen((v) => !v);
           }}
           onPickFiles={handlePickFiles}
@@ -1371,6 +1433,7 @@ export const ChatPane = memo(function ChatPane({
             setEmojiPickerOpen(false);
             setPhrasePopoverOpen(false);
             setWallpaperPopoverOpen(false);
+            setMsgAvatarPopover(null);
             setNudgePopoverOpen((v) => !v);
           }}
           onCloseNudgePopover={() => setNudgePopoverOpen(false)}
@@ -1451,6 +1514,67 @@ export const ChatPane = memo(function ChatPane({
           setContextReactionExpanded(false);
         }}
       />
+
+      <AnchoredPopover
+        open={msgAvatarPopover !== null}
+        anchorRef={msgAvatarAnchorRef}
+        onClose={() => setMsgAvatarPopover(null)}
+        side={msgAvatarPopover?.isSelf ? "left" : "right"}
+        align="start"
+        ariaLabel={
+          msgAvatarPopover?.isSelf ? "个人名片" : "联系人状态详情"
+        }
+        className={USER_PROFILE_POPOVER_CLASS}
+      >
+        {msgAvatarPopover ? (
+          <UserProfilePopoverCard
+            peer={msgPopoverPeer}
+            selfProfile={msgAvatarPopover.isSelf ? (selfProfile ?? null) : null}
+            isSelf={msgAvatarPopover.isSelf}
+            displayTitle={
+              msgAvatarPopover.isSelf
+                ? undefined
+                : msgPopoverPeer
+                  ? peerLabel(msgPopoverPeer)
+                  : msgAvatarPopover.senderName
+            }
+            fallbackUid={msgAvatarPopover.senderUid}
+            fallbackName={
+              msgAvatarPopover.isSelf
+                ? selfDisplayName || msgAvatarPopover.senderName
+                : msgAvatarPopover.senderName
+            }
+            fallbackDepartment={
+              msgAvatarPopover.isSelf ? selfDepartment : undefined
+            }
+            fallbackAvatarHash={
+              msgAvatarPopover.isSelf ? selfAvatarHash : null
+            }
+            fallbackStatusLabel={
+              conversation.conv_type === "group" ? "群成员 · 离线" : "离线"
+            }
+            offlineNotice={
+              msgPopoverPeer && !msgPopoverPeer.is_online
+                ? (msgPopoverPeer.user_id === peer?.user_id
+                    ? offlineNoticeOverride
+                    : null) || msgPopoverPeer.offline_notice
+                : null
+            }
+            onClose={() => setMsgAvatarPopover(null)}
+            onPreviewAvatar={onPreviewAvatar}
+            onMentionMember={
+              conversation.conv_type === "group" && !msgAvatarPopover.isSelf
+                ? insertMentionMember
+                : undefined
+            }
+            mentionDisplayName={
+              msgPopoverPeer
+                ? peerLabel(msgPopoverPeer)
+                : msgAvatarPopover.senderName
+            }
+          />
+        ) : null}
+      </AnchoredPopover>
 
       <ContextMenu
         open={avatarContextMenu !== null}

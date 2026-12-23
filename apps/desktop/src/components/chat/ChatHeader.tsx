@@ -3,16 +3,14 @@ import {
   ChevronLeft,
   FolderOpen,
   Image as ImageIcon,
-  Monitor,
   Pin,
   RotateCcw,
   Search,
-  Smartphone,
   Upload,
   Users,
 } from "lucide-react";
 import { WALLPAPER_PRESETS } from "../../lib/appearance";
-import { CONNECTION_META, PRESENCE_META } from "../../lib/format";
+import { PRESENCE_META } from "../../lib/format";
 import type {
   ConversationDto,
   GroupDto,
@@ -30,6 +28,10 @@ import {
   type TypingUserEntry,
 } from "../ui/TypingDots";
 import type { UnifiedSearchTab } from "../UnifiedSearchModal";
+import {
+  USER_PROFILE_POPOVER_CLASS,
+  UserProfilePopoverCard,
+} from "./UserProfilePopoverCard";
 
 interface ChatHeaderProps {
   conversation: ConversationDto;
@@ -99,8 +101,6 @@ export function ChatHeader({
   onPreviewAvatar,
   onReturnToLatest,
 }: ChatHeaderProps) {
-  const routeMeta =
-    peer && peer.is_online ? CONNECTION_META[peer.connection_kind] : null;
   const headerTypingLabel = formatTypingLabel(
     typingUsers,
     conversation.conv_type === "group",
@@ -158,144 +158,15 @@ export function ChatHeader({
                 side="bottom"
                 align="start"
                 ariaLabel="联系人状态详情"
-                className="w-72 max-w-[calc(100vw-24px)] rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4 shadow-xl"
+                className={USER_PROFILE_POPOVER_CLASS}
               >
-                <div className="flex items-start gap-3">
-                  {peer.avatar_hash && onPreviewAvatar ? (
-                    <Tooltip label="查看高清头像" side="top">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onClosePeerPopover();
-                          onPreviewAvatar({
-                            avatarHash: peer.avatar_hash!,
-                            displayName: conversation.title,
-                            subtitle:
-                              peer.department ||
-                              (peer.remark && peer.remark !== peer.display_name
-                                ? peer.display_name
-                                : null),
-                          });
-                        }}
-                        className="inline-flex shrink-0 cursor-pointer rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/35 focus:outline-none"
-                        aria-label={`查看 ${conversation.title} 的高清头像`}
-                      >
-                        <Avatar
-                          name={conversation.title}
-                          avatarHash={peer.avatar_hash}
-                          size="lg"
-                          variant="user"
-                          presence={peer.presence}
-                          online={peer.is_online}
-                          showPresenceDot
-                        />
-                      </button>
-                    </Tooltip>
-                  ) : (
-                    <Avatar
-                      name={conversation.title}
-                      avatarHash={peer.avatar_hash}
-                      size="lg"
-                      variant="user"
-                      presence={peer.presence}
-                      online={peer.is_online}
-                      showPresenceDot
-                    />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-semibold text-[var(--lm-text-primary)]">
-                      {conversation.title}
-                    </div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--lm-text-muted)]">
-                      {peer.remark && peer.remark !== peer.display_name ? (
-                        <span className="truncate">{peer.display_name}</span>
-                      ) : null}
-                      {peer.department ? (
-                        <span className="truncate">{peer.department}</span>
-                      ) : null}
-                    </div>
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium ${
-                          peer.is_online
-                            ? PRESENCE_META[peer.presence].badgeClass
-                            : "bg-[var(--lm-surface)] text-[var(--lm-text-muted)]"
-                        }`}
-                      >
-                        {peer.is_online
-                          ? PRESENCE_META[peer.presence].label
-                          : "离线"}
-                      </span>
-                      {routeMeta ? (
-                        <span
-                          className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium ${routeMeta.pillClass}`}
-                        >
-                          {routeMeta.label}
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                </div>
-
-                {peer.status_text ? (
-                  <div className="mt-3 rounded-lg bg-[var(--lm-surface)] px-3 py-2 text-xs text-[var(--lm-text-secondary)]">
-                    <div className="mb-0.5 text-[10.5px] text-[var(--lm-text-muted)]">
-                      工作签名
-                    </div>
-                    <div className="[overflow-wrap:anywhere]">
-                      {peer.status_text}
-                    </div>
-                  </div>
-                ) : null}
-
-                {!peer.is_online && offlineBannerText ? (
-                  <div className="mt-3 rounded-lg bg-[var(--lm-surface)] px-3 py-2 text-xs text-[var(--lm-text-secondary)]">
-                    <div className="mb-0.5 text-[10.5px] text-[var(--lm-text-muted)]">
-                      离线留言
-                    </div>
-                    <div className="[overflow-wrap:anywhere]">
-                      {offlineBannerText}
-                    </div>
-                  </div>
-                ) : null}
-
-                {peer.online_devices.length > 0 ? (
-                  <div className="mt-3 border-t border-[var(--lm-border-subtle)] pt-3">
-                    <div className="mb-1.5 text-[11px] font-medium text-[var(--lm-text-muted)]">
-                      在线设备（{peer.online_devices.length}）
-                    </div>
-                    <div className="space-y-1.5">
-                      {peer.online_devices.map((dev) => {
-                        const DevIcon =
-                          dev.device_type === "android" ? Smartphone : Monitor;
-                        const devRoute = CONNECTION_META[dev.connection_kind];
-                        return (
-                          <div
-                            key={dev.device_id}
-                            className="flex items-center justify-between gap-2 rounded-md bg-[var(--lm-surface)] px-2.5 py-1.5 text-xs"
-                          >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <DevIcon
-                                size={13}
-                                strokeWidth={1.75}
-                                className="shrink-0 text-[var(--lm-text-secondary)]"
-                              />
-                              <span className="truncate font-medium text-[var(--lm-text-primary)]">
-                                {dev.device_name}
-                              </span>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-[var(--lm-text-muted)] tabular-nums">
-                              <span>{devRoute.shortLabel}</span>
-                              {dev.rtt_ms !== null ? (
-                                <span>{dev.rtt_ms}ms</span>
-                              ) : null}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ) : null}
+                <UserProfilePopoverCard
+                  peer={peer}
+                  displayTitle={conversation.title}
+                  offlineNotice={offlineBannerText}
+                  onClose={onClosePeerPopover}
+                  onPreviewAvatar={onPreviewAvatar}
+                />
               </AnchoredPopover>
             </div>
           ) : (

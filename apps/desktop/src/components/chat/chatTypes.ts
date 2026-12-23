@@ -9,6 +9,7 @@ import type {
   PeerDto,
   PollMode,
   QuickPhraseDto,
+  SelfProfileDto,
 } from "../../types/limes";
 import type { AvatarPreviewTarget } from "../AvatarPreviewModal";
 import type { CreateRaffleSubmitPayload } from "../CollabCards";
@@ -20,6 +21,7 @@ export interface ChatPaneProps {
   peer: PeerDto | null;
   peersById: Map<string, PeerDto>;
   group: GroupDto | null;
+  selfProfile?: SelfProfileDto | null;
   selfUserId: string;
   selfDisplayName?: string;
   selfDepartment?: string;

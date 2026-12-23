@@ -837,6 +837,7 @@ export function App() {
                   peer={activePeer}
                   peersById={peersById}
                   group={activeGroup}
+                  selfProfile={snapshot.self_profile}
                   selfUserId={snapshot.self_profile.user_id}
                   selfDisplayName={snapshot.self_profile.display_name}
                   selfDepartment={snapshot.self_profile.department}
