@@ -331,15 +331,17 @@ pub fn resize_rect_with_handle(
 // Floating Toolbar & Sub-palette Layout (4px / 8px strict spatial grid)
 // ---------------------------------------------------------------------------
 
-/// Toolbar action identifiers in exact AGENTS.md / Session 7B logical left-to-right order:
-/// `[Rect | Arrow | Number | Text | Mosaic] | [Undo | Redo] | [Scroll | OCR | Pin] | [Send | Save | Cancel | Copy(Primary)]`
+/// Toolbar action identifiers in exact Session 9 logical left-to-right 4-group order (16 buttons):
+/// `[Shape | Arrow | Pen | Number | Mosaic | Text | Eraser]` | `[Undo | Redo]` | `[Scroll | OCR | Pin]` | `[Send | Save | Cancel | Copy(Primary)]`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolbarAction {
-    ToolRect,
+    ToolShape,
     ToolArrow,
+    ToolPen,
     ToolNumber,
-    ToolText,
     ToolMosaic,
+    ToolText,
+    ToolEraser,
     Undo,
     Redo,
     ScrollCapture,
@@ -354,11 +356,13 @@ pub enum ToolbarAction {
 impl ToolbarAction {
     pub fn tooltip(self) -> &'static str {
         match self {
-            ToolbarAction::ToolRect => "矩形框 (R)",
-            ToolbarAction::ToolArrow => "箭头标注 (A)",
-            ToolbarAction::ToolNumber => "序号标记 (N)",
-            ToolbarAction::ToolText => "文字标注 (T)",
+            ToolbarAction::ToolShape => "形状 (R)",
+            ToolbarAction::ToolArrow => "箭头 (A)",
+            ToolbarAction::ToolPen => "画笔 (P)",
+            ToolbarAction::ToolNumber => "序号 (N)",
             ToolbarAction::ToolMosaic => "马赛克 (M)",
+            ToolbarAction::ToolText => "文字 (T)",
+            ToolbarAction::ToolEraser => "橡皮擦 (E)",
             ToolbarAction::Undo => "撤销 (Ctrl+Z)",
             ToolbarAction::Redo => "重做 (Ctrl+Y)",
             ToolbarAction::ScrollCapture => "滚动长截屏 (L)",
@@ -367,7 +371,7 @@ impl ToolbarAction {
             ToolbarAction::SendToChat => "发送到当前聊天",
             ToolbarAction::Save => "保存图片 (Ctrl+S)",
             ToolbarAction::Cancel => "取消截图 (Esc)",
-            ToolbarAction::CopyPrimary => "一键复制 (Enter)",
+            ToolbarAction::CopyPrimary => "复制完成 (Enter)",
         }
     }
 
@@ -403,19 +407,21 @@ impl ToolbarLayout {
         let pad_y = px(4.0);
         let btn_h = px(32.0);
         let btn_w = px(32.0);
-        let primary_w = px(44.0);
+        let primary_w = px(42.0);
         let btn_gap = px(4.0);
-        let group_gap = px(8.0); // 4px + 1px divider + 4px visual rhythm
+        let group_gap = px(8.0); // 8px + 1px divider + 8px clean visual rhythm
         let divider_w = px(1.0);
         let bar_margin = px(8.0);
 
         let groups: [&[ToolbarAction]; 4] = [
             &[
-                ToolbarAction::ToolRect,
+                ToolbarAction::ToolShape,
                 ToolbarAction::ToolArrow,
+                ToolbarAction::ToolPen,
                 ToolbarAction::ToolNumber,
-                ToolbarAction::ToolText,
                 ToolbarAction::ToolMosaic,
+                ToolbarAction::ToolText,
+                ToolbarAction::ToolEraser,
             ],
             &[ToolbarAction::Undo, ToolbarAction::Redo],
             &[
@@ -472,7 +478,7 @@ impl ToolbarLayout {
         let bar_left = desired_left.clamp(min_left, max_left);
         let bar_rect = ScreenRect::new(bar_left, bar_top, bar_left + total_w, bar_top + total_h);
 
-        let mut buttons = Vec::with_capacity(14);
+        let mut buttons = Vec::with_capacity(16);
         let mut dividers = Vec::with_capacity(3);
         let mut cursor_x = bar_left + pad_x;
         let btn_top = bar_top + pad_y;
@@ -512,16 +518,48 @@ impl ToolbarLayout {
             .find(|b| b.rect.contains(x, y))
             .map(|b| b.action)
     }
+
+    pub fn button_rect(&self, action: ToolbarAction) -> Option<ScreenRect> {
+        self.buttons
+            .iter()
+            .find(|b| b.action == action)
+            .map(|b| b.rect)
+    }
+}
+
+/// Contextual sub-bar variant tailored to each active annotation tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubBarKind {
+    Shape,
+    Arrow,
+    Pen,
+    Number,
+    Mosaic,
+    Text,
+    Eraser { brush_mode: bool },
 }
 
 /// Interactive items in the secondary annotation style sub-bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubBarItem {
+    ShapeRect,
+    ShapeEllipse,
+    ShapeOutline,
+    ShapeFilled,
+    PenNormal,
+    PenHighlighter,
+    EraserBrush,
+    EraserObject,
     SizeSmall,
     SizeMedium,
     SizeLarge,
     MosaicPixelate,
     MosaicBlur,
+    TextBold,
+    TextItalic,
+    TextOutline,
+    FontSizeMinus,
+    FontSizePlus,
     Color(usize),
 }
 
@@ -529,17 +567,30 @@ pub enum SubBarItem {
 pub struct SubBarLayout {
     pub bar_rect: ScreenRect,
     pub items: Vec<(SubBarItem, ScreenRect)>,
-    pub value_rect: ScreenRect,
-    pub divider: Option<(i32, i32, i32)>,
+    /// Primary readout pill (`px` size/radius/font-size).
+    pub value_rect: Option<ScreenRect>,
+    /// Mosaic granularity/blur intensity slider track rect (hit area inflated slightly on interaction).
+    pub slider_rect: Option<ScreenRect>,
+    /// Real-time numeric readout next to the mosaic strength slider.
+    pub secondary_value_rect: Option<ScreenRect>,
+    /// 1px vertical group dividers `(x, top, bottom)`.
+    pub dividers: Vec<(i32, i32, i32)>,
+    /// Anchor X coordinate (center of the active main toolbar button) for the triangular pointer.
+    pub pointer_x: i32,
+    /// `true` when the sub-bar sits below the main toolbar (triangle points UP from top edge);
+    /// `false` when it sits above (triangle points DOWN from bottom edge).
+    pub pointer_on_top: bool,
+    pub scale: f32,
 }
 
 impl SubBarLayout {
-    /// Computes the compact style sub-palette bar placed cleanly adjacent to the main toolbar,
-    /// staying strictly within `monitor.bounds`.
+    /// Computes the contextual Snipaste-style secondary bar anchored directly to `anchor_action`,
+    /// complete with a triangular pointer and strict monitor-bounds clamping.
     pub fn compute(
         toolbar: &ToolbarLayout,
         monitor: MonitorInfo,
-        is_mosaic: bool,
+        kind: SubBarKind,
+        anchor_action: ToolbarAction,
         color_count: usize,
     ) -> Self {
         let s = monitor.scale();
@@ -548,98 +599,276 @@ impl SubBarLayout {
         let pad_x = px(8.0);
         let pad_y = px(4.0);
         let item_h = px(28.0);
-        let size_w = px(26.0);
-        let value_w = px(42.0);
-        let mode_w = px(48.0);
-        let color_w = px(24.0);
+        let icon_btn_w = px(28.0);
+        let size_w = px(24.0);
+        let value_w = px(38.0);
+        let step_w = px(24.0);
+        let font_val_w = px(42.0);
+        let mode_btn_w = px(60.0);
+        let mosaic_icon_w = px(28.0);
+        let slider_w = px(108.0);
+        let strength_val_w = px(36.0);
+        let color_w = px(22.0);
         let gap = px(4.0);
         let grp_gap = px(8.0);
         let div_w = px(1.0);
         let margin = px(6.0);
+        let pointer_gap = px(10.0);
 
-        let mut total_w = pad_x * 2 + size_w * 3 + gap * 2 + gap + value_w;
-        if is_mosaic {
-            total_w += grp_gap + div_w + grp_gap + mode_w * 2 + gap;
-        } else if color_count > 0 {
-            total_w += grp_gap
-                + div_w
-                + grp_gap
-                + color_w * (color_count as i32)
-                + gap * ((color_count as i32) - 1);
-        }
+        let palette_w = if color_count > 0 {
+            color_w * (color_count as i32) + gap * ((color_count as i32) - 1)
+        } else {
+            0
+        };
+        let size_group_w = size_w * 3 + gap * 2 + gap + value_w;
+        let sep_w = grp_gap + div_w + grp_gap;
+
+        let content_w = match kind {
+            SubBarKind::Shape => {
+                (icon_btn_w * 2 + gap)
+                    + sep_w
+                    + (icon_btn_w * 2 + gap)
+                    + sep_w
+                    + size_group_w
+                    + if palette_w > 0 { sep_w + palette_w } else { 0 }
+            }
+            SubBarKind::Pen => {
+                (icon_btn_w * 2 + gap)
+                    + sep_w
+                    + size_group_w
+                    + if palette_w > 0 { sep_w + palette_w } else { 0 }
+            }
+            SubBarKind::Arrow | SubBarKind::Number => {
+                size_group_w + if palette_w > 0 { sep_w + palette_w } else { 0 }
+            }
+            SubBarKind::Mosaic => {
+                size_group_w
+                    + sep_w
+                    + (mosaic_icon_w * 2 + gap)
+                    + sep_w
+                    + slider_w
+                    + gap
+                    + strength_val_w
+            }
+            SubBarKind::Text => {
+                (icon_btn_w * 3 + gap * 2)
+                    + sep_w
+                    + (step_w + gap + font_val_w + gap + step_w)
+                    + if palette_w > 0 { sep_w + palette_w } else { 0 }
+            }
+            SubBarKind::Eraser { brush_mode } => {
+                (mode_btn_w * 2 + gap) + if brush_mode { sep_w + size_group_w } else { 0 }
+            }
+        };
+
+        let total_w = pad_x * 2 + content_w;
         let total_h = pad_y * 2 + item_h;
 
         let mon = monitor.bounds;
-        let bar_left = toolbar.bar_rect.left.clamp(
-            mon.left + margin,
-            (mon.right - margin - total_w).max(mon.left + margin),
-        );
+        let anchor_btn = toolbar
+            .button_rect(anchor_action)
+            .unwrap_or(toolbar.bar_rect);
+        let anchor_cx = anchor_btn.left + anchor_btn.width() / 2;
 
-        let below_y = toolbar.bar_rect.bottom + margin;
-        let above_y = toolbar.bar_rect.top - margin - total_h;
-        let bar_top = if toolbar.placed_above {
+        // Center horizontally around active tool button, clamped cleanly inside monitor bounds.
+        let desired_left = anchor_cx - total_w / 2;
+        let min_left = mon.left + margin;
+        let max_left = (mon.right - margin - total_w).max(min_left);
+        let bar_left = desired_left.clamp(min_left, max_left);
+
+        // Place opposite selection relative to main toolbar, avoiding screen edges.
+        let below_y = toolbar.bar_rect.bottom + pointer_gap;
+        let above_y = toolbar.bar_rect.top - pointer_gap - total_h;
+        let (bar_top, pointer_on_top) = if toolbar.placed_above {
             if above_y >= mon.top + margin {
-                above_y
+                (above_y, false)
             } else {
-                below_y.min((mon.bottom - margin - total_h).max(mon.top + margin))
+                (
+                    below_y.min((mon.bottom - margin - total_h).max(mon.top + margin)),
+                    true,
+                )
             }
         } else if below_y + total_h <= mon.bottom - margin {
-            below_y
+            (below_y, true)
         } else {
-            above_y.max(mon.top + margin)
+            (above_y.max(mon.top + margin), false)
         };
 
         let bar_rect = ScreenRect::new(bar_left, bar_top, bar_left + total_w, bar_top + total_h);
-        let mut items = Vec::new();
+        let ptr_pad = px(14.0);
+        let ptr_min = bar_rect.left + ptr_pad;
+        let ptr_max = (bar_rect.right - ptr_pad).max(ptr_min);
+        let pointer_x = anchor_cx.clamp(ptr_min, ptr_max);
+
+        let mut items = Vec::with_capacity(18);
+        let mut dividers = Vec::with_capacity(4);
+        let mut value_rect = None;
+        let mut slider_rect = None;
+        let mut secondary_value_rect = None;
         let mut cx = bar_left + pad_x;
         let top = bar_top + pad_y;
+        let div_inset = px(5.0);
 
-        for (i, item) in [
-            SubBarItem::SizeSmall,
-            SubBarItem::SizeMedium,
-            SubBarItem::SizeLarge,
-        ]
-        .iter()
-        .enumerate()
-        {
-            if i > 0 {
-                cx += gap;
+        let push_divider = |cx: &mut i32, dividers: &mut Vec<(i32, i32, i32)>| {
+            *cx += grp_gap;
+            dividers.push((*cx, top + div_inset, top + item_h - div_inset));
+            *cx += div_w + grp_gap;
+        };
+
+        let push_size_group = |cx: &mut i32,
+                               items: &mut Vec<(SubBarItem, ScreenRect)>,
+                               value_rect: &mut Option<ScreenRect>| {
+            for (i, item) in [
+                SubBarItem::SizeSmall,
+                SubBarItem::SizeMedium,
+                SubBarItem::SizeLarge,
+            ]
+            .iter()
+            .enumerate()
+            {
+                if i > 0 {
+                    *cx += gap;
+                }
+                items.push((*item, ScreenRect::new(*cx, top, *cx + size_w, top + item_h)));
+                *cx += size_w;
             }
-            items.push((*item, ScreenRect::new(cx, top, cx + size_w, top + item_h)));
-            cx += size_w;
-        }
+            *cx += gap;
+            *value_rect = Some(ScreenRect::new(*cx, top, *cx + value_w, top + item_h));
+            *cx += value_w;
+        };
 
-        cx += gap;
-        let value_rect = ScreenRect::new(cx, top, cx + value_w, top + item_h);
-        cx += value_w;
-
-        let mut divider = None;
-        if is_mosaic {
-            cx += grp_gap;
-            divider = Some((cx, top + px(4.0), top + item_h - px(4.0)));
-            cx += div_w + grp_gap;
-            items.push((
-                SubBarItem::MosaicPixelate,
-                ScreenRect::new(cx, top, cx + mode_w, top + item_h),
-            ));
-            cx += mode_w + gap;
-            items.push((
-                SubBarItem::MosaicBlur,
-                ScreenRect::new(cx, top, cx + mode_w, top + item_h),
-            ));
-        } else if color_count > 0 {
-            cx += grp_gap;
-            divider = Some((cx, top + px(4.0), top + item_h - px(4.0)));
-            cx += div_w + grp_gap;
+        let push_palette = |cx: &mut i32,
+                            items: &mut Vec<(SubBarItem, ScreenRect)>,
+                            dividers: &mut Vec<(i32, i32, i32)>| {
+            if color_count == 0 {
+                return;
+            }
+            push_divider(cx, dividers);
             for ci in 0..color_count {
                 if ci > 0 {
-                    cx += gap;
+                    *cx += gap;
                 }
                 items.push((
                     SubBarItem::Color(ci),
-                    ScreenRect::new(cx, top, cx + color_w, top + item_h),
+                    ScreenRect::new(*cx, top, *cx + color_w, top + item_h),
                 ));
-                cx += color_w;
+                *cx += color_w;
+            }
+        };
+
+        match kind {
+            SubBarKind::Shape => {
+                items.push((
+                    SubBarItem::ShapeRect,
+                    ScreenRect::new(cx, top, cx + icon_btn_w, top + item_h),
+                ));
+                cx += icon_btn_w + gap;
+                items.push((
+                    SubBarItem::ShapeEllipse,
+                    ScreenRect::new(cx, top, cx + icon_btn_w, top + item_h),
+                ));
+                cx += icon_btn_w;
+                push_divider(&mut cx, &mut dividers);
+                items.push((
+                    SubBarItem::ShapeOutline,
+                    ScreenRect::new(cx, top, cx + icon_btn_w, top + item_h),
+                ));
+                cx += icon_btn_w + gap;
+                items.push((
+                    SubBarItem::ShapeFilled,
+                    ScreenRect::new(cx, top, cx + icon_btn_w, top + item_h),
+                ));
+                cx += icon_btn_w;
+                push_divider(&mut cx, &mut dividers);
+                push_size_group(&mut cx, &mut items, &mut value_rect);
+                push_palette(&mut cx, &mut items, &mut dividers);
+            }
+            SubBarKind::Pen => {
+                items.push((
+                    SubBarItem::PenNormal,
+                    ScreenRect::new(cx, top, cx + icon_btn_w, top + item_h),
+                ));
+                cx += icon_btn_w + gap;
+                items.push((
+                    SubBarItem::PenHighlighter,
+                    ScreenRect::new(cx, top, cx + icon_btn_w, top + item_h),
+                ));
+                cx += icon_btn_w;
+                push_divider(&mut cx, &mut dividers);
+                push_size_group(&mut cx, &mut items, &mut value_rect);
+                push_palette(&mut cx, &mut items, &mut dividers);
+            }
+            SubBarKind::Arrow | SubBarKind::Number => {
+                push_size_group(&mut cx, &mut items, &mut value_rect);
+                push_palette(&mut cx, &mut items, &mut dividers);
+            }
+            SubBarKind::Mosaic => {
+                push_size_group(&mut cx, &mut items, &mut value_rect);
+                push_divider(&mut cx, &mut dividers);
+                items.push((
+                    SubBarItem::MosaicPixelate,
+                    ScreenRect::new(cx, top, cx + mosaic_icon_w, top + item_h),
+                ));
+                cx += mosaic_icon_w + gap;
+                items.push((
+                    SubBarItem::MosaicBlur,
+                    ScreenRect::new(cx, top, cx + mosaic_icon_w, top + item_h),
+                ));
+                cx += mosaic_icon_w;
+                push_divider(&mut cx, &mut dividers);
+                slider_rect = Some(ScreenRect::new(cx, top, cx + slider_w, top + item_h));
+                cx += slider_w + gap;
+                secondary_value_rect =
+                    Some(ScreenRect::new(cx, top, cx + strength_val_w, top + item_h));
+            }
+            SubBarKind::Text => {
+                for (i, item) in [
+                    SubBarItem::TextBold,
+                    SubBarItem::TextItalic,
+                    SubBarItem::TextOutline,
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if i > 0 {
+                        cx += gap;
+                    }
+                    items.push((
+                        *item,
+                        ScreenRect::new(cx, top, cx + icon_btn_w, top + item_h),
+                    ));
+                    cx += icon_btn_w;
+                }
+                push_divider(&mut cx, &mut dividers);
+                items.push((
+                    SubBarItem::FontSizeMinus,
+                    ScreenRect::new(cx, top, cx + step_w, top + item_h),
+                ));
+                cx += step_w + gap;
+                value_rect = Some(ScreenRect::new(cx, top, cx + font_val_w, top + item_h));
+                cx += font_val_w + gap;
+                items.push((
+                    SubBarItem::FontSizePlus,
+                    ScreenRect::new(cx, top, cx + step_w, top + item_h),
+                ));
+                cx += step_w;
+                push_palette(&mut cx, &mut items, &mut dividers);
+            }
+            SubBarKind::Eraser { brush_mode } => {
+                items.push((
+                    SubBarItem::EraserBrush,
+                    ScreenRect::new(cx, top, cx + mode_btn_w, top + item_h),
+                ));
+                cx += mode_btn_w + gap;
+                items.push((
+                    SubBarItem::EraserObject,
+                    ScreenRect::new(cx, top, cx + mode_btn_w, top + item_h),
+                ));
+                cx += mode_btn_w;
+                if brush_mode {
+                    push_divider(&mut cx, &mut dividers);
+                    push_size_group(&mut cx, &mut items, &mut value_rect);
+                }
             }
         }
 
@@ -647,7 +876,12 @@ impl SubBarLayout {
             bar_rect,
             items,
             value_rect,
-            divider,
+            slider_rect,
+            secondary_value_rect,
+            dividers,
+            pointer_x,
+            pointer_on_top,
+            scale: s,
         }
     }
 
@@ -656,6 +890,33 @@ impl SubBarLayout {
             .iter()
             .find(|(_, r)| r.contains(x, y))
             .map(|(item, _)| *item)
+    }
+
+    /// Maps an X coordinate onto normalized slider ratio `0.0..=1.0` inside `slider_rect`.
+    pub fn slider_ratio_for_x(&self, x: i32) -> Option<f32> {
+        let sr = self.slider_rect?;
+        let pad = (7.0 * self.scale).round() as i32;
+        let track_left = sr.left + pad;
+        let track_right = (sr.right - pad).max(track_left + 1);
+        let t = (x - track_left) as f32 / (track_right - track_left) as f32;
+        Some(t.clamp(0.0, 1.0))
+    }
+
+    /// Returns the horizontal center of the slider thumb for a normalized ratio `0.0..=1.0`.
+    pub fn slider_thumb_x(&self, ratio: f32) -> Option<f32> {
+        let sr = self.slider_rect?;
+        let pad = (7.0 * self.scale).round();
+        let track_left = sr.left as f32 + pad;
+        let track_right = (sr.right as f32 - pad).max(track_left + 1.0);
+        Some(track_left + ratio.clamp(0.0, 1.0) * (track_right - track_left))
+    }
+
+    /// Returns true if `(x, y)` hits the mosaic strength slider track area (with gentle padding).
+    pub fn hit_test_slider(&self, x: i32, y: i32) -> bool {
+        let Some(sr) = self.slider_rect else {
+            return false;
+        };
+        sr.inflate((4.0 * self.scale).round() as i32).contains(x, y)
     }
 }
 
@@ -798,7 +1059,7 @@ mod tests {
 
             for sel in edge_selections {
                 let layout = ToolbarLayout::compute(sel, mon);
-                assert_eq!(layout.buttons.len(), 14);
+                assert_eq!(layout.buttons.len(), 16);
                 assert_eq!(layout.dividers.len(), 3);
 
                 // Strictly inside monitor bounds (no overflow).
@@ -825,15 +1086,57 @@ mod tests {
                     }
                 }
 
-                // Sub-bar also clamps cleanly inside monitor bounds, including its numeric readout pill.
-                let sub = SubBarLayout::compute(&layout, mon, false, 7);
-                assert!(sub.bar_rect.left >= mon.bounds.left);
-                assert!(sub.bar_rect.right <= mon.bounds.right);
-                assert!(sub.bar_rect.top >= mon.bounds.top);
-                assert!(sub.bar_rect.bottom <= mon.bounds.bottom);
-                assert!(sub.value_rect.left >= sub.bar_rect.left);
-                assert!(sub.value_rect.right <= sub.bar_rect.right);
-                assert!(sub.value_rect.width() > 0 && sub.value_rect.height() > 0);
+                // Every contextual sub-bar variant clamps cleanly inside monitor bounds with no overlaps.
+                let sub_cases = [
+                    (SubBarKind::Shape, ToolbarAction::ToolShape),
+                    (SubBarKind::Arrow, ToolbarAction::ToolArrow),
+                    (SubBarKind::Pen, ToolbarAction::ToolPen),
+                    (SubBarKind::Number, ToolbarAction::ToolNumber),
+                    (SubBarKind::Mosaic, ToolbarAction::ToolMosaic),
+                    (SubBarKind::Text, ToolbarAction::ToolText),
+                    (
+                        SubBarKind::Eraser { brush_mode: true },
+                        ToolbarAction::ToolEraser,
+                    ),
+                    (
+                        SubBarKind::Eraser { brush_mode: false },
+                        ToolbarAction::ToolEraser,
+                    ),
+                ];
+                for (kind, anchor) in sub_cases {
+                    let sub = SubBarLayout::compute(&layout, mon, kind, anchor, 9);
+                    assert!(sub.bar_rect.left >= mon.bounds.left);
+                    assert!(sub.bar_rect.right <= mon.bounds.right);
+                    assert!(sub.bar_rect.top >= mon.bounds.top);
+                    assert!(sub.bar_rect.bottom <= mon.bounds.bottom);
+                    assert!(sub.pointer_x >= sub.bar_rect.left);
+                    assert!(sub.pointer_x <= sub.bar_rect.right);
+                    for i in 0..sub.items.len() {
+                        let r = sub.items[i].1;
+                        assert!(r.left >= sub.bar_rect.left && r.right <= sub.bar_rect.right);
+                        assert!(r.top >= sub.bar_rect.top && r.bottom <= sub.bar_rect.bottom);
+                        if i > 0 {
+                            let prev = sub.items[i - 1].1;
+                            assert!(
+                                prev.right < r.left,
+                                "subbar items {:?} and {:?} overlapped in {:?}",
+                                sub.items[i - 1].0,
+                                sub.items[i].0,
+                                kind
+                            );
+                        }
+                    }
+                    if let Some(vr) = sub.value_rect {
+                        assert!(vr.left >= sub.bar_rect.left && vr.right <= sub.bar_rect.right);
+                        assert!(vr.width() > 0 && vr.height() > 0);
+                    }
+                    if let Some(sr) = sub.slider_rect {
+                        assert!(sr.left >= sub.bar_rect.left && sr.right <= sub.bar_rect.right);
+                        assert!(sr.width() > 20 && sr.height() > 0);
+                        assert_eq!(sub.slider_ratio_for_x(sr.left - 50), Some(0.0));
+                        assert_eq!(sub.slider_ratio_for_x(sr.right + 50), Some(1.0));
+                    }
+                }
             }
         }
     }

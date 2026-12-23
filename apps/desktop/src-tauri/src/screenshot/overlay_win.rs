@@ -41,10 +41,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::annotation::{
     ANNOTATION_PALETTE, Annotation, AnnotationHandle, AnnotationHistory, AnnotationTool,
-    HistoryMergeKind, MosaicMode, RgbaColor, SizePreset, TEXT_EDIT_EDGE_PAD_PX,
-    TEXT_EDIT_MARGIN_X_PX, TEXT_EDIT_PAD_Y_PX, TEXT_MAX_WRAP_WIDTH_PX, TEXT_MIN_WRAP_WIDTH_PX,
-    ToolSizeState, WheelAccumulator, apply_mosaic_segment_from_source, find_palette_index,
-    hit_test_annotation, hit_test_annotation_handle, render_annotation, render_final_cropped_rgba,
+    EraserMode, HistoryMergeKind, MosaicMode, PenKind, RgbaColor, ShapeKind, ShapeStyle,
+    SizePreset, TEXT_EDIT_EDGE_PAD_PX, TEXT_EDIT_MARGIN_X_PX, TEXT_EDIT_PAD_Y_PX,
+    TEXT_MAX_WRAP_WIDTH_PX, TEXT_MIN_WRAP_WIDTH_PX, ToolSizeState, WheelAccumulator,
+    apply_eraser_stroke_from_base, apply_mosaic_segment_from_source, find_palette_index,
+    hit_test_annotation, hit_test_annotation_for_eraser, hit_test_annotation_handle,
+    mosaic_strength_pct, render_annotation, render_annotation_with_base, render_final_cropped_rgba,
     resize_rect_annotation_with_handle, snap_arrow_angle_15, text_annotation_bounds,
     text_max_width_for_clip,
 };
@@ -54,17 +56,18 @@ use super::capture_win::{
 };
 use super::clipboard_img::encode_rgba_to_png;
 use super::geometry::{
-    MonitorInfo, ResizeHandle, ScreenRect, SubBarItem, SubBarLayout, ToolbarAction, ToolbarLayout,
-    compute_magnifier_rect, find_monitor_at, hit_test_resize_handle, pick_snap_rect,
+    MonitorInfo, ResizeHandle, ScreenRect, SubBarItem, SubBarKind, SubBarLayout, ToolbarAction,
+    ToolbarLayout, compute_magnifier_rect, find_monitor_at, hit_test_resize_handle, pick_snap_rect,
     resize_rect_with_handle,
 };
 use super::icons::{
-    build_rounded_rect_path, draw_floating_shadow, draw_toolbar_icon, fill_rounded_rect,
+    SubBarIcon, build_ellipse_path, build_rounded_rect_path, draw_floating_shadow,
+    draw_subbar_icon, draw_subbar_pill_with_pointer, draw_toolbar_icon, fill_rounded_rect,
     stroke_rounded_rect,
 };
 use super::text_gdi::{
-    TextColor, draw_text_onto_pixmap, measure_font_line_height, measure_text,
-    measure_text_edit_control,
+    TextColor, draw_text_onto_pixmap, draw_text_onto_pixmap_styled,
+    measure_font_line_height_styled, measure_text, measure_text_edit_control_styled,
 };
 
 const OVERLAY_CLASS_NAME: &str = "LimesNativeScreenshotOverlayV1";
@@ -262,11 +265,16 @@ impl CommittedSelectionCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftPixelKind {
+    Mosaic { mode: MosaicMode, block_size: u32 },
+    Eraser,
+}
+
 struct DraftMosaicCache {
     key: SelectionCacheKey,
-    mode: MosaicMode,
+    kind: DraftPixelKind,
     brush_radius: f32,
-    block_size: u32,
     origin_x: i32,
     origin_y: i32,
     stitched_source: Option<Pixmap>,
@@ -391,6 +399,10 @@ enum InteractionMode {
         offset_x: i32,
         offset_y: i32,
     },
+    ErasingObjects {
+        before_snapshot: Vec<Annotation>,
+    },
+    DraggingMosaicSlider,
 }
 
 struct InlineTextEditor {
@@ -412,6 +424,9 @@ struct InlineTextEditor {
     height: i32,
     color: RgbaColor,
     font_size: f32,
+    bold: bool,
+    italic: bool,
+    outline: bool,
 }
 
 impl Drop for InlineTextEditor {
@@ -612,6 +627,13 @@ struct OverlayState {
     hover_snap_rect: ScreenRect,
     selection: Option<ScreenRect>,
     active_tool: Option<AnnotationTool>,
+    shape_kind: ShapeKind,
+    shape_style: ShapeStyle,
+    pen_kind: PenKind,
+    eraser_mode: EraserMode,
+    text_bold: bool,
+    text_italic: bool,
+    text_outline: bool,
     color_idx: usize,
     tool_sizes: ToolSizeState,
     wheel_accum: WheelAccumulator,
@@ -625,7 +647,9 @@ struct OverlayState {
     subbar_layout: Option<SubBarLayout>,
     hovered_action: Option<ToolbarAction>,
     hovered_subbar: Option<SubBarItem>,
+    hovered_slider: bool,
     hovered_text_index: Option<usize>,
+    hovered_eraser_index: Option<usize>,
     hovered_inline_delete: bool,
     hovered_inline_border: bool,
     size_hud: Option<(String, Instant)>,
@@ -648,6 +672,7 @@ struct OverlayState {
     prev_cursor_preview_dirty: Option<ScreenRect>,
     prev_selected_ann_dirty: Option<ScreenRect>,
     prev_hover_text_dirty: Option<ScreenRect>,
+    prev_hover_eraser_dirty: Option<ScreenRect>,
     prev_draft_dirty: Option<ScreenRect>,
     /// Tracks a just-committed single-click `Number` badge or 1-point `Mosaic` dot
     /// `(history_index, vx, vy, timestamp)` so a follow-up double-click targeting an
@@ -709,6 +734,13 @@ impl OverlayState {
             hover_snap_rect,
             selection: None,
             active_tool: None,
+            shape_kind: ShapeKind::Rect,
+            shape_style: ShapeStyle::Outline,
+            pen_kind: PenKind::Normal,
+            eraser_mode: EraserMode::Brush,
+            text_bold: false,
+            text_italic: false,
+            text_outline: false,
             color_idx: 0,
             tool_sizes: ToolSizeState::default(),
             wheel_accum: WheelAccumulator::new(),
@@ -722,7 +754,9 @@ impl OverlayState {
             subbar_layout: None,
             hovered_action: None,
             hovered_subbar: None,
+            hovered_slider: false,
             hovered_text_index: None,
+            hovered_eraser_index: None,
             hovered_inline_delete: false,
             hovered_inline_border: false,
             size_hud: None,
@@ -745,6 +779,7 @@ impl OverlayState {
             prev_cursor_preview_dirty: None,
             prev_selected_ann_dirty: None,
             prev_hover_text_dirty: None,
+            prev_hover_eraser_dirty: None,
             prev_draft_dirty: None,
             last_single_click_stamp: None,
             dirty: true,
@@ -850,6 +885,13 @@ impl OverlayState {
             hover_snap_rect: viewport,
             selection: Some(viewport),
             active_tool: None,
+            shape_kind: ShapeKind::Rect,
+            shape_style: ShapeStyle::Outline,
+            pen_kind: PenKind::Normal,
+            eraser_mode: EraserMode::Brush,
+            text_bold: false,
+            text_italic: false,
+            text_outline: false,
             color_idx: 0,
             tool_sizes: ToolSizeState::default(),
             wheel_accum: WheelAccumulator::new(),
@@ -863,7 +905,9 @@ impl OverlayState {
             subbar_layout: None,
             hovered_action: None,
             hovered_subbar: None,
+            hovered_slider: false,
             hovered_text_index: None,
+            hovered_eraser_index: None,
             hovered_inline_delete: false,
             hovered_inline_border: false,
             size_hud: None,
@@ -886,6 +930,7 @@ impl OverlayState {
             prev_cursor_preview_dirty: None,
             prev_selected_ann_dirty: None,
             prev_hover_text_dirty: None,
+            prev_hover_eraser_dirty: None,
             prev_draft_dirty: None,
             last_single_click_stamp: None,
             dirty: true,
@@ -975,11 +1020,45 @@ impl OverlayState {
         }
         if let Some(idx) = self.selected_index
             && let Some(ann) = self.history.items().get(idx)
-            && !matches!(ann, Annotation::Mosaic { .. })
+            && !matches!(ann, Annotation::Mosaic { .. } | Annotation::Eraser { .. })
         {
-            return Some(idx);
+            // Keep partially erased annotations inside exact stack order so they never flash un-erased.
+            let has_later_eraser = self
+                .history
+                .items()
+                .get(idx.saturating_add(1)..)
+                .is_some_and(|rest| rest.iter().any(|a| matches!(a, Annotation::Eraser { .. })));
+            if !has_later_eraser {
+                return Some(idx);
+            }
         }
         None
+    }
+
+    fn anchor_action_for_tool(tool: AnnotationTool) -> ToolbarAction {
+        match tool {
+            AnnotationTool::Shape => ToolbarAction::ToolShape,
+            AnnotationTool::Arrow => ToolbarAction::ToolArrow,
+            AnnotationTool::Pen => ToolbarAction::ToolPen,
+            AnnotationTool::Number => ToolbarAction::ToolNumber,
+            AnnotationTool::Mosaic => ToolbarAction::ToolMosaic,
+            AnnotationTool::Text => ToolbarAction::ToolText,
+            AnnotationTool::Eraser => ToolbarAction::ToolEraser,
+        }
+    }
+
+    fn subbar_kind_for_tool(&self, tool: AnnotationTool) -> SubBarKind {
+        match tool {
+            AnnotationTool::Shape => SubBarKind::Shape,
+            AnnotationTool::Arrow => SubBarKind::Arrow,
+            AnnotationTool::Pen => SubBarKind::Pen,
+            AnnotationTool::Number => SubBarKind::Number,
+            AnnotationTool::Mosaic => SubBarKind::Mosaic,
+            AnnotationTool::Text => SubBarKind::Text,
+            AnnotationTool::Eraser => SubBarKind::Eraser {
+                brush_mode: self.eraser_mode == EraserMode::Brush,
+            },
+        }
     }
 
     fn stitched_scroll_key(&self) -> Option<(u32, u32)> {
@@ -1012,11 +1091,14 @@ impl OverlayState {
             return Some(AnnotationTool::Text);
         }
         if let Some(tool) = self.selected_annotation_tool()
-            && tool != AnnotationTool::Mosaic
+            && !matches!(tool, AnnotationTool::Mosaic | AnnotationTool::Eraser)
         {
             return Some(tool);
         }
-        self.active_tool
+        match self.active_tool {
+            Some(AnnotationTool::Eraser) if self.eraser_mode == EraserMode::Object => None,
+            other => other,
+        }
     }
 
     fn sync_style_from_annotation(&mut self, ann: &Annotation) {
@@ -1028,11 +1110,43 @@ impl OverlayState {
             self.color_idx = idx;
         }
         match ann {
-            Annotation::Rect { stroke_width, .. } | Annotation::Arrow { stroke_width, .. } => {
+            Annotation::Shape {
+                kind,
+                style,
+                stroke_width,
+                ..
+            } => {
+                self.shape_kind = *kind;
+                self.shape_style = *style;
                 self.tool_sizes.stroke_width_dp = (stroke_width / unit).clamp(
                     super::annotation::STROKE_WIDTH_MIN_DP,
                     super::annotation::STROKE_WIDTH_MAX_DP,
                 );
+            }
+            Annotation::Arrow { stroke_width, .. } => {
+                self.tool_sizes.stroke_width_dp = (stroke_width / unit).clamp(
+                    super::annotation::STROKE_WIDTH_MIN_DP,
+                    super::annotation::STROKE_WIDTH_MAX_DP,
+                );
+            }
+            Annotation::Pen {
+                kind, stroke_width, ..
+            } => {
+                self.pen_kind = *kind;
+                match kind {
+                    PenKind::Normal => {
+                        self.tool_sizes.pen_width_dp = (stroke_width / unit).clamp(
+                            super::annotation::PEN_WIDTH_MIN_DP,
+                            super::annotation::PEN_WIDTH_MAX_DP,
+                        );
+                    }
+                    PenKind::Highlighter => {
+                        self.tool_sizes.highlighter_width_dp = (stroke_width / unit).clamp(
+                            super::annotation::HIGHLIGHTER_WIDTH_MIN_DP,
+                            super::annotation::HIGHLIGHTER_WIDTH_MAX_DP,
+                        );
+                    }
+                }
             }
             Annotation::NumberBadge { radius, .. } => {
                 self.tool_sizes.badge_radius_dp = (radius / unit).clamp(
@@ -1040,13 +1154,22 @@ impl OverlayState {
                     super::annotation::BADGE_RADIUS_MAX_DP,
                 );
             }
-            Annotation::Text { font_size, .. } => {
+            Annotation::Text {
+                font_size,
+                bold,
+                italic,
+                outline,
+                ..
+            } => {
+                self.text_bold = *bold;
+                self.text_italic = *italic;
+                self.text_outline = *outline;
                 self.tool_sizes.font_size_dp = (font_size / unit).clamp(
                     super::annotation::FONT_SIZE_MIN_DP,
                     super::annotation::FONT_SIZE_MAX_DP,
                 );
             }
-            Annotation::Mosaic { .. } => {}
+            Annotation::Mosaic { .. } | Annotation::Eraser { .. } => {}
         }
     }
 
@@ -1096,8 +1219,13 @@ impl OverlayState {
         let s = mon.scale() * self.ann_scale_factor();
         let mut next = curr.clone();
         match &mut next {
-            Annotation::Rect { stroke_width, .. } | Annotation::Arrow { stroke_width, .. } => {
+            Annotation::Shape { stroke_width, .. } | Annotation::Arrow { stroke_width, .. } => {
                 *stroke_width = self.tool_sizes.stroke_width(s);
+            }
+            Annotation::Pen {
+                kind, stroke_width, ..
+            } => {
+                *stroke_width = self.tool_sizes.pen_width(*kind, s);
             }
             Annotation::NumberBadge { radius, .. } => {
                 *radius = self.tool_sizes.badge_radius(s);
@@ -1105,7 +1233,7 @@ impl OverlayState {
             Annotation::Text { font_size, .. } => {
                 *font_size = self.tool_sizes.font_size(s);
             }
-            Annotation::Mosaic { .. } => return,
+            Annotation::Mosaic { .. } | Annotation::Eraser { .. } => return,
         }
         if coalesced {
             let _ = self
@@ -1116,6 +1244,45 @@ impl OverlayState {
         }
     }
 
+    fn apply_selected_annotation_style(&mut self) {
+        let Some(idx) = self.selected_index else {
+            return;
+        };
+        let Some(curr) = self.history.items().get(idx).cloned() else {
+            self.selected_index = None;
+            return;
+        };
+        let mon = self.active_monitor_for_selection();
+        let s = mon.scale() * self.ann_scale_factor();
+        let mut next = curr.clone();
+        match &mut next {
+            Annotation::Shape { kind, style, .. } => {
+                *kind = self.shape_kind;
+                *style = self.shape_style;
+            }
+            Annotation::Pen {
+                kind, stroke_width, ..
+            } => {
+                *kind = self.pen_kind;
+                *stroke_width = self.tool_sizes.pen_width(self.pen_kind, s);
+            }
+            Annotation::Text {
+                bold,
+                italic,
+                outline,
+                font_size,
+                ..
+            } => {
+                *bold = self.text_bold;
+                *italic = self.text_italic;
+                *outline = self.text_outline;
+                *font_size = self.tool_sizes.font_size(s);
+            }
+            _ => return,
+        }
+        let _ = self.history.replace_at(idx, next);
+    }
+
     fn apply_selected_annotation_color(&mut self, color: RgbaColor) {
         let Some(idx) = self.selected_index else {
             return;
@@ -1124,7 +1291,7 @@ impl OverlayState {
             self.selected_index = None;
             return;
         };
-        if curr.tool() == AnnotationTool::Mosaic {
+        if matches!(curr.tool(), AnnotationTool::Mosaic | AnnotationTool::Eraser) {
             return;
         }
         let next = curr.with_color(color);
@@ -1210,7 +1377,7 @@ impl OverlayState {
             self.prev_subbar_dirty = Some(
                 self.prev_subbar_dirty
                     .unwrap_or_default()
-                    .union(r.offset_by(-ox, -oy).inflate(24)),
+                    .union(r.offset_by(-ox, -oy).inflate(30)),
             );
         }
         if let Some(sel) = self.selection
@@ -1222,12 +1389,9 @@ impl OverlayState {
             let mon = self.active_monitor_for_selection();
             let tb = ToolbarLayout::compute(sel, mon);
             let sb = self.subbar_tool().map(|tool| {
-                SubBarLayout::compute(
-                    &tb,
-                    mon,
-                    tool == AnnotationTool::Mosaic,
-                    ANNOTATION_PALETTE.len(),
-                )
+                let kind = self.subbar_kind_for_tool(tool);
+                let anchor = Self::anchor_action_for_tool(tool);
+                SubBarLayout::compute(&tb, mon, kind, anchor, ANNOTATION_PALETTE.len())
             });
             self.toolbar_layout = Some(tb);
             self.subbar_layout = sb;
@@ -1404,15 +1568,22 @@ impl OverlayState {
             .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
 
         if let Some(ed) = &mut self.inline_text {
-            let font_changed = (ed.font_size - next_font_size).abs() > 0.05;
+            let font_changed = (ed.font_size - next_font_size).abs() > 0.05
+                || ed.bold != self.text_bold
+                || ed.italic != self.text_italic;
             let prev_very_light = ed.color.is_very_light();
             let color_changed = ed.color != next_color;
             ed.font_size = next_font_size;
             ed.ann_font_size = next_ann_font_size;
             ed.color = next_color;
+            ed.bold = self.text_bold;
+            ed.italic = self.text_italic;
+            ed.outline = self.text_outline;
 
             if !ed.hwnd.is_null() {
                 let fpx = next_font_size.round().clamp(9.0, 200.0) as i32;
+                let fw_weight = if ed.bold { 700 } else { 400 };
+                let fdw_italic = u32::from(ed.italic);
                 if font_changed {
                     let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
                     // SAFETY: Assigns replacement GDI HFONT with `bRepaint = 0` to eliminate flicker,
@@ -1423,8 +1594,8 @@ impl OverlayState {
                             0,
                             0,
                             0,
-                            400,
-                            0,
+                            fw_weight,
+                            fdw_italic,
                             0,
                             0,
                             1, // DEFAULT_CHARSET
@@ -1468,8 +1639,14 @@ impl OverlayState {
                 let text = ed.read_text();
                 let avail_inner_w =
                     compute_inline_text_wrap_width(ed.anchor_x, selection, max_wrap_cap);
-                let line_h = measure_font_line_height(fpx, false);
-                let (tw, th) = measure_text_edit_control(&text, fpx, false, Some(avail_inner_w));
+                let line_h = measure_font_line_height_styled(fpx, ed.bold, ed.italic);
+                let (tw, th) = measure_text_edit_control_styled(
+                    &text,
+                    fpx,
+                    ed.bold,
+                    ed.italic,
+                    Some(avail_inner_w),
+                );
                 let bounds = compute_inline_text_bounds(
                     ed.anchor_x,
                     ed.anchor_y,
@@ -1530,8 +1707,14 @@ impl OverlayState {
             let text = ed.read_text();
             let avail_inner_w =
                 compute_inline_text_wrap_width(ed.anchor_x, selection, max_wrap_cap);
-            let line_h = measure_font_line_height(fpx, false);
-            let (tw, th) = measure_text_edit_control(&text, fpx, false, Some(avail_inner_w));
+            let line_h = measure_font_line_height_styled(fpx, ed.bold, ed.italic);
+            let (tw, th) = measure_text_edit_control_styled(
+                &text,
+                fpx,
+                ed.bold,
+                ed.italic,
+                Some(avail_inner_w),
+            );
             let bounds = compute_inline_text_bounds(
                 ed.anchor_x,
                 ed.anchor_y,
@@ -1585,10 +1768,10 @@ impl OverlayState {
         if steps == 0 {
             return;
         }
-        let _ = self.tool_sizes.step_by(tool, steps);
+        let _ = self.tool_sizes.step_by(tool, self.pen_kind, steps);
         if tool == AnnotationTool::Text && self.inline_text.is_some() {
             self.sync_inline_text_style();
-            self.show_size_hud(self.tool_sizes.hud_label(tool));
+            self.show_size_hud(self.tool_sizes.hud_label(tool, self.pen_kind));
             let mut dirty = self
                 .prev_size_hud_dirty
                 .unwrap_or_default()
@@ -1596,7 +1779,7 @@ impl OverlayState {
             if let Some(sb) = &self.subbar_layout {
                 let ox = self.capture.virtual_bounds.left;
                 let oy = self.capture.virtual_bounds.top;
-                dirty = dirty.union(sb.bar_rect.offset_by(-ox, -oy).inflate(24));
+                dirty = dirty.union(sb.bar_rect.offset_by(-ox, -oy).inflate(30));
             }
             if !dirty.is_empty() {
                 self.request_redraw_local_rect(dirty);
@@ -1605,7 +1788,7 @@ impl OverlayState {
             if self.selected_annotation_tool() == Some(tool) {
                 self.apply_selected_annotation_size(true);
             }
-            self.show_size_hud(self.tool_sizes.hud_label(tool));
+            self.show_size_hud(self.tool_sizes.hud_label(tool, self.pen_kind));
             self.request_redraw();
         }
     }
@@ -1743,6 +1926,7 @@ impl OverlayState {
             self.prev_cursor_preview_dirty,
             self.prev_selected_ann_dirty,
             self.prev_hover_text_dirty,
+            self.prev_hover_eraser_dirty,
             self.prev_draft_dirty,
         ]
         .into_iter()
@@ -1810,6 +1994,17 @@ impl OverlayState {
                     .ceil()
                     .max(10.0) as i32
             }
+            AnnotationTool::Eraser
+                if self.eraser_mode == EraserMode::Brush
+                    && matches!(
+                        self.mode,
+                        InteractionMode::Ready | InteractionMode::DrawingAnnotation
+                    ) =>
+            {
+                (self.tool_sizes.eraser_radius(s) + 6.0 * s)
+                    .ceil()
+                    .max(10.0) as i32
+            }
             AnnotationTool::Number
                 if self.mode == InteractionMode::Ready && self.inline_text.is_none() =>
             {
@@ -1849,12 +2044,16 @@ impl OverlayState {
         let h = th + pad_y * 2;
         let margin = (8.0 * s).round() as i32;
 
-        let extra_clearance = if self.active_tool == Some(AnnotationTool::Mosaic) {
-            (self.tool_sizes.mosaic_brush_radius(s) * 0.72)
+        let extra_clearance = match self.active_tool {
+            Some(AnnotationTool::Mosaic) => (self.tool_sizes.mosaic_brush_radius(s) * 0.72)
                 .round()
-                .min(54.0 * s) as i32
-        } else {
-            0
+                .min(54.0 * s) as i32,
+            Some(AnnotationTool::Eraser) if self.eraser_mode == EraserMode::Brush => {
+                (self.tool_sizes.eraser_radius(s) * 0.72)
+                    .round()
+                    .min(54.0 * s) as i32
+            }
+            _ => 0,
         };
         let off_x = (14.0 * s).round() as i32 + extra_clearance;
         let off_y = (14.0 * s).round() as i32 + extra_clearance;
@@ -1912,6 +2111,9 @@ impl OverlayState {
             let origin = editor.ann_origin;
             let color = editor.color;
             let font_size = editor.ann_font_size;
+            let bold = editor.bold;
+            let italic = editor.italic;
+            let outline = editor.outline;
             drop(editor);
 
             match editing_index {
@@ -1928,6 +2130,9 @@ impl OverlayState {
                                 content: text,
                                 color,
                                 font_size,
+                                bold,
+                                italic,
+                                outline,
                             },
                         );
                         self.selected_index = Some(idx);
@@ -1940,6 +2145,9 @@ impl OverlayState {
                             content: text,
                             color,
                             font_size,
+                            bold,
+                            italic,
+                            outline,
                         });
                         self.selected_index = self.history.items().len().checked_sub(1);
                     }
@@ -1993,6 +2201,9 @@ impl OverlayState {
             "",
             color,
             font_size,
+            self.text_bold,
+            self.text_italic,
+            self.text_outline,
         );
     }
 
@@ -2005,6 +2216,9 @@ impl OverlayState {
             content,
             color,
             font_size,
+            bold,
+            italic,
+            outline,
         }) = self.history.items().get(index).cloned()
         else {
             return false;
@@ -2032,10 +2246,14 @@ impl OverlayState {
             &content,
             color,
             screen_font_size,
+            bold,
+            italic,
+            outline,
         );
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_inline_text_editor(
         &mut self,
         editing_index: Option<usize>,
@@ -2044,6 +2262,9 @@ impl OverlayState {
         initial_text: &str,
         color: RgbaColor,
         font_size: f32,
+        bold: bool,
+        italic: bool,
+        outline: bool,
     ) {
         if self.selection.is_none() {
             return;
@@ -2052,11 +2273,11 @@ impl OverlayState {
         let fpx = font_size.round().clamp(9.0, 200.0) as i32;
         let max_wrap_cap = self.max_inline_text_wrap_cap();
         let avail_inner_w = compute_inline_text_wrap_width(anchor_x, self.selection, max_wrap_cap);
-        let line_h = measure_font_line_height(fpx, false);
+        let line_h = measure_font_line_height_styled(fpx, bold, italic);
         let (tw, th) = if initial_text.is_empty() {
             ((140.0 * mon.scale()).round() as i32, line_h)
         } else {
-            measure_text_edit_control(initial_text, fpx, false, Some(avail_inner_w))
+            measure_text_edit_control_styled(initial_text, fpx, bold, italic, Some(avail_inner_w))
         };
         let bounds = compute_inline_text_bounds(
             anchor_x,
@@ -2076,6 +2297,8 @@ impl OverlayState {
 
         let class_edit: Vec<u16> = "EDIT\0".encode_utf16().collect();
         let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+        let fw_weight = if bold { 700 } else { 400 };
+        let fdw_italic = u32::from(italic);
 
         // SAFETY: Creates a child Win32 EDIT control owned by our overlay window for full native IME input.
         unsafe {
@@ -2103,8 +2326,8 @@ impl OverlayState {
                 0,
                 0,
                 0,
-                400,
-                0,
+                fw_weight,
+                fdw_italic,
                 0,
                 0,
                 1, // DEFAULT_CHARSET
@@ -2166,6 +2389,9 @@ impl OverlayState {
                 height: bounds.height,
                 color,
                 font_size,
+                bold,
+                italic,
+                outline,
             };
             if !initial_text.is_empty() {
                 Self::fit_inline_editor_to_actual_lines(
@@ -2201,6 +2427,7 @@ impl OverlayState {
                 .as_ref()
                 .is_some_and(|sb| sb.bar_rect.contains(vx, vy))
             || self.inline_text.is_some()
+            || self.active_tool == Some(AnnotationTool::Eraser)
         {
             return DoubleClickAction::None;
         }
@@ -2244,8 +2471,9 @@ impl OverlayState {
             let w = sv.pixmap.width();
             let h = sv.pixmap.height();
             let mut out = sv.pixmap.clone();
+            let clean_base = Some((&sv.pixmap, 0, 0));
             for ann in self.history.items() {
-                render_annotation(&mut out, ann, 0, 0, None);
+                render_annotation_with_base(&mut out, clean_base, ann, 0, 0, None);
             }
             let src = out.data();
             let mut rgba = Vec::with_capacity(src.len());
@@ -2291,11 +2519,13 @@ impl OverlayState {
     fn execute_action(&mut self, action: ToolbarAction) {
         self.last_single_click_stamp = None;
         match action {
-            ToolbarAction::ToolRect => self.toggle_tool(AnnotationTool::Rect),
+            ToolbarAction::ToolShape => self.toggle_tool(AnnotationTool::Shape),
             ToolbarAction::ToolArrow => self.toggle_tool(AnnotationTool::Arrow),
+            ToolbarAction::ToolPen => self.toggle_tool(AnnotationTool::Pen),
             ToolbarAction::ToolNumber => self.toggle_tool(AnnotationTool::Number),
-            ToolbarAction::ToolText => self.toggle_tool(AnnotationTool::Text),
             ToolbarAction::ToolMosaic => self.toggle_tool(AnnotationTool::Mosaic),
+            ToolbarAction::ToolText => self.toggle_tool(AnnotationTool::Text),
+            ToolbarAction::ToolEraser => self.toggle_tool(AnnotationTool::Eraser),
             ToolbarAction::Undo => {
                 self.commit_inline_text();
                 let prev_tool = self.selected_annotation_tool();
@@ -2380,11 +2610,14 @@ impl OverlayState {
         self.commit_inline_text();
         self.wheel_accum.reset();
         self.clear_size_hud();
+        self.hovered_eraser_index = None;
         if self.active_tool == Some(tool) {
             self.active_tool = None;
         } else {
             self.active_tool = Some(tool);
-            if self.selected_annotation_tool().is_some_and(|t| t != tool) {
+            if tool == AnnotationTool::Eraser
+                || self.selected_annotation_tool().is_some_and(|t| t != tool)
+            {
                 self.selected_index = None;
             }
         }
@@ -2450,10 +2683,62 @@ impl OverlayState {
     fn handle_subbar_click(&mut self, item: SubBarItem) {
         self.last_single_click_stamp = None;
         let target_tool = self.subbar_tool();
+        let mut recompute = false;
         match item {
+            SubBarItem::ShapeRect => {
+                self.shape_kind = ShapeKind::Rect;
+                if self.selected_annotation_tool() == Some(AnnotationTool::Shape) {
+                    self.apply_selected_annotation_style();
+                }
+            }
+            SubBarItem::ShapeEllipse => {
+                self.shape_kind = ShapeKind::Ellipse;
+                if self.selected_annotation_tool() == Some(AnnotationTool::Shape) {
+                    self.apply_selected_annotation_style();
+                }
+            }
+            SubBarItem::ShapeOutline => {
+                self.shape_style = ShapeStyle::Outline;
+                if self.selected_annotation_tool() == Some(AnnotationTool::Shape) {
+                    self.apply_selected_annotation_style();
+                }
+            }
+            SubBarItem::ShapeFilled => {
+                self.shape_style = ShapeStyle::Filled;
+                if self.selected_annotation_tool() == Some(AnnotationTool::Shape) {
+                    self.apply_selected_annotation_style();
+                }
+            }
+            SubBarItem::PenNormal => {
+                self.pen_kind = PenKind::Normal;
+                if self.selected_annotation_tool() == Some(AnnotationTool::Pen) {
+                    self.apply_selected_annotation_style();
+                }
+            }
+            SubBarItem::PenHighlighter => {
+                self.pen_kind = PenKind::Highlighter;
+                if self.selected_annotation_tool() == Some(AnnotationTool::Pen) {
+                    self.apply_selected_annotation_style();
+                }
+            }
+            SubBarItem::EraserBrush => {
+                if self.eraser_mode != EraserMode::Brush {
+                    self.eraser_mode = EraserMode::Brush;
+                    self.hovered_eraser_index = None;
+                    recompute = true;
+                }
+            }
+            SubBarItem::EraserObject => {
+                if self.eraser_mode != EraserMode::Object {
+                    self.eraser_mode = EraserMode::Object;
+                    self.hovered_eraser_index = None;
+                    recompute = true;
+                }
+            }
             SubBarItem::SizeSmall => {
                 if let Some(tool) = target_tool {
-                    self.tool_sizes.apply_preset(tool, SizePreset::Small);
+                    self.tool_sizes
+                        .apply_preset(tool, self.pen_kind, SizePreset::Small);
                     self.wheel_accum.reset();
                     if self.selected_annotation_tool() == Some(tool) && self.inline_text.is_none() {
                         self.apply_selected_annotation_size(false);
@@ -2462,7 +2747,8 @@ impl OverlayState {
             }
             SubBarItem::SizeMedium => {
                 if let Some(tool) = target_tool {
-                    self.tool_sizes.apply_preset(tool, SizePreset::Medium);
+                    self.tool_sizes
+                        .apply_preset(tool, self.pen_kind, SizePreset::Medium);
                     self.wheel_accum.reset();
                     if self.selected_annotation_tool() == Some(tool) && self.inline_text.is_none() {
                         self.apply_selected_annotation_size(false);
@@ -2471,7 +2757,8 @@ impl OverlayState {
             }
             SubBarItem::SizeLarge => {
                 if let Some(tool) = target_tool {
-                    self.tool_sizes.apply_preset(tool, SizePreset::Large);
+                    self.tool_sizes
+                        .apply_preset(tool, self.pen_kind, SizePreset::Large);
                     self.wheel_accum.reset();
                     if self.selected_annotation_tool() == Some(tool) && self.inline_text.is_none() {
                         self.apply_selected_annotation_size(false);
@@ -2480,6 +2767,50 @@ impl OverlayState {
             }
             SubBarItem::MosaicPixelate => self.mosaic_mode = MosaicMode::Pixelate,
             SubBarItem::MosaicBlur => self.mosaic_mode = MosaicMode::Blur,
+            SubBarItem::TextBold => {
+                self.text_bold = !self.text_bold;
+                if self.inline_text.is_none()
+                    && self.selected_annotation_tool() == Some(AnnotationTool::Text)
+                {
+                    self.apply_selected_annotation_style();
+                }
+            }
+            SubBarItem::TextItalic => {
+                self.text_italic = !self.text_italic;
+                if self.inline_text.is_none()
+                    && self.selected_annotation_tool() == Some(AnnotationTool::Text)
+                {
+                    self.apply_selected_annotation_style();
+                }
+            }
+            SubBarItem::TextOutline => {
+                self.text_outline = !self.text_outline;
+                if self.inline_text.is_none()
+                    && self.selected_annotation_tool() == Some(AnnotationTool::Text)
+                {
+                    self.apply_selected_annotation_style();
+                }
+            }
+            SubBarItem::FontSizeMinus => {
+                if self
+                    .tool_sizes
+                    .step_by(AnnotationTool::Text, self.pen_kind, -1)
+                    && self.inline_text.is_none()
+                    && self.selected_annotation_tool() == Some(AnnotationTool::Text)
+                {
+                    self.apply_selected_annotation_size(false);
+                }
+            }
+            SubBarItem::FontSizePlus => {
+                if self
+                    .tool_sizes
+                    .step_by(AnnotationTool::Text, self.pen_kind, 1)
+                    && self.inline_text.is_none()
+                    && self.selected_annotation_tool() == Some(AnnotationTool::Text)
+                {
+                    self.apply_selected_annotation_size(false);
+                }
+            }
             SubBarItem::Color(idx) => {
                 if idx < ANNOTATION_PALETTE.len() {
                     self.color_idx = idx;
@@ -2489,7 +2820,19 @@ impl OverlayState {
                 }
             }
         }
+        if recompute {
+            self.recompute_bars();
+        }
         self.sync_inline_text_style();
+        // Keep keyboard caret active inside the inline text box when clicking style buttons.
+        if let Some(ed) = &self.inline_text
+            && !ed.hwnd.is_null()
+        {
+            // SAFETY: Valid live child EDIT control.
+            unsafe {
+                SetFocus(ed.hwnd);
+            }
+        }
         self.request_redraw();
     }
 
@@ -2606,11 +2949,19 @@ impl OverlayState {
 
             let sel_origin_x = ox + local.left;
             let sel_origin_y = oy + local.top;
+            let clean_base = Some((&self.capture.base_pixmap, ox, oy));
             for (idx, ann) in self.history.items().iter().enumerate() {
                 if Some(idx) == target_key.excluded_index {
                     continue;
                 }
-                render_annotation(&mut cache_pixmap, ann, sel_origin_x, sel_origin_y, None);
+                render_annotation_with_base(
+                    &mut cache_pixmap,
+                    clean_base,
+                    ann,
+                    sel_origin_x,
+                    sel_origin_y,
+                    None,
+                );
             }
         }
 
@@ -2623,18 +2974,32 @@ impl OverlayState {
         Some(0)
     }
 
-    /// Incrementally advances the in-progress `Annotation::Mosaic` draft canvas by only the newly
-    /// appended stroke segment(s). Returns the frame-local dirty rectangle modified, if any.
+    /// Incrementally advances the in-progress `Annotation::Mosaic` or `Annotation::Eraser`
+    /// draft canvas by only the newly appended stroke segment(s).
+    /// Returns the frame-local dirty rectangle modified, if any.
     fn advance_draft_mosaic_cache(&mut self, sel: ScreenRect) -> Option<ScreenRect> {
-        let Some(Annotation::Mosaic {
-            mode,
-            brush_radius,
-            block_size,
-            points,
-        }) = self.active_draft.clone()
-        else {
-            self.draft_mosaic_cache = None;
-            return None;
+        let (kind, brush_radius, points) = match &self.active_draft {
+            Some(Annotation::Mosaic {
+                mode,
+                brush_radius,
+                block_size,
+                points,
+            }) => (
+                DraftPixelKind::Mosaic {
+                    mode: *mode,
+                    block_size: *block_size,
+                },
+                *brush_radius,
+                points.clone(),
+            ),
+            Some(Annotation::Eraser {
+                brush_radius,
+                points,
+            }) => (DraftPixelKind::Eraser, *brush_radius, points.clone()),
+            _ => {
+                self.draft_mosaic_cache = None;
+                return None;
+            }
         };
         if points.is_empty() {
             return None;
@@ -2648,9 +3013,8 @@ impl OverlayState {
 
         let needs_init = !self.draft_mosaic_cache.as_ref().is_some_and(|dc| {
             dc.key == target_key
-                && dc.mode == mode
+                && dc.kind == kind
                 && (dc.brush_radius - brush_radius).abs() < 1e-3
-                && dc.block_size == block_size
                 && dc.processed_points <= points.len()
         });
 
@@ -2669,18 +3033,18 @@ impl OverlayState {
                 slice
                     .data_mut()
                     .copy_from_slice(&sv.pixmap.data()[src_off..src_off + copy_bytes]);
+                let clean_base = Some((&sv.pixmap, 0, 0));
                 for (idx, ann) in self.history.items().iter().enumerate() {
                     if Some(idx) == target_key.excluded_index {
                         continue;
                     }
-                    render_annotation(&mut slice, ann, 0, vis_y0, None);
+                    render_annotation_with_base(&mut slice, clean_base, ann, 0, vis_y0, None);
                 }
                 let draft_pixmap = slice.clone();
                 self.draft_mosaic_cache = Some(DraftMosaicCache {
                     key: target_key,
-                    mode,
+                    kind,
                     brush_radius,
-                    block_size,
                     origin_x: 0,
                     origin_y: vis_y0,
                     stitched_source: Some(slice),
@@ -2691,9 +3055,8 @@ impl OverlayState {
                 let draft_pixmap = cache.pixmap.clone();
                 self.draft_mosaic_cache = Some(DraftMosaicCache {
                     key: target_key,
-                    mode,
+                    kind,
                     brush_radius,
-                    block_size,
                     origin_x: ox + local.left,
                     origin_y: oy + local.top,
                     stitched_source: None,
@@ -2707,40 +3070,63 @@ impl OverlayState {
         if dc.processed_points >= points.len() {
             return None;
         }
-        let source_ref = if let Some(src) = &dc.stitched_source {
-            src
-        } else {
-            &self.committed_sel_cache.as_ref()?.pixmap
+        let dst_bounds = ScreenRect::new(
+            0,
+            0,
+            dc.draft_pixmap.width() as i32,
+            dc.draft_pixmap.height() as i32,
+        );
+        let mut modified = ScreenRect::default();
+
+        let apply_seg = |dc: &mut DraftMosaicCache, seg: &[(f32, f32)]| -> Option<ScreenRect> {
+            match dc.kind {
+                DraftPixelKind::Mosaic { mode, block_size } => {
+                    let source_ref = if let Some(src) = &dc.stitched_source {
+                        src
+                    } else {
+                        &self.committed_sel_cache.as_ref()?.pixmap
+                    };
+                    apply_mosaic_segment_from_source(
+                        source_ref,
+                        &mut dc.draft_pixmap,
+                        mode,
+                        dc.brush_radius,
+                        block_size,
+                        seg,
+                        dc.origin_x,
+                        dc.origin_y,
+                    )
+                }
+                DraftPixelKind::Eraser => {
+                    let (clean_pm, base_ox, base_oy) = if let Some(sv) = &self.stitched_view {
+                        (&sv.pixmap, 0, 0)
+                    } else {
+                        (&self.capture.base_pixmap, ox, oy)
+                    };
+                    apply_eraser_stroke_from_base(
+                        clean_pm,
+                        base_ox,
+                        base_oy,
+                        &mut dc.draft_pixmap,
+                        dc.brush_radius,
+                        seg,
+                        dc.origin_x,
+                        dc.origin_y,
+                        dst_bounds,
+                    )
+                }
+            }
         };
 
-        let mut modified = ScreenRect::default();
         if dc.processed_points == 0 {
-            if let Some(r) = apply_mosaic_segment_from_source(
-                source_ref,
-                &mut dc.draft_pixmap,
-                dc.mode,
-                dc.brush_radius,
-                dc.block_size,
-                &points[0..1],
-                dc.origin_x,
-                dc.origin_y,
-            ) {
+            if let Some(r) = apply_seg(dc, &points[0..1]) {
                 modified = modified.union(r);
             }
             dc.processed_points = 1;
         }
         while dc.processed_points < points.len() {
             let i = dc.processed_points;
-            if let Some(r) = apply_mosaic_segment_from_source(
-                source_ref,
-                &mut dc.draft_pixmap,
-                dc.mode,
-                dc.brush_radius,
-                dc.block_size,
-                &points[i - 1..=i],
-                dc.origin_x,
-                dc.origin_y,
-            ) {
+            if let Some(r) = apply_seg(dc, &points[i - 1..=i]) {
                 modified = modified.union(r);
             }
             dc.processed_points = i + 1;
@@ -2768,7 +3154,7 @@ impl OverlayState {
         let s = self.active_monitor_for_selection().scale();
         let pad = (16.0 * s).ceil() as i32;
         match ann {
-            Annotation::Rect {
+            Annotation::Shape {
                 rect, stroke_width, ..
             } => {
                 let (x0, y0) = self.ann_to_local_f32(rect.left as f32, rect.top as f32);
@@ -2803,14 +3189,45 @@ impl OverlayState {
                     .inflate(sp),
                 )
             }
+            Annotation::Pen {
+                stroke_width,
+                points,
+                ..
+            } => {
+                if points.is_empty() {
+                    return None;
+                }
+                let mut acc = ScreenRect::default();
+                let sp = (stroke_width
+                    * 0.65
+                    * if let Some(sv) = &self.stitched_view {
+                        sv.view_scale
+                    } else {
+                        1.0
+                    })
+                .ceil() as i32
+                    + pad;
+                for &(ax, ay) in points {
+                    let (lx, ly) = self.ann_to_local_f32(ax, ay);
+                    acc = acc.union(ScreenRect::new(
+                        lx.floor() as i32 - sp,
+                        ly.floor() as i32 - sp,
+                        lx.ceil() as i32 + sp,
+                        ly.ceil() as i32 + sp,
+                    ));
+                }
+                Some(acc)
+            }
             Annotation::Text {
                 origin,
                 content,
                 font_size,
+                bold,
+                italic,
                 ..
             } => {
                 let max_w = text_max_width_for_clip(*origin, self.annotation_clip_rect());
-                let b = text_annotation_bounds(*origin, content, *font_size, max_w);
+                let b = text_annotation_bounds(*origin, content, *font_size, *bold, *italic, max_w);
                 let (x0, y0) = self.ann_to_local_f32(b.left as f32, b.top as f32);
                 let (x1, y1) = self.ann_to_local_f32(b.right as f32, b.bottom as f32);
                 Some(
@@ -2842,6 +3259,10 @@ impl OverlayState {
                 brush_radius,
                 points,
                 ..
+            }
+            | Annotation::Eraser {
+                brush_radius,
+                points,
             } => {
                 if points.is_empty() {
                     return None;
@@ -3088,7 +3509,7 @@ impl OverlayState {
         let cur_sb_dirty = self.subbar_layout.as_ref().map(|sb| {
             sb.bar_rect
                 .offset_by(-ox, -oy)
-                .inflate((22.0 * s).round() as i32)
+                .inflate((30.0 * s).round() as i32)
         });
         let cur_tooltip_dirty = self
             .toolbar_layout
@@ -3135,8 +3556,16 @@ impl OverlayState {
             })
             .and_then(|idx| self.history.items().get(idx))
             .and_then(|ann| self.annotation_dirty_rect_local(ann));
+        let cur_hover_eraser_dirty = self
+            .hovered_eraser_index
+            .filter(|_| {
+                self.active_tool == Some(AnnotationTool::Eraser)
+                    && self.eraser_mode == EraserMode::Object
+            })
+            .and_then(|idx| self.history.items().get(idx))
+            .and_then(|ann| self.annotation_dirty_rect_local(ann));
         let cur_draft_dirty = match &self.active_draft {
-            Some(Annotation::Mosaic { .. }) => None, // Tracked per-segment via DraftMosaicCache
+            Some(Annotation::Mosaic { .. } | Annotation::Eraser { .. }) => None, // Tracked per-segment via DraftMosaicCache
             Some(ann) => self.annotation_dirty_rect_local(ann),
             None => None,
         };
@@ -3160,6 +3589,7 @@ impl OverlayState {
                 (self.prev_cursor_preview_dirty, cur_cursor_dirty),
                 (self.prev_selected_ann_dirty, cur_sel_ann_dirty),
                 (self.prev_hover_text_dirty, cur_hover_text_dirty),
+                (self.prev_hover_eraser_dirty, cur_hover_eraser_dirty),
                 (self.prev_draft_dirty, cur_draft_dirty),
             ] {
                 if prev_opt != cur_opt {
@@ -3197,6 +3627,7 @@ impl OverlayState {
                 cur_toast_dirty,
                 cur_sel_ann_dirty,
                 cur_hover_text_dirty,
+                cur_hover_eraser_dirty,
                 cur_draft_dirty,
             ]
             .into_iter()
@@ -3251,9 +3682,11 @@ impl OverlayState {
                 .clamp_to(ScreenRect::new(0, 0, vw, vh));
             if !local.is_empty() {
                 if self.selection.is_some() && !matches!(self.mode, InteractionMode::Hover) {
-                    let is_mosaic_draft =
-                        matches!(self.active_draft, Some(Annotation::Mosaic { .. }));
-                    if is_mosaic_draft {
+                    let is_pixel_draft = matches!(
+                        self.active_draft,
+                        Some(Annotation::Mosaic { .. } | Annotation::Eraser { .. })
+                    );
+                    if is_pixel_draft {
                         let _ = self.advance_draft_mosaic_cache(sel);
                     } else {
                         self.draft_mosaic_cache = None;
@@ -3412,8 +3845,8 @@ impl OverlayState {
                         }
                     }
 
-                    // Render in-progress non-Mosaic draft (`Rect` / `Arrow`) directly on top of cache.
-                    if !is_mosaic_draft
+                    // Render in-progress non-pixel draft (`Shape` / `Arrow` / `Pen`) directly on top of cache.
+                    if !is_pixel_draft
                         && cur_draft_dirty.is_some_and(|r| !dirty_local.intersect(r).is_empty())
                         && let Some(draft) = &self.active_draft
                     {
@@ -3482,6 +3915,12 @@ impl OverlayState {
                     // Faint hover border hint on existing text annotations (discoverability).
                     if cur_hover_text_dirty.is_some_and(|r| !dirty_local.intersect(r).is_empty()) {
                         self.render_hovered_text_hint();
+                    }
+
+                    // Soft red target outline when hovering an item with Object Eraser.
+                    if cur_hover_eraser_dirty.is_some_and(|r| !dirty_local.intersect(r).is_empty())
+                    {
+                        self.render_hovered_eraser_hint();
                     }
 
                     // Secondary-editing selection border & control handles (overlay-only, never exported).
@@ -3669,6 +4108,7 @@ impl OverlayState {
         self.prev_cursor_preview_dirty = cur_cursor_dirty;
         self.prev_selected_ann_dirty = cur_sel_ann_dirty;
         self.prev_hover_text_dirty = cur_hover_text_dirty;
+        self.prev_hover_eraser_dirty = cur_hover_eraser_dirty;
         self.prev_draft_dirty = cur_draft_dirty.or(cur_scrollbar_dirty);
         self.has_rendered_full = true;
 
@@ -3722,16 +4162,18 @@ impl OverlayState {
         };
         fill_rounded_rect(&mut self.frame_pixmap, lx, ly, w, h, radius, card_bg);
 
-        // Crisp 1px solid restrained border.
+        // Crisp 1px solid restrained border (subtle blue tint while dragging or when Outline `A` is active).
         let drag_active = self.hovered_inline_border
             || matches!(self.mode, InteractionMode::DraggingInlineText { .. });
         let border_color = if very_light_text {
             if drag_active {
-                Color::from_rgba8(96, 165, 250, 220)
+                Color::from_rgba8(96, 165, 250, 235)
+            } else if ed.outline {
+                Color::from_rgba8(147, 197, 253, 195)
             } else {
                 Color::from_rgba8(255, 255, 255, 118)
             }
-        } else if drag_active {
+        } else if drag_active || ed.outline {
             Color::from_rgba8(51, 112, 255, 185)
         } else {
             Color::from_rgba8(15, 23, 42, 89) // rgba(15, 23, 42, 0.35)
@@ -3817,6 +4259,8 @@ impl OverlayState {
             origin,
             content,
             font_size,
+            bold,
+            italic,
             ..
         }) = self.history.items().get(idx).cloned()
         else {
@@ -3824,7 +4268,7 @@ impl OverlayState {
         };
         let s = self.active_monitor_for_selection().scale();
         let max_w = text_max_width_for_clip(origin, self.annotation_clip_rect());
-        let bounds = text_annotation_bounds(origin, &content, font_size, max_w);
+        let bounds = text_annotation_bounds(origin, &content, font_size, bold, italic, max_w);
         let (lx0, ly0) = self.ann_to_local_f32(bounds.left as f32, bounds.top as f32);
         let (lx1, ly1) = self.ann_to_local_f32(bounds.right as f32, bounds.bottom as f32);
         stroke_rounded_rect(
@@ -3837,6 +4281,131 @@ impl OverlayState {
             (1.0 * s).max(1.0),
             Color::from_rgba8(15, 23, 42, 64),
         );
+    }
+
+    /// Highlights the target annotation under the cursor in `EraserMode::Object` with a restrained
+    /// crimson outline so users know unambiguously which item clicking will delete.
+    fn render_hovered_eraser_hint(&mut self) {
+        let Some(idx) = self.hovered_eraser_index else {
+            return;
+        };
+        let Some(ann) = self.history.items().get(idx).cloned() else {
+            return;
+        };
+        let s = self.active_monitor_for_selection().scale();
+        let red_stroke = Color::from_rgba8(220, 38, 38, 220);
+        let red_tint = Color::from_rgba8(254, 226, 226, 85);
+        let dash = StrokeDash::new(vec![4.0 * s, 3.0 * s], 0.0);
+
+        match ann {
+            Annotation::Shape {
+                kind: ShapeKind::Ellipse,
+                rect,
+                ..
+            } => {
+                let (lx0, ly0) = self.ann_to_local_f32(rect.left as f32, rect.top as f32);
+                let (lx1, ly1) = self.ann_to_local_f32(rect.right as f32, rect.bottom as f32);
+                if let Some(path) = build_ellipse_path(
+                    lx0 - 2.0,
+                    ly0 - 2.0,
+                    (lx1 - lx0).max(4.0) + 4.0,
+                    (ly1 - ly0).max(4.0) + 4.0,
+                ) {
+                    let mut fp = Paint::default();
+                    fp.set_color(red_tint);
+                    fp.anti_alias = true;
+                    self.frame_pixmap.fill_path(
+                        &path,
+                        &fp,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                    let mut rp = Paint::default();
+                    rp.set_color(red_stroke);
+                    rp.anti_alias = true;
+                    let st = Stroke {
+                        width: (1.75 * s).max(1.4),
+                        dash,
+                        ..Stroke::default()
+                    };
+                    self.frame_pixmap
+                        .stroke_path(&path, &rp, &st, Transform::identity(), None);
+                }
+            }
+            Annotation::NumberBadge { center, radius, .. } => {
+                let (cx, cy) = self.ann_to_local_f32(center.0, center.1);
+                let vr = if let Some(sv) = &self.stitched_view {
+                    radius * sv.view_scale
+                } else {
+                    radius
+                };
+                let mut pb = PathBuilder::new();
+                pb.push_circle(cx, cy, vr + 4.0 * s);
+                if let Some(p) = pb.finish() {
+                    let mut fp = Paint::default();
+                    fp.set_color(red_tint);
+                    fp.anti_alias = true;
+                    self.frame_pixmap.fill_path(
+                        &p,
+                        &fp,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                    let mut rp = Paint::default();
+                    rp.set_color(red_stroke);
+                    rp.anti_alias = true;
+                    let st = Stroke {
+                        width: (1.75 * s).max(1.4),
+                        dash,
+                        ..Stroke::default()
+                    };
+                    self.frame_pixmap
+                        .stroke_path(&p, &rp, &st, Transform::identity(), None);
+                }
+            }
+            other => {
+                if let Some(local_box) = self.annotation_dirty_rect_local(&other) {
+                    let inset = (12.0 * s).round() as i32;
+                    let r = local_box.inflate(-inset.min(local_box.width() / 4));
+                    if r.width() >= 4 && r.height() >= 4 {
+                        fill_rounded_rect(
+                            &mut self.frame_pixmap,
+                            r.left as f32,
+                            r.top as f32,
+                            r.width() as f32,
+                            r.height() as f32,
+                            4.0 * s,
+                            red_tint,
+                        );
+                        if let Some(path) = build_rounded_rect_path(
+                            r.left as f32,
+                            r.top as f32,
+                            r.width() as f32,
+                            r.height() as f32,
+                            4.0 * s,
+                        ) {
+                            let mut rp = Paint::default();
+                            rp.set_color(red_stroke);
+                            rp.anti_alias = true;
+                            let st = Stroke {
+                                width: (1.5 * s).max(1.25),
+                                dash,
+                                ..Stroke::default()
+                            };
+                            self.frame_pixmap.stroke_path(
+                                &path,
+                                &rp,
+                                &st,
+                                Transform::identity(),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Draws crisp Snipaste-style selection border and drag handles for the currently selected
@@ -3901,7 +4470,7 @@ impl OverlayState {
                 draw_handle(&mut self.frame_pixmap, sx, sy, hr);
                 draw_handle(&mut self.frame_pixmap, ex, ey, hr);
             }
-            Annotation::Rect { rect, .. } => {
+            Annotation::Shape { rect, .. } => {
                 let (lx0, ly0) = self.ann_to_local_f32(rect.left as f32, rect.top as f32);
                 let (lx1, ly1) = self.ann_to_local_f32(rect.right as f32, rect.bottom as f32);
                 let rw = (lx1 - lx0).max(1.0);
@@ -3927,14 +4496,56 @@ impl OverlayState {
                     draw_handle(&mut self.frame_pixmap, hx, hy, hr);
                 }
             }
+            Annotation::Pen {
+                points,
+                stroke_width,
+                ..
+            } => {
+                if !points.is_empty() {
+                    let mut min_x = points[0].0;
+                    let mut max_x = points[0].0;
+                    let mut min_y = points[0].1;
+                    let mut max_y = points[0].1;
+                    for &(px, py) in &points {
+                        min_x = min_x.min(px);
+                        max_x = max_x.max(px);
+                        min_y = min_y.min(py);
+                        max_y = max_y.max(py);
+                    }
+                    let pad = (stroke_width * 0.5).max(4.0);
+                    let (lx0, ly0) = self.ann_to_local_f32(min_x - pad, min_y - pad);
+                    let (lx1, ly1) = self.ann_to_local_f32(max_x + pad, max_y + pad);
+                    if let Some(path) = build_rounded_rect_path(
+                        lx0,
+                        ly0,
+                        (lx1 - lx0).max(8.0),
+                        (ly1 - ly0).max(8.0),
+                        3.0 * s,
+                    ) {
+                        let mut p = Paint::default();
+                        p.set_color(Color::from_rgba8(51, 112, 255, 175));
+                        p.anti_alias = true;
+                        let st = Stroke {
+                            width: (1.25 * s).max(1.0),
+                            dash,
+                            ..Stroke::default()
+                        };
+                        self.frame_pixmap
+                            .stroke_path(&path, &p, &st, Transform::identity(), None);
+                    }
+                }
+            }
             Annotation::Text {
                 origin,
                 content,
                 font_size,
+                bold,
+                italic,
                 ..
             } => {
                 let max_w = text_max_width_for_clip(origin, self.annotation_clip_rect());
-                let bounds = text_annotation_bounds(origin, &content, font_size, max_w);
+                let bounds =
+                    text_annotation_bounds(origin, &content, font_size, bold, italic, max_w);
                 let (lx0, ly0) = self.ann_to_local_f32(bounds.left as f32, bounds.top as f32);
                 let (lx1, ly1) = self.ann_to_local_f32(bounds.right as f32, bounds.bottom as f32);
                 let bw = (lx1 - lx0).max(12.0);
@@ -4023,7 +4634,7 @@ impl OverlayState {
                     }
                 }
             }
-            Annotation::Mosaic { .. } => {}
+            Annotation::Mosaic { .. } | Annotation::Eraser { .. } => {}
         }
     }
 
@@ -4105,7 +4716,7 @@ impl OverlayState {
             bw,
             bh,
             radius,
-            Color::from_rgba8(255, 255, 255, 248),
+            Color::from_rgba8(255, 255, 255, 247),
         );
         stroke_rounded_rect(
             &mut self.frame_pixmap,
@@ -4115,10 +4726,10 @@ impl OverlayState {
             bh - 1.0,
             radius,
             (1.0 * s).max(1.0),
-            Color::from_rgba8(203, 213, 225, 230),
+            Color::from_rgba8(203, 213, 225, 238),
         );
 
-        // 1px vertical group dividers.
+        // 1px vertical group dividers (#E2E8F0).
         let mut div_paint = Paint::default();
         div_paint.set_color(Color::from_rgba8(226, 232, 240, 255));
         for &(dx, dt, db) in &tb.dividers {
@@ -4138,11 +4749,13 @@ impl OverlayState {
         for btn in &tb.buttons {
             let is_hovered = self.hovered_action == Some(btn.action);
             let is_active = match btn.action {
-                ToolbarAction::ToolRect => self.active_tool == Some(AnnotationTool::Rect),
+                ToolbarAction::ToolShape => self.active_tool == Some(AnnotationTool::Shape),
                 ToolbarAction::ToolArrow => self.active_tool == Some(AnnotationTool::Arrow),
+                ToolbarAction::ToolPen => self.active_tool == Some(AnnotationTool::Pen),
                 ToolbarAction::ToolNumber => self.active_tool == Some(AnnotationTool::Number),
-                ToolbarAction::ToolText => self.active_tool == Some(AnnotationTool::Text),
                 ToolbarAction::ToolMosaic => self.active_tool == Some(AnnotationTool::Mosaic),
+                ToolbarAction::ToolText => self.active_tool == Some(AnnotationTool::Text),
+                ToolbarAction::ToolEraser => self.active_tool == Some(AnnotationTool::Eraser),
                 _ => false,
             };
             let is_disabled = match btn.action {
@@ -4185,6 +4798,20 @@ impl OverlayState {
                         btn_r,
                         Color::from_rgba8(235, 241, 255, 255),
                     );
+                    // Crisp 2px bottom brand-blue short indicator bar for instant active state clarity.
+                    let ind_w = 12.0 * s;
+                    let ind_h = (2.0 * s).max(2.0);
+                    let ind_x = rx + (rw - ind_w) * 0.5;
+                    let ind_y = ry + rh - ind_h - (2.0 * s);
+                    fill_rounded_rect(
+                        &mut self.frame_pixmap,
+                        ind_x,
+                        ind_y,
+                        ind_w,
+                        ind_h,
+                        ind_h * 0.5,
+                        Color::from_rgba8(51, 112, 255, 255),
+                    );
                 } else if is_hovered && !is_disabled {
                     let hover_bg = if btn.action == ToolbarAction::Cancel {
                         Color::from_rgba8(254, 226, 226, 255)
@@ -4195,7 +4822,7 @@ impl OverlayState {
                 }
 
                 let icon_color = if is_disabled {
-                    Color::from_rgba8(148, 163, 184, 115)
+                    Color::from_rgba8(148, 163, 184, 175)
                 } else if is_active {
                     Color::from_rgba8(51, 112, 255, 255)
                 } else if btn.action == ToolbarAction::Cancel && is_hovered {
@@ -4214,7 +4841,7 @@ impl OverlayState {
                 );
             }
 
-            if is_hovered {
+            if is_hovered && !is_disabled {
                 hovered_btn_rect = Some((btn.action, btn.rect));
             }
         }
@@ -4237,32 +4864,23 @@ impl OverlayState {
         let by = (sb.bar_rect.top - oy) as f32;
         let bw = sb.bar_rect.width() as f32;
         let bh = sb.bar_rect.height() as f32;
-        let radius = 8.0 * s;
+        let radius = 10.0 * s;
 
-        draw_floating_shadow(&mut self.frame_pixmap, bx, by, bw, bh, radius, s);
-        fill_rounded_rect(
+        draw_subbar_pill_with_pointer(
             &mut self.frame_pixmap,
             bx,
             by,
             bw,
             bh,
             radius,
-            Color::from_rgba8(255, 255, 255, 248),
-        );
-        stroke_rounded_rect(
-            &mut self.frame_pixmap,
-            bx + 0.5,
-            by + 0.5,
-            bw - 1.0,
-            bh - 1.0,
-            radius,
-            (1.0 * s).max(1.0),
-            Color::from_rgba8(203, 213, 225, 230),
+            (sb.pointer_x - ox) as f32,
+            sb.pointer_on_top,
+            s,
         );
 
-        if let Some((dx, dt, db)) = sb.divider {
-            let mut div_paint = Paint::default();
-            div_paint.set_color(Color::from_rgba8(226, 232, 240, 255));
+        let mut div_paint = Paint::default();
+        div_paint.set_color(Color::from_rgba8(226, 232, 240, 255));
+        for &(dx, dt, db) in &sb.dividers {
             if let Some(r) = tiny_skia::Rect::from_xywh(
                 (dx - ox) as f32,
                 (dt - oy) as f32,
@@ -4274,7 +4892,20 @@ impl OverlayState {
             }
         }
 
+        let active_bg = Color::from_rgba8(235, 241, 255, 255);
+        let hover_bg = Color::from_rgba8(241, 245, 249, 255);
+        let brand_blue = Color::from_rgba8(51, 112, 255, 255);
+        let slate_icon = Color::from_rgba8(51, 65, 85, 255);
         let font_px = (11.5 * s).round() as i32;
+        let draw_btn_bg =
+            |pm: &mut Pixmap, rx: f32, ry: f32, rw: f32, rh: f32, active: bool, hovered: bool| {
+                if active {
+                    fill_rounded_rect(pm, rx, ry, rw, rh, 6.0 * s, active_bg);
+                } else if hovered {
+                    fill_rounded_rect(pm, rx, ry, rw, rh, 6.0 * s, hover_bg);
+                }
+            };
+
         for (item, rect) in &sb.items {
             let rx = (rect.left - ox) as f32;
             let ry = (rect.top - oy) as f32;
@@ -4285,88 +4916,67 @@ impl OverlayState {
             let hovered = self.hovered_subbar == Some(*item);
 
             match *item {
-                SubBarItem::SizeSmall | SubBarItem::SizeMedium | SubBarItem::SizeLarge => {
-                    let preset = match *item {
-                        SubBarItem::SizeSmall => SizePreset::Small,
-                        SubBarItem::SizeMedium => SizePreset::Medium,
-                        _ => SizePreset::Large,
+                SubBarItem::ShapeRect
+                | SubBarItem::ShapeEllipse
+                | SubBarItem::ShapeOutline
+                | SubBarItem::ShapeFilled
+                | SubBarItem::PenNormal
+                | SubBarItem::PenHighlighter
+                | SubBarItem::MosaicPixelate
+                | SubBarItem::MosaicBlur
+                | SubBarItem::FontSizeMinus
+                | SubBarItem::FontSizePlus => {
+                    let (active, icon) = match *item {
+                        SubBarItem::ShapeRect => {
+                            (self.shape_kind == ShapeKind::Rect, SubBarIcon::RectOutline)
+                        }
+                        SubBarItem::ShapeEllipse => (
+                            self.shape_kind == ShapeKind::Ellipse,
+                            SubBarIcon::EllipseOutline,
+                        ),
+                        SubBarItem::ShapeOutline => (
+                            self.shape_style == ShapeStyle::Outline,
+                            SubBarIcon::StyleOutline,
+                        ),
+                        SubBarItem::ShapeFilled => (
+                            self.shape_style == ShapeStyle::Filled,
+                            SubBarIcon::StyleFilled,
+                        ),
+                        SubBarItem::PenNormal => {
+                            (self.pen_kind == PenKind::Normal, SubBarIcon::PenBrush)
+                        }
+                        SubBarItem::PenHighlighter => (
+                            self.pen_kind == PenKind::Highlighter,
+                            SubBarIcon::Highlighter,
+                        ),
+                        SubBarItem::MosaicPixelate => (
+                            self.mosaic_mode == MosaicMode::Pixelate,
+                            SubBarIcon::MosaicPixelate,
+                        ),
+                        SubBarItem::MosaicBlur => {
+                            (self.mosaic_mode == MosaicMode::Blur, SubBarIcon::MosaicBlur)
+                        }
+                        SubBarItem::FontSizeMinus => (false, SubBarIcon::StepMinus),
+                        _ => (false, SubBarIcon::StepPlus),
                     };
-                    let active = self
-                        .subbar_tool()
-                        .map(|t| self.tool_sizes.nearest_preset(t))
-                        == Some(preset);
-                    if active {
-                        fill_rounded_rect(
-                            &mut self.frame_pixmap,
-                            rx,
-                            ry,
-                            rw,
-                            rh,
-                            5.0 * s,
-                            Color::from_rgba8(235, 241, 255, 255),
-                        );
-                    } else if hovered {
-                        fill_rounded_rect(
-                            &mut self.frame_pixmap,
-                            rx,
-                            ry,
-                            rw,
-                            rh,
-                            5.0 * s,
-                            Color::from_rgba8(241, 245, 249, 255),
-                        );
-                    }
-                    let dot_r = match preset {
-                        SizePreset::Small => 2.6 * s,
-                        SizePreset::Medium => 4.2 * s,
-                        SizePreset::Large => 6.0 * s,
-                    };
-                    let mut pb = PathBuilder::new();
-                    pb.push_circle(cx, cy, dot_r);
-                    if let Some(p) = pb.finish() {
-                        let mut paint = Paint::default();
-                        paint.set_color(if active {
-                            Color::from_rgba8(51, 112, 255, 255)
-                        } else {
-                            Color::from_rgba8(71, 85, 105, 255)
-                        });
-                        paint.anti_alias = true;
-                        self.frame_pixmap.fill_path(
-                            &p,
-                            &paint,
-                            FillRule::Winding,
-                            Transform::identity(),
-                            None,
-                        );
-                    }
+                    draw_btn_bg(&mut self.frame_pixmap, rx, ry, rw, rh, active, hovered);
+                    draw_subbar_icon(
+                        &mut self.frame_pixmap,
+                        icon,
+                        *rect,
+                        ox,
+                        oy,
+                        s,
+                        if active { brand_blue } else { slate_icon },
+                    );
                 }
-                SubBarItem::MosaicPixelate | SubBarItem::MosaicBlur => {
-                    let is_pix = *item == SubBarItem::MosaicPixelate;
-                    let active = (is_pix && self.mosaic_mode == MosaicMode::Pixelate)
-                        || (!is_pix && self.mosaic_mode == MosaicMode::Blur);
-                    if active {
-                        fill_rounded_rect(
-                            &mut self.frame_pixmap,
-                            rx,
-                            ry,
-                            rw,
-                            rh,
-                            5.0 * s,
-                            Color::from_rgba8(235, 241, 255, 255),
-                        );
-                    } else if hovered {
-                        fill_rounded_rect(
-                            &mut self.frame_pixmap,
-                            rx,
-                            ry,
-                            rw,
-                            rh,
-                            5.0 * s,
-                            Color::from_rgba8(241, 245, 249, 255),
-                        );
-                    }
-                    let label = if is_pix { "像素" } else { "模糊" };
-                    let tc = if active {
+                SubBarItem::EraserBrush | SubBarItem::EraserObject => {
+                    let is_brush = *item == SubBarItem::EraserBrush;
+                    let active = (is_brush && self.eraser_mode == EraserMode::Brush)
+                        || (!is_brush && self.eraser_mode == EraserMode::Object);
+                    draw_btn_bg(&mut self.frame_pixmap, rx, ry, rw, rh, active, hovered);
+                    let fg_skia = if active { brand_blue } else { slate_icon };
+                    let fg_text = if active {
                         TextColor {
                             r: 51,
                             g: 112,
@@ -4381,36 +4991,183 @@ impl OverlayState {
                             a: 255,
                         }
                     };
+                    let icon = if is_brush {
+                        SubBarIcon::EraserSmudge
+                    } else {
+                        SubBarIcon::EraserObject
+                    };
+                    let icon_rect = ScreenRect::new(
+                        rect.left + (4.0 * s).round() as i32,
+                        rect.top,
+                        rect.left + (20.0 * s).round() as i32,
+                        rect.bottom,
+                    );
+                    draw_subbar_icon(
+                        &mut self.frame_pixmap,
+                        icon,
+                        icon_rect,
+                        ox,
+                        oy,
+                        s * 0.9,
+                        fg_skia,
+                    );
+                    let label = if is_brush { "涂抹" } else { "整项" };
+                    let text_left = rect.left + (20.0 * s).round() as i32 - ox;
+                    let text_w = (rect.width() - (22.0 * s).round() as i32).max(16);
                     draw_text_onto_pixmap(
                         &mut self.frame_pixmap,
                         label,
-                        rect.left - ox,
+                        text_left,
                         rect.top - oy,
                         font_px,
                         active,
-                        tc,
+                        fg_text,
                         None,
-                        Some((rect.width(), rect.height())),
+                        Some((text_w, rect.height())),
                     );
+                }
+                SubBarItem::TextBold | SubBarItem::TextItalic | SubBarItem::TextOutline => {
+                    let active = match *item {
+                        SubBarItem::TextBold => self.text_bold,
+                        SubBarItem::TextItalic => self.text_italic,
+                        _ => self.text_outline,
+                    };
+                    draw_btn_bg(&mut self.frame_pixmap, rx, ry, rw, rh, active, hovered);
+                    if *item == SubBarItem::TextItalic {
+                        draw_subbar_icon(
+                            &mut self.frame_pixmap,
+                            SubBarIcon::TextItalic,
+                            *rect,
+                            ox,
+                            oy,
+                            s,
+                            if active { brand_blue } else { slate_icon },
+                        );
+                    } else {
+                        let (ch, is_bold, is_outline) = match *item {
+                            SubBarItem::TextBold => ("B", true, false),
+                            _ => ("A", true, true),
+                        };
+                        let tc = if active {
+                            TextColor {
+                                r: 51,
+                                g: 112,
+                                b: 255,
+                                a: 255,
+                            }
+                        } else {
+                            TextColor {
+                                r: 51,
+                                g: 65,
+                                b: 85,
+                                a: 255,
+                            }
+                        };
+                        let outline = if is_outline {
+                            Some((
+                                if active {
+                                    TextColor::WHITE
+                                } else {
+                                    TextColor {
+                                        r: 203,
+                                        g: 213,
+                                        b: 225,
+                                        a: 220,
+                                    }
+                                },
+                                1,
+                            ))
+                        } else {
+                            None
+                        };
+                        draw_text_onto_pixmap_styled(
+                            &mut self.frame_pixmap,
+                            ch,
+                            rect.left - ox,
+                            rect.top - oy,
+                            (13.0 * s).round() as i32,
+                            is_bold,
+                            false,
+                            tc,
+                            outline,
+                            None,
+                            Some((rect.width(), rect.height())),
+                        );
+                    }
+                }
+                SubBarItem::SizeSmall | SubBarItem::SizeMedium | SubBarItem::SizeLarge => {
+                    let preset = match *item {
+                        SubBarItem::SizeSmall => SizePreset::Small,
+                        SubBarItem::SizeMedium => SizePreset::Medium,
+                        _ => SizePreset::Large,
+                    };
+                    let active = self
+                        .subbar_tool()
+                        .map(|t| self.tool_sizes.nearest_preset(t, self.pen_kind))
+                        == Some(preset);
+                    draw_btn_bg(&mut self.frame_pixmap, rx, ry, rw, rh, active, hovered);
+                    let dot_r = match preset {
+                        SizePreset::Small => 2.5 * s,
+                        SizePreset::Medium => 4.0 * s,
+                        SizePreset::Large => 5.6 * s,
+                    };
+                    let mut pb = PathBuilder::new();
+                    pb.push_circle(cx, cy, dot_r);
+                    if let Some(p) = pb.finish() {
+                        let mut paint = Paint::default();
+                        paint.set_color(if active {
+                            brand_blue
+                        } else {
+                            Color::from_rgba8(71, 85, 105, 255)
+                        });
+                        paint.anti_alias = true;
+                        self.frame_pixmap.fill_path(
+                            &p,
+                            &paint,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
                 }
                 SubBarItem::Color(idx) => {
                     let c = ANNOTATION_PALETTE[idx];
                     let active = self.color_idx == idx;
-                    let swatch_r = 7.2 * s;
+                    let swatch_r = 6.8 * s;
                     if active {
-                        let mut ring_pb = PathBuilder::new();
-                        ring_pb.push_circle(cx, cy, swatch_r + 2.6 * s);
-                        if let Some(p) = ring_pb.finish() {
+                        // Crisp double-ring highlight: outer brand blue ring + pure white gap + swatch.
+                        let mut outer_pb = PathBuilder::new();
+                        outer_pb.push_circle(cx, cy, swatch_r + 2.8 * s);
+                        if let Some(p) = outer_pb.finish() {
                             let mut rp = Paint::default();
-                            rp.set_color(Color::from_rgba8(51, 112, 255, 255));
+                            rp.set_color(brand_blue);
                             rp.anti_alias = true;
                             let st = Stroke {
-                                width: 1.75 * s,
+                                width: (1.75 * s).max(1.4),
                                 ..Stroke::default()
                             };
                             self.frame_pixmap.stroke_path(
                                 &p,
                                 &rp,
+                                &st,
+                                Transform::identity(),
+                                None,
+                            );
+                        }
+                    } else if hovered {
+                        let mut hover_pb = PathBuilder::new();
+                        hover_pb.push_circle(cx, cy, swatch_r + 2.4 * s);
+                        if let Some(p) = hover_pb.finish() {
+                            let mut hp = Paint::default();
+                            hp.set_color(Color::from_rgba8(203, 213, 225, 235));
+                            hp.anti_alias = true;
+                            let st = Stroke {
+                                width: (1.25 * s).max(1.0),
+                                ..Stroke::default()
+                            };
+                            self.frame_pixmap.stroke_path(
+                                &p,
+                                &hp,
                                 &st,
                                 Transform::identity(),
                                 None,
@@ -4435,7 +5192,7 @@ impl OverlayState {
                             bp.set_color(Color::from_rgba8(148, 163, 184, 230));
                             bp.anti_alias = true;
                             let st = Stroke {
-                                width: 1.0 * s,
+                                width: (1.0 * s).max(1.0),
                                 ..Stroke::default()
                             };
                             self.frame_pixmap.stroke_path(
@@ -4451,9 +5208,8 @@ impl OverlayState {
             }
         }
 
-        // Compact numeric value readout pill next to the S/M/L quick dots.
-        if let Some(tool) = self.subbar_tool() {
-            let vr = sb.value_rect;
+        // Compact numeric value readout pill (`px` size / radius / font-size).
+        if let (Some(tool), Some(vr)) = (self.subbar_tool(), sb.value_rect) {
             let vrx = (vr.left - ox) as f32;
             let vry = (vr.top - oy) as f32;
             let vrw = vr.width() as f32;
@@ -4467,7 +5223,7 @@ impl OverlayState {
                 5.0 * s,
                 Color::from_rgba8(241, 245, 249, 255),
             );
-            let label = self.tool_sizes.compact_value_label(tool);
+            let label = self.tool_sizes.compact_value_label(tool, self.pen_kind);
             draw_text_onto_pixmap(
                 &mut self.frame_pixmap,
                 &label,
@@ -4483,6 +5239,102 @@ impl OverlayState {
                 },
                 None,
                 Some((vr.width(), vr.height())),
+            );
+        }
+
+        // Mosaic granularity / blur intensity draggable slider + real-time numeric readout.
+        if let Some(sr) = sb.slider_rect {
+            let ratio = self.tool_sizes.mosaic_strength_ratio();
+            let pad = 7.0 * s;
+            let track_x0 = (sr.left - ox) as f32 + pad;
+            let track_x1 = ((sr.right - ox) as f32 - pad).max(track_x0 + 1.0);
+            let track_cy = (sr.top - oy) as f32 + sr.height() as f32 * 0.5;
+            let track_h = (4.0 * s).max(3.0);
+            let thumb_x = sb
+                .slider_thumb_x(ratio)
+                .map(|vx| vx - ox as f32)
+                .unwrap_or(track_x0 + ratio * (track_x1 - track_x0));
+
+            // Base track (#E2E8F0)
+            fill_rounded_rect(
+                &mut self.frame_pixmap,
+                track_x0,
+                track_cy - track_h * 0.5,
+                track_x1 - track_x0,
+                track_h,
+                track_h * 0.5,
+                Color::from_rgba8(226, 232, 240, 255),
+            );
+            // Active filled progress track (#3370FF)
+            fill_rounded_rect(
+                &mut self.frame_pixmap,
+                track_x0,
+                track_cy - track_h * 0.5,
+                (thumb_x - track_x0).max(track_h * 0.5),
+                track_h,
+                track_h * 0.5,
+                brand_blue,
+            );
+            // Interactive thumb (pure white + crisp brand blue ring + soft shadow)
+            let is_active_thumb =
+                self.hovered_slider || self.mode == InteractionMode::DraggingMosaicSlider;
+            let thumb_r = if is_active_thumb { 6.8 * s } else { 5.8 * s };
+            let mut sh_pb = PathBuilder::new();
+            sh_pb.push_circle(thumb_x, track_cy + 1.0 * s, thumb_r + 1.2 * s);
+            if let Some(p) = sh_pb.finish() {
+                let mut sp = Paint::default();
+                sp.set_color(Color::from_rgba8(15, 23, 42, 48));
+                sp.anti_alias = true;
+                self.frame_pixmap.fill_path(
+                    &p,
+                    &sp,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+            let mut th_pb = PathBuilder::new();
+            th_pb.push_circle(thumb_x, track_cy, thumb_r);
+            if let Some(p) = th_pb.finish() {
+                let mut fp = Paint::default();
+                fp.set_color(Color::WHITE);
+                fp.anti_alias = true;
+                self.frame_pixmap.fill_path(
+                    &p,
+                    &fp,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+                let mut rp = Paint::default();
+                rp.set_color(brand_blue);
+                rp.anti_alias = true;
+                let st = Stroke {
+                    width: (2.0 * s).max(1.5),
+                    ..Stroke::default()
+                };
+                self.frame_pixmap
+                    .stroke_path(&p, &rp, &st, Transform::identity(), None);
+            }
+        }
+        if let Some(svr) = sb.secondary_value_rect {
+            let pct = mosaic_strength_pct(self.tool_sizes.mosaic_strength);
+            let label = format!("{pct}%");
+            draw_text_onto_pixmap(
+                &mut self.frame_pixmap,
+                &label,
+                svr.left - ox,
+                svr.top - oy,
+                (11.0 * s).round() as i32,
+                false,
+                TextColor {
+                    r: 51,
+                    g: 65,
+                    b: 85,
+                    a: 255,
+                },
+                None,
+                Some((svr.width(), svr.height())),
             );
         }
     }
@@ -4594,6 +5446,59 @@ impl OverlayState {
                     }
                 }
             }
+            AnnotationTool::Eraser
+                if self.eraser_mode == EraserMode::Brush
+                    && matches!(
+                        self.mode,
+                        InteractionMode::Ready | InteractionMode::DrawingAnnotation
+                    ) =>
+            {
+                let r = self.tool_sizes.eraser_radius(s).max(3.0);
+                let mut pb = PathBuilder::new();
+                pb.push_circle(cx, cy, r);
+                if let Some(circle) = pb.finish() {
+                    let mut tint = Paint::default();
+                    tint.set_color(Color::from_rgba8(255, 255, 255, 38));
+                    tint.anti_alias = true;
+                    self.frame_pixmap.fill_path(
+                        &circle,
+                        &tint,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+
+                    let mut outer_paint = Paint::default();
+                    outer_paint.set_color(Color::from_rgba8(51, 65, 85, 200));
+                    outer_paint.anti_alias = true;
+                    let outer_stroke = Stroke {
+                        width: (2.2 * s).max(1.8),
+                        ..Stroke::default()
+                    };
+                    self.frame_pixmap.stroke_path(
+                        &circle,
+                        &outer_paint,
+                        &outer_stroke,
+                        Transform::identity(),
+                        None,
+                    );
+
+                    let mut inner_paint = Paint::default();
+                    inner_paint.set_color(Color::from_rgba8(255, 255, 255, 240));
+                    inner_paint.anti_alias = true;
+                    let inner_stroke = Stroke {
+                        width: (1.15 * s).max(1.0),
+                        ..Stroke::default()
+                    };
+                    self.frame_pixmap.stroke_path(
+                        &circle,
+                        &inner_paint,
+                        &inner_stroke,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
             AnnotationTool::Number
                 if self.mode == InteractionMode::Ready && self.inline_text.is_none() =>
             {
@@ -4681,12 +5586,16 @@ impl OverlayState {
         let margin = (8.0 * s).round() as i32;
 
         // Avoid overlapping a large mosaic brush circle while staying close to the cursor.
-        let extra_clearance = if self.active_tool == Some(AnnotationTool::Mosaic) {
-            (self.tool_sizes.mosaic_brush_radius(s) * 0.72)
+        let extra_clearance = match self.active_tool {
+            Some(AnnotationTool::Mosaic) => (self.tool_sizes.mosaic_brush_radius(s) * 0.72)
                 .round()
-                .min(54.0 * s) as i32
-        } else {
-            0
+                .min(54.0 * s) as i32,
+            Some(AnnotationTool::Eraser) if self.eraser_mode == EraserMode::Brush => {
+                (self.tool_sizes.eraser_radius(s) * 0.72)
+                    .round()
+                    .min(54.0 * s) as i32
+            }
+            _ => 0,
         };
         let off_x = (14.0 * s).round() as i32 + extra_clearance;
         let off_y = (14.0 * s).round() as i32 + extra_clearance;
@@ -5063,20 +5972,36 @@ impl OverlayState {
                 }
                 self.request_redraw();
             }
+            InteractionMode::DraggingMosaicSlider => {
+                self.last_single_click_stamp = None;
+                self.mode = InteractionMode::Ready;
+                self.request_redraw();
+            }
+            InteractionMode::ErasingObjects { before_snapshot } => {
+                self.last_single_click_stamp = None;
+                let _ = self.history.commit_snapshot(before_snapshot);
+                self.hovered_eraser_index = None;
+                self.mode = InteractionMode::Ready;
+                self.recompute_bars();
+                self.request_redraw();
+            }
             InteractionMode::DrawingAnnotation => {
                 if let Some(draft) = self.active_draft.take() {
                     let valid = match &draft {
-                        Annotation::Rect { rect, .. } => rect.width() >= 4 && rect.height() >= 4,
+                        Annotation::Shape { rect, .. } => rect.width() >= 4 && rect.height() >= 4,
                         Annotation::Arrow { start, end, .. } => {
                             let dx = end.0 - start.0;
                             let dy = end.1 - start.1;
                             dx * dx + dy * dy >= 36.0
                         }
-                        Annotation::Mosaic { points, .. } => !points.is_empty(),
+                        Annotation::Pen { points, .. }
+                        | Annotation::Mosaic { points, .. }
+                        | Annotation::Eraser { points, .. } => !points.is_empty(),
                         _ => true,
                     };
                     if valid {
-                        let is_vector = !matches!(draft, Annotation::Mosaic { .. });
+                        let is_vector =
+                            !matches!(draft, Annotation::Mosaic { .. } | Annotation::Eraser { .. });
                         let is_single_mosaic_dot = matches!(
                             &draft,
                             Annotation::Mosaic { points, .. } if points.len() == 1
@@ -5149,9 +6074,17 @@ impl OverlayState {
                 self.recompute_bars();
                 self.request_redraw();
             }
-            InteractionMode::DraggingInlineText { .. } => {
+            InteractionMode::DraggingInlineText { .. } | InteractionMode::DraggingMosaicSlider => {
                 self.last_single_click_stamp = None;
                 self.mode = InteractionMode::Ready;
+                self.request_redraw();
+            }
+            InteractionMode::ErasingObjects { before_snapshot } => {
+                self.last_single_click_stamp = None;
+                let _ = self.history.commit_snapshot(before_snapshot);
+                self.hovered_eraser_index = None;
+                self.mode = InteractionMode::Ready;
+                self.recompute_bars();
                 self.request_redraw();
             }
             InteractionMode::Hover | InteractionMode::Ready => {}
@@ -5166,7 +6099,8 @@ impl OverlayState {
         {
             IDC_HAND
         } else if let Some(sb) = &self.subbar_layout
-            && sb.hit_test(self.cursor_x, self.cursor_y).is_some()
+            && (sb.hit_test(self.cursor_x, self.cursor_y).is_some()
+                || sb.hit_test_slider(self.cursor_x, self.cursor_y))
         {
             IDC_HAND
         } else if self.inline_text.as_ref().is_some_and(|ed| {
@@ -5213,7 +6147,11 @@ impl OverlayState {
                     ResizeHandle::East | ResizeHandle::West => IDC_SIZEWE,
                 }
             } else if sel.contains(self.cursor_x, self.cursor_y) {
-                let over_existing = self.active_tool != Some(AnnotationTool::Mosaic)
+                let is_pixel_tool = matches!(
+                    self.active_tool,
+                    Some(AnnotationTool::Mosaic | AnnotationTool::Eraser)
+                );
+                let over_existing = !is_pixel_tool
                     && hit_test_annotation(
                         self.history.items(),
                         ax,
@@ -5235,6 +6173,9 @@ impl OverlayState {
                             }
                         }
                         Some(AnnotationTool::Text) => IDC_IBEAM,
+                        Some(AnnotationTool::Eraser) if self.eraser_mode == EraserMode::Object => {
+                            IDC_HAND
+                        }
                         Some(_) => IDC_CROSS,
                     }
                 }
@@ -5608,16 +6549,45 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     state.recompute_bars();
                     state.request_redraw();
                 }
+                InteractionMode::DraggingMosaicSlider => {
+                    if let Some(ratio) = state
+                        .subbar_layout
+                        .as_ref()
+                        .and_then(|sb| sb.slider_ratio_for_x(vx))
+                    {
+                        state.tool_sizes.set_mosaic_strength_from_ratio(ratio);
+                        if let Some(sb) = &state.subbar_layout {
+                            state.request_redraw_virtual_rect(sb.bar_rect.inflate(30));
+                        }
+                    }
+                }
+                InteractionMode::ErasingObjects { .. } => {
+                    let s = state.active_monitor_for_selection().scale();
+                    let ann_tol = 7.0 * s * state.ann_scale_factor();
+                    let (ax, ay) = state.screen_to_ann_point(vx, vy);
+                    let clip = state.annotation_clip_rect();
+                    if let Some(hit_idx) =
+                        hit_test_annotation_for_eraser(state.history.items(), ax, ay, ann_tol, clip)
+                        && let Some(removed) = state.history.remove_at_unrecorded(hit_idx)
+                    {
+                        state.hovered_eraser_index = None;
+                        if let Some(dirty) = state.annotation_dirty_rect_local(&removed) {
+                            state.request_redraw_local_rect(dirty.inflate(8));
+                        } else {
+                            state.request_redraw();
+                        }
+                    }
+                }
                 InteractionMode::DrawingAnnotation => {
                     let (ax, ay) = state.screen_to_ann_point(vx, vy);
                     let anchor_x = state.rect_anchor_ann.0;
                     let anchor_y = state.rect_anchor_ann.1;
                     let shift = is_key_down(VK_SHIFT as i32);
-                    let mut is_mosaic = false;
-                    let mut mosaic_pushed = false;
+                    let mut is_pixel_brush = false;
+                    let mut pixel_pushed = false;
                     if let Some(draft) = &mut state.active_draft {
                         match draft {
-                            Annotation::Rect { rect, .. } => {
+                            Annotation::Shape { rect, .. } => {
                                 let (mut ex, mut ey) = (ax, ay);
                                 if shift {
                                     let dx = ex - anchor_x;
@@ -5640,31 +6610,45 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                     (ax, ay)
                                 };
                             }
-                            Annotation::Mosaic { points, .. } => {
-                                is_mosaic = true;
+                            Annotation::Pen { points, .. } => {
                                 let should_push = points
                                     .last()
                                     .map(|&(px, py)| {
                                         let dx = ax - px;
                                         let dy = ay - py;
-                                        dx * dx + dy * dy >= 9.0
+                                        dx * dx + dy * dy >= 4.0
                                     })
                                     .unwrap_or(true);
                                 if should_push {
                                     points.push((ax, ay));
-                                    mosaic_pushed = true;
+                                }
+                            }
+                            Annotation::Mosaic { points, .. }
+                            | Annotation::Eraser { points, .. } => {
+                                is_pixel_brush = true;
+                                let should_push = points
+                                    .last()
+                                    .map(|&(px, py)| {
+                                        let dx = ax - px;
+                                        let dy = ay - py;
+                                        dx * dx + dy * dy >= 6.25
+                                    })
+                                    .unwrap_or(true);
+                                if should_push {
+                                    points.push((ax, ay));
+                                    pixel_pushed = true;
                                 }
                             }
                             _ => {}
                         }
                     }
-                    if is_mosaic {
+                    if is_pixel_brush {
                         let mut dirty = state.prev_cursor_preview_dirty.unwrap_or_default().union(
                             state
                                 .active_cursor_preview_dirty_local()
                                 .unwrap_or_default(),
                         );
-                        if mosaic_pushed
+                        if pixel_pushed
                             && let Some(sel) = state.selection
                             && let Some(seg_roi) = state.advance_draft_mosaic_cache(sel)
                         {
@@ -5761,7 +6745,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                 target
                             };
                         }
-                        (Annotation::Rect { rect, .. }, AnnotationHandle::Rect(rh)) => {
+                        (Annotation::Shape { rect, .. }, AnnotationHandle::Rect(rh)) => {
                             *rect = resize_rect_annotation_with_handle(
                                 *rect,
                                 rh,
@@ -5809,7 +6793,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
                     if let Some(ed) = &mut state.inline_text {
                         let fpx = ed.font_size.round().clamp(9.0, 200.0) as i32;
-                        let line_h = measure_font_line_height(fpx, false);
+                        let line_h = measure_font_line_height_styled(fpx, ed.bold, ed.italic);
                         let desired_x = vx - offset_x;
                         let desired_y = vy - offset_y;
                         let bounds = compute_inline_text_bounds(
@@ -5865,11 +6849,17 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         .subbar_layout
                         .as_ref()
                         .and_then(|sb| sb.hit_test(vx, vy));
-                    let hover_changed =
-                        next_tb != state.hovered_action || next_sb != state.hovered_subbar;
+                    let next_slider = state
+                        .subbar_layout
+                        .as_ref()
+                        .is_some_and(|sb| sb.hit_test_slider(vx, vy));
+                    let hover_changed = next_tb != state.hovered_action
+                        || next_sb != state.hovered_subbar
+                        || next_slider != state.hovered_slider;
                     if hover_changed {
                         state.hovered_action = next_tb;
                         state.hovered_subbar = next_sb;
+                        state.hovered_slider = next_slider;
                     }
 
                     // Inline editor hover feedback (`×` delete button + 6px 4-side drag ring).
@@ -5887,10 +6877,38 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         state.hovered_inline_border = next_border;
                     }
 
-                    // Faint hover border discovery hint on existing `Annotation::Text` in ANY tool mode.
-                    let next_hover_text = if state.inline_text.is_none()
+                    // Target highlight when hovering items with Object Eraser.
+                    let next_hover_eraser = if state.active_tool == Some(AnnotationTool::Eraser)
+                        && state.eraser_mode == EraserMode::Object
                         && next_tb.is_none()
                         && next_sb.is_none()
+                        && !next_slider
+                        && state.selection.is_some_and(|sel| sel.contains(vx, vy))
+                    {
+                        let ann_tol = 7.0 * s * state.ann_scale_factor();
+                        let (ax, ay) = state.screen_to_ann_point(vx, vy);
+                        hit_test_annotation_for_eraser(
+                            state.history.items(),
+                            ax,
+                            ay,
+                            ann_tol,
+                            state.annotation_clip_rect(),
+                        )
+                    } else {
+                        None
+                    };
+                    let eraser_hover_changed = next_hover_eraser != state.hovered_eraser_index;
+                    let old_hover_eraser = state.hovered_eraser_index;
+                    if eraser_hover_changed {
+                        state.hovered_eraser_index = next_hover_eraser;
+                    }
+
+                    // Faint hover border discovery hint on existing `Annotation::Text` in non-eraser modes.
+                    let next_hover_text = if state.inline_text.is_none()
+                        && state.active_tool != Some(AnnotationTool::Eraser)
+                        && next_tb.is_none()
+                        && next_sb.is_none()
+                        && !next_slider
                         && state.selection.is_some_and(|sel| sel.contains(vx, vy))
                     {
                         let ann_tol = 6.5 * s * state.ann_scale_factor();
@@ -5915,11 +6933,15 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     let needs_cursor_preview = matches!(
                         state.active_tool,
                         Some(AnnotationTool::Mosaic | AnnotationTool::Number)
-                    ) || state.size_hud.is_some();
+                    ) || (state.active_tool
+                        == Some(AnnotationTool::Eraser)
+                        && state.eraser_mode == EraserMode::Brush)
+                        || state.size_hud.is_some();
 
                     if hover_changed
                         || inline_hover_changed
                         || text_hover_changed
+                        || eraser_hover_changed
                         || needs_cursor_preview
                     {
                         let ox = state.capture.virtual_bounds.left;
@@ -5930,7 +6952,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                 dirty = dirty.union(tb.bar_rect.offset_by(-ox, -oy).inflate(24));
                             }
                             if let Some(sb) = &state.subbar_layout {
-                                dirty = dirty.union(sb.bar_rect.offset_by(-ox, -oy).inflate(24));
+                                dirty = dirty.union(sb.bar_rect.offset_by(-ox, -oy).inflate(30));
                             }
                             if let Some(prev_tt) = state.prev_tooltip_dirty {
                                 dirty = dirty.union(prev_tt);
@@ -5942,6 +6964,16 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         }
                         if text_hover_changed {
                             for idx in [old_hover_text, next_hover_text].into_iter().flatten() {
+                                if let Some(ann) = state.history.items().get(idx)
+                                    && let Some(r) = state.annotation_dirty_rect_local(ann)
+                                {
+                                    dirty = dirty.union(r);
+                                }
+                            }
+                        }
+                        if eraser_hover_changed {
+                            dirty = dirty.union(state.prev_hover_eraser_dirty.unwrap_or_default());
+                            for idx in [old_hover_eraser, next_hover_eraser].into_iter().flatten() {
                                 if let Some(ann) = state.history.items().get(idx)
                                     && let Some(r) = state.annotation_dirty_rect_local(ann)
                                 {
@@ -5990,6 +7022,22 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 .and_then(|sb| sb.hit_test(vx, vy))
             {
                 state.handle_subbar_click(sb_item);
+                return 0;
+            }
+            if let Some(ratio) = state
+                .subbar_layout
+                .as_ref()
+                .filter(|sb| sb.hit_test_slider(vx, vy))
+                .and_then(|sb| sb.slider_ratio_for_x(vx))
+            {
+                state.tool_sizes.set_mosaic_strength_from_ratio(ratio);
+                state.mode = InteractionMode::DraggingMosaicSlider;
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                if let Some(sb) = &state.subbar_layout {
+                    state.request_redraw_virtual_rect(sb.bar_rect.inflate(30));
+                }
                 return 0;
             }
 
@@ -6074,8 +7122,12 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         }
 
                         if sel.contains(vx, vy) {
-                            // 3. Existing annotation body hit (same tool when a tool is active, or any vector tool when idle).
-                            if state.active_tool != Some(AnnotationTool::Mosaic)
+                            let is_pixel_tool = matches!(
+                                state.active_tool,
+                                Some(AnnotationTool::Mosaic | AnnotationTool::Eraser)
+                            );
+                            // 3. Existing annotation body hit (same tool when a vector tool is active, or any vector tool when idle).
+                            if !is_pixel_tool
                                 && let Some(hit_idx) = hit_test_annotation(
                                     state.history.items(),
                                     ax,
@@ -6112,17 +7164,19 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                 return 0;
                             }
 
-                            // 4. Blank click inside selection: create new annotation or move selection.
+                            // 4. Blank click inside selection: create new annotation, erase, or move selection.
                             if let Some(tool) = state.active_tool {
                                 state.clear_selection();
                                 let s = s_mon * ann_scale;
                                 let color = state.current_color();
                                 match tool {
-                                    AnnotationTool::Rect => {
+                                    AnnotationTool::Shape => {
                                         state.rect_anchor_ann = (ax, ay);
                                         let ix = ax.round() as i32;
                                         let iy = ay.round() as i32;
-                                        state.active_draft = Some(Annotation::Rect {
+                                        state.active_draft = Some(Annotation::Shape {
+                                            kind: state.shape_kind,
+                                            style: state.shape_style,
                                             rect: ScreenRect::new(ix, iy, ix, iy),
                                             color,
                                             stroke_width: state.tool_sizes.stroke_width(s),
@@ -6144,6 +7198,21 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                             SetCapture(hwnd);
                                         }
                                     }
+                                    AnnotationTool::Pen => {
+                                        state.active_draft = Some(Annotation::Pen {
+                                            kind: state.pen_kind,
+                                            color,
+                                            stroke_width: state
+                                                .tool_sizes
+                                                .pen_width(state.pen_kind, s),
+                                            points: vec![(ax, ay)],
+                                        });
+                                        state.mode = InteractionMode::DrawingAnnotation;
+                                        unsafe {
+                                            SetCapture(hwnd);
+                                        }
+                                        state.request_redraw();
+                                    }
                                     AnnotationTool::Mosaic => {
                                         state.active_draft = Some(Annotation::Mosaic {
                                             mode: state.mosaic_mode,
@@ -6155,7 +7224,41 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                         unsafe {
                                             SetCapture(hwnd);
                                         }
+                                        state.request_redraw();
                                     }
+                                    AnnotationTool::Eraser => match state.eraser_mode {
+                                        EraserMode::Brush => {
+                                            state.active_draft = Some(Annotation::Eraser {
+                                                brush_radius: state.tool_sizes.eraser_radius(s),
+                                                points: vec![(ax, ay)],
+                                            });
+                                            state.mode = InteractionMode::DrawingAnnotation;
+                                            unsafe {
+                                                SetCapture(hwnd);
+                                            }
+                                            state.request_redraw();
+                                        }
+                                        EraserMode::Object => {
+                                            let before_snapshot = state.history.snapshot();
+                                            let hit_opt = hit_test_annotation_for_eraser(
+                                                state.history.items(),
+                                                ax,
+                                                ay,
+                                                ann_tol,
+                                                state.annotation_clip_rect(),
+                                            );
+                                            if let Some(hit_idx) = hit_opt {
+                                                let _ = state.history.remove_at_unrecorded(hit_idx);
+                                            }
+                                            state.hovered_eraser_index = None;
+                                            state.mode =
+                                                InteractionMode::ErasingObjects { before_snapshot };
+                                            unsafe {
+                                                SetCapture(hwnd);
+                                            }
+                                            state.request_redraw();
+                                        }
+                                    },
                                     AnnotationTool::Number => {
                                         state.push_number_badge_at_click(
                                             vx,
@@ -6260,6 +7363,8 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 state.active_tool = None;
                 state.selected_index = None;
                 state.hovered_text_index = None;
+                state.hovered_eraser_index = None;
+                state.hovered_slider = false;
                 state.hovered_inline_delete = false;
                 state.hovered_inline_border = false;
                 state.last_single_click_stamp = None;
@@ -6364,11 +7469,13 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             if state.selection.is_some() && state.inline_text.is_none() {
                 let step = if shift { 10 } else { 1 };
                 match vk {
-                    x if x == 'R' as i32 => state.execute_action(ToolbarAction::ToolRect),
+                    x if x == 'R' as i32 => state.execute_action(ToolbarAction::ToolShape),
                     x if x == 'A' as i32 => state.execute_action(ToolbarAction::ToolArrow),
+                    x if x == 'P' as i32 => state.execute_action(ToolbarAction::ToolPen),
                     x if x == 'N' as i32 => state.execute_action(ToolbarAction::ToolNumber),
-                    x if x == 'T' as i32 => state.execute_action(ToolbarAction::ToolText),
                     x if x == 'M' as i32 => state.execute_action(ToolbarAction::ToolMosaic),
+                    x if x == 'T' as i32 => state.execute_action(ToolbarAction::ToolText),
+                    x if x == 'E' as i32 => state.execute_action(ToolbarAction::ToolEraser),
                     x if x == 'L' as i32 && !state.is_stitched_review() => {
                         state.execute_action(ToolbarAction::ScrollCapture)
                     }
@@ -6592,12 +7699,14 @@ mod tests {
         assert!(!live.monitors.is_empty());
 
         // 2. Render actual `OverlayState::render_frame()` at both 100% (96 DPI) and 150% (144 DPI)
-        //    with all 5 annotations, active toolbar, style sub-bar, tooltip, and size badge.
+        //    with all 7 tools (Rect, Ellipse, Filled, Arrow, Pen, Highlighter, Number, Mosaic,
+        //    Bold/Italic/Outlined Text, Eraser), 16-button toolbar, contextual sub-bar w/ pointer,
+        //    tooltip, and size badge.
         for (dpi, filename) in [(96u32, "visual_100dpi.png"), (144u32, "visual_150dpi.png")] {
-            let w = 1120u32;
-            let h = 680u32;
+            let w = 1180u32;
+            let h = 720u32;
             let mut base = Pixmap::new(w, h).expect("base");
-            // Office document-like clean light backdrop with subtle grid lines so mosaic & white edges show clearly.
+            // Office document-like clean light backdrop with subtle grid lines so mosaic, eraser & white edges show clearly.
             for y in 0..h {
                 for x in 0..w {
                     let idx = ((y * w + x) * 4) as usize;
@@ -6612,7 +7721,7 @@ mod tests {
                     base.data_mut()[idx..idx + 4].copy_from_slice(&[r, g, b, 255]);
                 }
             }
-            // Add a colorful bar inside selection to make mosaic pixelation & blur clearly visible.
+            // Add a colorful gradient bar inside selection to make mosaic & blur clearly visible.
             for y in 260..340 {
                 for x in 170..360 {
                     let idx = ((y * w + x) * 4) as usize;
@@ -6650,10 +7759,12 @@ mod tests {
             };
 
             let mut state = OverlayState::new(capture).expect("overlay state");
-            let sel = ScreenRect::new(110, 88, 920, 490);
+            let sel = ScreenRect::new(96, 80, 1084, 520);
             state.selection = Some(sel);
             state.mode = InteractionMode::Ready;
-            state.active_tool = Some(AnnotationTool::Arrow);
+            state.active_tool = Some(AnnotationTool::Shape);
+            state.text_bold = true;
+            state.text_outline = true;
             state.hovered_action = Some(ToolbarAction::CopyPrimary);
             state.recompute_bars();
 
@@ -6671,15 +7782,53 @@ mod tests {
                 block_size: (10.0 * s) as u32,
                 points: vec![(275.0, 320.0), (345.0, 320.0)],
             });
-            state.history.push(Annotation::Rect {
-                rect: ScreenRect::new(150, 128, 390, 230),
+            state.history.push(Annotation::Shape {
+                kind: ShapeKind::Rect,
+                style: ShapeStyle::Outline,
+                rect: ScreenRect::new(150, 128, 360, 225),
                 color: ANNOTATION_PALETTE[0],
                 stroke_width: sizes.stroke_width(s),
             });
-            state.history.push(Annotation::Arrow {
-                start: (420.0, 260.0),
-                end: (590.0, 165.0),
+            state.history.push(Annotation::Shape {
+                kind: ShapeKind::Ellipse,
+                style: ShapeStyle::Outline,
+                rect: ScreenRect::new(660, 120, 860, 235),
+                color: ANNOTATION_PALETTE[6],
+                stroke_width: sizes.stroke_width(s),
+            });
+            state.history.push(Annotation::Shape {
+                kind: ShapeKind::Ellipse,
+                style: ShapeStyle::Filled,
+                rect: ScreenRect::new(895, 130, 965, 200),
                 color: ANNOTATION_PALETTE[3],
+                stroke_width: sizes.stroke_width(s),
+            });
+            // Erase a clean diagonal gap through the green filled ellipse to prove Eraser visually!
+            state.history.push(Annotation::Eraser {
+                brush_radius: 9.0 * s,
+                points: vec![(905.0, 145.0), (955.0, 185.0)],
+            });
+            state.history.push(Annotation::Pen {
+                kind: PenKind::Highlighter,
+                color: ANNOTATION_PALETTE[2],
+                stroke_width: 18.0 * s,
+                points: vec![(435.0, 305.0), (680.0, 305.0)],
+            });
+            state.history.push(Annotation::Pen {
+                kind: PenKind::Normal,
+                color: ANNOTATION_PALETTE[4],
+                stroke_width: 3.5 * s,
+                points: vec![
+                    (420.0, 390.0),
+                    (470.0, 368.0),
+                    (520.0, 405.0),
+                    (575.0, 376.0),
+                ],
+            });
+            state.history.push(Annotation::Arrow {
+                start: (395.0, 255.0),
+                end: (585.0, 160.0),
+                color: ANNOTATION_PALETTE[5],
                 stroke_width: sizes.stroke_width(s),
             });
             state.history.push(Annotation::NumberBadge {
@@ -6689,28 +7838,83 @@ mod tests {
                 radius: sizes.badge_radius(s),
             });
             state.history.push(Annotation::NumberBadge {
-                center: (608.0, 156.0),
+                center: (604.0, 152.0),
                 number: 2,
-                color: ANNOTATION_PALETTE[3],
+                color: ANNOTATION_PALETTE[5],
                 radius: sizes.badge_radius(s),
             });
             state.history.push(Annotation::Text {
-                origin: (440.0, 295.0),
-                content: "重点核对：施工图配筋 V2.3\n支持中文清晰渲染".to_string(),
+                origin: (440.0, 290.0),
+                content: "重点核对：施工图配筋 V2.3\n支持粗斜描边清晰渲染".to_string(),
                 color: ANNOTATION_PALETTE[0],
                 font_size: sizes.font_size(s),
+                bold: true,
+                italic: true,
+                outline: true,
             });
 
+            // Assert ALL 16 main buttons + ALL 7 contextual sub-bars stay strictly inside viewport without overlap.
+            for tool in [
+                AnnotationTool::Shape,
+                AnnotationTool::Arrow,
+                AnnotationTool::Pen,
+                AnnotationTool::Number,
+                AnnotationTool::Mosaic,
+                AnnotationTool::Text,
+                AnnotationTool::Eraser,
+            ] {
+                state.active_tool = Some(tool);
+                state.recompute_bars();
+                let tb = state.toolbar_layout.as_ref().expect("toolbar layout");
+                let sb = state.subbar_layout.as_ref().expect("subbar layout");
+                assert_eq!(tb.buttons.len(), 16);
+                assert!(tb.bar_rect.left >= 0 && tb.bar_rect.right <= w as i32);
+                assert!(tb.bar_rect.top >= 0 && tb.bar_rect.bottom <= h as i32);
+                assert!(sb.bar_rect.left >= 0 && sb.bar_rect.right <= w as i32);
+                assert!(sb.bar_rect.top >= 0 && sb.bar_rect.bottom <= h as i32);
+                for i in 1..tb.buttons.len() {
+                    assert!(tb.buttons[i - 1].rect.right < tb.buttons[i].rect.left);
+                }
+                for i in 1..sb.items.len() {
+                    assert!(sb.items[i - 1].1.right < sb.items[i].1.left);
+                }
+
+                // Dump optional visual check PNGs for Pen, Mosaic, Text, and Eraser sub-bars at 100% DPI.
+                if dpi == 96
+                    && let Ok(dir) = std::env::var("LIMES_DUMP_VISUAL_CHECK_DIR")
+                    && matches!(
+                        tool,
+                        AnnotationTool::Pen
+                            | AnnotationTool::Mosaic
+                            | AnnotationTool::Text
+                            | AnnotationTool::Eraser
+                    )
+                {
+                    state.hovered_action = None;
+                    state.dirty = true;
+                    state.render_frame();
+                    let sub_name = match tool {
+                        AnnotationTool::Pen => "visual_subbar_pen_100dpi.png",
+                        AnnotationTool::Mosaic => "visual_subbar_mosaic_100dpi.png",
+                        AnnotationTool::Text => "visual_subbar_text_100dpi.png",
+                        AnnotationTool::Eraser => "visual_subbar_eraser_100dpi.png",
+                        _ => unreachable!(),
+                    };
+                    let out_path = PathBuf::from(dir).join(sub_name);
+                    if let Some(parent) = out_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let png = encode_rgba_to_png(state.frame_pixmap.data(), w, h).expect("png");
+                    std::fs::write(&out_path, png).expect("write subbar visual png");
+                }
+            }
+
+            // Final hero frame renders Shape sub-bar + Copy button hover tooltip.
+            state.active_tool = Some(AnnotationTool::Shape);
+            state.hovered_action = Some(ToolbarAction::CopyPrimary);
+            state.recompute_bars();
             state.dirty = true;
             state.render_frame();
-
-            // Verify toolbar & sub-bar stayed cleanly inside viewport without clipping.
-            let tb = state.toolbar_layout.as_ref().expect("toolbar layout");
-            let sb = state.subbar_layout.as_ref().expect("subbar layout");
-            assert!(tb.bar_rect.left >= 0 && tb.bar_rect.right <= w as i32);
-            assert!(tb.bar_rect.top >= 0 && tb.bar_rect.bottom <= h as i32);
-            assert!(sb.bar_rect.left >= 0 && sb.bar_rect.right <= w as i32);
-            assert!(sb.bar_rect.top >= 0 && sb.bar_rect.bottom <= h as i32);
 
             if let Ok(dir) = std::env::var("LIMES_DUMP_VISUAL_CHECK_DIR") {
                 let out_path = PathBuf::from(dir).join(filename);
@@ -6769,7 +7973,9 @@ mod tests {
         state.scroll_stitched_by(420.0);
         let (ax, ay) = state.screen_to_ann_point(vp.left + 120, vp.top + 80);
         assert!(ay > 450.0);
-        state.history.push(Annotation::Rect {
+        state.history.push(Annotation::Shape {
+            kind: ShapeKind::Rect,
+            style: ShapeStyle::Outline,
             rect: ScreenRect::new(80, 480, 320, 580),
             color: ANNOTATION_PALETTE[0],
             stroke_width: 3.6,
@@ -6777,7 +7983,7 @@ mod tests {
         state.history.push(Annotation::NumberBadge {
             center: (ax, ay),
             number: 1,
-            color: ANNOTATION_PALETTE[3],
+            color: ANNOTATION_PALETTE[5],
             radius: 14.0,
         });
 
@@ -6793,11 +7999,26 @@ mod tests {
             std::fs::write(&out_path, png).expect("write stitched review png");
         }
 
-        let (exported, ew, eh, _) = state
+        // Verify Eraser accurately restores full-resolution stitched base pixels on export!
+        let mut state_with_erase = state;
+        let orig_px = state_with_erase
+            .stitched_view
+            .as_ref()
+            .expect("sv")
+            .pixmap
+            .data()[(580 * img_w as usize + 120) * 4..(580 * img_w as usize + 120) * 4 + 4]
+            .to_vec();
+        state_with_erase.history.push(Annotation::Eraser {
+            brush_radius: 18.0,
+            points: vec![(120.0, 580.0)],
+        });
+        let (exported, ew, eh, _) = state_with_erase
             .export_current_selection()
             .expect("export full stitched");
         assert_eq!((ew, eh), (img_w, img_h));
         assert_eq!(exported.len(), (img_w as usize) * (img_h as usize) * 4);
+        let erased_idx = (580 * img_w as usize + 120) * 4;
+        assert_eq!(&exported[erased_idx..erased_idx + 4], orig_px.as_slice());
     }
 
     fn make_synthetic_overlay(window_rects: Vec<ScreenRect>) -> OverlayState {
@@ -6859,9 +8080,11 @@ mod tests {
         assert_eq!(state.selection, Some(ScreenRect::new(50, 60, 300, 260)));
         assert!(state.toolbar_layout.is_some());
 
-        // Drawing Rect commits cleanly before ReleaseCapture -> WM_CAPTURECHANGED.
+        // Drawing Shape commits cleanly before ReleaseCapture -> WM_CAPTURECHANGED.
         state.mode = InteractionMode::DrawingAnnotation;
-        state.active_draft = Some(Annotation::Rect {
+        state.active_draft = Some(Annotation::Shape {
+            kind: ShapeKind::Rect,
+            style: ShapeStyle::Outline,
             rect: ScreenRect::new(80, 90, 180, 160),
             color: ANNOTATION_PALETTE[0],
             stroke_width: 3.0,
@@ -6926,7 +8149,9 @@ mod tests {
 
         // External focus loss while drawing discards unfinished draft without polluting history.
         state.mode = InteractionMode::DrawingAnnotation;
-        state.active_draft = Some(Annotation::Rect {
+        state.active_draft = Some(Annotation::Shape {
+            kind: ShapeKind::Rect,
+            style: ShapeStyle::Outline,
             rect: ScreenRect::new(120, 120, 200, 190),
             color: ANNOTATION_PALETTE[0],
             stroke_width: 3.0,
@@ -6982,7 +8207,7 @@ mod tests {
         };
         let mut state = OverlayState::new_stitched_review(rgba, img_w, img_h, mon, None)
             .expect("stitched review state");
-        state.active_tool = Some(AnnotationTool::Rect);
+        state.active_tool = Some(AnnotationTool::Shape);
         state.recompute_bars();
 
         let vp = state.selection.expect("viewport");
@@ -7019,7 +8244,7 @@ mod tests {
             let scale = dpi as f32 / 96.0;
             for dp_font in [12.0_f32, 22.0, 32.0, 72.0] {
                 let font_px = dp_font * scale;
-                let line_h = measure_font_line_height(font_px.round() as i32, false);
+                let line_h = measure_font_line_height_styled(font_px.round() as i32, false, false);
                 for dist_from_bottom in 0..=60 {
                     for text_h in [0, 18, 48, 120, 420] {
                         let anchor_y = sel.bottom - dist_from_bottom;
@@ -7083,8 +8308,9 @@ mod tests {
 
         let mut prev_h = 0;
         for fpx in (14..=72).step_by(2) {
-            let line_h = measure_font_line_height(fpx, false);
-            let (tw, th) = measure_text_edit_control(sample, fpx, false, Some(avail_inner_w));
+            let line_h = measure_font_line_height_styled(fpx, false, false);
+            let (tw, th) =
+                measure_text_edit_control_styled(sample, fpx, false, false, Some(avail_inner_w));
             let b = compute_inline_text_bounds(
                 anchor_x,
                 anchor_y,
@@ -7130,6 +8356,9 @@ mod tests {
             content: "缓存复用测试".to_string(),
             color: ANNOTATION_PALETTE[0],
             font_size: 22.0,
+            bold: false,
+            italic: false,
+            outline: false,
         });
 
         // Initial render builds cache once.
@@ -7169,6 +8398,9 @@ mod tests {
                     content: "缓存复用测试".to_string(),
                     color: ANNOTATION_PALETTE[0],
                     font_size: fs,
+                    bold: false,
+                    italic: false,
+                    outline: false,
                 },
             ));
             state.dirty = true;
@@ -7190,9 +8422,11 @@ mod tests {
         );
 
         // Adding a new history item invalidates cache.
-        state.history.push(Annotation::Rect {
+        state.history.push(Annotation::Shape {
+            kind: ShapeKind::Rect,
+            style: ShapeStyle::Outline,
             rect: ScreenRect::new(150, 120, 260, 200),
-            color: ANNOTATION_PALETTE[3],
+            color: ANNOTATION_PALETTE[5],
             stroke_width: 3.0,
         });
         state.dirty = true;
@@ -7252,15 +8486,20 @@ mod tests {
             content: "随时双击改字".to_string(),
             color: ANNOTATION_PALETTE[0],
             font_size: 22.0,
+            bold: false,
+            italic: false,
+            outline: false,
         });
         let max_w = text_max_width_for_clip((180.0, 200.0), Some(sel));
-        let bounds = text_annotation_bounds((180.0, 200.0), "随时双击改字", 22.0, max_w);
+        let bounds =
+            text_annotation_bounds((180.0, 200.0), "随时双击改字", 22.0, false, false, max_w);
         let (tcx, tcy) = bounds.center();
 
         for tool in [
             None,
-            Some(AnnotationTool::Rect),
+            Some(AnnotationTool::Shape),
             Some(AnnotationTool::Arrow),
+            Some(AnnotationTool::Pen),
             Some(AnnotationTool::Number),
             Some(AnnotationTool::Text),
             Some(AnnotationTool::Mosaic),
@@ -7272,6 +8511,12 @@ mod tests {
                 "double-click on text must open editor when active_tool={tool:?}"
             );
         }
+        // In Eraser mode, double-click should not hijack erasing to edit text.
+        state.active_tool = Some(AnnotationTool::Eraser);
+        assert_eq!(
+            state.resolve_double_click_action(tcx, tcy),
+            DoubleClickAction::None
+        );
 
         // Blank double-click copies only when no tool is active.
         state.active_tool = None;
@@ -7323,14 +8568,20 @@ mod tests {
         state.history.push(Annotation::Text {
             origin: (80.0, 90.0),
             content: "选中态极细实线边框".to_string(),
-            color: ANNOTATION_PALETTE[5],
+            color: ANNOTATION_PALETTE[8],
             font_size: 20.0,
+            bold: false,
+            italic: false,
+            outline: false,
         });
         state.history.push(Annotation::Text {
             origin: (80.0, 160.0),
             content: "悬停态淡边框提示".to_string(),
             color: ANNOTATION_PALETTE[0],
             font_size: 20.0,
+            bold: false,
+            italic: false,
+            outline: false,
         });
         state.select_annotation(0);
         state.hovered_text_index = Some(1);
@@ -7347,8 +8598,11 @@ mod tests {
             ann_font_size: 20.0,
             width: 220,
             height: 68,
-            color: ANNOTATION_PALETTE[5],
+            color: ANNOTATION_PALETTE[8],
             font_size: 20.0,
+            bold: false,
+            italic: false,
+            outline: false,
         });
         state.hovered_inline_delete = true;
         state.dirty = true;
@@ -7373,8 +8627,10 @@ mod tests {
         state.mode = InteractionMode::Ready;
         state.recompute_bars();
 
-        // Add arrow, rect, text, and badge.
-        state.history.push(Annotation::Rect {
+        // Add arrow, shape, text, and badge.
+        state.history.push(Annotation::Shape {
+            kind: ShapeKind::Rect,
+            style: ShapeStyle::Outline,
             rect: ScreenRect::new(100, 90, 260, 190),
             color: ANNOTATION_PALETTE[0],
             stroke_width: 3.6,
@@ -7382,14 +8638,17 @@ mod tests {
         state.history.push(Annotation::Arrow {
             start: (300.0, 140.0),
             end: (460.0, 210.0),
-            color: ANNOTATION_PALETTE[3],
+            color: ANNOTATION_PALETTE[5],
             stroke_width: 5.6,
         });
         state.history.push(Annotation::Text {
             origin: (120.0, 280.0),
             content: "二次编辑文本".to_string(),
-            color: ANNOTATION_PALETTE[2],
+            color: ANNOTATION_PALETTE[3],
             font_size: 22.0,
+            bold: false,
+            italic: false,
+            outline: false,
         });
         state.history.push(Annotation::NumberBadge {
             center: (520.0, 180.0),
@@ -7400,7 +8659,7 @@ mod tests {
 
         // Selecting an annotation with no active tool opens & syncs the sub-bar automatically.
         state.select_annotation(1);
-        assert_eq!(state.color_idx, 3);
+        assert_eq!(state.color_idx, 5);
         assert!(state.subbar_layout.is_some());
 
         // Render every selected vector annotation type cleanly (handles & dashed borders).
@@ -7412,11 +8671,11 @@ mod tests {
 
         // Recolor via sub-bar updates both selected annotation and next default color, and is undoable.
         state.select_annotation(1);
-        state.handle_subbar_click(SubBarItem::Color(4));
-        assert_eq!(state.color_idx, 4);
+        state.handle_subbar_click(SubBarItem::Color(6));
+        assert_eq!(state.color_idx, 6);
         assert_eq!(
             state.history.items()[1].color(),
-            Some(ANNOTATION_PALETTE[4])
+            Some(ANNOTATION_PALETTE[6])
         );
 
         // Nudge selected arrow right by 10px, then delete it, then undo both cleanly.
@@ -7426,7 +8685,7 @@ mod tests {
             Annotation::Arrow {
                 start: (310.0, 140.0),
                 end: (470.0, 210.0),
-                color: ANNOTATION_PALETTE[4],
+                color: ANNOTATION_PALETTE[6],
                 stroke_width: 5.6,
             }
         );
@@ -7442,15 +8701,40 @@ mod tests {
             Annotation::Arrow {
                 start: (300.0, 140.0),
                 end: (460.0, 210.0),
-                color: ANNOTATION_PALETTE[4],
+                color: ANNOTATION_PALETTE[6],
                 stroke_width: 5.6,
             }
         );
         assert!(state.history.undo().is_some());
         assert_eq!(
             state.history.items()[1].color(),
-            Some(ANNOTATION_PALETTE[3])
+            Some(ANNOTATION_PALETTE[5])
         );
+
+        // Toggling B/I/A on selected Text updates annotation attributes cleanly & is undoable.
+        state.select_annotation(2);
+        state.handle_subbar_click(SubBarItem::TextBold);
+        state.handle_subbar_click(SubBarItem::TextItalic);
+        state.handle_subbar_click(SubBarItem::TextOutline);
+        assert!(matches!(
+            state.history.items()[2],
+            Annotation::Text {
+                bold: true,
+                italic: true,
+                outline: true,
+                ..
+            }
+        ));
+        assert!(state.history.undo().is_some());
+        assert!(matches!(
+            state.history.items()[2],
+            Annotation::Text {
+                bold: true,
+                italic: true,
+                outline: false,
+                ..
+            }
+        ));
 
         // Exported image contains zero selection overlay/handles (matches raw render_final_cropped_rgba).
         state.select_annotation(0);
@@ -7556,11 +8840,21 @@ mod tests {
             content: "双击不留垃圾标注".to_string(),
             color: ANNOTATION_PALETTE[0],
             font_size: 22.0,
+            bold: false,
+            italic: false,
+            outline: false,
         };
         state.history.push(text_ann.clone());
         let max_w = text_max_width_for_clip((180.0, 200.0), Some(sel));
-        let (tcx, tcy) =
-            text_annotation_bounds((180.0, 200.0), "双击不留垃圾标注", 22.0, max_w).center();
+        let (tcx, tcy) = text_annotation_bounds(
+            (180.0, 200.0),
+            "双击不留垃圾标注",
+            22.0,
+            false,
+            false,
+            max_w,
+        )
+        .center();
 
         // Case 1: Holding Number tool — single-click pushes badge #1, follow-up double-click rolls it back cleanly.
         state.active_tool = Some(AnnotationTool::Number);

@@ -1,10 +1,12 @@
 //! Annotation data model, Undo/Redo stack (`Ctrl+Z` / `Ctrl+Y`), and `tiny-skia` + GDI renderer
-//! for all 5 office screenshot tools:
-//! 1. Rectangle (`Rect`)
+//! for all 7 Snipaste-class screenshot tools:
+//! 1. Shape (`Shape`: Rectangle / Ellipse, Outline / Filled)
 //! 2. Tapered Arrow (`Arrow`)
-//! 3. Auto-incrementing Number Badge (`NumberBadge`: 1, 2, 3...)
-//! 4. Text Annotation (`Text`: GDI ClearType/AA Chinese font + selectable size & color)
-//! 5. Mosaic (`Mosaic`: Pixelate blocks OR Box Blur brush)
+//! 3. Freehand Pen (`Pen`: Normal solid ink / semi-transparent Highlighter)
+//! 4. Auto-incrementing Number Badge (`NumberBadge`: 1, 2, 3...)
+//! 5. Mosaic (`Mosaic`: Pixelate blocks OR Box Blur brush with adjustable strength)
+//! 6. Text Annotation (`Text`: GDI ClearType/AA Chinese font + Bold / Italic / Outline + size & color)
+//! 7. Dual-Mode Eraser (`Eraser`: first-class brush restoration stroke OR whole-object deletion)
 
 use std::time::{Duration, Instant};
 
@@ -14,7 +16,8 @@ use tiny_skia::{
 
 use super::geometry::{ResizeHandle, ScreenRect, hit_test_resize_handle};
 use super::text_gdi::{
-    TextColor, draw_edit_text_onto_pixmap, draw_text_onto_pixmap, measure_text_edit_control,
+    TextColor, draw_edit_text_onto_pixmap_styled, draw_text_onto_pixmap,
+    measure_text_edit_control_styled,
 };
 
 /// Shared horizontal wrap-width cap and inline EDIT padding constants ensuring live editing
@@ -27,11 +30,39 @@ pub const TEXT_MAX_WRAP_WIDTH_PX: i32 = 480;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnotationTool {
-    Rect,
+    Shape,
     Arrow,
+    Pen,
     Number,
-    Text,
     Mosaic,
+    Text,
+    Eraser,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeKind {
+    Rect,
+    Ellipse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeStyle {
+    Outline,
+    Filled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PenKind {
+    Normal,
+    Highlighter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EraserMode {
+    /// Restores clean captured base pixels along a circular brush stroke (undoable via Undo/Redo).
+    Brush,
+    /// Click or swipe over any existing vector/mosaic annotation to remove it whole (undoable).
+    Object,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,10 +73,18 @@ pub enum MosaicMode {
 
 pub const STROKE_WIDTH_MIN_DP: f32 = 1.0;
 pub const STROKE_WIDTH_MAX_DP: f32 = 20.0;
+pub const PEN_WIDTH_MIN_DP: f32 = 1.0;
+pub const PEN_WIDTH_MAX_DP: f32 = 24.0;
+pub const HIGHLIGHTER_WIDTH_MIN_DP: f32 = 6.0;
+pub const HIGHLIGHTER_WIDTH_MAX_DP: f32 = 48.0;
+pub const ERASER_RADIUS_MIN_DP: f32 = 4.0;
+pub const ERASER_RADIUS_MAX_DP: f32 = 80.0;
 pub const MOSAIC_RADIUS_MIN_DP: f32 = 6.0;
 pub const MOSAIC_RADIUS_MAX_DP: f32 = 80.0;
+pub const MOSAIC_STRENGTH_MIN: f32 = 0.1;
+pub const MOSAIC_STRENGTH_MAX: f32 = 1.0;
 pub const MOSAIC_BLOCK_MIN_DP: u32 = 4;
-pub const MOSAIC_BLOCK_MAX_DP: u32 = 44;
+pub const MOSAIC_BLOCK_MAX_DP: u32 = 40;
 pub const BADGE_RADIUS_MIN_DP: f32 = 8.0;
 pub const BADGE_RADIUS_MAX_DP: f32 = 36.0;
 pub const FONT_SIZE_MIN_DP: f32 = 12.0;
@@ -65,6 +104,30 @@ impl SizePreset {
             SizePreset::Small => 2.2,
             SizePreset::Medium => 3.6,
             SizePreset::Large => 5.6,
+        }
+    }
+
+    pub const fn pen_width_dp(self) -> f32 {
+        match self {
+            SizePreset::Small => 2.0,
+            SizePreset::Medium => 3.5,
+            SizePreset::Large => 6.0,
+        }
+    }
+
+    pub const fn highlighter_width_dp(self) -> f32 {
+        match self {
+            SizePreset::Small => 10.0,
+            SizePreset::Medium => 16.0,
+            SizePreset::Large => 26.0,
+        }
+    }
+
+    pub const fn eraser_radius_dp(self) -> f32 {
+        match self {
+            SizePreset::Small => 8.0,
+            SizePreset::Medium => 16.0,
+            SizePreset::Large => 30.0,
         }
     }
 
@@ -105,21 +168,31 @@ fn format_dp_number(v: f32) -> String {
     }
 }
 
-/// Computes the proportional mosaic block / blur granularity in logical pixels (`4 ..= 44`)
-/// from a continuous mosaic brush radius (`6.0 ..= 80.0`).
-pub fn mosaic_block_size_dp_for_radius(radius_dp: f32) -> u32 {
-    let clamped = radius_dp.clamp(MOSAIC_RADIUS_MIN_DP, MOSAIC_RADIUS_MAX_DP);
-    let t = (clamped - MOSAIC_RADIUS_MIN_DP) / (MOSAIC_RADIUS_MAX_DP - MOSAIC_RADIUS_MIN_DP);
+/// Maps normalized mosaic strength (`0.1 ..= 1.0`) linearly to logical pixel block/blur size (`4 ..= 40`).
+pub fn mosaic_block_size_dp_for_strength(strength: f32) -> u32 {
+    let safe = if strength.is_finite() { strength } else { 0.5 };
+    let clamped = safe.clamp(MOSAIC_STRENGTH_MIN, MOSAIC_STRENGTH_MAX);
+    let t = (clamped - MOSAIC_STRENGTH_MIN) / (MOSAIC_STRENGTH_MAX - MOSAIC_STRENGTH_MIN);
     let mapped =
         MOSAIC_BLOCK_MIN_DP as f32 + t * (MOSAIC_BLOCK_MAX_DP - MOSAIC_BLOCK_MIN_DP) as f32;
     (mapped.round() as u32).clamp(MOSAIC_BLOCK_MIN_DP, MOSAIC_BLOCK_MAX_DP)
+}
+
+/// Formats normalized mosaic strength (`0.1 ..= 1.0`) as a crisp percentage readout (`10% ..= 100%`).
+pub fn mosaic_strength_pct(strength: f32) -> u32 {
+    let safe = if strength.is_finite() { strength } else { 0.5 };
+    (safe.clamp(MOSAIC_STRENGTH_MIN, MOSAIC_STRENGTH_MAX) * 100.0).round() as u32
 }
 
 /// Continuous per-tool logical-pixel (`dp`) sizing state for Snipaste-style wheel adjustment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToolSizeState {
     pub stroke_width_dp: f32,
+    pub pen_width_dp: f32,
+    pub highlighter_width_dp: f32,
+    pub eraser_radius_dp: f32,
     pub mosaic_brush_radius_dp: f32,
+    pub mosaic_strength: f32,
     pub badge_radius_dp: f32,
     pub font_size_dp: f32,
 }
@@ -128,7 +201,11 @@ impl Default for ToolSizeState {
     fn default() -> Self {
         Self {
             stroke_width_dp: SizePreset::Medium.stroke_width_dp(),
+            pen_width_dp: SizePreset::Medium.pen_width_dp(),
+            highlighter_width_dp: SizePreset::Medium.highlighter_width_dp(),
+            eraser_radius_dp: SizePreset::Medium.eraser_radius_dp(),
             mosaic_brush_radius_dp: SizePreset::Medium.mosaic_brush_radius_dp(),
+            mosaic_strength: 0.45,
             badge_radius_dp: SizePreset::Medium.badge_radius_dp(),
             font_size_dp: SizePreset::Medium.font_size_dp(),
         }
@@ -140,12 +217,24 @@ impl ToolSizeState {
         self.stroke_width_dp * dpi_scale
     }
 
+    pub fn pen_width(&self, kind: PenKind, dpi_scale: f32) -> f32 {
+        let dp = match kind {
+            PenKind::Normal => self.pen_width_dp,
+            PenKind::Highlighter => self.highlighter_width_dp,
+        };
+        dp * dpi_scale
+    }
+
+    pub fn eraser_radius(&self, dpi_scale: f32) -> f32 {
+        self.eraser_radius_dp * dpi_scale
+    }
+
     pub fn mosaic_brush_radius(&self, dpi_scale: f32) -> f32 {
         self.mosaic_brush_radius_dp * dpi_scale
     }
 
     pub fn mosaic_block_size_dp(&self) -> u32 {
-        mosaic_block_size_dp_for_radius(self.mosaic_brush_radius_dp)
+        mosaic_block_size_dp_for_strength(self.mosaic_strength)
     }
 
     pub fn mosaic_block_size(&self, dpi_scale: f32) -> u32 {
@@ -153,6 +242,21 @@ impl ToolSizeState {
         ((self.mosaic_block_size_dp() as f32) * dpi_scale)
             .round()
             .clamp(4.0, max_px) as u32
+    }
+
+    pub fn set_mosaic_strength_from_ratio(&mut self, ratio: f32) {
+        let r = if ratio.is_finite() {
+            ratio.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let s = MOSAIC_STRENGTH_MIN + r * (MOSAIC_STRENGTH_MAX - MOSAIC_STRENGTH_MIN);
+        self.mosaic_strength = (s * 100.0).round() / 100.0;
+    }
+
+    pub fn mosaic_strength_ratio(&self) -> f32 {
+        ((self.mosaic_strength - MOSAIC_STRENGTH_MIN) / (MOSAIC_STRENGTH_MAX - MOSAIC_STRENGTH_MIN))
+            .clamp(0.0, 1.0)
     }
 
     pub fn badge_radius(&self, dpi_scale: f32) -> f32 {
@@ -164,10 +268,19 @@ impl ToolSizeState {
     }
 
     /// Snaps the given tool's size to the recommended logical pixel value for `preset`.
-    pub fn apply_preset(&mut self, tool: AnnotationTool, preset: SizePreset) {
+    pub fn apply_preset(&mut self, tool: AnnotationTool, pen_kind: PenKind, preset: SizePreset) {
         match tool {
-            AnnotationTool::Rect | AnnotationTool::Arrow => {
+            AnnotationTool::Shape | AnnotationTool::Arrow => {
                 self.stroke_width_dp = preset.stroke_width_dp();
+            }
+            AnnotationTool::Pen => match pen_kind {
+                PenKind::Normal => self.pen_width_dp = preset.pen_width_dp(),
+                PenKind::Highlighter => {
+                    self.highlighter_width_dp = preset.highlighter_width_dp();
+                }
+            },
+            AnnotationTool::Eraser => {
+                self.eraser_radius_dp = preset.eraser_radius_dp();
             }
             AnnotationTool::Mosaic => {
                 self.mosaic_brush_radius_dp = preset.mosaic_brush_radius_dp();
@@ -181,15 +294,34 @@ impl ToolSizeState {
         }
     }
 
-    /// Returns the quick-preset (`S / M / L`) closest to the active tool's current continuous value,
-    /// ensuring one sub-bar dot is always highlighted cleanly without dead states.
-    pub fn nearest_preset(&self, tool: AnnotationTool) -> SizePreset {
+    /// Returns the quick-preset (`S / M / L`) closest to the active tool's current continuous value.
+    pub fn nearest_preset(&self, tool: AnnotationTool, pen_kind: PenKind) -> SizePreset {
         let (val, s, m, l) = match tool {
-            AnnotationTool::Rect | AnnotationTool::Arrow => (
+            AnnotationTool::Shape | AnnotationTool::Arrow => (
                 self.stroke_width_dp,
                 SizePreset::Small.stroke_width_dp(),
                 SizePreset::Medium.stroke_width_dp(),
                 SizePreset::Large.stroke_width_dp(),
+            ),
+            AnnotationTool::Pen => match pen_kind {
+                PenKind::Normal => (
+                    self.pen_width_dp,
+                    SizePreset::Small.pen_width_dp(),
+                    SizePreset::Medium.pen_width_dp(),
+                    SizePreset::Large.pen_width_dp(),
+                ),
+                PenKind::Highlighter => (
+                    self.highlighter_width_dp,
+                    SizePreset::Small.highlighter_width_dp(),
+                    SizePreset::Medium.highlighter_width_dp(),
+                    SizePreset::Large.highlighter_width_dp(),
+                ),
+            },
+            AnnotationTool::Eraser => (
+                self.eraser_radius_dp,
+                SizePreset::Small.eraser_radius_dp(),
+                SizePreset::Medium.eraser_radius_dp(),
+                SizePreset::Large.eraser_radius_dp(),
             ),
             AnnotationTool::Mosaic => (
                 self.mosaic_brush_radius_dp,
@@ -224,13 +356,12 @@ impl ToolSizeState {
 
     /// Smoothly steps the active tool's continuous size by `steps` wheel detents (positive = larger,
     /// negative = smaller), clamping strictly inside each tool's ergonomic range.
-    /// Returns `true` if the stored size changed.
-    pub fn step_by(&mut self, tool: AnnotationTool, steps: i32) -> bool {
+    pub fn step_by(&mut self, tool: AnnotationTool, pen_kind: PenKind, steps: i32) -> bool {
         if steps == 0 {
             return false;
         }
         match tool {
-            AnnotationTool::Rect | AnnotationTool::Arrow => {
+            AnnotationTool::Shape | AnnotationTool::Arrow => {
                 let prev = self.stroke_width_dp;
                 let mut cur = prev;
                 let count = steps.unsigned_abs();
@@ -251,6 +382,45 @@ impl ToolSizeState {
                 }
                 self.stroke_width_dp = cur;
                 (cur - prev).abs() > 1e-4
+            }
+            AnnotationTool::Pen => match pen_kind {
+                PenKind::Normal => {
+                    let prev = self.pen_width_dp;
+                    let mut cur = prev;
+                    let count = steps.unsigned_abs();
+                    if steps > 0 {
+                        for _ in 0..count {
+                            let inc = if cur >= 8.0 { 1.0 } else { 0.5 };
+                            cur =
+                                round_tenth((cur + inc).clamp(PEN_WIDTH_MIN_DP, PEN_WIDTH_MAX_DP));
+                        }
+                    } else {
+                        for _ in 0..count {
+                            let dec = if cur > 8.0 { 1.0 } else { 0.5 };
+                            cur =
+                                round_tenth((cur - dec).clamp(PEN_WIDTH_MIN_DP, PEN_WIDTH_MAX_DP));
+                        }
+                    }
+                    self.pen_width_dp = cur;
+                    (cur - prev).abs() > 1e-4
+                }
+                PenKind::Highlighter => {
+                    let prev = self.highlighter_width_dp;
+                    let next = round_tenth(
+                        (prev + (steps as f32) * 2.0)
+                            .clamp(HIGHLIGHTER_WIDTH_MIN_DP, HIGHLIGHTER_WIDTH_MAX_DP),
+                    );
+                    self.highlighter_width_dp = next;
+                    (next - prev).abs() > 1e-4
+                }
+            },
+            AnnotationTool::Eraser => {
+                let prev = self.eraser_radius_dp;
+                let next = round_tenth(
+                    (prev + (steps as f32) * 3.0).clamp(ERASER_RADIUS_MIN_DP, ERASER_RADIUS_MAX_DP),
+                );
+                self.eraser_radius_dp = next;
+                (next - prev).abs() > 1e-4
             }
             AnnotationTool::Mosaic => {
                 let prev = self.mosaic_brush_radius_dp;
@@ -279,11 +449,20 @@ impl ToolSizeState {
         }
     }
 
-    /// Compact numeric badge label shown next to `S / M / L` dots in the style sub-bar.
-    pub fn compact_value_label(&self, tool: AnnotationTool) -> String {
+    /// Compact numeric badge label shown in the style sub-bar.
+    pub fn compact_value_label(&self, tool: AnnotationTool, pen_kind: PenKind) -> String {
         match tool {
-            AnnotationTool::Rect | AnnotationTool::Arrow => {
+            AnnotationTool::Shape | AnnotationTool::Arrow => {
                 format!("{}px", format_dp_number(self.stroke_width_dp))
+            }
+            AnnotationTool::Pen => match pen_kind {
+                PenKind::Normal => format!("{}px", format_dp_number(self.pen_width_dp)),
+                PenKind::Highlighter => {
+                    format!("{}px", format_dp_number(self.highlighter_width_dp))
+                }
+            },
+            AnnotationTool::Eraser => {
+                format!("{}px", format_dp_number(self.eraser_radius_dp))
             }
             AnnotationTool::Mosaic => {
                 format!("{}px", format_dp_number(self.mosaic_brush_radius_dp))
@@ -298,10 +477,19 @@ impl ToolSizeState {
     }
 
     /// Floating HUD capsule text shown near the cursor while scrolling the wheel.
-    pub fn hud_label(&self, tool: AnnotationTool) -> String {
+    pub fn hud_label(&self, tool: AnnotationTool, pen_kind: PenKind) -> String {
         match tool {
-            AnnotationTool::Rect | AnnotationTool::Arrow => {
+            AnnotationTool::Shape | AnnotationTool::Arrow => {
                 format!("线宽 {} px", format_dp_number(self.stroke_width_dp))
+            }
+            AnnotationTool::Pen => match pen_kind {
+                PenKind::Normal => format!("画笔 {} px", format_dp_number(self.pen_width_dp)),
+                PenKind::Highlighter => {
+                    format!("荧光笔 {} px", format_dp_number(self.highlighter_width_dp))
+                }
+            },
+            AnnotationTool::Eraser => {
+                format!("橡皮擦 {} px", format_dp_number(self.eraser_radius_dp))
             }
             AnnotationTool::Mosaic => {
                 format!(
@@ -389,15 +577,18 @@ impl RgbaColor {
     }
 }
 
-/// Curated office-grade high-contrast annotation palette (7 swatches).
-pub const ANNOTATION_PALETTE: [RgbaColor; 7] = [
-    RgbaColor::rgb(229, 57, 53),   // Coral Red (default, Snipaste classic)
-    RgbaColor::rgb(245, 158, 11),  // Amber Orange
+/// Curated office-grade high-contrast annotation palette (9 swatches:
+/// Red / Orange / Yellow / Green / Cyan / Rete Blue / Violet / Pure White / Slate Ink).
+pub const ANNOTATION_PALETTE: [RgbaColor; 9] = [
+    RgbaColor::rgb(229, 57, 53),   // Coral Red (default)
+    RgbaColor::rgb(249, 115, 22),  // Sunset Orange
+    RgbaColor::rgb(234, 179, 8),   // Amber Yellow
     RgbaColor::rgb(16, 185, 129),  // Emerald Green
-    RgbaColor::rgb(51, 112, 255),  // Limes Indigo Blue
+    RgbaColor::rgb(6, 182, 212),   // Cyan
+    RgbaColor::rgb(51, 112, 255),  // Rete Indigo Blue
     RgbaColor::rgb(124, 58, 237),  // Violet
-    RgbaColor::rgb(30, 41, 59),    // Slate Charcoal
     RgbaColor::rgb(255, 255, 255), // Pure White
+    RgbaColor::rgb(15, 23, 42),    // Deep Slate Ink
 ];
 
 /// Finds the palette index matching `color`, if any.
@@ -432,7 +623,9 @@ const HISTORY_MERGE_WINDOW: Duration = Duration::from_millis(600);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Annotation {
-    Rect {
+    Shape {
+        kind: ShapeKind,
+        style: ShapeStyle,
         rect: ScreenRect,
         color: RgbaColor,
         stroke_width: f32,
@@ -442,6 +635,12 @@ pub enum Annotation {
         end: (f32, f32),
         color: RgbaColor,
         stroke_width: f32,
+    },
+    Pen {
+        kind: PenKind,
+        color: RgbaColor,
+        stroke_width: f32,
+        points: Vec<(f32, f32)>,
     },
     NumberBadge {
         center: (f32, f32),
@@ -454,6 +653,9 @@ pub enum Annotation {
         content: String,
         color: RgbaColor,
         font_size: f32,
+        bold: bool,
+        italic: bool,
+        outline: bool,
     },
     Mosaic {
         mode: MosaicMode,
@@ -461,39 +663,48 @@ pub enum Annotation {
         block_size: u32,
         points: Vec<(f32, f32)>,
     },
+    /// First-class smudge eraser stroke restoring pristine base capture pixels along its path.
+    Eraser {
+        brush_radius: f32,
+        points: Vec<(f32, f32)>,
+    },
 }
 
 impl Annotation {
     pub fn tool(&self) -> AnnotationTool {
         match self {
-            Annotation::Rect { .. } => AnnotationTool::Rect,
+            Annotation::Shape { .. } => AnnotationTool::Shape,
             Annotation::Arrow { .. } => AnnotationTool::Arrow,
+            Annotation::Pen { .. } => AnnotationTool::Pen,
             Annotation::NumberBadge { .. } => AnnotationTool::Number,
             Annotation::Text { .. } => AnnotationTool::Text,
             Annotation::Mosaic { .. } => AnnotationTool::Mosaic,
+            Annotation::Eraser { .. } => AnnotationTool::Eraser,
         }
     }
 
     pub fn color(&self) -> Option<RgbaColor> {
         match self {
-            Annotation::Rect { color, .. }
+            Annotation::Shape { color, .. }
             | Annotation::Arrow { color, .. }
+            | Annotation::Pen { color, .. }
             | Annotation::NumberBadge { color, .. }
             | Annotation::Text { color, .. } => Some(*color),
-            Annotation::Mosaic { .. } => None,
+            Annotation::Mosaic { .. } | Annotation::Eraser { .. } => None,
         }
     }
 
     pub fn with_color(&self, next_color: RgbaColor) -> Annotation {
         let mut out = self.clone();
         match &mut out {
-            Annotation::Rect { color, .. }
+            Annotation::Shape { color, .. }
             | Annotation::Arrow { color, .. }
+            | Annotation::Pen { color, .. }
             | Annotation::NumberBadge { color, .. }
             | Annotation::Text { color, .. } => {
                 *color = next_color;
             }
-            Annotation::Mosaic { .. } => {}
+            Annotation::Mosaic { .. } | Annotation::Eraser { .. } => {}
         }
         out
     }
@@ -501,7 +712,7 @@ impl Annotation {
     /// Translates the annotation by `(dx, dy)` in annotation coordinates.
     pub fn translate(&mut self, dx: f32, dy: f32) {
         match self {
-            Annotation::Rect { rect, .. } => {
+            Annotation::Shape { rect, .. } => {
                 *rect = rect.offset_by(dx.round() as i32, dy.round() as i32);
             }
             Annotation::Arrow { start, end, .. } => {
@@ -510,6 +721,14 @@ impl Annotation {
                 end.0 += dx;
                 end.1 += dy;
             }
+            Annotation::Pen { points, .. }
+            | Annotation::Mosaic { points, .. }
+            | Annotation::Eraser { points, .. } => {
+                for p in points {
+                    p.0 += dx;
+                    p.1 += dy;
+                }
+            }
             Annotation::NumberBadge { center, .. } => {
                 center.0 += dx;
                 center.1 += dy;
@@ -517,12 +736,6 @@ impl Annotation {
             Annotation::Text { origin, .. } => {
                 origin.0 += dx;
                 origin.1 += dy;
-            }
-            Annotation::Mosaic { points, .. } => {
-                for p in points {
-                    p.0 += dx;
-                    p.1 += dy;
-                }
             }
         }
     }
@@ -534,7 +747,7 @@ impl Annotation {
             return;
         };
         match self {
-            Annotation::Rect { rect, .. } => {
+            Annotation::Shape { rect, .. } => {
                 *rect = rect.move_clamped(dx.round() as i32, dy.round() as i32, b);
             }
             Annotation::Arrow { start, end, .. } => {
@@ -557,6 +770,30 @@ impl Annotation {
                 end.0 += cdx;
                 end.1 += cdy;
             }
+            Annotation::Pen { points, .. } => {
+                if let (Some(&(fx, fy)), _) = (points.first(), ()) {
+                    let mut min_x = fx;
+                    let mut max_x = fx;
+                    let mut min_y = fy;
+                    let mut max_y = fy;
+                    for &(px, py) in points.iter() {
+                        min_x = min_x.min(px);
+                        max_x = max_x.max(px);
+                        min_y = min_y.min(py);
+                        max_y = max_y.max(py);
+                    }
+                    let lo_dx = b.left as f32 - min_x;
+                    let hi_dx = (b.right as f32 - max_x).max(lo_dx);
+                    let lo_dy = b.top as f32 - min_y;
+                    let hi_dy = (b.bottom as f32 - max_y).max(lo_dy);
+                    let cdx = dx.clamp(lo_dx, hi_dx);
+                    let cdy = dy.clamp(lo_dy, hi_dy);
+                    for p in points {
+                        p.0 += cdx;
+                        p.1 += cdy;
+                    }
+                }
+            }
             Annotation::NumberBadge { center, .. } => {
                 let bl = b.left as f32;
                 let br = b.right.max(b.left) as f32;
@@ -573,7 +810,7 @@ impl Annotation {
                 origin.0 = (origin.0 + dx).clamp(bl, br);
                 origin.1 = (origin.1 + dy).clamp(bt, bb);
             }
-            Annotation::Mosaic { points, .. } => {
+            Annotation::Mosaic { points, .. } | Annotation::Eraser { points, .. } => {
                 for p in points {
                     p.0 += dx;
                     p.1 += dy;
@@ -797,6 +1034,17 @@ impl AnnotationHistory {
         Some(removed)
     }
 
+    /// Removes an annotation without pushing an Undo snapshot (used for swipe-erasing multiple
+    /// items as a single coalesced transaction committed on mouse release).
+    pub fn remove_at_unrecorded(&mut self, index: usize) -> Option<Annotation> {
+        if index >= self.items.len() {
+            return None;
+        }
+        let removed = self.items.remove(index);
+        self.record_structural_change();
+        Some(removed)
+    }
+
     pub fn undo(&mut self) -> Option<Annotation> {
         let prev = self.undo_stack.pop()?;
         let old = std::mem::replace(&mut self.items, prev);
@@ -907,6 +1155,8 @@ pub fn text_annotation_bounds(
     origin: (f32, f32),
     content: &str,
     font_size: f32,
+    bold: bool,
+    italic: bool,
     clip_max_width: Option<i32>,
 ) -> ScreenRect {
     let safe_fs = if font_size.is_finite() {
@@ -915,7 +1165,7 @@ pub fn text_annotation_bounds(
         22.0
     };
     let fpx = safe_fs.round().clamp(12.0, 288.0) as i32;
-    let (tw, th) = measure_text_edit_control(content, fpx, false, clip_max_width);
+    let (tw, th) = measure_text_edit_control_styled(content, fpx, bold, italic, clip_max_width);
     let pad_x = TEXT_EDIT_MARGIN_X_PX;
     let pad_y = TEXT_EDIT_PAD_Y_PX;
     let x = origin.0.round() as i32;
@@ -1055,7 +1305,7 @@ fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
     inside
 }
 
-/// Hit-tests control handles (`ArrowStart`/`ArrowEnd` or 8-direction `Rect` handles) on a single annotation.
+/// Hit-tests control handles (`ArrowStart`/`ArrowEnd` or 8-direction `Shape` handles) on a single annotation.
 pub fn hit_test_annotation_handle(
     ann: &Annotation,
     x: f32,
@@ -1078,14 +1328,38 @@ pub fn hit_test_annotation_handle(
             }
             None
         }
-        Annotation::Rect { rect, .. } => {
+        Annotation::Shape { rect, .. } => {
             hit_test_resize_handle(*rect, x.round() as i32, y.round() as i32, r.round() as i32)
                 .map(AnnotationHandle::Rect)
         }
-        Annotation::Text { .. } | Annotation::NumberBadge { .. } | Annotation::Mosaic { .. } => {
-            None
-        }
+        Annotation::Pen { .. }
+        | Annotation::Text { .. }
+        | Annotation::NumberBadge { .. }
+        | Annotation::Mosaic { .. }
+        | Annotation::Eraser { .. } => None,
     }
+}
+
+fn ellipse_outline_hit(rect: ScreenRect, px: f32, py: f32, tol: f32) -> bool {
+    let rx = rect.width() as f32 * 0.5;
+    let ry = rect.height() as f32 * 0.5;
+    if rx < 1.0 || ry < 1.0 {
+        return false;
+    }
+    let cx = rect.left as f32 + rx;
+    let cy = rect.top as f32 + ry;
+    const SEGMENTS: usize = 64;
+    let tol_sq = tol * tol;
+    let mut prev = (cx + rx, cy);
+    for i in 1..=SEGMENTS {
+        let ang = (i as f32) * std::f32::consts::TAU / (SEGMENTS as f32);
+        let cur = (cx + rx * ang.cos(), cy + ry * ang.sin());
+        if point_to_segment_dist_sq(px, py, prev.0, prev.1, cur.0, cur.1) <= tol_sq {
+            return true;
+        }
+        prev = cur;
+    }
+    false
 }
 
 /// Tests whether `(x, y)` hits the selectable body of a single vector annotation.
@@ -1125,31 +1399,68 @@ pub fn hit_test_annotation_body(
             }
             false
         }
-        Annotation::Rect {
-            rect, stroke_width, ..
+        Annotation::Shape {
+            kind,
+            style,
+            rect,
+            stroke_width,
+            ..
+        } => match (kind, style) {
+            (ShapeKind::Rect, ShapeStyle::Filled) => {
+                let pad = tol.round() as i32;
+                rect.inflate(pad)
+                    .contains(x.round() as i32, y.round() as i32)
+            }
+            (ShapeKind::Rect, ShapeStyle::Outline) => {
+                let border_tol = (stroke_width * 0.65).max(tol);
+                let l = rect.left as f32;
+                let t = rect.top as f32;
+                let r = rect.right as f32;
+                let b = rect.bottom as f32;
+                let t_sq = border_tol * border_tol;
+                point_to_segment_dist_sq(x, y, l, t, r, t) <= t_sq
+                    || point_to_segment_dist_sq(x, y, r, t, r, b) <= t_sq
+                    || point_to_segment_dist_sq(x, y, r, b, l, b) <= t_sq
+                    || point_to_segment_dist_sq(x, y, l, b, l, t) <= t_sq
+            }
+            (ShapeKind::Ellipse, ShapeStyle::Filled) => {
+                let rx = (rect.width() as f32 * 0.5 + tol).max(1.0);
+                let ry = (rect.height() as f32 * 0.5 + tol).max(1.0);
+                let cx = rect.left as f32 + rect.width() as f32 * 0.5;
+                let cy = rect.top as f32 + rect.height() as f32 * 0.5;
+                let nx = (x - cx) / rx;
+                let ny = (y - cy) / ry;
+                nx * nx + ny * ny <= 1.0
+            }
+            (ShapeKind::Ellipse, ShapeStyle::Outline) => {
+                let border_tol = (stroke_width * 0.65).max(tol);
+                ellipse_outline_hit(*rect, x, y, border_tol)
+            }
+        },
+        Annotation::Pen {
+            stroke_width,
+            points,
+            ..
         } => {
-            let border_tol = (stroke_width * 0.65).max(tol);
-            let l = rect.left as f32;
-            let t = rect.top as f32;
-            let r = rect.right as f32;
-            let b = rect.bottom as f32;
-            let t_sq = border_tol * border_tol;
-            point_to_segment_dist_sq(x, y, l, t, r, t) <= t_sq
-                || point_to_segment_dist_sq(x, y, r, t, r, b) <= t_sq
-                || point_to_segment_dist_sq(x, y, r, b, l, b) <= t_sq
-                || point_to_segment_dist_sq(x, y, l, b, l, t) <= t_sq
+            if points.is_empty() {
+                return false;
+            }
+            let pen_tol = (stroke_width * 0.55).max(tol);
+            point_near_polyline(x, y, points, pen_tol * pen_tol)
         }
         Annotation::Text {
             origin,
             content,
             font_size,
+            bold,
+            italic,
             ..
         } => {
             if content.trim().is_empty() {
                 return false;
             }
             let max_w = text_max_width_for_clip(*origin, clip_rect);
-            text_annotation_bounds(*origin, content, *font_size, max_w)
+            text_annotation_bounds(*origin, content, *font_size, *bold, *italic, max_w)
                 .contains(x.round() as i32, y.round() as i32)
         }
         Annotation::NumberBadge { center, radius, .. } => {
@@ -1158,8 +1469,41 @@ pub fn hit_test_annotation_body(
             let dy = y - center.1;
             dx * dx + dy * dy <= r * r
         }
-        Annotation::Mosaic { .. } => false,
+        Annotation::Mosaic { .. } | Annotation::Eraser { .. } => false,
     }
+}
+
+/// Hit-tests all erasable annotations (including `Mosaic` strokes, excluding invisible `Eraser` masks)
+/// topmost-first for `EraserMode::Object` click/swipe deletion.
+pub fn hit_test_annotation_for_eraser(
+    items: &[Annotation],
+    x: f32,
+    y: f32,
+    tolerance: f32,
+    clip_rect: Option<ScreenRect>,
+) -> Option<usize> {
+    for (idx, ann) in items.iter().enumerate().rev() {
+        let hit = match ann {
+            Annotation::Mosaic {
+                brush_radius,
+                points,
+                ..
+            } => {
+                if points.is_empty() {
+                    false
+                } else {
+                    let r = (*brush_radius).max(tolerance);
+                    point_near_polyline(x, y, points, r * r)
+                }
+            }
+            Annotation::Eraser { .. } => false,
+            other => hit_test_annotation_body(other, x, y, tolerance, clip_rect),
+        };
+        if hit {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Hit-tests committed vector annotations topmost-first, optionally filtering by active tool.
@@ -1254,9 +1598,12 @@ pub fn build_tapered_arrow_polygon(
 /// Renders a single annotation onto `pixmap` where `(origin_x, origin_y)` is the virtual desktop
 /// coordinate of `pixmap`'s pixel `(0, 0)`.
 ///
+/// `clean_base` provides `(base_pixmap, base_origin_x, base_origin_y)` so `Annotation::Eraser`
+/// restores pristine captured pixels along its stroke path without ever disturbing the underlying image.
 /// `clip_rect` (in virtual desktop coords) optionally restricts rendering to the active selection.
-pub fn render_annotation(
+pub fn render_annotation_with_base(
     pixmap: &mut Pixmap,
+    clean_base: Option<(&Pixmap, i32, i32)>,
     ann: &Annotation,
     origin_x: i32,
     origin_y: i32,
@@ -1273,6 +1620,24 @@ pub fn render_annotation(
     }
 
     match ann {
+        Annotation::Eraser {
+            brush_radius,
+            points,
+        } => {
+            if let Some((base_pm, base_ox, base_oy)) = clean_base {
+                let _ = apply_eraser_stroke_from_base(
+                    base_pm,
+                    base_ox,
+                    base_oy,
+                    pixmap,
+                    *brush_radius,
+                    points,
+                    origin_x,
+                    origin_y,
+                    clip_local,
+                );
+            }
+        }
         Annotation::Mosaic {
             mode,
             brush_radius,
@@ -1290,7 +1655,9 @@ pub fn render_annotation(
                 clip_local,
             );
         }
-        Annotation::Rect {
+        Annotation::Shape {
+            kind,
+            style,
             rect,
             color,
             stroke_width,
@@ -1299,25 +1666,122 @@ pub fn render_annotation(
             if local.width() < 2 || local.height() < 2 {
                 return;
             }
-            let Some(path) = super::icons::build_rounded_rect_path(
-                local.left as f32 + 0.5,
-                local.top as f32 + 0.5,
-                (local.width() as f32 - 1.0).max(1.0),
-                (local.height() as f32 - 1.0).max(1.0),
-                2.0,
-            ) else {
+            let path = match (kind, style) {
+                (ShapeKind::Rect, ShapeStyle::Filled) => super::icons::build_rounded_rect_path(
+                    local.left as f32,
+                    local.top as f32,
+                    local.width() as f32,
+                    local.height() as f32,
+                    2.0,
+                ),
+                (ShapeKind::Rect, ShapeStyle::Outline) => super::icons::build_rounded_rect_path(
+                    local.left as f32 + 0.5,
+                    local.top as f32 + 0.5,
+                    (local.width() as f32 - 1.0).max(1.0),
+                    (local.height() as f32 - 1.0).max(1.0),
+                    2.0,
+                ),
+                (ShapeKind::Ellipse, ShapeStyle::Filled) => super::icons::build_ellipse_path(
+                    local.left as f32,
+                    local.top as f32,
+                    local.width() as f32,
+                    local.height() as f32,
+                ),
+                (ShapeKind::Ellipse, ShapeStyle::Outline) => super::icons::build_ellipse_path(
+                    local.left as f32 + 0.5,
+                    local.top as f32 + 0.5,
+                    (local.width() as f32 - 1.0).max(1.0),
+                    (local.height() as f32 - 1.0).max(1.0),
+                ),
+            };
+            let Some(path) = path else {
                 return;
             };
             let mut paint = Paint::default();
             paint.set_color(color.to_skia());
             paint.anti_alias = true;
-            let stroke = Stroke {
-                width: stroke_width.max(1.0),
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            match style {
+                ShapeStyle::Filled => {
+                    pixmap.fill_path(
+                        &path,
+                        &paint,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+                ShapeStyle::Outline => {
+                    let stroke = Stroke {
+                        width: stroke_width.max(1.0),
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                }
+            }
+        }
+        Annotation::Pen {
+            kind,
+            color,
+            stroke_width,
+            points,
+        } => {
+            if points.is_empty() {
+                return;
+            }
+            let sw = stroke_width.max(1.0);
+            let mut skia_color = color.to_skia();
+            if *kind == PenKind::Highlighter {
+                // Translucent glow so underlying text stays crisp and legible across light & dark apps.
+                skia_color.set_alpha(0.36);
+            }
+            let mut paint = Paint::default();
+            paint.set_color(skia_color);
+            paint.anti_alias = true;
+
+            if points.len() == 1 {
+                let cx = points[0].0 - origin_x as f32;
+                let cy = points[0].1 - origin_y as f32;
+                if let Some(dot) = circle_path(cx, cy, sw * 0.5) {
+                    pixmap.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+                return;
+            }
+
+            // Quadratic midpoint smoothing keeps fast freehand strokes silky and anti-aliased.
+            let mut pb = PathBuilder::new();
+            let p0 = (points[0].0 - origin_x as f32, points[0].1 - origin_y as f32);
+            pb.move_to(p0.0, p0.1);
+            if points.len() == 2 {
+                let p1 = (points[1].0 - origin_x as f32, points[1].1 - origin_y as f32);
+                pb.line_to(p1.0, p1.1);
+            } else {
+                for i in 1..(points.len() - 1) {
+                    let cur = (points[i].0 - origin_x as f32, points[i].1 - origin_y as f32);
+                    let nxt = (
+                        points[i + 1].0 - origin_x as f32,
+                        points[i + 1].1 - origin_y as f32,
+                    );
+                    let mid = ((cur.0 + nxt.0) * 0.5, (cur.1 + nxt.1) * 0.5);
+                    pb.quad_to(cur.0, cur.1, mid.0, mid.1);
+                }
+                let last = points[points.len() - 1];
+                pb.line_to(last.0 - origin_x as f32, last.1 - origin_y as f32);
+            }
+            if let Some(path) = pb.finish() {
+                let stroke = Stroke {
+                    width: sw,
+                    line_cap: if *kind == PenKind::Highlighter {
+                        LineCap::Square
+                    } else {
+                        LineCap::Round
+                    },
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
         }
         Annotation::Arrow {
             start,
@@ -1418,6 +1882,9 @@ pub fn render_annotation(
             content,
             color,
             font_size,
+            bold,
+            italic,
+            outline,
         } => {
             if content.trim().is_empty() {
                 return;
@@ -1432,36 +1899,73 @@ pub fn render_annotation(
                 .saturating_sub(x)
                 .clamp(TEXT_MIN_WRAP_WIDTH_PX, TEXT_MAX_WRAP_WIDTH_PX);
 
-            // Subtle dark shadow behind very light text so white annotations stay legible.
-            if color.is_very_light() {
-                draw_edit_text_onto_pixmap(
+            let outline_opt = if *outline {
+                let radius = if fpx >= 30 { 2 } else { 1 };
+                let halo_color = if color.is_very_light() {
+                    TextColor {
+                        r: 15,
+                        g: 23,
+                        b: 42,
+                        a: 235,
+                    }
+                } else {
+                    TextColor {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: 240,
+                    }
+                };
+                Some((halo_color, radius))
+            } else if color.is_very_light() {
+                // Subtle dark shadow behind un-outlined white/light text so it stays legible.
+                draw_edit_text_onto_pixmap_styled(
                     pixmap,
                     content,
                     x + 1,
                     y + 1,
                     fpx,
-                    false,
+                    *bold,
+                    *italic,
                     TextColor {
                         r: 15,
                         g: 23,
                         b: 42,
                         a: 185,
                     },
+                    None,
                     Some(max_w),
                 );
-            }
-            draw_edit_text_onto_pixmap(
+                None
+            } else {
+                None
+            };
+
+            draw_edit_text_onto_pixmap_styled(
                 pixmap,
                 content,
                 x,
                 y,
                 fpx,
-                false,
+                *bold,
+                *italic,
                 color.to_text_color(),
+                outline_opt,
                 Some(max_w),
             );
         }
     }
+}
+
+/// Convenience wrapper when rendering non-eraser overlay annotations or drafts.
+pub fn render_annotation(
+    pixmap: &mut Pixmap,
+    ann: &Annotation,
+    origin_x: i32,
+    origin_y: i32,
+    clip_rect: Option<ScreenRect>,
+) {
+    render_annotation_with_base(pixmap, None, ann, origin_x, origin_y, clip_rect);
 }
 
 fn circle_path(cx: f32, cy: f32, r: f32) -> Option<Path> {
@@ -1869,6 +2373,130 @@ pub fn apply_mosaic_segment_from_source(
     }
 }
 
+/// Shortest Euclidean distance from `(px, py)` to any segment of `pts`.
+fn dist_to_polyline(px: f32, py: f32, pts: &[(f32, f32)]) -> f32 {
+    if pts.len() == 1 {
+        let dx = px - pts[0].0;
+        let dy = py - pts[0].1;
+        return (dx * dx + dy * dy).sqrt();
+    }
+    let mut best_sq = f32::MAX;
+    for win in pts.windows(2) {
+        let (ax, ay) = win[0];
+        let (bx, by) = win[1];
+        let d_sq = point_to_segment_dist_sq(px, py, ax, ay, bx, by);
+        if d_sq < best_sq {
+            best_sq = d_sq;
+        }
+    }
+    best_sq.sqrt()
+}
+
+/// Restores pristine pixels from `clean_base` along the circular eraser polyline `seg_pts`
+/// with a smooth 1px anti-aliased edge feather, strictly clipped to `clip_local`.
+/// Returns the exact local ROI modified inside `dst`, if any.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_eraser_stroke_from_base(
+    clean_base: &Pixmap,
+    base_origin_x: i32,
+    base_origin_y: i32,
+    dst: &mut Pixmap,
+    brush_radius: f32,
+    seg_pts: &[(f32, f32)],
+    dst_origin_x: i32,
+    dst_origin_y: i32,
+    clip_local: ScreenRect,
+) -> Option<ScreenRect> {
+    if seg_pts.is_empty() {
+        return None;
+    }
+    let pw = dst.width() as i32;
+    let ph = dst.height() as i32;
+    let bw = clean_base.width() as i32;
+    let bh = clean_base.height() as i32;
+    let effective_clip = clip_local.clamp_to(ScreenRect::new(0, 0, pw, ph));
+    if effective_clip.is_empty() || bw <= 0 || bh <= 0 {
+        return None;
+    }
+
+    let r = brush_radius.max(2.0);
+    let pad_r = r + 1.0;
+
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    let local_pts: Vec<(f32, f32)> = seg_pts
+        .iter()
+        .map(|&(vx, vy)| {
+            let lx = vx - dst_origin_x as f32;
+            let ly = vy - dst_origin_y as f32;
+            min_x = min_x.min(lx - pad_r);
+            min_y = min_y.min(ly - pad_r);
+            max_x = max_x.max(lx + pad_r);
+            max_y = max_y.max(ly + pad_r);
+            (lx, ly)
+        })
+        .collect();
+
+    let x0 = (min_x.floor() as i32).max(effective_clip.left);
+    let y0 = (min_y.floor() as i32).max(effective_clip.top);
+    let x1 = (max_x.ceil() as i32).min(effective_clip.right);
+    let y1 = (max_y.ceil() as i32).min(effective_clip.bottom);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+
+    let offset_x = dst_origin_x.saturating_sub(base_origin_x);
+    let offset_y = dst_origin_y.saturating_sub(base_origin_y);
+    let src_data = clean_base.data();
+    let dst_data = dst.data_mut();
+    let inner = r - 0.5;
+    let outer = r + 0.5;
+    let mut any_modified = false;
+
+    for py in y0..y1 {
+        let sy = py.saturating_add(offset_y);
+        if sy < 0 || sy >= bh {
+            continue;
+        }
+        let s_row = (sy as usize) * (bw as usize);
+        let d_row = (py as usize) * (pw as usize);
+        for px in x0..x1 {
+            let sx = px.saturating_add(offset_x);
+            if sx < 0 || sx >= bw {
+                continue;
+            }
+            let d = dist_to_polyline(px as f32 + 0.5, py as f32 + 0.5, &local_pts);
+            if d >= outer {
+                continue;
+            }
+            let s_idx = (s_row + sx as usize) * 4;
+            let d_idx = (d_row + px as usize) * 4;
+            if d <= inner {
+                dst_data[d_idx..d_idx + 4].copy_from_slice(&src_data[s_idx..s_idx + 4]);
+            } else {
+                // Smooth 1px anti-aliased edge transition between base pixel and annotation pixel.
+                let w = ((outer - d).clamp(0.0, 1.0) * 255.0).round() as u32;
+                let inv = 255 - w;
+                for c in 0..4 {
+                    dst_data[d_idx + c] = ((u32::from(src_data[s_idx + c]) * w
+                        + u32::from(dst_data[d_idx + c]) * inv
+                        + 127)
+                        / 255) as u8;
+                }
+            }
+            any_modified = true;
+        }
+    }
+
+    if any_modified {
+        Some(ScreenRect::new(x0, y0, x1, y1))
+    } else {
+        None
+    }
+}
+
 /// Exports the cropped selection region with all committed annotations rendered cleanly into
 /// straight RGBA8 bytes `(rgba, width, height)`.
 pub fn render_final_cropped_rgba(
@@ -1910,10 +2538,12 @@ pub fn render_final_cropped_rgba(
     }
 
     // Apply all annotations in exact stack order, offset to selection's virtual origin.
+    // Clean base image is passed read-only so `Annotation::Eraser` restores exact base pixels.
     let sel_origin_x = desktop_origin_x + clamped.left;
     let sel_origin_y = desktop_origin_y + clamped.top;
+    let clean_base = Some((desktop_base_pixmap, desktop_origin_x, desktop_origin_y));
     for ann in annotations {
-        render_annotation(&mut out, ann, sel_origin_x, sel_origin_y, None);
+        render_annotation_with_base(&mut out, clean_base, ann, sel_origin_x, sel_origin_y, None);
     }
 
     // Convert premultiplied RGBA -> straight RGBA8 (base desktop is opaque so alpha=255).
@@ -1976,12 +2606,14 @@ mod tests {
         assert_eq!(hist.next_badge_number(), 3);
         assert!(!hist.can_redo());
 
-        // Undo then push a new Rect -> clears redo stack.
+        // Undo then push a new Shape -> clears redo stack.
         hist.undo();
         assert!(hist.can_redo());
-        hist.push(Annotation::Rect {
+        hist.push(Annotation::Shape {
+            kind: ShapeKind::Rect,
+            style: ShapeStyle::Outline,
             rect: ScreenRect::new(10, 10, 100, 80),
-            color: ANNOTATION_PALETTE[3],
+            color: ANNOTATION_PALETTE[5],
             stroke_width: 3.0,
         });
         assert!(!hist.can_redo());
@@ -2031,7 +2663,9 @@ mod tests {
                 points: vec![(16.0, 48.0)],
             },
             // Red rectangle in right half.
-            Annotation::Rect {
+            Annotation::Shape {
+                kind: ShapeKind::Rect,
+                style: ShapeStyle::Outline,
                 rect: ScreenRect::new(36, 10, 58, 30),
                 color: RgbaColor::rgb(229, 57, 53),
                 stroke_width: 3.0,
@@ -2079,45 +2713,63 @@ mod tests {
     fn tool_size_state_continuous_steps_and_boundary_clamping() {
         let mut sizes = ToolSizeState::default();
         assert!((sizes.stroke_width_dp - 3.6).abs() < 1e-4);
+        assert!((sizes.pen_width_dp - 3.5).abs() < 1e-4);
+        assert!((sizes.highlighter_width_dp - 16.0).abs() < 1e-4);
+        assert!((sizes.eraser_radius_dp - 16.0).abs() < 1e-4);
         assert!((sizes.mosaic_brush_radius_dp - 18.0).abs() < 1e-4);
         assert!((sizes.badge_radius_dp - 14.0).abs() < 1e-4);
         assert!((sizes.font_size_dp - 22.0).abs() < 1e-4);
 
-        // Rect / Arrow stroke: +0.5 below 8.0, +1.0 at/above 8.0, clamped to 1.0..=20.0.
+        // Shape / Arrow stroke: +0.5 below 8.0, +1.0 at/above 8.0, clamped to 1.0..=20.0.
         sizes.stroke_width_dp = 7.0;
-        assert!(sizes.step_by(AnnotationTool::Rect, 1));
+        assert!(sizes.step_by(AnnotationTool::Shape, PenKind::Normal, 1));
         assert!((sizes.stroke_width_dp - 7.5).abs() < 1e-4);
-        assert!(sizes.step_by(AnnotationTool::Arrow, 1));
+        assert!(sizes.step_by(AnnotationTool::Arrow, PenKind::Normal, 1));
         assert!((sizes.stroke_width_dp - 8.0).abs() < 1e-4);
-        assert!(sizes.step_by(AnnotationTool::Rect, 1));
+        assert!(sizes.step_by(AnnotationTool::Shape, PenKind::Normal, 1));
         assert!((sizes.stroke_width_dp - 9.0).abs() < 1e-4);
         // Symmetric stepping back down across 8.0.
-        assert!(sizes.step_by(AnnotationTool::Rect, -1));
+        assert!(sizes.step_by(AnnotationTool::Shape, PenKind::Normal, -1));
         assert!((sizes.stroke_width_dp - 8.0).abs() < 1e-4);
-        assert!(sizes.step_by(AnnotationTool::Rect, -1));
+        assert!(sizes.step_by(AnnotationTool::Shape, PenKind::Normal, -1));
         assert!((sizes.stroke_width_dp - 7.5).abs() < 1e-4);
 
-        // Boundary clamps on all 4 tool dimensions.
-        sizes.step_by(AnnotationTool::Rect, 100);
+        // Boundary clamps on all 7 tool dimensions.
+        sizes.step_by(AnnotationTool::Shape, PenKind::Normal, 100);
         assert!((sizes.stroke_width_dp - STROKE_WIDTH_MAX_DP).abs() < 1e-4);
-        assert!(!sizes.step_by(AnnotationTool::Rect, 1));
-        sizes.step_by(AnnotationTool::Rect, -100);
+        assert!(!sizes.step_by(AnnotationTool::Shape, PenKind::Normal, 1));
+        sizes.step_by(AnnotationTool::Shape, PenKind::Normal, -100);
         assert!((sizes.stroke_width_dp - STROKE_WIDTH_MIN_DP).abs() < 1e-4);
-        assert!(!sizes.step_by(AnnotationTool::Rect, -1));
+        assert!(!sizes.step_by(AnnotationTool::Shape, PenKind::Normal, -1));
 
-        sizes.step_by(AnnotationTool::Mosaic, 50);
+        sizes.step_by(AnnotationTool::Pen, PenKind::Normal, 100);
+        assert!((sizes.pen_width_dp - PEN_WIDTH_MAX_DP).abs() < 1e-4);
+        sizes.step_by(AnnotationTool::Pen, PenKind::Normal, -100);
+        assert!((sizes.pen_width_dp - PEN_WIDTH_MIN_DP).abs() < 1e-4);
+
+        sizes.step_by(AnnotationTool::Pen, PenKind::Highlighter, 100);
+        assert!((sizes.highlighter_width_dp - HIGHLIGHTER_WIDTH_MAX_DP).abs() < 1e-4);
+        sizes.step_by(AnnotationTool::Pen, PenKind::Highlighter, -100);
+        assert!((sizes.highlighter_width_dp - HIGHLIGHTER_WIDTH_MIN_DP).abs() < 1e-4);
+
+        sizes.step_by(AnnotationTool::Eraser, PenKind::Normal, 100);
+        assert!((sizes.eraser_radius_dp - ERASER_RADIUS_MAX_DP).abs() < 1e-4);
+        sizes.step_by(AnnotationTool::Eraser, PenKind::Normal, -100);
+        assert!((sizes.eraser_radius_dp - ERASER_RADIUS_MIN_DP).abs() < 1e-4);
+
+        sizes.step_by(AnnotationTool::Mosaic, PenKind::Normal, 50);
         assert!((sizes.mosaic_brush_radius_dp - MOSAIC_RADIUS_MAX_DP).abs() < 1e-4);
-        sizes.step_by(AnnotationTool::Mosaic, -50);
+        sizes.step_by(AnnotationTool::Mosaic, PenKind::Normal, -50);
         assert!((sizes.mosaic_brush_radius_dp - MOSAIC_RADIUS_MIN_DP).abs() < 1e-4);
 
-        sizes.step_by(AnnotationTool::Number, 50);
+        sizes.step_by(AnnotationTool::Number, PenKind::Normal, 50);
         assert!((sizes.badge_radius_dp - BADGE_RADIUS_MAX_DP).abs() < 1e-4);
-        sizes.step_by(AnnotationTool::Number, -50);
+        sizes.step_by(AnnotationTool::Number, PenKind::Normal, -50);
         assert!((sizes.badge_radius_dp - BADGE_RADIUS_MIN_DP).abs() < 1e-4);
 
-        sizes.step_by(AnnotationTool::Text, 50);
+        sizes.step_by(AnnotationTool::Text, PenKind::Normal, 50);
         assert!((sizes.font_size_dp - FONT_SIZE_MAX_DP).abs() < 1e-4);
-        sizes.step_by(AnnotationTool::Text, -50);
+        sizes.step_by(AnnotationTool::Text, PenKind::Normal, -50);
         assert!((sizes.font_size_dp - FONT_SIZE_MIN_DP).abs() < 1e-4);
     }
 
@@ -2146,67 +2798,106 @@ mod tests {
     }
 
     #[test]
-    fn preset_sync_and_mosaic_block_size_linkage() {
+    fn preset_sync_and_mosaic_strength_slider_mapping() {
         let mut sizes = ToolSizeState::default();
         for tool in [
-            AnnotationTool::Rect,
+            AnnotationTool::Shape,
             AnnotationTool::Arrow,
+            AnnotationTool::Pen,
             AnnotationTool::Mosaic,
             AnnotationTool::Number,
             AnnotationTool::Text,
+            AnnotationTool::Eraser,
         ] {
-            for preset in [SizePreset::Small, SizePreset::Medium, SizePreset::Large] {
-                sizes.apply_preset(tool, preset);
-                assert_eq!(sizes.nearest_preset(tool), preset);
+            for pen_kind in [PenKind::Normal, PenKind::Highlighter] {
+                for preset in [SizePreset::Small, SizePreset::Medium, SizePreset::Large] {
+                    sizes.apply_preset(tool, pen_kind, preset);
+                    assert_eq!(sizes.nearest_preset(tool, pen_kind), preset);
+                }
             }
         }
 
         // Intermediate continuous values always map cleanly to the nearest preset.
         sizes.stroke_width_dp = 1.5;
         assert_eq!(
-            sizes.nearest_preset(AnnotationTool::Rect),
+            sizes.nearest_preset(AnnotationTool::Shape, PenKind::Normal),
             SizePreset::Small
         );
         sizes.stroke_width_dp = 3.5;
         assert_eq!(
-            sizes.nearest_preset(AnnotationTool::Rect),
+            sizes.nearest_preset(AnnotationTool::Shape, PenKind::Normal),
             SizePreset::Medium
         );
         sizes.stroke_width_dp = 12.0;
         assert_eq!(
-            sizes.nearest_preset(AnnotationTool::Rect),
+            sizes.nearest_preset(AnnotationTool::Shape, PenKind::Normal),
             SizePreset::Large
         );
 
-        // Mosaic block size scales monotonically across 4..=44 as radius varies across 6..=80.
+        // Mosaic block size scales monotonically across 4..=40 as strength slider varies 0.0..=1.0.
         let mut prev_block = 0u32;
-        for r in (6..=80).step_by(2) {
-            sizes.mosaic_brush_radius_dp = r as f32;
+        for step in 0..=20 {
+            let ratio = step as f32 / 20.0;
+            sizes.set_mosaic_strength_from_ratio(ratio);
+            assert!((sizes.mosaic_strength_ratio() - ratio).abs() < 0.03);
             let block = sizes.mosaic_block_size_dp();
             assert!((MOSAIC_BLOCK_MIN_DP..=MOSAIC_BLOCK_MAX_DP).contains(&block));
             assert!(
                 block >= prev_block,
-                "mosaic block size should be monotonic: r={r}, prev={prev_block}, block={block}"
+                "mosaic block size must be monotonic: ratio={ratio}, prev={prev_block}, block={block}"
             );
             prev_block = block;
         }
-        sizes.mosaic_brush_radius_dp = MOSAIC_RADIUS_MIN_DP;
+        // Extreme / non-finite slider ratios clamp cleanly.
+        sizes.set_mosaic_strength_from_ratio(-5.0);
         assert_eq!(sizes.mosaic_block_size_dp(), MOSAIC_BLOCK_MIN_DP);
-        sizes.mosaic_brush_radius_dp = MOSAIC_RADIUS_MAX_DP;
+        assert_eq!(mosaic_strength_pct(sizes.mosaic_strength), 10);
+        sizes.set_mosaic_strength_from_ratio(99.0);
         assert_eq!(sizes.mosaic_block_size_dp(), MOSAIC_BLOCK_MAX_DP);
+        assert_eq!(mosaic_strength_pct(sizes.mosaic_strength), 100);
+        sizes.set_mosaic_strength_from_ratio(f32::NAN);
+        assert!(sizes.mosaic_strength.is_finite());
 
         // Formatted labels stay clean and human-readable.
         sizes.stroke_width_dp = 4.5;
-        assert_eq!(sizes.compact_value_label(AnnotationTool::Rect), "4.5px");
-        assert_eq!(sizes.hud_label(AnnotationTool::Rect), "线宽 4.5 px");
+        assert_eq!(
+            sizes.compact_value_label(AnnotationTool::Shape, PenKind::Normal),
+            "4.5px"
+        );
+        assert_eq!(
+            sizes.hud_label(AnnotationTool::Shape, PenKind::Normal),
+            "线宽 4.5 px"
+        );
         sizes.stroke_width_dp = 4.0;
-        assert_eq!(sizes.compact_value_label(AnnotationTool::Rect), "4px");
+        assert_eq!(
+            sizes.compact_value_label(AnnotationTool::Shape, PenKind::Normal),
+            "4px"
+        );
         sizes.mosaic_brush_radius_dp = 27.0;
-        assert_eq!(sizes.hud_label(AnnotationTool::Mosaic), "马赛克 27 px");
+        assert_eq!(
+            sizes.hud_label(AnnotationTool::Mosaic, PenKind::Normal),
+            "马赛克 27 px"
+        );
         sizes.font_size_dp = 28.0;
-        assert_eq!(sizes.hud_label(AnnotationTool::Text), "字号 28 px");
+        assert_eq!(
+            sizes.hud_label(AnnotationTool::Text, PenKind::Normal),
+            "字号 28 px"
+        );
         sizes.badge_radius_dp = 16.0;
-        assert_eq!(sizes.hud_label(AnnotationTool::Number), "序号 16 px");
+        assert_eq!(
+            sizes.hud_label(AnnotationTool::Number, PenKind::Normal),
+            "序号 16 px"
+        );
+        sizes.eraser_radius_dp = 22.0;
+        assert_eq!(
+            sizes.hud_label(AnnotationTool::Eraser, PenKind::Normal),
+            "橡皮擦 22 px"
+        );
+        sizes.highlighter_width_dp = 18.0;
+        assert_eq!(
+            sizes.hud_label(AnnotationTool::Pen, PenKind::Highlighter),
+            "荧光笔 18 px"
+        );
     }
 
     #[test]
@@ -2291,20 +2982,26 @@ mod tests {
         assert!(hist.replace_at(0, translated));
         let s3 = hist.snapshot();
 
-        // 4. Add Text and change color + font size
+        // 4. Add Text and change color + font size + styles
         hist.push(Annotation::Text {
             origin: (50.0, 60.0),
             content: "初始文字".to_string(),
             color: ANNOTATION_PALETTE[0],
             font_size: 22.0,
+            bold: false,
+            italic: false,
+            outline: false,
         });
         let s4 = hist.snapshot();
 
         let recolored_resized = Annotation::Text {
             origin: (50.0, 60.0),
             content: "初始文字".to_string(),
-            color: ANNOTATION_PALETTE[3],
+            color: ANNOTATION_PALETTE[5],
             font_size: 32.0,
+            bold: true,
+            italic: true,
+            outline: true,
         };
         assert!(hist.replace_at(1, recolored_resized));
         let s5 = hist.snapshot();
@@ -2313,8 +3010,11 @@ mod tests {
         let edited_text = Annotation::Text {
             origin: (50.0, 60.0),
             content: "修改后的标注文字".to_string(),
-            color: ANNOTATION_PALETTE[3],
+            color: ANNOTATION_PALETTE[5],
             font_size: 32.0,
+            bold: true,
+            italic: true,
+            outline: true,
         };
         assert!(hist.replace_at(1, edited_text));
         let s6 = hist.snapshot();
@@ -2394,7 +3094,9 @@ mod tests {
     #[test]
     fn hit_test_covers_arrow_text_rect_handles_badge_and_tool_filters() {
         let clip = ScreenRect::new(0, 0, 800, 600);
-        let rect_ann = Annotation::Rect {
+        let rect_ann = Annotation::Shape {
+            kind: ShapeKind::Rect,
+            style: ShapeStyle::Outline,
             rect: ScreenRect::new(100, 100, 260, 200),
             color: ANNOTATION_PALETTE[0],
             stroke_width: 3.6,
@@ -2402,7 +3104,7 @@ mod tests {
         let arrow_ann = Annotation::Arrow {
             start: (300.0, 150.0),
             end: (450.0, 220.0),
-            color: ANNOTATION_PALETTE[3],
+            color: ANNOTATION_PALETTE[5],
             stroke_width: 3.6,
         };
         let text_ann = Annotation::Text {
@@ -2410,6 +3112,9 @@ mod tests {
             content: "测试标注".to_string(),
             color: ANNOTATION_PALETTE[0],
             font_size: 22.0,
+            bold: false,
+            italic: false,
+            outline: false,
         };
         let badge_ann = Annotation::NumberBadge {
             center: (520.0, 180.0),
@@ -2461,7 +3166,7 @@ mod tests {
                 375.0,
                 185.0,
                 6.0,
-                Some(AnnotationTool::Rect),
+                Some(AnnotationTool::Shape),
                 Some(clip)
             ),
             None
@@ -2479,7 +3184,8 @@ mod tests {
         );
 
         // Text bounding box hit.
-        let t_bounds = text_annotation_bounds((120.0, 280.0), "测试标注", 22.0, Some(676));
+        let t_bounds =
+            text_annotation_bounds((120.0, 280.0), "测试标注", 22.0, false, false, Some(676));
         let (tcx, tcy) = t_bounds.center();
         assert_eq!(
             hit_test_annotation(&items, tcx as f32, tcy as f32, 6.0, None, Some(clip)),
@@ -2596,6 +3302,273 @@ mod tests {
         assert_eq!(
             &dst_inc.data()[corner..corner + 4],
             &src.data()[corner..corner + 4]
+        );
+    }
+
+    #[test]
+    fn ellipse_filled_shape_and_freehand_pen_hit_tests_and_rendering() {
+        let clip = ScreenRect::new(0, 0, 160, 120);
+        let ellipse_outline = Annotation::Shape {
+            kind: ShapeKind::Ellipse,
+            style: ShapeStyle::Outline,
+            rect: ScreenRect::new(20, 20, 120, 80),
+            color: ANNOTATION_PALETTE[5],
+            stroke_width: 3.0,
+        };
+        let ellipse_filled = Annotation::Shape {
+            kind: ShapeKind::Ellipse,
+            style: ShapeStyle::Filled,
+            rect: ScreenRect::new(20, 20, 120, 80),
+            color: ANNOTATION_PALETTE[0],
+            stroke_width: 3.0,
+        };
+        let pen_stroke = Annotation::Pen {
+            kind: PenKind::Normal,
+            color: ANNOTATION_PALETTE[3],
+            stroke_width: 4.0,
+            points: vec![(10.0, 100.0), (80.0, 100.0), (140.0, 60.0)],
+        };
+        let highlighter = Annotation::Pen {
+            kind: PenKind::Highlighter,
+            color: ANNOTATION_PALETTE[2],
+            stroke_width: 16.0,
+            points: vec![(10.0, 50.0), (150.0, 50.0)],
+        };
+
+        // Outline ellipse hits perimeter, misses center and outer corner.
+        assert!(hit_test_annotation_body(
+            &ellipse_outline,
+            70.0,
+            21.0,
+            6.0,
+            Some(clip)
+        ));
+        assert!(!hit_test_annotation_body(
+            &ellipse_outline,
+            70.0,
+            50.0,
+            6.0,
+            Some(clip)
+        ));
+        assert!(!hit_test_annotation_body(
+            &ellipse_outline,
+            20.0,
+            20.0,
+            6.0,
+            Some(clip)
+        ));
+
+        // Filled ellipse hits center and perimeter, misses far corner.
+        assert!(hit_test_annotation_body(
+            &ellipse_filled,
+            70.0,
+            50.0,
+            6.0,
+            Some(clip)
+        ));
+        assert!(!hit_test_annotation_body(
+            &ellipse_filled,
+            20.0,
+            20.0,
+            4.0,
+            Some(clip)
+        ));
+
+        // Freehand pen hits near polyline and misses far away.
+        assert!(hit_test_annotation_body(
+            &pen_stroke,
+            45.0,
+            102.0,
+            6.0,
+            Some(clip)
+        ));
+        assert!(hit_test_annotation_body(
+            &pen_stroke,
+            110.0,
+            80.0,
+            6.0,
+            Some(clip)
+        ));
+        assert!(!hit_test_annotation_body(
+            &pen_stroke,
+            140.0,
+            20.0,
+            6.0,
+            Some(clip)
+        ));
+
+        // Highlighter overlays translucently without hiding underlying dark text pixels.
+        let mut base = Pixmap::new(160, 120).expect("base");
+        base.fill(Color::WHITE);
+        // Dark horizontal stripe simulating black document text at y=50.
+        for x in 20..140 {
+            let idx = (50 * 160 + x) * 4;
+            base.data_mut()[idx..idx + 4].copy_from_slice(&[20, 20, 20, 255]);
+        }
+        let (rgba, w, h) =
+            render_final_cropped_rgba(&base, 0, 0, clip, &[highlighter, ellipse_filled])
+                .expect("render");
+        assert_eq!((w, h), (160, 120));
+        // Under highlighter at (15, 50) (outside ellipse): white background becomes tinted yellow.
+        let hl_idx = (50 * 160 + 15) * 4;
+        assert!(rgba[hl_idx] > 230 && rgba[hl_idx + 2] < 200);
+        // Center of filled red ellipse at (70, 50) is opaque coral red.
+        let ef_idx = (50 * 160 + 70) * 4;
+        assert!(rgba[ef_idx] > 200 && rgba[ef_idx + 1] < 80);
+        // Pixel at (130, 50) has yellow highlighter OVER dark text -> still noticeably dark (< 140 luminance)!
+        let txt_idx = (50 * 160 + 130) * 4;
+        let luma = 0.299 * f32::from(rgba[txt_idx])
+            + 0.587 * f32::from(rgba[txt_idx + 1])
+            + 0.114 * f32::from(rgba[txt_idx + 2]);
+        assert!(
+            luma < 140.0,
+            "highlighter must not obscure dark text, got luma={luma}"
+        );
+    }
+
+    #[test]
+    fn eraser_restores_clean_base_pixels_respects_order_bounds_and_undo_redo() {
+        let mut base = Pixmap::new(120, 100).expect("base");
+        // Unique gradient base image so restoring exact pixels is strictly verifiable.
+        for y in 0..100u32 {
+            for x in 0..120u32 {
+                let idx = ((y * 120 + x) * 4) as usize;
+                base.data_mut()[idx..idx + 4].copy_from_slice(&[
+                    (x * 2) as u8,
+                    (y * 2) as u8,
+                    180,
+                    255,
+                ]);
+            }
+        }
+        let sel = ScreenRect::new(10, 10, 110, 90);
+        let mut hist = AnnotationHistory::new();
+        // 1. Red filled rectangle covering selection center.
+        hist.push(Annotation::Shape {
+            kind: ShapeKind::Rect,
+            style: ShapeStyle::Filled,
+            rect: ScreenRect::new(20, 20, 90, 75),
+            color: ANNOTATION_PALETTE[0],
+            stroke_width: 3.0,
+        });
+        // 2. Smudge eraser cutting across (40, 45) -> (70, 45).
+        hist.push(Annotation::Eraser {
+            brush_radius: 10.0,
+            points: vec![(40.0, 45.0), (70.0, 45.0)],
+        });
+        // 3. Blue solid line drawn AFTER eraser across (55, 30) -> (55, 65): must remain visible!
+        hist.push(Annotation::Pen {
+            kind: PenKind::Normal,
+            color: ANNOTATION_PALETTE[5],
+            stroke_width: 4.0,
+            points: vec![(55.0, 30.0), (55.0, 65.0)],
+        });
+
+        let (rgba, w, h) =
+            render_final_cropped_rgba(&base, 0, 0, sel, hist.items()).expect("render crop");
+        assert_eq!((w, h), (100, 80));
+
+        // Erased point (44, 45) in virtual coords -> (34, 35) in crop coords must EXACTLY match base!
+        let crop_idx = (35 * 100 + 34) * 4;
+        let base_idx = (45 * 120 + 44) * 4;
+        assert_eq!(
+            &rgba[crop_idx..crop_idx + 4],
+            &base.data()[base_idx..base_idx + 4],
+            "erased interior must restore pristine base pixel"
+        );
+
+        // Non-erased red rect point (30, 25) -> (20, 15) remains coral red.
+        let red_idx = (15 * 100 + 20) * 4;
+        assert!(rgba[red_idx] > 200 && rgba[red_idx + 1] < 90);
+
+        // Pen stroke drawn AFTER eraser at (55, 45) -> (45, 35) remains blue!
+        let blue_idx = (35 * 100 + 45) * 4;
+        assert!(rgba[blue_idx + 2] > 200 && rgba[blue_idx] < 90);
+
+        // Undo pen then undo eraser -> point (44, 45) returns to coral red!
+        hist.undo();
+        hist.undo();
+        let (rgba_undone, _, _) =
+            render_final_cropped_rgba(&base, 0, 0, sel, hist.items()).expect("render undone");
+        assert!(rgba_undone[crop_idx] > 200 && rgba_undone[crop_idx + 1] < 90);
+
+        // Redo eraser -> point (44, 45) restores base pixel again!
+        hist.redo();
+        let (rgba_redone, _, _) =
+            render_final_cropped_rgba(&base, 0, 0, sel, hist.items()).expect("render redone");
+        assert_eq!(
+            &rgba_redone[crop_idx..crop_idx + 4],
+            &base.data()[base_idx..base_idx + 4]
+        );
+
+        // Clipping guarantee: eraser centered near selection edge never alters outside pixels.
+        let mut dst = base.clone();
+        let modified =
+            apply_eraser_stroke_from_base(&base, 0, 0, &mut dst, 30.0, &[(10.0, 10.0)], 0, 0, sel)
+                .expect("modified roi");
+        assert!(modified.left >= sel.left && modified.top >= sel.top);
+        assert!(modified.right <= sel.right && modified.bottom <= sel.bottom);
+
+        // Object eraser hit-tests Mosaic strokes and ignores invisible Eraser strokes.
+        let mixed = vec![
+            Annotation::Mosaic {
+                mode: MosaicMode::Pixelate,
+                brush_radius: 14.0,
+                block_size: 8,
+                points: vec![(30.0, 30.0), (50.0, 30.0)],
+            },
+            Annotation::Eraser {
+                brush_radius: 14.0,
+                points: vec![(40.0, 30.0)],
+            },
+        ];
+        assert_eq!(
+            hit_test_annotation_for_eraser(&mixed, 40.0, 30.0, 6.0, Some(sel)),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn text_bold_italic_outline_attributes_render_and_differentiate() {
+        let mut base = Pixmap::new(220, 80).expect("base");
+        base.fill(Color::from_rgba8(140, 150, 165, 255));
+        let sel = ScreenRect::new(0, 0, 220, 80);
+
+        let plain = Annotation::Text {
+            origin: (16.0, 18.0),
+            content: "Rete 标注".to_string(),
+            color: ANNOTATION_PALETTE[0],
+            font_size: 24.0,
+            bold: false,
+            italic: false,
+            outline: false,
+        };
+        let styled = Annotation::Text {
+            origin: (16.0, 18.0),
+            content: "Rete 标注".to_string(),
+            color: ANNOTATION_PALETTE[0],
+            font_size: 24.0,
+            bold: true,
+            italic: true,
+            outline: true,
+        };
+
+        let (plain_rgba, _, _) =
+            render_final_cropped_rgba(&base, 0, 0, sel, &[plain]).expect("plain");
+        let (styled_rgba, _, _) =
+            render_final_cropped_rgba(&base, 0, 0, sel, &[styled]).expect("styled");
+        assert_ne!(plain_rgba, styled_rgba);
+
+        // Outlined red text on neutral gray must produce bright white halo pixels (>230 RGB).
+        let white_halo_pixels = styled_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 225 && px[1] > 225 && px[2] > 225)
+            .count();
+        assert!(
+            white_halo_pixels > 40,
+            "expected crisp white outline halo pixels, got {white_halo_pixels}"
         );
     }
 }

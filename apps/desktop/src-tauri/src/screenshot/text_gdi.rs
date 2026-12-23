@@ -37,6 +37,7 @@ struct TextMaskCacheKey {
     text: String,
     font_px: i32,
     bold: bool,
+    italic: bool,
     max_width: Option<i32>,
     centered_in: Option<(i32, i32)>,
     edit_control: bool,
@@ -133,13 +134,14 @@ struct TextMeasureCacheKey {
     text: String,
     font_px: i32,
     bold: bool,
+    italic: bool,
     max_width: Option<i32>,
     edit_control: bool,
 }
 
 struct TextMeasureCache {
     entries: HashMap<TextMeasureCacheKey, ((i32, i32), u64)>,
-    line_heights: HashMap<(i32, bool), i32>,
+    line_heights: HashMap<(i32, bool, bool), i32>,
     clock: u64,
 }
 
@@ -186,24 +188,27 @@ thread_local! {
 }
 
 /// Returns the exact single-line pixel pitch (`tmHeight`) for `Microsoft YaHei UI` at `font_px`,
-/// matching Win32 multiline `EDIT` control line spacing and cached per `(font_px, bold)`.
+/// matching Win32 multiline `EDIT` control line spacing and cached per `(font_px, bold, italic)`.
 #[cfg(target_os = "windows")]
-pub fn measure_font_line_height(font_px: i32, bold: bool) -> i32 {
+pub fn measure_font_line_height_styled(font_px: i32, bold: bool, italic: bool) -> i32 {
     use windows_sys::Win32::Graphics::Gdi::{
         ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET,
-        DEFAULT_PITCH, DeleteDC, DeleteObject, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
-        GetTextMetricsW, OUT_DEFAULT_PRECIS, SelectObject, TEXTMETRICW,
+        DEFAULT_PITCH, DeleteDC, DeleteObject, FF_DONTCARE, FW_BOLD, FW_NORMAL, GetTextMetricsW,
+        OUT_DEFAULT_PRECIS, SelectObject, TEXTMETRICW,
     };
 
     let clamped_px = font_px.clamp(9, 200);
-    if let Ok(Some(cached)) =
-        TEXT_MEASURE_CACHE.try_with(|c| c.borrow().line_heights.get(&(clamped_px, bold)).copied())
-    {
+    if let Ok(Some(cached)) = TEXT_MEASURE_CACHE.try_with(|c| {
+        c.borrow()
+            .line_heights
+            .get(&(clamped_px, bold, italic))
+            .copied()
+    }) {
         return cached;
     }
 
     let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
-    let weight = if bold { FW_SEMIBOLD } else { FW_NORMAL } as i32;
+    let weight = if bold { FW_BOLD } else { FW_NORMAL } as i32;
     // SAFETY: Standard GDI font + memory DC lifecycle; all objects restored and freed.
     let line_h = unsafe {
         let hdc = CreateCompatibleDC(std::ptr::null_mut());
@@ -216,7 +221,7 @@ pub fn measure_font_line_height(font_px: i32, bold: bool) -> i32 {
             0,
             0,
             weight,
-            0,
+            u32::from(italic),
             0,
             0,
             DEFAULT_CHARSET as u32,
@@ -253,13 +258,13 @@ pub fn measure_font_line_height(font_px: i32, bold: bool) -> i32 {
     let _ = TEXT_MEASURE_CACHE.try_with(|c| {
         c.borrow_mut()
             .line_heights
-            .insert((clamped_px, bold), line_h);
+            .insert((clamped_px, bold, italic), line_h);
     });
     line_h
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn measure_font_line_height(font_px: i32, _bold: bool) -> i32 {
+pub fn measure_font_line_height_styled(font_px: i32, _bold: bool, _italic: bool) -> i32 {
     ((font_px.clamp(9, 200) as f32) * 1.35).round() as i32
 }
 
@@ -268,6 +273,7 @@ fn measure_text_internal(
     text: &str,
     font_px: i32,
     bold: bool,
+    italic: bool,
     max_width: Option<i32>,
     edit_control: bool,
 ) -> (i32, i32) {
@@ -275,14 +281,13 @@ fn measure_text_internal(
     use windows_sys::Win32::Graphics::Gdi::{
         ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET,
         DEFAULT_PITCH, DT_CALCRECT, DT_EDITCONTROL, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, DeleteDC,
-        DeleteObject, DrawTextW, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, OUT_DEFAULT_PRECIS,
-        SelectObject,
+        DeleteObject, DrawTextW, FF_DONTCARE, FW_BOLD, FW_NORMAL, OUT_DEFAULT_PRECIS, SelectObject,
     };
 
     let clamped_px = font_px.clamp(9, 200);
     if text.is_empty() {
         let lh = if edit_control {
-            measure_font_line_height(clamped_px, bold)
+            measure_font_line_height_styled(clamped_px, bold, italic)
         } else {
             clamped_px.max(12)
         };
@@ -294,6 +299,7 @@ fn measure_text_internal(
         text: text.to_string(),
         font_px: clamped_px,
         bold,
+        italic,
         max_width: norm_max_w,
         edit_control,
     };
@@ -303,10 +309,10 @@ fn measure_text_internal(
 
     let wide: Vec<u16> = text.encode_utf16().collect();
     let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
-    let weight = if bold { FW_SEMIBOLD } else { FW_NORMAL } as i32;
+    let weight = if bold { FW_BOLD } else { FW_NORMAL } as i32;
 
     // SAFETY: Standard GDI font + memory DC lifecycle, all objects properly restored and deleted.
-    let (w, mut h) = unsafe {
+    let (mut w, mut h) = unsafe {
         let hdc = CreateCompatibleDC(std::ptr::null_mut());
         if hdc.is_null() {
             return (text.chars().count() as i32 * clamped_px / 2, clamped_px);
@@ -317,7 +323,7 @@ fn measure_text_internal(
             0,
             0,
             weight,
-            0,
+            u32::from(italic),
             0,
             0,
             DEFAULT_CHARSET as u32,
@@ -362,9 +368,14 @@ fn measure_text_internal(
         )
     };
 
+    if italic {
+        // Reserve small italic slant overhang on the right so glyphs & hit-tests never clip.
+        w = w.saturating_add((clamped_px / 5).max(3));
+    }
+
     // `DrawTextW` omits height for trailing empty lines after `\n`; match real multiline EDIT behavior.
     if edit_control && text.ends_with('\n') {
-        h = h.saturating_add(measure_font_line_height(clamped_px, bold));
+        h = h.saturating_add(measure_font_line_height_styled(clamped_px, bold, italic));
     }
 
     let result = (w, h);
@@ -377,19 +388,20 @@ fn measure_text_internal(
 /// Measures single-line or multi-line text pixel bounds using GDI `DrawTextW(..., DT_CALCRECT)`.
 #[cfg(target_os = "windows")]
 pub fn measure_text(text: &str, font_px: i32, bold: bool, max_width: Option<i32>) -> (i32, i32) {
-    measure_text_internal(text, font_px, bold, max_width, false)
+    measure_text_internal(text, font_px, bold, false, max_width, false)
 }
 
 /// Measures text using `DT_EDITCONTROL | DT_WORDBREAK` so word-wrapping and line height match
 /// both the live Win32 multiline `EDIT` control and committed `Annotation::Text` rendering.
 #[cfg(target_os = "windows")]
-pub fn measure_text_edit_control(
+pub fn measure_text_edit_control_styled(
     text: &str,
     font_px: i32,
     bold: bool,
+    italic: bool,
     max_width: Option<i32>,
 ) -> (i32, i32) {
-    measure_text_internal(text, font_px, bold, max_width, true)
+    measure_text_internal(text, font_px, bold, italic, max_width, true)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -400,14 +412,18 @@ pub fn measure_text(text: &str, font_px: i32, _bold: bool, _max_width: Option<i3
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn measure_text_edit_control(
+pub fn measure_text_edit_control_styled(
     text: &str,
     font_px: i32,
     bold: bool,
+    italic: bool,
     max_width: Option<i32>,
 ) -> (i32, i32) {
-    let (w, mut h) = measure_text(text, font_px, bold, max_width);
-    let lh = measure_font_line_height(font_px, bold);
+    let (mut w, mut h) = measure_text(text, font_px, bold, max_width);
+    if italic {
+        w = w.saturating_add((font_px / 5).max(3));
+    }
+    let lh = measure_font_line_height_styled(font_px, bold, italic);
     if text.ends_with('\n') {
         h = h.saturating_add(lh);
     }
@@ -419,6 +435,7 @@ fn rasterize_alpha_mask(
     text: &str,
     font_px: i32,
     bold: bool,
+    italic: bool,
     max_width: Option<i32>,
     centered_in: Option<(i32, i32)>,
     edit_control: bool,
@@ -428,8 +445,8 @@ fn rasterize_alpha_mask(
         ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
         CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
         DIB_RGB_COLORS, DT_CENTER, DT_EDITCONTROL, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE,
-        DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_NORMAL,
-        FW_SEMIBOLD, GdiFlush, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor,
+        DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_BOLD,
+        FW_NORMAL, GdiFlush, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor,
         TRANSPARENT,
     };
 
@@ -438,9 +455,11 @@ fn rasterize_alpha_mask(
     let (box_w, box_h) = if let Some((cw, ch)) = centered_in {
         (cw.max(4), ch.max(4))
     } else {
-        let (mw, mh) = measure_text_internal(text, clamped_px, bold, norm_max_w, edit_control);
-        // Reserve small right/bottom margin so anti-aliased glyph overhang never clips while keeping masks tight.
-        (mw + 6, mh + 4)
+        let (mw, mh) =
+            measure_text_internal(text, clamped_px, bold, italic, norm_max_w, edit_control);
+        // Reserve right/bottom margin so anti-aliased & italic glyph overhang never clips.
+        let right_pad = if italic { (clamped_px / 4).max(8) } else { 6 };
+        (mw + right_pad, mh + 4)
     };
 
     let buf_w = box_w.clamp(1, 4096);
@@ -455,7 +474,7 @@ fn rasterize_alpha_mask(
 
     let wide: Vec<u16> = text.encode_utf16().collect();
     let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
-    let weight = if bold { FW_SEMIBOLD } else { FW_NORMAL } as i32;
+    let weight = if bold { FW_BOLD } else { FW_NORMAL } as i32;
 
     // SAFETY: Standard Win32 GDI off-screen 32bpp DIB section lifecycle. Every created GDI object
     // is selected out and freed before returning.
@@ -515,7 +534,7 @@ fn rasterize_alpha_mask(
             0,
             0,
             weight,
-            0,
+            u32::from(italic),
             0,
             0,
             DEFAULT_CHARSET as u32,
@@ -587,7 +606,9 @@ fn draw_text_onto_pixmap_internal(
     dst_y: i32,
     font_px: i32,
     bold: bool,
+    italic: bool,
     color: TextColor,
+    outline: Option<(TextColor, i32)>,
     max_width: Option<i32>,
     centered_in: Option<(i32, i32)>,
     edit_control: bool,
@@ -600,6 +621,7 @@ fn draw_text_onto_pixmap_internal(
         text: text.to_string(),
         font_px: font_px.clamp(9, 200),
         bold,
+        italic,
         max_width: max_width.map(|w| w.max(1)),
         centered_in: centered_in.map(|(w, h)| (w.max(4), h.max(4))),
         edit_control,
@@ -608,6 +630,9 @@ fn draw_text_onto_pixmap_internal(
     let hit = TEXT_MASK_CACHE.try_with(|cache_cell| {
         let mut cache = cache_cell.borrow_mut();
         if let Some((w, h, alpha)) = cache.get(&key) {
+            if let Some((oc, r)) = outline {
+                composite_dilated_outline_onto_pixmap(pixmap, alpha, w, h, dst_x, dst_y, r, oc);
+            }
             composite_coverage_onto_pixmap(pixmap, alpha, w, h, dst_x, dst_y, color);
             true
         } else {
@@ -618,11 +643,20 @@ fn draw_text_onto_pixmap_internal(
         return;
     }
 
-    let Some((buf_w, buf_h, alpha)) =
-        rasterize_alpha_mask(text, font_px, bold, max_width, centered_in, edit_control)
-    else {
+    let Some((buf_w, buf_h, alpha)) = rasterize_alpha_mask(
+        text,
+        font_px,
+        bold,
+        italic,
+        max_width,
+        centered_in,
+        edit_control,
+    ) else {
         return;
     };
+    if let Some((oc, r)) = outline {
+        composite_dilated_outline_onto_pixmap(pixmap, &alpha, buf_w, buf_h, dst_x, dst_y, r, oc);
+    }
     composite_coverage_onto_pixmap(pixmap, &alpha, buf_w, buf_h, dst_x, dst_y, color);
 
     if (buf_w as usize).saturating_mul(buf_h as usize) <= MAX_SINGLE_MASK_PIXELS {
@@ -654,7 +688,41 @@ pub fn draw_text_onto_pixmap(
         dst_y,
         font_px,
         bold,
+        false,
         color,
+        None,
+        max_width,
+        centered_in,
+        false,
+    );
+}
+
+/// Renders anti-aliased text with explicit `bold` and `italic` styling (used by sub-bar `B`/`I`/`A` buttons).
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_onto_pixmap_styled(
+    pixmap: &mut Pixmap,
+    text: &str,
+    dst_x: i32,
+    dst_y: i32,
+    font_px: i32,
+    bold: bool,
+    italic: bool,
+    color: TextColor,
+    outline: Option<(TextColor, i32)>,
+    max_width: Option<i32>,
+    centered_in: Option<(i32, i32)>,
+) {
+    draw_text_onto_pixmap_internal(
+        pixmap,
+        text,
+        dst_x,
+        dst_y,
+        font_px,
+        bold,
+        italic,
+        color,
+        outline,
         max_width,
         centered_in,
         false,
@@ -665,18 +733,20 @@ pub fn draw_text_onto_pixmap(
 /// the live Win32 `EDIT` control identically after commit.
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
-pub fn draw_edit_text_onto_pixmap(
+pub fn draw_edit_text_onto_pixmap_styled(
     pixmap: &mut Pixmap,
     text: &str,
     dst_x: i32,
     dst_y: i32,
     font_px: i32,
     bold: bool,
+    italic: bool,
     color: TextColor,
+    outline: Option<(TextColor, i32)>,
     max_width: Option<i32>,
 ) {
     draw_text_onto_pixmap_internal(
-        pixmap, text, dst_x, dst_y, font_px, bold, color, max_width, None, true,
+        pixmap, text, dst_x, dst_y, font_px, bold, italic, color, outline, max_width, None, true,
     );
 }
 
@@ -697,16 +767,84 @@ pub fn draw_text_onto_pixmap(
 
 #[cfg(not(target_os = "windows"))]
 #[allow(clippy::too_many_arguments)]
-pub fn draw_edit_text_onto_pixmap(
+pub fn draw_text_onto_pixmap_styled(
     _pixmap: &mut Pixmap,
     _text: &str,
     _dst_x: i32,
     _dst_y: i32,
     _font_px: i32,
     _bold: bool,
+    _italic: bool,
     _color: TextColor,
+    _outline: Option<(TextColor, i32)>,
+    _max_width: Option<i32>,
+    _centered_in: Option<(i32, i32)>,
+) {
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
+pub fn draw_edit_text_onto_pixmap_styled(
+    _pixmap: &mut Pixmap,
+    _text: &str,
+    _dst_x: i32,
+    _dst_y: i32,
+    _font_px: i32,
+    _bold: bool,
+    _italic: bool,
+    _color: TextColor,
+    _outline: Option<(TextColor, i32)>,
     _max_width: Option<i32>,
 ) {
+}
+
+/// Builds a dilated circular halo mask from `alpha_mask` and composites it once so outlined text
+/// stays razor legible on busy backgrounds with zero double-alpha-darkening seams.
+#[allow(clippy::too_many_arguments)]
+fn composite_dilated_outline_onto_pixmap(
+    pixmap: &mut Pixmap,
+    alpha_mask: &[u8],
+    src_w: i32,
+    src_h: i32,
+    dst_x: i32,
+    dst_y: i32,
+    radius: i32,
+    color: TextColor,
+) {
+    let r = radius.clamp(1, 3);
+    if src_w <= 0 || src_h <= 0 || color.a == 0 {
+        return;
+    }
+    let out_w = src_w.saturating_add(r * 2);
+    let out_h = src_h.saturating_add(r * 2);
+    let Some(pixel_count) = (out_w as usize).checked_mul(out_h as usize) else {
+        return;
+    };
+    let mut dilated = vec![0u8; pixel_count];
+    let r_sq = r * r;
+    for sy in 0..src_h {
+        let s_row = (sy * src_w) as usize;
+        for sx in 0..src_w {
+            let cov = alpha_mask[s_row + sx as usize];
+            if cov == 0 {
+                continue;
+            }
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx * dx + dy * dy > r_sq + r.min(1) {
+                        continue;
+                    }
+                    let ox = (sx + r + dx) as usize;
+                    let oy = (sy + r + dy) as usize;
+                    let d_idx = oy * (out_w as usize) + ox;
+                    if cov > dilated[d_idx] {
+                        dilated[d_idx] = cov;
+                    }
+                }
+            }
+        }
+    }
+    composite_coverage_onto_pixmap(pixmap, &dilated, out_w, out_h, dst_x - r, dst_y - r, color);
 }
 
 /// Composites a single-channel alpha coverage mask onto a premultiplied-RGBA `tiny_skia::Pixmap`
@@ -780,6 +918,7 @@ mod tests {
             text: t.to_string(),
             font_px: 14,
             bold: false,
+            italic: false,
             max_width: None,
             centered_in: None,
             edit_control: false,
@@ -817,7 +956,7 @@ mod tests {
         let sample = "这是一段用于测试滚轮缩放与自动换行的中英文混排标注文本 2026";
         let mut prev_h = 0;
         for fpx in (14..=72).step_by(2) {
-            let (tw, th) = measure_text_edit_control(sample, fpx, false, Some(260));
+            let (tw, th) = measure_text_edit_control_styled(sample, fpx, false, false, Some(260));
             assert!(tw > 0);
             assert!(
                 th >= prev_h,
@@ -825,10 +964,11 @@ mod tests {
             );
             prev_h = th;
         }
-        let lh = measure_font_line_height(24, false);
+        let lh = measure_font_line_height_styled(24, false, false);
         assert!(lh >= 24);
-        let (_, h_single) = measure_text_edit_control("abc", 24, false, Some(260));
-        let (_, h_trailing) = measure_text_edit_control("abc\n", 24, false, Some(260));
+        let (_, h_single) = measure_text_edit_control_styled("abc", 24, false, false, Some(260));
+        let (_, h_trailing) =
+            measure_text_edit_control_styled("abc\n", 24, false, false, Some(260));
         assert!(h_trailing >= h_single + lh - 2);
     }
 }
