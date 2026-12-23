@@ -7970,3 +7970,748 @@ async fn group_mentions_persist_sync_and_coexist_with_cards() {
     bob.shutdown().await;
     charlie_reborn.shutdown().await;
 }
+
+// ===========================================================================
+// Session 4: Single-Bubble Group File / Image / Folder Fan-Out & Healing
+// ===========================================================================
+
+#[tokio::test]
+async fn group_single_bubble_file_fanout_and_read_receipts() {
+    let dir_alice = TempDir::new("grp-file-alice");
+    let dir_bob = TempDir::new("grp-file-bob");
+    let dir_charlie = TempDir::new("grp-file-charlie");
+    let dir_src = TempDir::new("grp-file-src");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_alice.path(),
+            "Alice",
+            "Alice-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_bob.path(),
+            "Bob",
+            "Bob-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_charlie.path(),
+            "Charlie",
+            "Charlie-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let charlie = nodes.pop().unwrap();
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    wait_for_user_online(&alice, bob.user_id(), Duration::from_secs(5)).await;
+    wait_for_user_online(&alice, charlie.user_id(), Duration::from_secs(5)).await;
+    wait_for_user_online(&bob, alice.user_id(), Duration::from_secs(5)).await;
+    wait_for_user_online(&charlie, alice.user_id(), Duration::from_secs(5)).await;
+
+    let group = alice
+        .create_group("图纸评审组".into(), vec![bob.user_id(), charlie.user_id()])
+        .await
+        .expect("create group");
+    let gid = group.group_id.clone();
+    let gconv = group_conv_id(&gid);
+    let alice_dm_conv = dm_conv_id(&alice.user_id());
+    let alice_did_hex = id_to_hex(&alice.device_id());
+
+    let synced_meta = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ok = false;
+        while Instant::now() < deadline {
+            if bob
+                .storage()
+                .get_group(gid.clone())
+                .await
+                .unwrap()
+                .is_some()
+                && charlie
+                    .storage()
+                    .get_group(gid.clone())
+                    .await
+                    .unwrap()
+                    .is_some()
+            {
+                ok = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        ok
+    };
+    assert!(synced_meta, "bob and charlie should receive GroupMetaSync");
+
+    let img_path = dir_src.path().join("现场总图_v1.png");
+    let payload: Vec<u8> = (0..(180 * 1024))
+        .map(|i| ((i * 31 + 17) % 251) as u8)
+        .collect();
+    std::fs::write(&img_path, &payload).expect("write image payload");
+    let expected_hash = id_to_hex(&blake3_hash(&payload));
+
+    let info = alice
+        .enqueue_group_file_send(gid.clone(), img_path)
+        .await
+        .expect("enqueue_group_file_send");
+
+    // Alice MUST have strictly 1 message and 1 canonical Send FileTransferRecord.
+    let alice_msgs = alice
+        .storage()
+        .list_messages(gconv.clone(), None, 20)
+        .await
+        .expect("alice group messages");
+    assert_eq!(alice_msgs.len(), 1, "alice must see only 1 group bubble");
+    assert_eq!(alice_msgs[0].msg_id, info.msg_id);
+    assert_eq!(alice_msgs[0].msg_type, lm_storage::MessageType::Image);
+    let alice_extra = alice_msgs[0]
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::GroupFileExtra::parse)
+        .expect("alice message must carry limes_group_file metadata");
+    assert_eq!(alice_extra.transfer_id, info.transfer_id);
+    assert_eq!(
+        alice_extra.blake3_hash.as_deref(),
+        Some(expected_hash.as_str())
+    );
+
+    let alice_fts = alice
+        .storage()
+        .list_file_transfers_for_message(info.msg_id.clone())
+        .await
+        .expect("alice transfers");
+    assert_eq!(alice_fts.len(), 1, "alice must have 1 canonical transfer");
+    assert_eq!(alice_fts[0].transfer_id, info.transfer_id);
+    assert_eq!(alice_fts[0].peer_did, alice_did_hex);
+    assert_eq!(alice_fts[0].direction, lm_storage::TransferDirection::Send);
+
+    // Wait for Alice's fan-out to finish and both Bob & Charlie to receive complete files.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut all_done = false;
+    while Instant::now() < deadline {
+        let a = alice
+            .storage()
+            .get_file_transfer(info.transfer_id.clone())
+            .await
+            .unwrap();
+        let b = bob
+            .storage()
+            .get_file_transfer(info.transfer_id.clone())
+            .await
+            .unwrap();
+        let c = charlie
+            .storage()
+            .get_file_transfer(info.transfer_id.clone())
+            .await
+            .unwrap();
+        if a.as_ref().is_some_and(|r| r.state == TransferState::Done)
+            && b.as_ref().is_some_and(|r| r.state == TransferState::Done)
+            && c.as_ref().is_some_and(|r| r.state == TransferState::Done)
+        {
+            all_done = true;
+            break;
+        }
+        sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        all_done,
+        "alice, bob, and charlie transfers must reach Done"
+    );
+
+    let alice_ft_done = alice
+        .storage()
+        .get_file_transfer(info.transfer_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(alice_ft_done.has_remote_copy);
+    let alice_msg_done = alice
+        .storage()
+        .get_message(info.msg_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alice_msg_done.status, MessageStatus::Delivered);
+
+    for (label, peer) in [("bob", &bob), ("charlie", &charlie)] {
+        let grp_msgs = peer
+            .storage()
+            .list_messages(gconv.clone(), None, 20)
+            .await
+            .unwrap();
+        assert_eq!(grp_msgs.len(), 1, "{label} must see 1 msg in grp:<gid>");
+        assert_eq!(grp_msgs[0].msg_id, info.msg_id, "{label} shares msg_id");
+        assert_eq!(grp_msgs[0].msg_type, lm_storage::MessageType::Image);
+
+        let dm_msgs = peer
+            .storage()
+            .list_messages(alice_dm_conv.clone(), None, 20)
+            .await
+            .unwrap();
+        assert!(dm_msgs.is_empty(), "{label} must NOT receive file in dm:");
+        assert!(
+            peer.storage()
+                .get_conversation(format!("dm:{alice_did_hex}"))
+                .await
+                .unwrap()
+                .is_none(),
+            "{label} must NOT have placeholder dm:<alice_did> conversation"
+        );
+
+        let ft = peer
+            .storage()
+            .get_file_transfer(info.transfer_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ft.msg_id, info.msg_id);
+        let recv_bytes = std::fs::read(&ft.local_path).expect("read received group image");
+        assert_eq!(recv_bytes, payload, "{label} received bytes must match");
+    }
+
+    // Bob marks the group image read -> Alice sees read_count = 1, unread_count = 1.
+    bob.mark_messages_read(gconv.clone(), vec![info.msg_id.clone()])
+        .await
+        .expect("bob mark read");
+    let read_ok = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ok = false;
+        while Instant::now() < deadline {
+            let st = alice
+                .get_group_message_read_status(gid.clone(), info.msg_id.clone())
+                .await
+                .unwrap();
+            if st.read_count == 1 && st.unread_count == 1 {
+                ok = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        ok
+    };
+    assert!(
+        read_ok,
+        "alice must see read_count=1, unread_count=1 after bob reads group image"
+    );
+    let final_status = alice
+        .get_group_message_read_status(gid, info.msg_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        final_status.read_members[0].user_id,
+        id_to_hex(&bob.user_id())
+    );
+    assert_eq!(
+        final_status.unread_members[0],
+        id_to_hex(&charlie.user_id())
+    );
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+    charlie.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_file_out_of_order_offer_heals_into_group_without_dm_residue() {
+    let dir_alice = TempDir::new("grp-race-alice");
+    let dir_bob = TempDir::new("grp-race-bob");
+    let dir_src = TempDir::new("grp-race-src");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_alice.path(),
+            "Alice",
+            "Alice-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_bob.path(),
+            "Bob",
+            "Bob-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    wait_for_user_online(&alice, bob.user_id(), Duration::from_secs(5)).await;
+    wait_for_user_online(&bob, alice.user_id(), Duration::from_secs(5)).await;
+
+    let group = alice
+        .create_group("乱序修复群".into(), vec![bob.user_id()])
+        .await
+        .expect("create group");
+    let gid = group.group_id.clone();
+    let gconv = group_conv_id(&gid);
+    let alice_uid = alice.user_id();
+    let alice_did = alice.device_id();
+    let alice_dm_conv = dm_conv_id(&alice_uid);
+    let alice_did_hex = id_to_hex(&alice_did);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if bob
+            .storage()
+            .get_group(gid.clone())
+            .await
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        bob.storage()
+            .get_group(gid.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Pre-existing real DM text message that Bob already read (unread = 0).
+    let prior_dm = alice
+        .send_direct_message(bob.user_id(), "早安，这是一条普通私聊".into(), None)
+        .await
+        .expect("send prior dm");
+    let dm_arrived = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ok = false;
+        while Instant::now() < deadline {
+            if bob
+                .storage()
+                .get_message(prior_dm.msg_id.clone())
+                .await
+                .unwrap()
+                .is_some()
+            {
+                ok = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        ok
+    };
+    assert!(dm_arrived);
+    bob.mark_messages_read(alice_dm_conv.clone(), vec![prior_dm.msg_id.clone()])
+        .await
+        .expect("bob reads prior dm");
+
+    // Step 1: Stream 0x02 FileOffer arrives BEFORE Stream 0x01 ChatMessage(group_id)!
+    let file_path = dir_src.path().join("竞态测试图纸.pdf");
+    let payload = b"out-of-order group file payload".repeat(256);
+    std::fs::write(&file_path, &payload).expect("write pdf");
+    let hash_hex = id_to_hex(&blake3_hash(&payload));
+    let race_msg_id = ulid::Ulid::new().to_string();
+    let race_tid = ulid::Ulid::new().to_string();
+
+    let send_req = lm_net::SendFileRequest {
+        source_path: file_path.clone(),
+        transfer_id: race_tid.clone(),
+        msg_id: race_msg_id.clone(),
+        file_id: race_tid.clone(),
+        file_name: "竞态测试图纸.pdf".to_string(),
+        rel_path: String::new(),
+        chunk_size: 64 * 1024,
+        is_cas_media: false,
+        mime_type: "application/pdf".to_string(),
+    };
+    alice
+        .net()
+        .expect("alice net")
+        .send_file_to_peer(bob.device_id(), send_req, |_| {})
+        .await
+        .expect("send early Stream 0x02 offer");
+
+    // Wait for Bob's NetEvent::FileReceived to mis-heal placeholder into dm:<alice_uid>.
+    let misclassified = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ok = false;
+        while Instant::now() < deadline {
+            if let Some(m) = bob
+                .storage()
+                .get_message(race_msg_id.clone())
+                .await
+                .unwrap()
+                && m.conv_id == alice_dm_conv
+            {
+                ok = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        ok
+    };
+    assert!(
+        misclassified,
+        "early FileOffer should initially land in dm:<alice_uid>"
+    );
+
+    // Step 2: Delayed Stream 0x01 ChatMessage(group_id) arrives carrying GroupFileExtra.
+    let extra = lm_core::GroupFileExtra {
+        transfer_id: race_tid.clone(),
+        file_name: "竞态测试图纸.pdf".to_string(),
+        rel_path: String::new(),
+        total_size: payload.len() as u64,
+        chunk_size: 64 * 1024,
+        blake3_hash: Some(hash_hex.clone()),
+        entries: Vec::new(),
+    };
+    let wire_content = serde_json::json!({
+        "limes_kind": "group_file",
+        "content": "竞态测试图纸.pdf",
+        "limes_group_file": extra,
+    })
+    .to_string();
+    let wire_msg = lm_proto::ChatMessage {
+        msg_id: race_msg_id.clone(),
+        conv_id: gconv.clone(),
+        group_id: Some(gid.clone()),
+        sender_uid: alice_uid,
+        sender_did: alice_did,
+        msg_type: lm_proto::MessageKind::File,
+        content: wire_content,
+        reply_to_id: None,
+        mentions: Vec::new(),
+        mention_all: false,
+        is_auto_reply: false,
+        created_at_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64,
+    };
+    alice
+        .net()
+        .expect("alice net")
+        .send_chat_to_peer(bob.device_id(), wire_msg)
+        .await
+        .expect("send delayed group ChatMessage");
+
+    // Verify message & file are healed into grp:<gid>, prior DM stays intact with unread = 0!
+    let healed = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ok = false;
+        while Instant::now() < deadline {
+            if let Some(m) = bob
+                .storage()
+                .get_message(race_msg_id.clone())
+                .await
+                .unwrap()
+                && m.conv_id == gconv
+            {
+                ok = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        ok
+    };
+    assert!(
+        healed,
+        "delayed group ChatMessage must heal file into grp:<gid>"
+    );
+
+    let bob_msg = bob
+        .storage()
+        .get_message(race_msg_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bob_msg.conv_id, gconv);
+    assert_eq!(bob_msg.content, "竞态测试图纸.pdf");
+    assert!(
+        bob_msg
+            .extra_json
+            .as_deref()
+            .and_then(lm_core::GroupFileExtra::parse)
+            .is_some()
+    );
+
+    let dm_msgs = bob
+        .storage()
+        .list_messages(alice_dm_conv.clone(), None, 20)
+        .await
+        .unwrap();
+    assert_eq!(dm_msgs.len(), 1, "only prior text DM should remain in dm:");
+    assert_eq!(dm_msgs[0].msg_id, prior_dm.msg_id);
+    let dm_conv = bob
+        .storage()
+        .get_conversation(alice_dm_conv)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dm_conv.last_msg_id.as_deref(),
+        Some(prior_dm.msg_id.as_str())
+    );
+    assert_eq!(dm_conv.unread_count, 0, "DM unread must be restored to 0");
+
+    let grp_conv = bob
+        .storage()
+        .get_conversation(gconv.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(grp_conv.last_msg_id.as_deref(), Some(race_msg_id.as_str()));
+    assert_eq!(grp_conv.unread_count, 1, "group unread must be 1");
+
+    let bob_ft = bob
+        .storage()
+        .get_file_transfer(race_tid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bob_ft.state, TransferState::Done);
+    assert_eq!(std::fs::read(&bob_ft.local_path).unwrap(), payload);
+
+    assert!(
+        bob.storage()
+            .get_conversation(format!("dm:{alice_did_hex}"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // FTS5 search must resolve the healed message under grp:<gid>.
+    let hits = bob
+        .storage()
+        .search_messages("竞态测试图纸".to_string(), Some(gconv.clone()), 20, 0)
+        .await
+        .expect("fts search in group");
+    assert!(hits.iter().any(|h| h.message.msg_id == race_msg_id));
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_file_offline_member_syncs_and_pulls_on_demand() {
+    let dir_alice = TempDir::new("grp-pull-alice");
+    let dir_dave = TempDir::new("grp-pull-dave");
+    let dir_src = TempDir::new("grp-pull-src");
+
+    let bind_ip = test_bind_ip();
+    let ports = reserve_free_udp_ports(2);
+    let alice_udp = SocketAddr::new(IpAddr::V4(bind_ip), ports[0]);
+    let dave_udp = SocketAddr::new(IpAddr::V4(bind_ip), ports[1]);
+
+    let make_alice_cfg = || {
+        let sub = SimulatedSubnet::with_port(
+            "lan1",
+            Ipv4Addr::new(192, 168, 20, 0),
+            Ipv4Addr::new(255, 255, 255, 0),
+            ports[0],
+        )
+        .with_targets(vec![dave_udp]);
+        fast_loopback_config(
+            dir_alice.path(),
+            "Alice",
+            "Alice-PC",
+            DeviceType::Desktop,
+            sub,
+        )
+    };
+    let make_dave_cfg = || {
+        let sub = SimulatedSubnet::with_port(
+            "lan1",
+            Ipv4Addr::new(192, 168, 20, 0),
+            Ipv4Addr::new(255, 255, 255, 0),
+            ports[1],
+        )
+        .with_targets(vec![alice_udp]);
+        fast_loopback_config(dir_dave.path(), "Dave", "Dave-PC", DeviceType::Desktop, sub)
+    };
+
+    let alice = LimesCore::start(make_alice_cfg())
+        .await
+        .expect("start alice");
+    let dave = LimesCore::start(make_dave_cfg()).await.expect("start dave");
+
+    wait_for_user_online(&alice, dave.user_id(), Duration::from_secs(5)).await;
+    wait_for_user_online(&dave, alice.user_id(), Duration::from_secs(5)).await;
+
+    let group = alice
+        .create_group("离线同步群".into(), vec![dave.user_id()])
+        .await
+        .expect("create group");
+    let gid = group.group_id.clone();
+    let gconv = group_conv_id(&gid);
+    let alice_did_hex = id_to_hex(&alice.device_id());
+    let dave_uid = dave.user_id();
+
+    let dave_has_group = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ok = false;
+        while Instant::now() < deadline {
+            if dave
+                .storage()
+                .get_group(gid.clone())
+                .await
+                .unwrap()
+                .is_some()
+            {
+                ok = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        ok
+    };
+    assert!(dave_has_group);
+
+    // Dave goes completely offline BEFORE Alice sends the group file.
+    dave.shutdown().await;
+    let dave_offline = wait_until(Duration::from_secs(8), || {
+        alice.online_devices_for_user(dave_uid).is_empty()
+    })
+    .await;
+    assert!(dave_offline, "alice should observe dave offline");
+
+    let file_path = dir_src.path().join("规范说明书_v2.bin");
+    let payload: Vec<u8> = (0..(150 * 1024))
+        .map(|i| ((i * 19 + 7) % 253) as u8)
+        .collect();
+    std::fs::write(&file_path, &payload).expect("write offline payload");
+    let expected_hash = id_to_hex(&blake3_hash(&payload));
+
+    // Even with zero other members online, enqueue_group_file_send succeeds and persists 1 card.
+    let info = alice
+        .enqueue_group_file_send(gid.clone(), file_path)
+        .await
+        .expect("offline group file send must succeed");
+
+    let alice_ft = alice
+        .storage()
+        .get_file_transfer(info.transfer_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alice_ft.state, TransferState::Done);
+    assert_eq!(alice_ft.peer_did, alice_did_hex);
+    assert_eq!(
+        alice_ft.blake3_hash.as_deref(),
+        Some(expected_hash.as_str())
+    );
+
+    // Dave comes back online and catches up via SyncScope::Group.
+    let dave_reborn = LimesCore::start(make_dave_cfg())
+        .await
+        .expect("restart dave");
+    wait_for_user_online(&dave_reborn, alice.user_id(), Duration::from_secs(6)).await;
+    wait_for_user_online(&alice, dave_reborn.user_id(), Duration::from_secs(6)).await;
+    let _ = dave_reborn
+        .sync_group(gid.clone())
+        .await
+        .expect("dave sync_group");
+
+    let dave_card_ready = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ok = false;
+        while Instant::now() < deadline {
+            if let Some(ft) = dave_reborn
+                .storage()
+                .get_file_transfer(info.transfer_id.clone())
+                .await
+                .unwrap()
+                && ft.state == TransferState::PendingManual
+            {
+                ok = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        ok
+    };
+    assert!(
+        dave_card_ready,
+        "dave must materialize PendingManual card after SyncScope::Group"
+    );
+
+    let dave_msg = dave_reborn
+        .storage()
+        .get_message(info.msg_id.clone())
+        .await
+        .unwrap()
+        .expect("dave synced group file msg");
+    assert_eq!(dave_msg.conv_id, gconv);
+    let dave_ft_pending = dave_reborn
+        .storage()
+        .get_file_transfer(info.transfer_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dave_ft_pending.peer_did, alice_did_hex);
+    assert_eq!(
+        dave_ft_pending.blake3_hash.as_deref(),
+        Some(expected_hash.as_str())
+    );
+
+    // Dave pulls the complete file on demand from Alice via FilePullRequest.
+    dave_reborn
+        .request_incoming_file(info.transfer_id.clone(), None)
+        .await
+        .expect("dave request_incoming_file");
+
+    let pulled = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut ok = false;
+        while Instant::now() < deadline {
+            if let Some(ft) = dave_reborn
+                .storage()
+                .get_file_transfer(info.transfer_id.clone())
+                .await
+                .unwrap()
+                && ft.state == TransferState::Done
+            {
+                ok = true;
+                break;
+            }
+            sleep(Duration::from_millis(40)).await;
+        }
+        ok
+    };
+    assert!(pulled, "dave on-demand pull must complete");
+
+    let dave_ft_done = dave_reborn
+        .storage()
+        .get_file_transfer(info.transfer_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(&dave_ft_done.local_path).unwrap(), payload);
+    assert!(
+        dave_reborn
+            .storage()
+            .list_messages(dm_conv_id(&alice.user_id()), None, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "dave must have zero dm: residue"
+    );
+
+    // Alice's canonical Send/Done record stays intact after serving Dave read-only.
+    let alice_ft_after = alice
+        .storage()
+        .get_file_transfer(info.transfer_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alice_ft_after.state, TransferState::Done);
+    assert_eq!(
+        alice_ft_after.direction,
+        lm_storage::TransferDirection::Send
+    );
+
+    alice.shutdown().await;
+    dave_reborn.shutdown().await;
+}

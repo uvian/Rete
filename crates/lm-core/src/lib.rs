@@ -48,8 +48,10 @@ pub use share::{
     verify_share_passcode,
 };
 pub use state::{
-    AckEntry, AckNoticeExtra, JielongEntry, MAX_MENTIONS, MAX_STICKER_BYTES, MENTIONS_EXTRA_KEY,
+    AckEntry, AckNoticeExtra, GROUP_FILE_EXTRA_KEY, GroupFileEntryMeta, GroupFileExtra,
+    JielongEntry, MAX_GROUP_FILE_ENTRIES, MAX_MENTIONS, MAX_STICKER_BYTES, MENTIONS_EXTRA_KEY,
     MentionsExtra, PollCardExtra, PollMode, PollOptionItem, PollVoteEntry, StickerExtra,
+    is_image_file_name,
 };
 pub use update::{UpdateDownloadPhase, UpdateStatusSnapshot, VerifiedLocalRelease};
 

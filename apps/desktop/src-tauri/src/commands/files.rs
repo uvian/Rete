@@ -193,57 +193,16 @@ pub(crate) async fn send_single_path_to_conv(
     }
 
     if let Some(gid) = conv_id.strip_prefix("grp:") {
-        let members = core
-            .storage()
-            .list_group_members(gid.to_string())
-            .await
-            .map_err(err_str)?;
-        let local_uid_hex = id_to_hex(&core.user_id());
-        let mut dispatched = 0usize;
-        let mut online_attempted = 0usize;
-        let mut last_err: Option<String> = None;
-        for m in members {
-            if m.user_id == local_uid_hex {
-                continue;
-            }
-            if let Ok(uid) = parse_user_id(&m.user_id) {
-                let devices = core.online_devices_for_user(uid);
-                if let Some(&did) = devices.first() {
-                    online_attempted += 1;
-                    let res = if is_dir {
-                        core.enqueue_folder_send_to_device(
-                            did,
-                            path.clone(),
-                            Some(conv_id.to_string()),
-                        )
-                        .await
-                        .map(|_| ())
-                    } else {
-                        core.enqueue_file_send_to_device(
-                            did,
-                            path.clone(),
-                            Some(conv_id.to_string()),
-                        )
-                        .await
-                        .map(|_| ())
-                    };
-                    match res {
-                        Ok(()) => dispatched += 1,
-                        Err(err) => {
-                            warn!(%err, peer = %m.user_id, "group file send enqueue failed");
-                            last_err = Some(err_str(err));
-                        }
-                    }
-                }
-            }
-        }
-        if dispatched == 0 {
-            if online_attempted > 0 {
-                return Err(
-                    last_err.unwrap_or_else(|| "向群成员发送文件失败，请稍后重试".to_string())
-                );
-            }
-            return Err("当前群聊中没有在线成员可接收文件".to_string());
+        if is_dir {
+            core.enqueue_group_folder_send(gid.to_string(), path)
+                .await
+                .map(|_| ())
+                .map_err(err_str)?;
+        } else {
+            core.enqueue_group_file_send(gid.to_string(), path)
+                .await
+                .map(|_| ())
+                .map_err(err_str)?;
         }
         return Ok(());
     }

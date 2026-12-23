@@ -608,6 +608,218 @@ pub fn heal_placeholder_file_message(
     Ok(true)
 }
 
+/// Migrates a Stream `0x02` placeholder or misclassified DM file/image/folder message into the
+/// authoritative group conversation `target_conv_id` (`grp:<gid>`) once the corresponding
+/// `ChatMessage(group_id = Some(gid))` arrives (Scenario B out-of-order race).
+///
+/// Inside a single transaction:
+/// - Strictly verifies the existing row is a file/image/folder message from the same `sender_did`
+///   anchored in either `dm:<sender_did>` (placeholder) or `dm:<sender_uid>` (misclassified DM).
+/// - Updates `conv_id`, `sender_uid`, `msg_type`, `content`, and `extra_json`.
+/// - Re-indexes `messages_fts` under `target_conv_id`.
+/// - Restores `target_conv_id.last_msg_id` / `last_msg_at` / `is_hidden = 0`.
+/// - Removes the vacated unpinned DM conversation when empty, or recomputes its `last_msg_id` /
+///   `last_msg_at` and decrements its `unread_count` (floor 0) when it was misclassified as DM.
+///
+/// Returns `Ok(true)` only when the message was actually migrated from a non-group conversation.
+#[allow(clippy::too_many_arguments)]
+pub fn heal_file_message_to_group(
+    conn: &mut Connection,
+    msg_id: &str,
+    target_conv_id: &str,
+    sender_uid: &str,
+    sender_did: &str,
+    msg_type: crate::models::MessageType,
+    content: &str,
+    extra_json: Option<&str>,
+) -> Result<bool, StorageError> {
+    if !target_conv_id.starts_with("grp:") || sender_did.is_empty() || sender_uid.is_empty() {
+        return Ok(false);
+    }
+
+    struct ExistingMsgRow {
+        conv_id: String,
+        sender_uid: String,
+        sender_did: String,
+        msg_type: String,
+        status: String,
+        sort_ts: i64,
+        extra_json: Option<String>,
+    }
+
+    let tx = conn.transaction()?;
+    let existing: Option<ExistingMsgRow> = tx
+        .query_row(
+            "SELECT conv_id, sender_uid, sender_did, msg_type, status, sort_ts, extra_json
+             FROM messages WHERE msg_id = ?1",
+            params![msg_id],
+            |row| {
+                Ok(ExistingMsgRow {
+                    conv_id: row.get(0)?,
+                    sender_uid: row.get(1)?,
+                    sender_did: row.get(2)?,
+                    msg_type: row.get(3)?,
+                    status: row.get(4)?,
+                    sort_ts: row.get(5)?,
+                    extra_json: row.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(ExistingMsgRow {
+        conv_id: current_conv_id,
+        sender_uid: current_sender_uid,
+        sender_did: current_sender_did,
+        msg_type: current_msg_type,
+        status,
+        sort_ts,
+        extra_json: current_extra_json,
+    }) = existing
+    else {
+        return Ok(false);
+    };
+
+    if !matches!(current_msg_type.as_str(), "image" | "file" | "folder") {
+        return Ok(false);
+    }
+    if !current_sender_did.eq_ignore_ascii_case(sender_did) {
+        return Ok(false);
+    }
+    if current_conv_id == target_conv_id {
+        // Already anchored in the target group; enrich missing metadata without altering unread.
+        if current_extra_json.is_none() && extra_json.is_some() {
+            tx.execute(
+                "UPDATE messages SET msg_type = ?1, content = ?2, extra_json = ?3 WHERE msg_id = ?4",
+                params![msg_type.as_str(), content, extra_json, msg_id],
+            )?;
+            tx.execute(
+                "DELETE FROM messages_fts WHERE msg_id = ?1",
+                params![msg_id],
+            )?;
+            if status != MessageStatus::Recalled.as_str() && target_conv_id != SHARE_CABINET_CONV_ID
+            {
+                let source = extract_searchable_source(msg_type.as_str(), content);
+                let indexed = prepare_fts_text(&source);
+                if !indexed.is_empty() {
+                    tx.execute(
+                        "INSERT INTO messages_fts (msg_id, conv_id, searchable_text)
+                         VALUES (?1, ?2, ?3)",
+                        params![msg_id, target_conv_id, indexed],
+                    )?;
+                }
+            }
+            tx.commit()?;
+        }
+        return Ok(false);
+    }
+
+    let placeholder_conv = format!("dm:{current_sender_did}");
+    let misclassified_dm_conv = format!("dm:{sender_uid}");
+    let in_placeholder_conv = current_conv_id.eq_ignore_ascii_case(&placeholder_conv);
+    let in_misclassified_dm = current_conv_id.eq_ignore_ascii_case(&misclassified_dm_conv);
+    if !in_placeholder_conv && !in_misclassified_dm {
+        return Ok(false);
+    }
+    if !current_sender_uid.eq_ignore_ascii_case(&current_sender_did)
+        && !current_sender_uid.eq_ignore_ascii_case(sender_uid)
+    {
+        return Ok(false);
+    }
+
+    tx.execute(
+        "UPDATE messages
+         SET conv_id = ?1, sender_uid = ?2, msg_type = ?3, content = ?4, extra_json = ?5
+         WHERE msg_id = ?6",
+        params![
+            target_conv_id,
+            sender_uid,
+            msg_type.as_str(),
+            content,
+            extra_json,
+            msg_id
+        ],
+    )?;
+
+    tx.execute(
+        "DELETE FROM messages_fts WHERE msg_id = ?1",
+        params![msg_id],
+    )?;
+    if status != MessageStatus::Recalled.as_str() && target_conv_id != SHARE_CABINET_CONV_ID {
+        let source = extract_searchable_source(msg_type.as_str(), content);
+        let indexed = prepare_fts_text(&source);
+        if !indexed.is_empty() {
+            tx.execute(
+                "INSERT INTO messages_fts (msg_id, conv_id, searchable_text)
+                 VALUES (?1, ?2, ?3)",
+                params![msg_id, target_conv_id, indexed],
+            )?;
+        }
+    }
+
+    tx.execute(
+        "UPDATE conversations
+         SET last_msg_id = CASE WHEN last_msg_id IS NULL OR last_msg_at <= ?2 THEN ?1 ELSE last_msg_id END,
+             last_msg_at = CASE WHEN last_msg_id IS NULL OR last_msg_at <= ?2 THEN ?2 ELSE last_msg_at END,
+             is_hidden = 0
+         WHERE conv_id = ?3",
+        params![msg_id, sort_ts, target_conv_id],
+    )?;
+
+    let remaining: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM messages WHERE conv_id = ?1",
+        params![current_conv_id],
+        |row| row.get(0),
+    )?;
+    if remaining == 0 && current_conv_id != "self" {
+        let deleted = tx.execute(
+            "DELETE FROM conversations
+             WHERE conv_id = ?1
+               AND is_pinned = 0
+               AND NOT EXISTS (SELECT 1 FROM groups WHERE conv_id = ?1)",
+            params![current_conv_id],
+        )?;
+        if deleted == 0 {
+            tx.execute(
+                "UPDATE conversations
+                 SET last_msg_id = NULL,
+                     unread_count = CASE WHEN ?2 THEN MAX(0, unread_count - 1) ELSE unread_count END
+                 WHERE conv_id = ?1",
+                params![current_conv_id, in_misclassified_dm],
+            )?;
+        }
+    } else if remaining > 0 {
+        let latest: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT msg_id, sort_ts FROM messages
+                 WHERE conv_id = ?1
+                 ORDER BY sort_ts DESC, msg_id DESC
+                 LIMIT 1",
+                params![current_conv_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((latest_id, latest_at)) = latest {
+            tx.execute(
+                "UPDATE conversations
+                 SET last_msg_id = CASE WHEN last_msg_id = ?4 THEN ?1 ELSE last_msg_id END,
+                     last_msg_at = CASE WHEN last_msg_id = ?4 THEN ?2 ELSE last_msg_at END,
+                     unread_count = CASE WHEN ?5 THEN MAX(0, unread_count - 1) ELSE unread_count END
+                 WHERE conv_id = ?3",
+                params![
+                    latest_id,
+                    latest_at,
+                    current_conv_id,
+                    msg_id,
+                    in_misclassified_dm
+                ],
+            )?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(true)
+}
+
 pub fn clear_conversation_messages(
     conn: &mut Connection,
     conv_id: &str,

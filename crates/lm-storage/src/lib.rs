@@ -469,6 +469,33 @@ impl Storage {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn heal_file_message_to_group(
+        &self,
+        msg_id: String,
+        target_conv_id: String,
+        sender_uid: String,
+        sender_did: String,
+        msg_type: MessageType,
+        content: String,
+        extra_json: Option<String>,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::heal_file_message_to_group(
+                    conn,
+                    &msg_id,
+                    &target_conv_id,
+                    &sender_uid,
+                    &sender_did,
+                    msg_type,
+                    &content,
+                    extra_json.as_deref(),
+                )
+            })
+            .await
+    }
+
     pub async fn insert_messages_batch(
         &self,
         messages: Vec<MessageRecord>,
@@ -932,6 +959,15 @@ impl Storage {
     pub async fn upsert_file_transfer(&self, ft: FileTransferRecord) -> Result<(), StorageError> {
         self.db
             .with_writer_async(move |conn| repo::upsert_file_transfer(conn, &ft))
+            .await
+    }
+
+    pub async fn insert_file_transfer_if_absent(
+        &self,
+        ft: FileTransferRecord,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| repo::insert_file_transfer_if_absent(conn, &ft))
             .await
     }
 

@@ -15,7 +15,10 @@ use crate::raffle::{
     BlindBoxRevealMode, RaffleCardExtra, RaffleCardMode, compute_blind_box_deck,
     merge_raffle_action_into_extra, next_unclaimed_blind_box_slot,
 };
-use crate::state::{SharedCoreState, merge_card_action_into_extra};
+use crate::state::{
+    GroupFileExtra, SharedCoreState, ensure_group_file_pending_transfers,
+    is_sender_member_of_group, merge_card_action_into_extra,
+};
 
 pub(super) async fn handle_incoming_chat(
     state: &Arc<SharedCoreState>,
@@ -53,7 +56,46 @@ pub(super) async fn handle_incoming_chat(
         }
     };
 
-    if inserted {
+    let is_group_file = conv_id.starts_with("grp:")
+        && record
+            .extra_json
+            .as_deref()
+            .and_then(GroupFileExtra::parse)
+            .is_some();
+    let mut healed_group_file = false;
+    if !inserted
+        && is_group_file
+        && let Some(gid) = conv_id.strip_prefix("grp:")
+        && is_sender_member_of_group(state, gid, &record.sender_uid).await
+    {
+        match state
+            .storage
+            .heal_file_message_to_group(
+                record.msg_id.clone(),
+                conv_id.clone(),
+                record.sender_uid.clone(),
+                record.sender_did.clone(),
+                record.msg_type,
+                record.content.clone(),
+                record.extra_json.clone(),
+            )
+            .await
+        {
+            Ok(true) => {
+                healed_group_file = true;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                warn!(%err, msg_id = %msg.msg_id, "failed healing out-of-order group file message");
+            }
+        }
+    }
+
+    if is_group_file && msg.sender_uid != local_uid {
+        ensure_group_file_pending_transfers(state, &record).await;
+    }
+
+    if inserted || healed_group_file {
         if msg.sender_uid != local_uid {
             let _ = state.storage.increment_unread(conv_id.clone(), 1).await;
         }

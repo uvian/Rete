@@ -1266,6 +1266,32 @@ mod tests {
     /// contention across concurrent `#[tokio::test]` current-thread runtimes.
     static WEB_SHARE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    fn parse_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        loop {
+            let rel_end = raw[pos..].windows(2).position(|w| w == b"\r\n")?;
+            let size_line = std::str::from_utf8(&raw[pos..pos + rel_end]).ok()?;
+            let size_hex = size_line.split(';').next()?.trim();
+            let chunk_len = usize::from_str_radix(size_hex, 16).ok()?;
+            pos += rel_end + 2;
+            if chunk_len == 0 {
+                // Wait for terminating empty line (or trailers ending in `\r\n\r\n`).
+                if raw[pos..].starts_with(b"\r\n")
+                    || raw[pos..].windows(4).any(|w| w == b"\r\n\r\n")
+                {
+                    return Some(out);
+                }
+                return None;
+            }
+            if raw.len() < pos + chunk_len + 2 {
+                return None;
+            }
+            out.extend_from_slice(&raw[pos..pos + chunk_len]);
+            pos += chunk_len + 2;
+        }
+    }
+
     async fn raw_http_request(port: u16, req: &[u8]) -> (u16, String, Vec<u8>) {
         let mut stream = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -1276,20 +1302,79 @@ mod tests {
         let fres = stream.flush().await;
 
         let mut buf = Vec::new();
-        let rres = stream.read_to_end(&mut buf).await;
+        let mut tmp = [0u8; 4096];
+        let mut parsed_header: Option<(usize, String, Option<usize>, bool)> = None;
+        let mut rres: std::io::Result<usize> = Ok(0);
 
-        let sep = buf
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .unwrap_or_else(|| {
-                panic!(
-                    "expected HTTP header separator, got {} bytes (write={wres:?}, flush={fres:?}, read={rres:?}): {:?}",
-                    buf.len(),
-                    String::from_utf8_lossy(&buf)
-                )
-            });
-        let head = String::from_utf8_lossy(&buf[..sep]).to_string();
-        let body = buf[sep + 4..].to_vec();
+        loop {
+            match stream.read(&mut tmp).await {
+                Ok(0) => {
+                    rres = Ok(0);
+                    break;
+                }
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if parsed_header.is_none()
+                        && let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let head = String::from_utf8_lossy(&buf[..sep]).to_string();
+                        let mut content_len = None;
+                        let mut is_chunked = false;
+                        for line in head.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().ok();
+                                } else if k.eq_ignore_ascii_case("transfer-encoding")
+                                    && v.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
+                                }
+                            }
+                        }
+                        parsed_header = Some((sep, head, content_len, is_chunked));
+                    }
+                    if let Some((sep, _, content_len, is_chunked)) = &parsed_header {
+                        let body_start = sep + 4;
+                        if let Some(len) = content_len {
+                            if buf.len() >= body_start + len {
+                                break;
+                            }
+                        } else if *is_chunked && parse_chunked_body(&buf[body_start..]).is_some() {
+                            break;
+                        }
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) && parsed_header.is_some() =>
+                {
+                    rres = Err(err);
+                    break;
+                }
+                Err(err) => {
+                    rres = Err(err);
+                    break;
+                }
+            }
+        }
+
+        let (sep, head, content_len, is_chunked) = parsed_header.unwrap_or_else(|| {
+            panic!(
+                "expected HTTP header separator, got {} bytes (write={wres:?}, flush={fres:?}, read={rres:?}): {:?}",
+                buf.len(),
+                String::from_utf8_lossy(&buf)
+            )
+        });
+        let raw_body = &buf[sep + 4..];
+        let body = if is_chunked {
+            parse_chunked_body(raw_body).unwrap_or_else(|| raw_body.to_vec())
+        } else if let Some(len) = content_len {
+            raw_body[..raw_body.len().min(len)].to_vec()
+        } else {
+            raw_body.to_vec()
+        };
         let status = head
             .lines()
             .next()
@@ -1312,7 +1397,7 @@ mod tests {
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
         let mut req = format!(
-            "POST /s/{token}/api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n\r\n",
+            "POST /s/{token}/api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n\r\n",
             body.len()
         )
         .into_bytes();
@@ -1337,7 +1422,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn web_share_enforces_auth_sanitization_size_limit_and_bidirectional_transfer() {
         let _guard = WEB_SHARE_TEST_LOCK.lock().await;
         let tmp_root =
@@ -1371,14 +1456,14 @@ mod tests {
         // 1) Reject access without token and with wrong token.
         let (st_root, _, _) = raw_http_request(
             port,
-            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
         )
         .await;
         assert_eq!(st_root, 401);
 
         let (st_bad, _, _) = raw_http_request(
             port,
-            b"GET /s/00000000000000000000000000000000/api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            b"GET /s/00000000000000000000000000000000/api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
         )
         .await;
         assert_eq!(st_bad, 403);
@@ -1386,7 +1471,7 @@ mod tests {
         // 2) Valid token serves mobile HTML page & state JSON.
         let (st_html, _, html_body) = raw_http_request(
             port,
-            format!("GET /s/{token} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            format!("GET /s/{token} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
                 .as_bytes(),
         )
         .await;
@@ -1403,7 +1488,7 @@ mod tests {
         let (st_dl, dl_head, dl_body) = raw_http_request(
             port,
             format!(
-                "GET /s/{token}/api/files/{file_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                "GET /s/{token}/api/files/{file_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
             )
             .as_bytes(),
         )
@@ -1510,7 +1595,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn expired_session_handler_returns_410_gone() {
         let _guard = WEB_SHARE_TEST_LOCK.lock().await;
         let tmp_root =
@@ -1556,7 +1641,7 @@ mod tests {
         let (status, _, _) = raw_http_request(
             port,
             format!(
-                "GET /s/{token}/api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                "GET /s/{token}/api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
             )
             .as_bytes(),
         )
@@ -1718,7 +1803,7 @@ mod tests {
             .as_bytes(),
         );
         let mut junk_req = format!(
-            "POST /s/{token}/api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n\r\n",
+            "POST /s/{token}/api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n\r\n",
             field_body.len()
         )
         .into_bytes();

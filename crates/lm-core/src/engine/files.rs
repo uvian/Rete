@@ -809,6 +809,360 @@ impl LimesCore {
         })
     }
 
+    /// Sends a single file or image to a group chat as **one** canonical `grp:<group_id>` message
+    /// (`MessageType::Image` for image extensions, else `MessageType::File`) plus **one**
+    /// canonical `Send` `FileTransferRecord`, then fans out read-only Stream `0x02` streams to each
+    /// online group member's best device (bounded concurrency) sharing the same `msg_id` and
+    /// `transfer_id`.
+    ///
+    /// When no other group members are currently online, the local group message and `Send/Done`
+    /// record are still persisted so offline members can sync the card via `SyncScope::Group` and
+    /// pull the file on demand when they reconnect.
+    pub async fn enqueue_group_file_send(
+        &self,
+        group_id: String,
+        file_path: PathBuf,
+    ) -> Result<QueuedTransferInfo, CoreError> {
+        let Some(group) = self.state.storage.get_group(group_id.clone()).await? else {
+            return Err(CoreError::GroupNotFound(group_id));
+        };
+        let members = self
+            .state
+            .storage
+            .list_group_members(group_id.clone())
+            .await?;
+
+        let meta = tokio::fs::metadata(&file_path).await?;
+        if !meta.is_file() {
+            return Err(CoreError::InvalidArgument(format!(
+                "path is not a regular file: {}",
+                file_path.display()
+            )));
+        }
+        let file_name = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::InvalidArgument("invalid UTF-8 file name".into()))?
+            .to_string();
+
+        let path_for_hash = file_path.clone();
+        let (total_size, blake3_bytes) =
+            tokio::task::spawn_blocking(move || hash_file_blake3_sync(&path_for_hash))
+                .await
+                .map_err(|e| CoreError::TaskJoin(e.to_string()))??;
+
+        let now_ms = now_unix_ms() as i64;
+        let conv_id = group.conv_id;
+        self.state
+            .ensure_conversation_for_id(&conv_id, now_ms)
+            .await?;
+
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+        let local_did_hex = id_to_hex(&local_did);
+        let msg_id = ulid::Ulid::new().to_string();
+        let transfer_id = ulid::Ulid::new().to_string();
+        let chunk_size = self
+            .state
+            .config
+            .file_policy
+            .chunk_size
+            .clamp(1, lm_proto::MAX_CHUNK_SIZE);
+        let blake3_hex = id_to_hex(&blake3_bytes);
+        let msg_type = if is_image_file_name(&file_name) {
+            MessageType::Image
+        } else {
+            MessageType::File
+        };
+
+        let (chat_targets, fanout_targets) = collect_group_online_targets(&self.state, &members);
+        let has_fanout = !fanout_targets.is_empty();
+
+        let group_file_extra = GroupFileExtra {
+            transfer_id: transfer_id.clone(),
+            file_name: file_name.clone(),
+            rel_path: String::new(),
+            total_size,
+            chunk_size,
+            blake3_hash: Some(blake3_hex.clone()),
+            entries: Vec::new(),
+        };
+        let extra_json = GroupFileExtra::merge_into_extra_json(None, &group_file_extra);
+
+        let sort_ts = self.state.next_sort_ts(&conv_id, now_ms).await;
+        let msg_rec = MessageRecord {
+            msg_id: msg_id.clone(),
+            conv_id: conv_id.clone(),
+            sender_uid: id_to_hex(&local_uid),
+            sender_did: local_did_hex.clone(),
+            msg_type,
+            content: file_name.clone(),
+            reply_to_id: None,
+            status: if has_fanout {
+                MessageStatus::Sending
+            } else {
+                MessageStatus::Sent
+            },
+            created_at: now_ms,
+            sort_ts,
+            extra_json,
+        };
+        self.state
+            .storage
+            .insert_message(msg_rec.clone(), Some(file_name.clone()))
+            .await?;
+
+        let ft_record = FileTransferRecord {
+            transfer_id: transfer_id.clone(),
+            msg_id: msg_id.clone(),
+            direction: TransferDirection::Send,
+            peer_did: local_did_hex,
+            file_name: file_name.clone(),
+            rel_path: String::new(),
+            total_size,
+            chunk_size,
+            blake3_hash: Some(blake3_hex),
+            local_path: file_path.to_string_lossy().into_owned(),
+            chunk_bitmap: Vec::new(),
+            transferred: if has_fanout { 0 } else { total_size },
+            state: if has_fanout {
+                TransferState::Queued
+            } else {
+                TransferState::Done
+            },
+            updated_at: now_ms,
+            has_remote_copy: false,
+        };
+        self.state.storage.upsert_file_transfer(ft_record).await?;
+
+        let any_chat_delivered =
+            push_group_file_chat_message(&self.state, &msg_rec, &chat_targets).await;
+
+        let fanout_item = GroupFanoutItem {
+            transfer_id: transfer_id.clone(),
+            source_path: file_path,
+            file_name: file_name.clone(),
+            rel_path: String::new(),
+            total_size,
+            chunk_size,
+            blake3_bytes,
+            created_at_ms: now_ms.max(0) as u64,
+        };
+
+        if !has_fanout {
+            finalize_empty_group_fanout(&self.state, &conv_id, &msg_id, vec![fanout_item]).await;
+        } else {
+            spawn_group_fanout_task(
+                Arc::clone(&self.state),
+                conv_id,
+                msg_id.clone(),
+                any_chat_delivered,
+                fanout_targets,
+                vec![fanout_item],
+            );
+        }
+
+        Ok(QueuedTransferInfo {
+            transfer_id,
+            msg_id,
+            file_name,
+            rel_path: String::new(),
+            total_size,
+        })
+    }
+
+    /// Recursively sends a folder to a group chat as **one** canonical `grp:<group_id>` `Folder`
+    /// message with one `transfer_id` per sub-file (all sharing the same `msg_id`), then fans out
+    /// read-only Stream `0x02` streams to each online group member's best device.
+    pub async fn enqueue_group_folder_send(
+        &self,
+        group_id: String,
+        folder_path: PathBuf,
+    ) -> Result<FolderSendReport, CoreError> {
+        let Some(group) = self.state.storage.get_group(group_id.clone()).await? else {
+            return Err(CoreError::GroupNotFound(group_id));
+        };
+        let members = self
+            .state
+            .storage
+            .list_group_members(group_id.clone())
+            .await?;
+
+        let folder_path_bg = folder_path.clone();
+        let (folder_name, hashed_entries) =
+            tokio::task::spawn_blocking(move || -> Result<_, CoreError> {
+                let (root_name, entries) = collect_folder_entries(&folder_path_bg)?;
+                let mut hashed = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let (hashed_size, blake3_bytes) = hash_file_blake3_sync(&entry.abs_path)?;
+                    hashed.push((entry, hashed_size, blake3_bytes));
+                }
+                Ok((root_name, hashed))
+            })
+            .await
+            .map_err(|e| CoreError::TaskJoin(e.to_string()))??;
+
+        if hashed_entries.is_empty() {
+            return Err(CoreError::InvalidArgument(format!(
+                "folder contains no regular files: {}",
+                folder_path.display()
+            )));
+        }
+
+        let now_ms = now_unix_ms() as i64;
+        let conv_id = group.conv_id;
+        self.state
+            .ensure_conversation_for_id(&conv_id, now_ms)
+            .await?;
+
+        let local_uid = self.user_id();
+        let local_did = self.device_id();
+        let local_did_hex = id_to_hex(&local_did);
+        let msg_id = ulid::Ulid::new().to_string();
+        let chunk_size = self
+            .state
+            .config
+            .file_policy
+            .chunk_size
+            .clamp(1, lm_proto::MAX_CHUNK_SIZE);
+        let total_bytes: u64 = hashed_entries.iter().map(|(_, sz, _)| *sz).sum();
+
+        let (chat_targets, fanout_targets) = collect_group_online_targets(&self.state, &members);
+        let has_fanout = !fanout_targets.is_empty();
+
+        let mut transfers = Vec::with_capacity(hashed_entries.len());
+        let mut fanout_items = Vec::with_capacity(hashed_entries.len());
+        let mut meta_entries = Vec::with_capacity(hashed_entries.len().min(MAX_GROUP_FILE_ENTRIES));
+
+        for (entry, hashed_size, blake3_bytes) in hashed_entries {
+            let transfer_id = ulid::Ulid::new().to_string();
+            let blake3_hex = id_to_hex(&blake3_bytes);
+            if meta_entries.len() < MAX_GROUP_FILE_ENTRIES {
+                meta_entries.push(GroupFileEntryMeta {
+                    transfer_id: transfer_id.clone(),
+                    file_name: entry.file_name.clone(),
+                    rel_path: entry.rel_path.clone(),
+                    total_size: hashed_size,
+                    chunk_size,
+                    blake3_hash: Some(blake3_hex.clone()),
+                });
+            }
+            transfers.push(QueuedTransferInfo {
+                transfer_id: transfer_id.clone(),
+                msg_id: msg_id.clone(),
+                file_name: entry.file_name.clone(),
+                rel_path: entry.rel_path.clone(),
+                total_size: hashed_size,
+            });
+            fanout_items.push(GroupFanoutItem {
+                transfer_id,
+                source_path: entry.abs_path,
+                file_name: entry.file_name,
+                rel_path: entry.rel_path,
+                total_size: hashed_size,
+                chunk_size,
+                blake3_bytes,
+                created_at_ms: now_ms.max(0) as u64,
+            });
+        }
+
+        let extra_json = meta_entries.first().and_then(|first| {
+            let extra = GroupFileExtra {
+                transfer_id: first.transfer_id.clone(),
+                file_name: first.file_name.clone(),
+                rel_path: first.rel_path.clone(),
+                total_size: first.total_size,
+                chunk_size: first.chunk_size,
+                blake3_hash: first.blake3_hash.clone(),
+                entries: meta_entries.clone(),
+            };
+            GroupFileExtra::merge_into_extra_json(None, &extra)
+        });
+
+        let summary_json = serde_json::json!({
+            "folder_name": folder_name,
+            "total_files": transfers.len(),
+            "total_bytes": total_bytes,
+        })
+        .to_string();
+
+        let sort_ts = self.state.next_sort_ts(&conv_id, now_ms).await;
+        let msg_rec = MessageRecord {
+            msg_id: msg_id.clone(),
+            conv_id: conv_id.clone(),
+            sender_uid: id_to_hex(&local_uid),
+            sender_did: local_did_hex.clone(),
+            msg_type: MessageType::Folder,
+            content: summary_json,
+            reply_to_id: None,
+            status: if has_fanout {
+                MessageStatus::Sending
+            } else {
+                MessageStatus::Sent
+            },
+            created_at: now_ms,
+            sort_ts,
+            extra_json,
+        };
+        self.state
+            .storage
+            .insert_message(msg_rec.clone(), Some(folder_name.clone()))
+            .await?;
+
+        for item in &fanout_items {
+            self.state
+                .storage
+                .upsert_file_transfer(FileTransferRecord {
+                    transfer_id: item.transfer_id.clone(),
+                    msg_id: msg_id.clone(),
+                    direction: TransferDirection::Send,
+                    peer_did: local_did_hex.clone(),
+                    file_name: item.file_name.clone(),
+                    rel_path: item.rel_path.clone(),
+                    total_size: item.total_size,
+                    chunk_size: item.chunk_size,
+                    blake3_hash: Some(id_to_hex(&item.blake3_bytes)),
+                    local_path: item.source_path.to_string_lossy().into_owned(),
+                    chunk_bitmap: Vec::new(),
+                    transferred: if has_fanout { 0 } else { item.total_size },
+                    state: if has_fanout {
+                        TransferState::Queued
+                    } else {
+                        TransferState::Done
+                    },
+                    updated_at: now_ms,
+                    has_remote_copy: false,
+                })
+                .await?;
+        }
+
+        let any_chat_delivered =
+            push_group_file_chat_message(&self.state, &msg_rec, &chat_targets).await;
+
+        if !has_fanout {
+            finalize_empty_group_fanout(&self.state, &conv_id, &msg_id, fanout_items).await;
+        } else {
+            spawn_group_fanout_task(
+                Arc::clone(&self.state),
+                conv_id.clone(),
+                msg_id.clone(),
+                any_chat_delivered,
+                fanout_targets,
+                fanout_items,
+            );
+        }
+
+        Ok(FolderSendReport {
+            msg_id,
+            conv_id,
+            folder_name,
+            total_files: transfers.len(),
+            total_bytes,
+            transfers,
+        })
+    }
+
     /// Direct synchronous-await file send to a peer device (useful for CLI oneshot & deterministic tests).
     pub async fn send_file_now_to_device(
         &self,
@@ -944,10 +1298,10 @@ impl LimesCore {
         }
     }
 
-    /// Cancels a queued or active transfer (signaling any active stop token to delete `.part`).
+    /// Cancels a queued or active transfer (signaling any active stop token to delete `.part`,
+    /// including all concurrent `group_fanout:<transfer_id>:<target_did>` child streams).
     pub async fn cancel_transfer(&self, transfer_id: String) -> Result<bool, CoreError> {
         self.state.remove_authorized_pull(&transfer_id);
-        let signaled = self.state.request_transfer_cancel(&transfer_id);
         let rec_opt = self
             .state
             .storage
@@ -963,6 +1317,9 @@ impl LimesCore {
             };
             set.insert(transfer_id.clone());
         }
+        // Record cancellation flag BEFORE signaling active tokens so no semaphore-waiting
+        // group fan-out worker can slip through between signal and DB state update.
+        let signaled = self.state.request_transfer_cancel(&transfer_id);
         let updated = self
             .state
             .storage
@@ -1858,6 +2215,402 @@ pub(super) fn hash_file_blake3_sync(
         total = total.saturating_add(n as u64);
     }
     Ok((total, *hasher.finalize().as_bytes()))
+}
+
+// ---------------------------------------------------------------------------
+// Group File / Folder Read-Only Multi-Member Fan-Out
+// ---------------------------------------------------------------------------
+
+const GROUP_FANOUT_CONCURRENCY: usize = 4;
+
+struct GroupFanoutItem {
+    transfer_id: String,
+    source_path: PathBuf,
+    file_name: String,
+    rel_path: String,
+    total_size: u64,
+    chunk_size: u32,
+    blake3_bytes: lm_proto::HashBytes,
+    created_at_ms: u64,
+}
+
+impl GroupFanoutItem {
+    fn to_meta_item(
+        &self,
+        msg_id: &str,
+        conv_id: &str,
+        local_uid: UserId,
+        local_did: DeviceId,
+    ) -> FileTransferMetaItem {
+        FileTransferMetaItem {
+            transfer_id: self.transfer_id.clone(),
+            msg_id: msg_id.to_string(),
+            conv_id: conv_id.to_string(),
+            sender_uid: local_uid,
+            sender_did: local_did,
+            origin_peer_did: local_did,
+            file_name: self.file_name.clone(),
+            rel_path: self.rel_path.clone(),
+            total_size: self.total_size,
+            chunk_size: self.chunk_size.clamp(1, lm_proto::MAX_CHUNK_SIZE),
+            blake3_hash: Some(self.blake3_bytes),
+            created_at_ms: self.created_at_ms,
+        }
+    }
+}
+
+/// Returns `(chat_targets, fanout_targets)`:
+/// - `chat_targets`: all online devices for non-self, non-blocked group members (Stream `0x01`).
+/// - `fanout_targets`: the single best online device per non-self, non-blocked group member (Stream `0x02`).
+fn collect_group_online_targets(
+    state: &Arc<SharedCoreState>,
+    members: &[GroupMemberRecord],
+) -> (Vec<DeviceId>, Vec<DeviceId>) {
+    let local_uid = state.local_user_id();
+    let mut chat_targets = Vec::new();
+    let mut fanout_targets = Vec::new();
+    let mut seen_chat = HashSet::new();
+
+    for m in members {
+        let Ok(member_uid) = hex_to_id(&m.user_id) else {
+            continue;
+        };
+        if member_uid == local_uid || state.is_user_blocked(&member_uid) {
+            continue;
+        }
+        let online_dids = state.online_devices_for_user(&member_uid);
+        if let Some(&best_did) = online_dids.first() {
+            fanout_targets.push(best_did);
+        }
+        for did in online_dids {
+            if seen_chat.insert(did) {
+                chat_targets.push(did);
+            }
+        }
+    }
+    (chat_targets, fanout_targets)
+}
+
+/// Sends the canonical group file/folder `ChatMessage` (Stream `0x01`) to all online group member
+/// devices first (bounded timeout per device), then mirrors to own other online devices.
+/// Returns `true` if at least one non-self member device acknowledged the message.
+async fn push_group_file_chat_message(
+    state: &Arc<SharedCoreState>,
+    msg_rec: &MessageRecord,
+    chat_targets: &[DeviceId],
+) -> bool {
+    let Ok(net) = state.net() else {
+        return false;
+    };
+    let Some(wire) = state.record_to_wire_message_with_cas(msg_rec).await else {
+        return false;
+    };
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for &did in chat_targets {
+        let net_c = Arc::clone(&net);
+        let wire_c = wire.clone();
+        join_set.spawn(async move {
+            tokio::time::timeout(Duration::from_secs(5), net_c.send_chat_to_peer(did, wire_c))
+                .await
+                .is_ok_and(|r| r.is_ok())
+        });
+    }
+    let mut any_member_delivered = false;
+    while let Some(res) = join_set.join_next().await {
+        if matches!(res, Ok(true)) {
+            any_member_delivered = true;
+        }
+    }
+
+    for own_did in state.own_other_online_devices() {
+        let net_c = Arc::clone(&net);
+        let wire_c = wire.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                net_c.send_chat_to_peer(own_did, wire_c),
+            )
+            .await;
+        });
+    }
+
+    any_member_delivered
+}
+
+async fn finalize_empty_group_fanout(
+    state: &Arc<SharedCoreState>,
+    conv_id: &str,
+    msg_id: &str,
+    items: Vec<GroupFanoutItem>,
+) {
+    let local_uid = state.local_user_id();
+    let local_did = state.local_device_id();
+    let mut meta_items = Vec::with_capacity(items.len());
+    for item in items {
+        state.emit(CoreEvent::FileTransferCompleted {
+            transfer_id: item.transfer_id.clone(),
+            conv_id: Some(conv_id.to_string()),
+            msg_id: Some(msg_id.to_string()),
+            direction: TransferDirection::Send,
+            file_name: item.file_name.clone(),
+            rel_path: item.rel_path.clone(),
+            total_size: item.total_size,
+            local_path: item.source_path.clone(),
+            instant_matched: false,
+        });
+        let meta = item.to_meta_item(msg_id, conv_id, local_uid, local_did);
+        if meta.validate().is_ok() {
+            meta_items.push(meta);
+        }
+    }
+    if !meta_items.is_empty() {
+        let st_meta = Arc::clone(state);
+        tokio::spawn(async move {
+            push_file_transfer_meta_to_own_devices(st_meta, meta_items).await;
+        });
+    }
+}
+
+fn spawn_group_fanout_task(
+    state: Arc<SharedCoreState>,
+    conv_id: String,
+    msg_id: String,
+    initial_chat_delivered: bool,
+    fanout_targets: Vec<DeviceId>,
+    items: Vec<GroupFanoutItem>,
+) {
+    tokio::spawn(async move {
+        let Ok(net) = state.net() else {
+            return;
+        };
+        let local_uid = state.local_user_id();
+        let local_did = state.local_device_id();
+        let sem = Arc::new(tokio::sync::Semaphore::new(GROUP_FANOUT_CONCURRENCY));
+        let progress_map: Arc<Mutex<HashMap<(String, DeviceId), u64>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let mut remaining_by_tid: HashMap<String, (usize, bool, bool)> = HashMap::new();
+        let mut items_by_tid: HashMap<String, GroupFanoutItem> = HashMap::new();
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for item in items {
+            let is_canceled_mem = state
+                .canceled_transfers
+                .lock()
+                .map(|set| set.contains(&item.transfer_id))
+                .unwrap_or(false);
+            let cur_state = state
+                .storage
+                .get_file_transfer(item.transfer_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.state);
+            if is_canceled_mem || cur_state == Some(TransferState::Canceled) {
+                continue;
+            }
+            let _ = state
+                .storage
+                .update_transfer_state(
+                    item.transfer_id.clone(),
+                    TransferState::Transferring,
+                    None,
+                    now_unix_ms() as i64,
+                )
+                .await;
+
+            remaining_by_tid.insert(
+                item.transfer_id.clone(),
+                (fanout_targets.len(), false, false),
+            );
+
+            for &target_did in &fanout_targets {
+                let st_task = Arc::clone(&state);
+                let net_task = Arc::clone(&net);
+                let sem_task = Arc::clone(&sem);
+                let prog_map = Arc::clone(&progress_map);
+                let tid = item.transfer_id.clone();
+                let msg_id_c = msg_id.clone();
+                let source_path = item.source_path.clone();
+                let file_name = item.file_name.clone();
+                let rel_path = item.rel_path.clone();
+                let chunk_size = item.chunk_size;
+
+                join_set.spawn(async move {
+                    let Ok(_permit) = sem_task.acquire_owned().await else {
+                        return (tid, false, false);
+                    };
+                    let canceled_now = st_task
+                        .canceled_transfers
+                        .lock()
+                        .map(|set| set.contains(&tid))
+                        .unwrap_or(false);
+                    if canceled_now {
+                        return (tid, false, false);
+                    }
+                    let stop_key = format!("group_fanout:{tid}:{}", id_to_hex(&target_did));
+                    let Some(stop_token) = st_task.try_register_transfer_stop(stop_key.clone())
+                    else {
+                        return (tid, false, false);
+                    };
+                    let _guard =
+                        SendStopGuard::new(Arc::clone(&st_task), stop_key, stop_token.clone());
+                    // Double-check after token registration to close the cancel_transfer race window.
+                    let canceled_after_reg = st_task
+                        .canceled_transfers
+                        .lock()
+                        .map(|set| set.contains(&tid))
+                        .unwrap_or(false);
+                    if canceled_after_reg {
+                        return (tid, false, false);
+                    }
+                    let send_req = SendFileRequest {
+                        source_path,
+                        transfer_id: tid.clone(),
+                        msg_id: msg_id_c,
+                        file_id: tid.clone(),
+                        file_name,
+                        rel_path,
+                        chunk_size,
+                        is_cas_media: false,
+                        mime_type: "application/octet-stream".to_string(),
+                    };
+                    let st_prog = Arc::clone(&st_task);
+                    let tid_prog = tid.clone();
+                    match net_task
+                        .send_file_to_peer_with_stop(
+                            target_did,
+                            send_req,
+                            Some(stop_token),
+                            move |prog| {
+                                let should_emit = match prog_map.lock() {
+                                    Ok(mut map) => {
+                                        let prev_max = map
+                                            .iter()
+                                            .filter(|((t, _), _)| t == &tid_prog)
+                                            .map(|(_, &b)| b)
+                                            .max()
+                                            .unwrap_or(0);
+                                        map.insert(
+                                            (tid_prog.clone(), target_did),
+                                            prog.transferred_bytes,
+                                        );
+                                        prog.transferred_bytes >= prev_max
+                                    }
+                                    Err(_) => true,
+                                };
+                                if should_emit {
+                                    st_prog.emit(CoreEvent::FileTransferProgress(prog));
+                                }
+                            },
+                        )
+                        .await
+                    {
+                        Ok(res) => (tid, true, res.instant_matched),
+                        Err(err) => {
+                            debug!(
+                                transfer_id = %tid,
+                                target_did = %id_to_hex(&target_did),
+                                %err,
+                                "group fan-out Stream 0x02 to member failed"
+                            );
+                            (tid, false, false)
+                        }
+                    }
+                });
+            }
+
+            items_by_tid.insert(item.transfer_id.clone(), item);
+        }
+
+        let mut any_stream_ok = false;
+        let mut meta_items = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            let Ok((tid, ok, instant_matched)) = joined else {
+                continue;
+            };
+            if ok {
+                any_stream_ok = true;
+            }
+            let finished = if let Some(entry) = remaining_by_tid.get_mut(&tid) {
+                entry.0 = entry.0.saturating_sub(1);
+                entry.1 |= ok;
+                entry.2 |= instant_matched;
+                if entry.0 == 0 {
+                    Some((entry.1, entry.2))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((item_any_ok, item_instant)) = finished
+                && let Some(item) = items_by_tid.remove(&tid)
+            {
+                let canceled_mem = state
+                    .canceled_transfers
+                    .lock()
+                    .map(|mut set| set.remove(&item.transfer_id))
+                    .unwrap_or(false);
+                let existing = state
+                    .storage
+                    .get_file_transfer(item.transfer_id.clone())
+                    .await
+                    .ok()
+                    .flatten();
+                if canceled_mem
+                    || existing
+                        .as_ref()
+                        .is_some_and(|r| r.state == TransferState::Canceled)
+                {
+                    continue;
+                }
+                let done_ts = now_unix_ms() as i64;
+                if let Some(mut ft) = existing {
+                    ft.state = TransferState::Done;
+                    ft.transferred = item.total_size;
+                    ft.updated_at = done_ts;
+                    ft.has_remote_copy |= item_any_ok;
+                    if ft.blake3_hash.is_none() {
+                        ft.blake3_hash = Some(id_to_hex(&item.blake3_bytes));
+                    }
+                    let _ = state.storage.upsert_file_transfer(ft).await;
+                }
+                state.emit(CoreEvent::FileTransferCompleted {
+                    transfer_id: item.transfer_id.clone(),
+                    conv_id: Some(conv_id.clone()),
+                    msg_id: Some(msg_id.clone()),
+                    direction: TransferDirection::Send,
+                    file_name: item.file_name.clone(),
+                    rel_path: item.rel_path.clone(),
+                    total_size: item.total_size,
+                    local_path: item.source_path.clone(),
+                    instant_matched: item_instant,
+                });
+                let meta = item.to_meta_item(&msg_id, &conv_id, local_uid, local_did);
+                if meta.validate().is_ok() {
+                    meta_items.push(meta);
+                }
+            }
+        }
+
+        if any_stream_ok || initial_chat_delivered {
+            let _ = state
+                .storage
+                .update_message_status(msg_id.clone(), MessageStatus::Delivered)
+                .await;
+            state.emit(CoreEvent::MessageStatusUpdated {
+                msg_id,
+                conv_id,
+                status: MessageStatus::Delivered,
+            });
+        }
+
+        if !meta_items.is_empty() {
+            push_file_transfer_meta_to_own_devices(state, meta_items).await;
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------

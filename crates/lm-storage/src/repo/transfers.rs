@@ -67,6 +67,45 @@ pub fn upsert_file_transfer(
     Ok(())
 }
 
+/// Inserts a `FileTransferRecord` only if no row with the same `transfer_id` already exists
+/// (`INSERT OR IGNORE`), preventing metadata-card hydration from clobbering active or completed
+/// Stream `0x02` transfers under concurrent arrival.
+pub fn insert_file_transfer_if_absent(
+    conn: &Connection,
+    ft: &FileTransferRecord,
+) -> Result<bool, StorageError> {
+    let total_size_i64 = i64::try_from(ft.total_size)
+        .map_err(|_| StorageError::InvalidArgument("total_size overflows i64"))?;
+    let transferred_i64 = i64::try_from(ft.transferred)
+        .map_err(|_| StorageError::InvalidArgument("transferred overflows i64"))?;
+
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO file_transfers (
+            transfer_id, msg_id, direction, peer_did, file_name, rel_path,
+            total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
+            transferred, state, updated_at, has_remote_copy
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            ft.transfer_id,
+            ft.msg_id,
+            ft.direction.as_str(),
+            ft.peer_did,
+            ft.file_name,
+            ft.rel_path,
+            total_size_i64,
+            i64::from(ft.chunk_size),
+            ft.blake3_hash,
+            ft.local_path,
+            ft.chunk_bitmap,
+            transferred_i64,
+            ft.state.as_str(),
+            ft.updated_at,
+            i64::from(ft.has_remote_copy),
+        ],
+    )?;
+    Ok(inserted > 0)
+}
+
 pub fn get_file_transfer(
     conn: &Connection,
     transfer_id: &str,

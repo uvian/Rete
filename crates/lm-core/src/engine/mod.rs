@@ -98,10 +98,11 @@ use crate::share::{
     validate_cabinet_input,
 };
 use crate::state::{
-    AckNoticeExtra, ActivePairingSession, CardWireEnvelope, LocalProfileState, MAX_STICKER_BYTES,
-    MentionsExtra, PollCardExtra, PollMode, PollOptionItem, QueuedSendJob, SharedCoreState,
-    StickerExtra, StickerWireEnvelope, build_file_transfer_meta_item, detect_avatar_mime,
-    device_type_to_kind, encode_base64, is_device_auto_receive_enabled, is_system_transfer_msg_id,
+    AckNoticeExtra, ActivePairingSession, CardWireEnvelope, GroupFileEntryMeta, GroupFileExtra,
+    LocalProfileState, MAX_GROUP_FILE_ENTRIES, MAX_STICKER_BYTES, MentionsExtra, PollCardExtra,
+    PollMode, PollOptionItem, QueuedSendJob, SharedCoreState, StickerExtra, StickerWireEnvelope,
+    build_file_transfer_meta_item, detect_avatar_mime, device_type_to_kind, encode_base64,
+    is_device_auto_receive_enabled, is_image_file_name, is_system_transfer_msg_id,
     merge_card_action_into_extra, normalize_multi_device_policy,
     push_file_transfer_claim_to_own_devices, push_file_transfer_meta_to_own_devices,
     push_file_transfer_meta_to_own_devices_except, push_multi_device_file_policy_to_device,

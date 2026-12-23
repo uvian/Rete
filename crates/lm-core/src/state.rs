@@ -379,19 +379,24 @@ impl SharedCoreState {
     }
 
     pub fn request_transfer_cancel(&self, transfer_id: &str) -> bool {
-        let token = {
+        let prefix = format!("group_fanout:{transfer_id}:");
+        let tokens: Vec<TransferStopToken> = {
             let guard = match self.active_transfer_stops.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            guard.get(transfer_id).cloned()
+            guard
+                .iter()
+                .filter(|(k, _)| k.as_str() == transfer_id || k.starts_with(&prefix))
+                .map(|(_, tok)| tok.clone())
+                .collect()
         };
-        if let Some(tok) = token {
+        let mut signaled = false;
+        for tok in tokens {
             tok.request_cancel();
-            true
-        } else {
-            false
+            signaled = true;
         }
+        signaled
     }
 
     /// Signals pause on all active transfers (preserving `.part` files) and clears transient maps
@@ -1590,7 +1595,7 @@ impl SharedCoreState {
             records.push(rec);
         }
 
-        let messages_inserted = if records.is_empty() {
+        let mut messages_inserted = if records.is_empty() {
             0
         } else {
             let count = self.storage.insert_messages_batch(records.clone()).await?;
@@ -1599,6 +1604,40 @@ impl SharedCoreState {
             }
             count
         };
+
+        // Heal out-of-order group file placeholders and materialize PendingManual transfer cards
+        // so offline members catching up via `SyncScope::Group` can pull files on demand.
+        let local_uid_hex = id_to_hex(&self.local_user_id());
+        for rec in &records {
+            if let Some(gid) = rec.conv_id.strip_prefix("grp:")
+                && rec
+                    .extra_json
+                    .as_deref()
+                    .and_then(GroupFileExtra::parse)
+                    .is_some()
+            {
+                if is_sender_member_of_group_in_storage(&self.storage, gid, &rec.sender_uid).await
+                    && self
+                        .storage
+                        .heal_file_message_to_group(
+                            rec.msg_id.clone(),
+                            rec.conv_id.clone(),
+                            rec.sender_uid.clone(),
+                            rec.sender_did.clone(),
+                            rec.msg_type,
+                            rec.content.clone(),
+                            rec.extra_json.clone(),
+                        )
+                        .await
+                        .unwrap_or(false)
+                {
+                    messages_inserted += 1;
+                }
+                if rec.sender_uid != local_uid_hex {
+                    ensure_group_file_pending_transfers_in_storage(&self.storage, rec).await;
+                }
+            }
+        }
 
         // For already-existing collaborative card messages, merge any newer acks/votes/entries/raffle states from `batch.messages`.
         for rec in &records {
@@ -1851,6 +1890,31 @@ impl SharedCoreState {
             )))
         {
             wire.content = envelope_json;
+        } else if matches!(
+            rec.msg_type,
+            MessageType::Image | MessageType::File | MessageType::Folder
+        ) && let Some(group_file) =
+            rec.extra_json.as_deref().and_then(GroupFileExtra::parse)
+        {
+            let env = GroupFileWireEnvelope {
+                limes_kind: "group_file".to_string(),
+                content: rec.content.clone(),
+                limes_group_file: group_file.clone(),
+            };
+            if let Ok(envelope_json) = serde_json::to_string(&env) {
+                if envelope_json.len() <= lm_proto::MAX_CONTROL_FRAME_BYTES / 2 {
+                    wire.content = envelope_json;
+                } else {
+                    let compact_env = GroupFileWireEnvelope {
+                        limes_kind: "group_file".to_string(),
+                        content: rec.content.clone(),
+                        limes_group_file: group_file.without_entries(),
+                    };
+                    if let Ok(compact_json) = serde_json::to_string(&compact_env) {
+                        wire.content = compact_json;
+                    }
+                }
+            }
         }
         Some(wire)
     }
@@ -1962,6 +2026,19 @@ impl SharedCoreState {
                     extra_json = serde_json::to_string(&*raffle).ok();
                 }
             }
+        } else if matches!(
+            msg.msg_type,
+            MessageKind::Image | MessageKind::File | MessageKind::Folder
+        ) && let Ok(env) = serde_json::from_str::<GroupFileWireEnvelope>(&msg.content)
+            && env.limes_kind == "group_file"
+            && let Some(clean_meta) = env.limes_group_file.sanitized()
+        {
+            content = if env.content.trim().is_empty() {
+                clean_meta.file_name.clone()
+            } else {
+                env.content
+            };
+            extra_json = GroupFileExtra::merge_into_extra_json(extra_json, &clean_meta);
         }
 
         extra_json = MentionsExtra::merge_into_extra_json(
@@ -2066,6 +2143,215 @@ pub const MAX_MENTIONS: usize = 64;
 
 /// JSON key nested inside `messages.extra_json` for group `@` mentions.
 pub const MENTIONS_EXTRA_KEY: &str = "limes_mentions";
+
+/// JSON key nested inside `messages.extra_json` for single-bubble group file/image/folder metadata.
+pub const GROUP_FILE_EXTRA_KEY: &str = "limes_group_file";
+
+/// Hard cap on per-file metadata entries embedded inside a single group folder `ChatMessage`.
+pub const MAX_GROUP_FILE_ENTRIES: usize = 512;
+
+/// Returns `true` for image extensions rendered inline as image bubbles in desktop/mobile UIs.
+pub fn is_image_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".bmp")
+}
+
+/// Per-file metadata entry stored inside `GroupFileExtra.entries` for group folder transfers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupFileEntryMeta {
+    pub transfer_id: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub rel_path: String,
+    pub total_size: u64,
+    pub chunk_size: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3_hash: Option<String>,
+}
+
+impl GroupFileEntryMeta {
+    pub fn sanitized(mut self) -> Option<Self> {
+        self.transfer_id = self.transfer_id.trim().to_string();
+        self.file_name = self.file_name.trim().to_string();
+        if self.transfer_id.is_empty() || self.file_name.is_empty() || self.chunk_size == 0 {
+            return None;
+        }
+        self.chunk_size = self.chunk_size.clamp(1, MAX_CHUNK_SIZE);
+        self.blake3_hash = self
+            .blake3_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| hex_to_id(h).is_ok())
+            .map(|h| h.to_ascii_lowercase());
+        Some(self)
+    }
+}
+
+/// Structured group file/image/folder metadata persisted under `{"limes_group_file": ...}` in
+/// `messages.extra_json` (zero wire change to `FileOffer` or SQLite schema).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupFileExtra {
+    pub transfer_id: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub rel_path: String,
+    pub total_size: u64,
+    pub chunk_size: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<GroupFileEntryMeta>,
+}
+
+impl GroupFileExtra {
+    pub fn sanitized(mut self) -> Option<Self> {
+        self.transfer_id = self.transfer_id.trim().to_string();
+        self.file_name = self.file_name.trim().to_string();
+        if self.transfer_id.is_empty() || self.file_name.is_empty() || self.chunk_size == 0 {
+            return None;
+        }
+        self.chunk_size = self.chunk_size.clamp(1, MAX_CHUNK_SIZE);
+        self.blake3_hash = self
+            .blake3_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| hex_to_id(h).is_ok())
+            .map(|h| h.to_ascii_lowercase());
+        self.entries = self
+            .entries
+            .into_iter()
+            .filter_map(GroupFileEntryMeta::sanitized)
+            .take(MAX_GROUP_FILE_ENTRIES)
+            .collect();
+        Some(self)
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let nested = value.get(GROUP_FILE_EXTRA_KEY)?;
+        let parsed: Self = serde_json::from_value(nested.clone()).ok()?;
+        parsed.sanitized()
+    }
+
+    pub fn without_entries(&self) -> Self {
+        Self {
+            transfer_id: self.transfer_id.clone(),
+            file_name: self.file_name.clone(),
+            rel_path: self.rel_path.clone(),
+            total_size: self.total_size,
+            chunk_size: self.chunk_size,
+            blake3_hash: self.blake3_hash.clone(),
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn all_entries(&self) -> Vec<GroupFileEntryMeta> {
+        if !self.entries.is_empty() {
+            return self.entries.clone();
+        }
+        vec![GroupFileEntryMeta {
+            transfer_id: self.transfer_id.clone(),
+            file_name: self.file_name.clone(),
+            rel_path: self.rel_path.clone(),
+            total_size: self.total_size,
+            chunk_size: self.chunk_size,
+            blake3_hash: self.blake3_hash.clone(),
+        }]
+    }
+
+    pub fn merge_into_extra_json(existing: Option<String>, extra: &Self) -> Option<String> {
+        let clean = extra.clone().sanitized()?;
+        let extra_val = serde_json::to_value(&clean).ok()?;
+        match existing {
+            None => {
+                let mut map = serde_json::Map::with_capacity(1);
+                map.insert(GROUP_FILE_EXTRA_KEY.to_string(), extra_val);
+                serde_json::to_string(&serde_json::Value::Object(map)).ok()
+            }
+            Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(serde_json::Value::Object(mut map)) => {
+                    map.insert(GROUP_FILE_EXTRA_KEY.to_string(), extra_val);
+                    serde_json::to_string(&serde_json::Value::Object(map)).ok()
+                }
+                _ => Some(raw),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct GroupFileWireEnvelope {
+    pub limes_kind: String,
+    pub content: String,
+    pub limes_group_file: GroupFileExtra,
+}
+
+pub(crate) async fn is_sender_member_of_group_in_storage(
+    storage: &Storage,
+    group_id: &str,
+    sender_uid_hex: &str,
+) -> bool {
+    let Ok(members) = storage.list_group_members(group_id.to_string()).await else {
+        return false;
+    };
+    members
+        .iter()
+        .any(|m| m.user_id.eq_ignore_ascii_case(sender_uid_hex))
+}
+
+pub(crate) async fn is_sender_member_of_group(
+    state: &Arc<SharedCoreState>,
+    group_id: &str,
+    sender_uid_hex: &str,
+) -> bool {
+    is_sender_member_of_group_in_storage(&state.storage, group_id, sender_uid_hex).await
+}
+
+pub(crate) async fn ensure_group_file_pending_transfers_in_storage(
+    storage: &Storage,
+    msg: &MessageRecord,
+) {
+    if !msg.conv_id.starts_with("grp:") {
+        return;
+    }
+    let Some(group_file) = msg.extra_json.as_deref().and_then(GroupFileExtra::parse) else {
+        return;
+    };
+    for entry in group_file.all_entries() {
+        let rec = FileTransferRecord {
+            transfer_id: entry.transfer_id,
+            msg_id: msg.msg_id.clone(),
+            direction: TransferDirection::Recv,
+            peer_did: msg.sender_did.clone(),
+            file_name: entry.file_name,
+            rel_path: entry.rel_path,
+            total_size: entry.total_size,
+            chunk_size: entry.chunk_size.clamp(1, MAX_CHUNK_SIZE),
+            blake3_hash: entry.blake3_hash,
+            local_path: String::new(),
+            chunk_bitmap: Vec::new(),
+            transferred: 0,
+            state: lm_storage::TransferState::PendingManual,
+            updated_at: msg.created_at,
+            has_remote_copy: false,
+        };
+        if let Err(err) = storage.insert_file_transfer_if_absent(rec).await {
+            debug!(%err, msg_id = %msg.msg_id, "failed inserting PendingManual group file card");
+        }
+    }
+}
+
+pub(crate) async fn ensure_group_file_pending_transfers(
+    state: &Arc<SharedCoreState>,
+    msg: &MessageRecord,
+) {
+    ensure_group_file_pending_transfers_in_storage(&state.storage, msg).await;
+}
 
 /// Backward-compatible structured `@` mention payload nested under `{"limes_mentions": ...}` in
 /// `messages.extra_json`. Coexists safely with sticker / ack / poll / raffle JSON objects.
