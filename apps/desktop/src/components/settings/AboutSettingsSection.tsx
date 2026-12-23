@@ -97,7 +97,7 @@ export function AboutSettingsSection({
     }
   };
 
-  const currentVer = updateStatus?.current_version ?? "0.1.3";
+  const currentVer = updateStatus?.current_version ?? "0.1.4";
   const available = updateStatus?.available_update ?? null;
   const shared = updateStatus?.shared_release ?? null;
   const phase = updateStatus?.download_phase ?? "idle";
