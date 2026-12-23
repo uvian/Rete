@@ -70,6 +70,51 @@ pub enum ControlFrame {
     MultiDeviceFilePolicySync(MultiDeviceFilePolicySync),
     /// Appended at end for backward compatibility (gated by `CAP_MULTI_DEVICE_FILE_POLICY`).
     FileTransferClaimSync(FileTransferClaimSync),
+    /// Appended at end for backward compatibility (gated by `CAP_BURN_MESSAGE`).
+    BurnRevealSync(BurnRevealSync),
+}
+
+/// Synchronizes burn-after-reading reveal countdown state between DM participants and own devices
+/// (gated by `CAP_BURN_MESSAGE`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurnRevealSync {
+    pub msg_id: String,
+    pub conv_id: String,
+    pub reader_uid: UserId,
+    pub revealed_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+impl BurnRevealSync {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.msg_id.is_empty()
+            || self.msg_id.len() > 128
+            || self.msg_id.trim() != self.msg_id
+            || self.msg_id.contains('\0')
+        {
+            return Err(ProtoError::InvalidField {
+                field: "msg_id",
+                reason: "must be trimmed, contain no NUL, and be 1..=128 bytes",
+            });
+        }
+        if self.conv_id.is_empty()
+            || self.conv_id.len() > 128
+            || self.conv_id.trim() != self.conv_id
+            || self.conv_id.contains('\0')
+        {
+            return Err(ProtoError::InvalidField {
+                field: "conv_id",
+                reason: "must be trimmed, contain no NUL, and be 1..=128 bytes",
+            });
+        }
+        if self.revealed_at_ms <= 0 || self.expires_at_ms < self.revealed_at_ms {
+            return Err(ProtoError::InvalidField {
+                field: "expires_at_ms",
+                reason: "must satisfy 0 < revealed_at_ms <= expires_at_ms",
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Incoming file routing mode synchronized across devices belonging to the same `UserId`.

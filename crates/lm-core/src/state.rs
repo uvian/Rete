@@ -27,6 +27,12 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::debug;
 use zeroize::Zeroizing;
 
+use crate::burn::{
+    BURN_IMAGE_PLACEHOLDER, BurnExtra, BurnImageWireEnvelope, BurnTextWireEnvelope,
+    MAX_BURN_IMAGE_WIRE_BYTES, burn_message_now, detect_burn_image_mime, is_burn_eligible_conv_id,
+    merge_burn_extra_states, resolve_safe_burn_media_path, schedule_burn_deadline,
+    validate_burn_ttl, write_burn_media_atomic,
+};
 use crate::clock::LocalClockAuthority;
 use crate::config::{AutoReplyConfig, CoreConfig, FileTransferPolicyConfig};
 use crate::error::CoreError;
@@ -165,6 +171,8 @@ pub struct SharedCoreState {
     pub authorized_pulls: Mutex<HashMap<String, AuthorizedPullEntry>>,
     pub active_transfer_stops: Mutex<HashMap<String, TransferStopToken>>,
     pub canceled_transfers: Mutex<HashSet<String>>,
+    /// Active burn-after-reading deadlines (`msg_id -> expires_at_ms`).
+    pub burn_deadlines: Mutex<HashMap<String, i64>>,
     pub raffle_lock: tokio::sync::Mutex<()>,
     pub update_manager: Mutex<UpdateManagerState>,
     pub share_manager: Mutex<ShareManagerState>,
@@ -432,6 +440,13 @@ impl SharedCoreState {
                 Err(p) => p.into_inner(),
             };
             canceled.clear();
+        }
+        {
+            let mut deadlines = match self.burn_deadlines.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            deadlines.clear();
         }
     }
 
@@ -1639,8 +1654,50 @@ impl SharedCoreState {
             }
         }
 
-        // For already-existing collaborative card messages, merge any newer acks/votes/entries/raffle states from `batch.messages`.
+        // For already-existing collaborative card & burn messages, merge newer states from `batch.messages`.
         for rec in &records {
+            if let Some(remote_extra) = rec.extra_json.as_deref()
+                && let Some(remote_burn) = BurnExtra::parse(remote_extra)
+                && let Ok(Some(local_msg)) = self.storage.get_message(rec.msg_id.clone()).await
+                && let Some(local_extra) = local_msg.extra_json.as_deref()
+            {
+                if let Some((merged_json, merged_burn, should_burn)) =
+                    merge_burn_extra_states(local_extra, remote_extra, now_ms)
+                {
+                    if should_burn {
+                        // Do NOT persist `burned = true` before `burn_message_now`, otherwise
+                        // `burn_message_now` would return early without wiping `content` or files.
+                        let _ = burn_message_now(self, &rec.msg_id).await;
+                    } else {
+                        let _ = self
+                            .storage
+                            .update_message_extra_json(
+                                rec.msg_id.clone(),
+                                Some(merged_json.clone()),
+                            )
+                            .await;
+                        if let Some(exp) = merged_burn.expires_at_ms {
+                            schedule_burn_deadline(self, rec.msg_id.clone(), exp);
+                        }
+                        self.emit(CoreEvent::BurnStateUpdated {
+                            conv_id: local_msg.conv_id,
+                            msg_id: rec.msg_id.clone(),
+                            extra_json: merged_json,
+                        });
+                    }
+                } else if !remote_burn.burned
+                    && let Some(local_burn) = BurnExtra::parse(local_extra)
+                    && !local_burn.burned
+                    && let Some(exp) = local_burn.expires_at_ms
+                {
+                    if now_ms >= exp {
+                        let _ = burn_message_now(self, &rec.msg_id).await;
+                    } else {
+                        schedule_burn_deadline(self, rec.msg_id.clone(), exp);
+                    }
+                }
+                continue;
+            }
             if let Some(remote_extra) = rec.extra_json.as_deref()
                 && (AckNoticeExtra::parse(remote_extra).is_some()
                     || PollCardExtra::parse(remote_extra).is_some()
@@ -1675,6 +1732,9 @@ impl SharedCoreState {
             if msg.sender_uid != id_to_hex(&recall.sender_uid) {
                 continue;
             }
+            // Clean up `burn_media/` and deadline BEFORE `recall_message`, because SQLite
+            // `recall_message` clears `extra_json = NULL`.
+            crate::burn::cleanup_burn_media_for_message(self, &recall.msg_id).await;
             if self.storage.recall_message(recall.msg_id.clone()).await? {
                 recalls_applied += 1;
             }
@@ -1846,7 +1906,49 @@ impl SharedCoreState {
         rec: &MessageRecord,
     ) -> Option<ChatMessage> {
         let mut wire = Self::record_to_wire_message(rec)?;
-        if let Some(extra) = rec.extra_json.as_deref().and_then(StickerExtra::parse)
+        if let Some(burn) = rec.extra_json.as_deref().and_then(BurnExtra::parse) {
+            if rec.msg_type == MessageType::Image {
+                let data_b64 = if burn.burned {
+                    String::new()
+                } else if let Some(media_file) = burn.media_file.as_deref()
+                    && let Some(path) = resolve_safe_burn_media_path(
+                        &self.storage.layout().burn_media_dir(),
+                        media_file,
+                    )
+                    && let Ok(bytes) = std::fs::read(&path)
+                    && bytes.len() <= MAX_BURN_IMAGE_WIRE_BYTES
+                {
+                    encode_base64(&bytes)
+                } else {
+                    String::new()
+                };
+                if let Ok(envelope_json) = serde_json::to_string(&BurnImageWireEnvelope {
+                    limes_kind: "burn_image".to_string(),
+                    ttl_secs: burn.ttl_secs,
+                    mime_type: burn.media_mime.unwrap_or_default(),
+                    size_bytes: burn.media_size.unwrap_or(0),
+                    data_b64,
+                    revealed_at_ms: burn.revealed_at_ms,
+                    expires_at_ms: burn.expires_at_ms,
+                    burned: burn.burned,
+                }) {
+                    wire.content = envelope_json;
+                }
+            } else if let Ok(envelope_json) = serde_json::to_string(&BurnTextWireEnvelope {
+                limes_kind: "burn_text".to_string(),
+                ttl_secs: burn.ttl_secs,
+                text: if burn.burned {
+                    String::new()
+                } else {
+                    rec.content.clone()
+                },
+                revealed_at_ms: burn.revealed_at_ms,
+                expires_at_ms: burn.expires_at_ms,
+                burned: burn.burned,
+            }) {
+                wire.content = envelope_json;
+            }
+        } else if let Some(extra) = rec.extra_json.as_deref().and_then(StickerExtra::parse)
             && let Ok(Some((_, bytes))) = self
                 .storage
                 .get_cas_object(extra.cas_hash.clone(), now_unix_ms() as i64)
@@ -1932,6 +2034,92 @@ impl SharedCoreState {
         let mut extra_json: Option<String> = None;
 
         if msg.msg_type == MessageKind::Image
+            && let Ok(env) = serde_json::from_str::<BurnImageWireEnvelope>(&msg.content)
+            && env.limes_kind == "burn_image"
+            && is_burn_eligible_conv_id(&conv_id)
+            && validate_burn_ttl(env.ttl_secs).is_ok()
+        {
+            let clamped_exp = match (env.revealed_at_ms, env.expires_at_ms) {
+                (Some(r), Some(e)) => {
+                    let max_ttl_ms = i64::from(env.ttl_secs).saturating_mul(1000);
+                    Some(e.max(r).min(r.saturating_add(max_ttl_ms)))
+                }
+                _ => env.expires_at_ms,
+            };
+            let existing = self
+                .storage
+                .get_message(msg.msg_id.clone())
+                .await
+                .ok()
+                .flatten();
+            let existing_recalled = existing
+                .as_ref()
+                .is_some_and(|m| m.status == MessageStatus::Recalled);
+            let existing_burn = existing
+                .as_ref()
+                .and_then(|m| m.extra_json.as_deref())
+                .and_then(BurnExtra::parse);
+            let existing_burned = existing_burn.as_ref().is_some_and(|b| b.burned);
+            let existing_expired = existing_burn
+                .as_ref()
+                .is_some_and(|b| b.is_expired_at(now_ms));
+            let env_expired = clamped_exp.is_some_and(|exp| now_ms >= exp);
+
+            if env.burned || existing_burned || existing_recalled || existing_expired || env_expired
+            {
+                content = String::new();
+                let burn = BurnExtra {
+                    ttl_secs: env.ttl_secs,
+                    revealed_at_ms: env
+                        .revealed_at_ms
+                        .or_else(|| existing_burn.as_ref().and_then(|b| b.revealed_at_ms)),
+                    expires_at_ms: clamped_exp
+                        .or_else(|| existing_burn.as_ref().and_then(|b| b.expires_at_ms)),
+                    burned: env.burned || existing_burned || existing_expired || env_expired,
+                    media_file: None,
+                    media_mime: None,
+                    media_size: None,
+                };
+                extra_json = burn.to_extra_json().ok();
+            } else if let Some(bytes) = decode_base64(&env.data_b64)
+                && !bytes.is_empty()
+                && bytes.len() <= MAX_BURN_IMAGE_WIRE_BYTES
+                && let Some((mime, ext)) = detect_burn_image_mime(&bytes)
+                && let Ok(file_name) = write_burn_media_atomic(
+                    &self.storage.layout().burn_media_dir(),
+                    &msg.msg_id,
+                    ext,
+                    &bytes,
+                )
+            {
+                let mut burn = BurnExtra::new_unrevealed_image(
+                    env.ttl_secs,
+                    file_name,
+                    mime.to_string(),
+                    bytes.len() as u64,
+                );
+                burn.revealed_at_ms = env.revealed_at_ms;
+                burn.expires_at_ms = clamped_exp;
+                content = BURN_IMAGE_PLACEHOLDER.to_string();
+                extra_json = burn.to_extra_json().ok();
+            }
+        } else if msg.msg_type == MessageKind::Text
+            && let Ok(env) = serde_json::from_str::<BurnTextWireEnvelope>(&msg.content)
+            && env.limes_kind == "burn_text"
+            && is_burn_eligible_conv_id(&conv_id)
+            && validate_burn_ttl(env.ttl_secs).is_ok()
+        {
+            let mut burn = BurnExtra::new_unrevealed(env.ttl_secs);
+            burn.revealed_at_ms = env.revealed_at_ms;
+            burn.expires_at_ms = env.expires_at_ms;
+            burn.burned = env.burned;
+            if let (Some(r), Some(e)) = (env.revealed_at_ms, env.expires_at_ms) {
+                let max_ttl_ms = i64::from(burn.ttl_secs).saturating_mul(1000);
+                burn.expires_at_ms = Some(e.max(r).min(r.saturating_add(max_ttl_ms)));
+            }
+            content = if env.burned { String::new() } else { env.text };
+            extra_json = burn.to_extra_json().ok();
+        } else if msg.msg_type == MessageKind::Image
             && let Ok(env) = serde_json::from_str::<StickerWireEnvelope>(&msg.content)
             && env.limes_kind == "sticker"
             && let Some(bytes) = decode_base64(&env.data_b64)

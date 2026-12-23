@@ -17,6 +17,23 @@ use crate::models::{
 // 5 & 6. Messages & FTS5 Search
 // ---------------------------------------------------------------------------
 
+/// Returns `true` when `extra_json` identifies a burn-after-reading message (`{"limes_burn": ...}`).
+/// Burn messages are strictly excluded from `messages_fts` so plaintext can never leak via search.
+pub(crate) fn is_burn_extra_json(extra_json: Option<&str>) -> bool {
+    let Some(raw) = extra_json else {
+        return false;
+    };
+    if !raw.contains("limes_burn") {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .is_some_and(|v| {
+            v.get("limes_burn")
+                .is_some_and(serde_json::Value::is_object)
+        })
+}
+
 /// Returns the current highest `sort_ts` stored in `messages` for `conv_id`, if any.
 pub fn get_conversation_max_sort_ts(
     conn: &Connection,
@@ -73,7 +90,10 @@ pub fn insert_message(
             params![msg.msg_id, effective_sort_ts, msg.conv_id],
         )?;
 
-        if msg.status != MessageStatus::Recalled && msg.conv_id != SHARE_CABINET_CONV_ID {
+        if msg.status != MessageStatus::Recalled
+            && msg.conv_id != SHARE_CABINET_CONV_ID
+            && !is_burn_extra_json(msg.extra_json.as_deref())
+        {
             let source = match searchable_override {
                 Some(s) => s.to_string(),
                 None => extract_searchable_source(msg.msg_type.as_str(), &msg.content),
@@ -146,7 +166,10 @@ pub fn insert_message_monotonic(
             params![msg.msg_id, sort_ts, msg.conv_id],
         )?;
 
-        if msg.status != MessageStatus::Recalled && msg.conv_id != SHARE_CABINET_CONV_ID {
+        if msg.status != MessageStatus::Recalled
+            && msg.conv_id != SHARE_CABINET_CONV_ID
+            && !is_burn_extra_json(msg.extra_json.as_deref())
+        {
             let source = match searchable_override {
                 Some(s) => s.to_string(),
                 None => extract_searchable_source(msg.msg_type.as_str(), &msg.content),
@@ -212,7 +235,10 @@ pub fn insert_messages_batch(
             if inserted > 0 {
                 inserted_count += 1;
                 update_conv_stmt.execute(params![msg.msg_id, effective_sort_ts, msg.conv_id])?;
-                if msg.status != MessageStatus::Recalled {
+                if msg.status != MessageStatus::Recalled
+                    && msg.conv_id != SHARE_CABINET_CONV_ID
+                    && !is_burn_extra_json(msg.extra_json.as_deref())
+                {
                     let source = extract_searchable_source(msg.msg_type.as_str(), &msg.content);
                     let indexed = prepare_fts_text(&source);
                     if !indexed.is_empty() {
@@ -450,6 +476,58 @@ pub fn recall_message(conn: &mut Connection, msg_id: &str) -> Result<bool, Stora
     )?;
     tx.commit()?;
     Ok(changed > 0)
+}
+
+/// Atomically destroys a burn-after-reading message in SQLite: wipes `content` to `""`,
+/// replaces `extra_json` with the burned metadata marker, deletes any residual `messages_fts`
+/// entry, and clears any pending `delivery_outbox` rows for this message.
+pub fn burn_message_atomic(
+    conn: &mut Connection,
+    msg_id: &str,
+    burned_extra_json: &str,
+) -> Result<bool, StorageError> {
+    let tx = conn.transaction()?;
+    let changed = tx.execute(
+        "UPDATE messages SET content = '', extra_json = ?2 WHERE msg_id = ?1",
+        params![msg_id, burned_extra_json],
+    )?;
+    tx.execute(
+        "DELETE FROM messages_fts WHERE msg_id = ?1",
+        params![msg_id],
+    )?;
+    tx.execute(
+        "DELETE FROM delivery_outbox WHERE msg_id = ?1",
+        params![msg_id],
+    )?;
+    tx.commit()?;
+    Ok(changed > 0)
+}
+
+/// Lists messages carrying `limes_burn` metadata (optionally scoped to `conv_id`).
+pub fn list_burn_messages(
+    conn: &Connection,
+    conv_id: Option<&str>,
+) -> Result<Vec<MessageRecord>, StorageError> {
+    match conv_id {
+        Some(cid) => {
+            let stmt = conn.prepare(
+                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
+                 FROM messages
+                 WHERE conv_id = ?1 AND extra_json LIKE '%\"limes_burn\"%'
+                 ORDER BY sort_ts DESC, msg_id DESC",
+            )?;
+            collect_rows(stmt, params![cid], map_message)
+        }
+        None => {
+            let stmt = conn.prepare(
+                "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
+                 FROM messages
+                 WHERE extra_json LIKE '%\"limes_burn\"%'
+                 ORDER BY sort_ts DESC, msg_id DESC",
+            )?;
+            collect_rows(stmt, [], map_message)
+        }
+    }
 }
 
 pub fn delete_message(conn: &mut Connection, msg_id: &str) -> Result<bool, StorageError> {
@@ -850,7 +928,7 @@ pub fn rebuild_fts_index(conn: &mut Connection) -> Result<usize, StorageError> {
 pub(crate) fn rebuild_fts_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize, StorageError> {
     tx.execute("DELETE FROM messages_fts", [])?;
     let mut select_stmt = tx.prepare(
-        "SELECT msg_id, conv_id, msg_type, content FROM messages WHERE status != 'recalled'",
+        "SELECT msg_id, conv_id, msg_type, content, extra_json FROM messages WHERE status != 'recalled'",
     )?;
     let mut insert_stmt = tx.prepare(
         "INSERT INTO messages_fts (msg_id, conv_id, searchable_text) VALUES (?1, ?2, ?3)",
@@ -862,6 +940,10 @@ pub(crate) fn rebuild_fts_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize,
         let conv_id: String = row.get(1)?;
         let msg_type: String = row.get(2)?;
         let content: String = row.get(3)?;
+        let extra_json: Option<String> = row.get(4)?;
+        if conv_id == SHARE_CABINET_CONV_ID || is_burn_extra_json(extra_json.as_deref()) {
+            continue;
+        }
         let source = extract_searchable_source(&msg_type, &content);
         let tokens = prepare_fts_text(&source);
         if !tokens.is_empty() {

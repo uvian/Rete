@@ -613,6 +613,16 @@ fn print_core_event(ev: CoreEvent, last_pct: &AtomicU64, started: Instant) {
                 policy.updated_at_ms
             );
         }
+        CoreEvent::BurnStateUpdated {
+            conv_id, msg_id, ..
+        } => {
+            println!("[BURN] updated conv={conv_id} msg={msg_id}");
+        }
+        CoreEvent::MessageBurned {
+            conv_id, msg_id, ..
+        } => {
+            println!("[BURN] destroyed conv={conv_id} msg={msg_id}");
+        }
         CoreEvent::UpdateStatusChanged
         | CoreEvent::ShareCabinetsChanged
         | CoreEvent::RemoteShareCabinetsUpdated => {}

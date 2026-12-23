@@ -88,6 +88,7 @@ mod review1_tests {
             ),
             effective_primary_device: RwLock::new(None),
             claimed_transfers: Mutex::new(HashMap::new()),
+            burn_deadlines: Mutex::new(HashMap::new()),
             max_sort_ts_by_conv: Mutex::new(HashMap::new()),
             allow_nudge: AtomicBool::new(cfg.allow_nudge),
             send_read_receipts: AtomicBool::new(cfg.send_read_receipts),
@@ -686,6 +687,7 @@ mod review1_tests {
             ),
             effective_primary_device: RwLock::new(None),
             claimed_transfers: Mutex::new(HashMap::new()),
+            burn_deadlines: Mutex::new(HashMap::new()),
             max_sort_ts_by_conv: Mutex::new(HashMap::new()),
             allow_nudge: AtomicBool::new(cfg.allow_nudge),
             send_read_receipts: AtomicBool::new(cfg.send_read_receipts),
@@ -1801,6 +1803,7 @@ mod review1_tests {
             ),
             effective_primary_device: RwLock::new(None),
             claimed_transfers: Mutex::new(HashMap::new()),
+            burn_deadlines: Mutex::new(HashMap::new()),
             max_sort_ts_by_conv: Mutex::new(HashMap::new()),
             allow_nudge: AtomicBool::new(cfg.allow_nudge),
             send_read_receipts: AtomicBool::new(cfg.send_read_receipts),
@@ -1980,6 +1983,436 @@ mod review1_tests {
                 .unread_count,
             2,
             "unread should increase from 1 to 2 for one new folder msg_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn session11_burn_recall_no_resurrection_and_multidevice_reveal_sync() {
+        use crate::burn::{
+            BURN_IMAGE_PLACEHOLDER, BurnExtra, BurnImageWireEnvelope, schedule_burn_deadline,
+            write_burn_media_atomic,
+        };
+        use crate::state::encode_base64;
+        use lm_proto::BurnRevealSync;
+
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let dir_alice = TestDir::new("s11-fix-alice");
+        let dir_bob = TestDir::new("s11-fix-bob");
+        let dir_eve = TestDir::new("s11-fix-eve");
+        let (_state_a, alice) = make_state(&dir_alice.0, "Alice");
+        let (state_b, bob) = make_state(&dir_bob.0, "Bob");
+        let (_state_e, eve) = make_state(&dir_eve.0, "Eve");
+
+        let now_ms = now_unix_ms() as i64;
+        let conv_with_alice = dm_conv_id(&alice.user_id());
+        let bob_burn_dir = state_b.storage.layout().burn_media_dir();
+
+        state_b
+            .storage
+            .upsert_conversation(ConversationRecord {
+                conv_id: conv_with_alice.clone(),
+                conv_type: ConversationType::Dm,
+                title: "Alice".to_string(),
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 0,
+                last_msg_id: None,
+                last_msg_at: now_ms,
+                is_hidden: false,
+            })
+            .await
+            .expect("upsert dm conv");
+
+        let alice_peer = peer_info(&alice);
+        let eve_peer = peer_info(&eve);
+
+        // 1. Incoming `MessageRecall` removes `burn_media/` file and clears deadline.
+        let file_recall = write_burn_media_atomic(&bob_burn_dir, "m_burn_recall", "png", TINY_PNG)
+            .expect("write recall burn png");
+        let path_recall = bob_burn_dir.join(&file_recall);
+        let extra_recall = BurnExtra::new_unrevealed_image(
+            30,
+            file_recall,
+            "image/png".into(),
+            TINY_PNG.len() as u64,
+        )
+        .to_extra_json()
+        .expect("serialize extra");
+        state_b
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_burn_recall".into(),
+                    conv_id: conv_with_alice.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Image,
+                    content: BURN_IMAGE_PLACEHOLDER.into(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: now_ms,
+                    sort_ts: now_ms,
+                    extra_json: Some(extra_recall),
+                },
+                None,
+            )
+            .await
+            .expect("insert recall msg");
+        schedule_burn_deadline(&state_b, "m_burn_recall".into(), now_ms + 30_000);
+        assert!(path_recall.exists());
+
+        handle_incoming_recall(
+            &state_b,
+            &alice_peer,
+            MessageRecall {
+                msg_id: "m_burn_recall".into(),
+                conv_id: conv_with_alice.clone(),
+                sender_uid: alice.user_id(),
+                recalled_at_ms: now_ms as u64,
+            },
+        )
+        .await;
+        assert!(
+            !path_recall.exists(),
+            "recall must physically delete burn_media file"
+        );
+        assert!(
+            !state_b
+                .burn_deadlines
+                .lock()
+                .unwrap()
+                .contains_key("m_burn_recall"),
+            "recall must clear burn_deadlines entry"
+        );
+
+        // 2. Stale unburned `SyncBatch` must NOT resurrect burned/recalled/expired images on disk.
+        let stale_img_env = serde_json::to_string(&BurnImageWireEnvelope {
+            limes_kind: "burn_image".into(),
+            ttl_secs: 30,
+            mime_type: "image/png".into(),
+            size_bytes: TINY_PNG.len() as u64,
+            data_b64: encode_base64(TINY_PNG),
+            revealed_at_ms: None,
+            expires_at_ms: None,
+            burned: false,
+        })
+        .expect("serialize env");
+
+        // 2a. Already-recalled message
+        state_b
+            .apply_sync_batch(
+                SyncBatch {
+                    scope: SyncScope::SelfAccount,
+                    messages: vec![ChatMessage {
+                        msg_id: "m_burn_recall".into(),
+                        conv_id: conv_with_alice.clone(),
+                        group_id: None,
+                        sender_uid: alice.user_id(),
+                        sender_did: alice.device_id(),
+                        msg_type: MessageKind::Image,
+                        content: stale_img_env.clone(),
+                        reply_to_id: None,
+                        mentions: Vec::new(),
+                        mention_all: false,
+                        is_auto_reply: false,
+                        created_at_ms: now_ms as u64,
+                    }],
+                    recalls: vec![],
+                    read_receipts: vec![],
+                    reactions: vec![],
+                    card_actions: vec![],
+                    raffle_actions: vec![],
+                    next_since_ts_ms: now_ms as u64,
+                    has_more: false,
+                },
+                "self",
+                alice.device_id(),
+            )
+            .await
+            .expect("apply stale sync for recalled");
+        assert!(
+            !path_recall.exists(),
+            "stale SyncBatch must never rewrite recalled burn image"
+        );
+
+        // 2b. Already-burned message
+        let burned_extra = BurnExtra {
+            ttl_secs: 30,
+            revealed_at_ms: Some(now_ms - 40_000),
+            expires_at_ms: Some(now_ms - 10_000),
+            burned: true,
+            media_file: None,
+            media_mime: None,
+            media_size: None,
+        }
+        .to_extra_json()
+        .expect("burned extra");
+        state_b
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_burn_done".into(),
+                    conv_id: conv_with_alice.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Image,
+                    content: String::new(),
+                    reply_to_id: None,
+                    status: MessageStatus::Read,
+                    created_at: now_ms - 40_000,
+                    sort_ts: now_ms - 40_000,
+                    extra_json: Some(burned_extra),
+                },
+                None,
+            )
+            .await
+            .expect("insert burned msg");
+        state_b
+            .apply_sync_batch(
+                SyncBatch {
+                    scope: SyncScope::SelfAccount,
+                    messages: vec![ChatMessage {
+                        msg_id: "m_burn_done".into(),
+                        conv_id: conv_with_alice.clone(),
+                        group_id: None,
+                        sender_uid: alice.user_id(),
+                        sender_did: alice.device_id(),
+                        msg_type: MessageKind::Image,
+                        content: stale_img_env,
+                        reply_to_id: None,
+                        mentions: Vec::new(),
+                        mention_all: false,
+                        is_auto_reply: false,
+                        created_at_ms: (now_ms - 40_000) as u64,
+                    }],
+                    recalls: vec![],
+                    read_receipts: vec![],
+                    reactions: vec![],
+                    card_actions: vec![],
+                    raffle_actions: vec![],
+                    next_since_ts_ms: now_ms as u64,
+                    has_more: false,
+                },
+                "self",
+                alice.device_id(),
+            )
+            .await
+            .expect("apply stale sync for burned");
+        assert!(
+            !bob_burn_dir.join("m_burn_done.png").exists(),
+            "stale SyncBatch must never resurrect burned image"
+        );
+
+        // 2c. Expired unburned envelope arriving for the first time
+        let expired_env = serde_json::to_string(&BurnImageWireEnvelope {
+            limes_kind: "burn_image".into(),
+            ttl_secs: 10,
+            mime_type: "image/png".into(),
+            size_bytes: TINY_PNG.len() as u64,
+            data_b64: encode_base64(TINY_PNG),
+            revealed_at_ms: Some(now_ms - 20_000),
+            expires_at_ms: Some(now_ms - 10_000),
+            burned: false,
+        })
+        .expect("serialize expired env");
+        let expired_rec = state_b
+            .hydrate_incoming_chat_record(
+                &ChatMessage {
+                    msg_id: "m_burn_expired_env".into(),
+                    conv_id: conv_with_alice.clone(),
+                    group_id: None,
+                    sender_uid: alice.user_id(),
+                    sender_did: alice.device_id(),
+                    msg_type: MessageKind::Image,
+                    content: expired_env,
+                    reply_to_id: None,
+                    mentions: Vec::new(),
+                    mention_all: false,
+                    is_auto_reply: false,
+                    created_at_ms: (now_ms - 20_000) as u64,
+                },
+                conv_with_alice.clone(),
+                now_ms,
+                now_ms - 20_000,
+            )
+            .await;
+        assert!(
+            !bob_burn_dir.join("m_burn_expired_env.png").exists(),
+            "expired burn image envelope must never be written to disk"
+        );
+        assert!(
+            BurnExtra::parse(expired_rec.extra_json.as_deref().expect("extra"))
+                .expect("burn extra")
+                .burned
+        );
+
+        // 2d. `apply_sync_batch` recalls loop removes `burn_media/` file and deadline.
+        let file_sync_recall =
+            write_burn_media_atomic(&bob_burn_dir, "m_burn_sync_recall", "png", TINY_PNG)
+                .expect("write sync recall png");
+        let path_sync_recall = bob_burn_dir.join(&file_sync_recall);
+        let extra_sync_recall = BurnExtra::new_unrevealed_image(
+            30,
+            file_sync_recall,
+            "image/png".into(),
+            TINY_PNG.len() as u64,
+        )
+        .to_extra_json()
+        .expect("extra");
+        state_b
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_burn_sync_recall".into(),
+                    conv_id: conv_with_alice.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Image,
+                    content: BURN_IMAGE_PLACEHOLDER.into(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: now_ms,
+                    sort_ts: now_ms,
+                    extra_json: Some(extra_sync_recall),
+                },
+                None,
+            )
+            .await
+            .expect("insert sync recall msg");
+        schedule_burn_deadline(&state_b, "m_burn_sync_recall".into(), now_ms + 30_000);
+        state_b
+            .apply_sync_batch(
+                SyncBatch {
+                    scope: SyncScope::SelfAccount,
+                    messages: vec![],
+                    recalls: vec![MessageRecall {
+                        msg_id: "m_burn_sync_recall".into(),
+                        conv_id: conv_with_alice.clone(),
+                        sender_uid: alice.user_id(),
+                        recalled_at_ms: now_ms as u64,
+                    }],
+                    read_receipts: vec![],
+                    reactions: vec![],
+                    card_actions: vec![],
+                    raffle_actions: vec![],
+                    next_since_ts_ms: now_ms as u64,
+                    has_more: false,
+                },
+                "self",
+                alice.device_id(),
+            )
+            .await
+            .expect("apply sync recall");
+        assert!(!path_sync_recall.exists());
+        assert!(
+            !state_b
+                .burn_deadlines
+                .lock()
+                .unwrap()
+                .contains_key("m_burn_sync_recall")
+        );
+
+        // 3. Multi-device reveal sync: sender (Alice) reconnecting to receiver's 2nd device (Bob)
+        //    carrying `reader_uid = Bob` must advance countdown, while sender-spoof and Eve fail.
+        let unrevealed_extra = BurnExtra::new_unrevealed(60)
+            .to_extra_json()
+            .expect("unrevealed extra");
+        state_b
+            .storage
+            .insert_message(
+                MessageRecord {
+                    msg_id: "m_burn_reveal_md".into(),
+                    conv_id: conv_with_alice.clone(),
+                    sender_uid: id_to_hex(&alice.user_id()),
+                    sender_did: id_to_hex(&alice.device_id()),
+                    msg_type: MessageType::Text,
+                    content: "top secret".into(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: now_ms,
+                    sort_ts: now_ms,
+                    extra_json: Some(unrevealed_extra),
+                },
+                None,
+            )
+            .await
+            .expect("insert reveal msg");
+
+        // Spoofed reader_uid == sender_uid (Alice) must be rejected.
+        handle_incoming_burn_reveal_sync(
+            &state_b,
+            &alice_peer,
+            BurnRevealSync {
+                msg_id: "m_burn_reveal_md".into(),
+                conv_id: dm_conv_id(&bob.user_id()),
+                reader_uid: alice.user_id(),
+                revealed_at_ms: now_ms,
+                expires_at_ms: now_ms + 30_000,
+            },
+        )
+        .await;
+        // Non-participant Eve must be rejected.
+        handle_incoming_burn_reveal_sync(
+            &state_b,
+            &eve_peer,
+            BurnRevealSync {
+                msg_id: "m_burn_reveal_md".into(),
+                conv_id: conv_with_alice.clone(),
+                reader_uid: bob.user_id(),
+                revealed_at_ms: now_ms,
+                expires_at_ms: now_ms + 30_000,
+            },
+        )
+        .await;
+        let still_locked = state_b
+            .storage
+            .get_message("m_burn_reveal_md".into())
+            .await
+            .expect("get msg")
+            .expect("msg exists");
+        assert!(
+            BurnExtra::parse(still_locked.extra_json.as_deref().unwrap())
+                .unwrap()
+                .revealed_at_ms
+                .is_none(),
+            "spoofed or non-participant BurnRevealSync must be rejected"
+        );
+
+        // Legitimate catch-up from sender (Alice) to Bob's second device with reader_uid = Bob.
+        handle_incoming_burn_reveal_sync(
+            &state_b,
+            &alice_peer,
+            BurnRevealSync {
+                msg_id: "m_burn_reveal_md".into(),
+                conv_id: dm_conv_id(&bob.user_id()),
+                reader_uid: bob.user_id(),
+                revealed_at_ms: now_ms,
+                expires_at_ms: now_ms + 30_000,
+            },
+        )
+        .await;
+        let revealed = state_b
+            .storage
+            .get_message("m_burn_reveal_md".into())
+            .await
+            .expect("get msg after sync")
+            .expect("msg exists");
+        let parsed = BurnExtra::parse(revealed.extra_json.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed.revealed_at_ms, Some(now_ms));
+        assert_eq!(parsed.expires_at_ms, Some(now_ms + 30_000));
+        assert!(
+            state_b
+                .burn_deadlines
+                .lock()
+                .unwrap()
+                .contains_key("m_burn_reveal_md")
         );
     }
 }

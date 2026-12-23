@@ -31,6 +31,7 @@ export function ChatMainModals({
   onConfirmDrop,
   lightboxIndex,
   conversationImages,
+  activeBurnLightboxItem,
   onCloseLightbox,
   onRevealFile,
   ocrTarget,
@@ -44,6 +45,7 @@ export function ChatMainModals({
   onConfirmDrop: (paths: string[]) => Promise<void>;
   lightboxIndex: number | null;
   conversationImages: LightboxImageItem[];
+  activeBurnLightboxItem: LightboxImageItem | null;
   onCloseLightbox: () => void;
   onRevealFile: (path: string) => Promise<void>;
   ocrTarget: OcrTargetRequest | null;
@@ -62,7 +64,17 @@ export function ChatMainModals({
         />
       ) : null}
 
-      {lightboxIndex !== null && conversationImages.length > 0 ? (
+      {activeBurnLightboxItem ? (
+        <ImageLightbox
+          key={activeBurnLightboxItem.id}
+          items={[activeBurnLightboxItem]}
+          initialIndex={0}
+          onClose={onCloseLightbox}
+          onRevealFile={onRevealFile}
+          onRequestOcr={(req) => onSetOcrTarget(req)}
+          onNotify={onNotify}
+        />
+      ) : lightboxIndex !== null && conversationImages.length > 0 ? (
         <ImageLightbox
           items={conversationImages}
           initialIndex={lightboxIndex}
@@ -256,6 +268,7 @@ export function ChatSidePopovers({
         groups={msgContextMenuGroups}
         headerSlot={
           contextMenuMsg &&
+          !contextMenuMsg.burn_card &&
           contextMenuMsg.status !== "recalled" &&
           contextMenuMsg.msg_type !== "system" ? (
             <QuickReactionCapsule

@@ -2,13 +2,17 @@ use std::sync::Arc;
 
 use lm_net::ControlHandshakeInfo;
 use lm_proto::{
-    CAP_INTERACTIVE_RAFFLE, CardAction, ChatMessage, ControlFrame, DeliveryAck, DeviceId,
-    MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus, PresenceStatus,
-    RaffleAction, RaffleActionKind, UserId,
+    BurnRevealSync, CAP_INTERACTIVE_RAFFLE, CardAction, ChatMessage, ControlFrame, DeliveryAck,
+    DeviceId, MessageKind, MessageReaction, MessageRecall, NudgeAck, NudgeAckStatus,
+    PresenceStatus, RaffleAction, RaffleActionKind, UserId,
 };
 use lm_storage::{MessageReactionRecord, MessageRecord, MessageStatus, MessageType};
 use tracing::{debug, warn};
 
+use crate::burn::{
+    BurnExtra, burn_message_now, is_burn_eligible_conv_id, merge_burn_reveal_into_extra,
+    schedule_burn_deadline,
+};
 use crate::events::CoreEvent;
 use crate::identity::{dm_conv_id, hex_to_id, id_to_hex, now_unix_ms};
 use crate::raffle::{
@@ -96,6 +100,17 @@ pub(super) async fn handle_incoming_chat(
     }
 
     if inserted || healed_group_file {
+        if let Some(burn) = record.extra_json.as_deref().and_then(BurnExtra::parse) {
+            if burn.burned {
+                let _ = burn_message_now(state, &record.msg_id).await;
+            } else if let Some(exp) = burn.expires_at_ms {
+                if now_ms >= exp {
+                    let _ = burn_message_now(state, &record.msg_id).await;
+                } else {
+                    schedule_burn_deadline(state, record.msg_id.clone(), exp);
+                }
+            }
+        }
         if msg.sender_uid != local_uid {
             let _ = state.storage.increment_unread(conv_id.clone(), 1).await;
         }
@@ -369,6 +384,9 @@ pub(super) async fn handle_incoming_recall(
             warn!("dropped MessageRecall from non-author");
             return;
         }
+        // Clean up `burn_media/` and deadline BEFORE `recall_message`, because SQLite
+        // `recall_message` clears `extra_json = NULL`.
+        crate::burn::cleanup_burn_media_for_message(state, &recall.msg_id).await;
         if let Ok(true) = state.storage.recall_message(recall.msg_id.clone()).await {
             state.emit(CoreEvent::MessageRecalled {
                 msg_id: recall.msg_id,
@@ -418,6 +436,76 @@ pub(super) async fn handle_incoming_reaction(
             removed: rxn.removed,
             updated_at_ms: updated_at,
         });
+    }
+}
+
+pub(super) async fn handle_incoming_burn_reveal_sync(
+    state: &Arc<SharedCoreState>,
+    peer: &ControlHandshakeInfo,
+    sync: BurnRevealSync,
+) {
+    if sync.validate().is_err() {
+        warn!("dropped invalid BurnRevealSync frame");
+        return;
+    }
+    let local_uid = state.local_user_id();
+    let Ok(Some(msg)) = state.storage.get_message(sync.msg_id.clone()).await else {
+        debug!(msg_id = %sync.msg_id, "ignoring BurnRevealSync for unknown local message");
+        return;
+    };
+    if !is_burn_eligible_conv_id(&msg.conv_id) {
+        return;
+    }
+    let is_own_sibling = peer.peer_user_id == local_uid;
+    let peer_dm_conv = dm_conv_id(&peer.peer_user_id);
+    if !is_own_sibling && msg.conv_id != peer_dm_conv {
+        warn!("dropped BurnRevealSync from non-participant peer");
+        return;
+    }
+    let reader_hex = id_to_hex(&sync.reader_uid);
+    let conv_peer_hex = msg.conv_id.strip_prefix("dm:").unwrap_or("");
+    let reader_is_dm_participant =
+        sync.reader_uid == local_uid || reader_hex.eq_ignore_ascii_case(conv_peer_hex);
+    if !reader_is_dm_participant || reader_hex.eq_ignore_ascii_case(&msg.sender_uid) {
+        warn!("dropped BurnRevealSync with invalid reader_uid");
+        return;
+    }
+    if !is_own_sibling && sync.reader_uid != local_uid && sync.reader_uid != peer.peer_user_id {
+        warn!("dropped BurnRevealSync with spoofed reader_uid");
+        return;
+    }
+    let Some(local_extra) = msg.extra_json.as_deref() else {
+        return;
+    };
+    let Some(local_burn) = BurnExtra::parse(local_extra) else {
+        return;
+    };
+    let Some(merged) =
+        merge_burn_reveal_into_extra(&local_burn, sync.revealed_at_ms, sync.expires_at_ms)
+    else {
+        return;
+    };
+    let Ok(merged_json) = merged.to_extra_json() else {
+        return;
+    };
+    if let Ok(true) = state
+        .storage
+        .update_message_extra_json(msg.msg_id.clone(), Some(merged_json.clone()))
+        .await
+    {
+        let now_ms = now_unix_ms() as i64;
+        if let Some(exp) = merged.expires_at_ms {
+            if now_ms >= exp {
+                let _ = burn_message_now(state, &msg.msg_id).await;
+            } else {
+                schedule_burn_deadline(state, msg.msg_id.clone(), exp);
+                state.emit(CoreEvent::BurnStateUpdated {
+                    conv_id: msg.conv_id,
+                    msg_id: msg.msg_id,
+                    extra_json: merged_json,
+                });
+            }
+        }
     }
 }
 

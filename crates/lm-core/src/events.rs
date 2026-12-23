@@ -91,6 +91,18 @@ pub enum CoreEvent {
         conv_id: String,
         extra_json: String,
     },
+    /// Emitted when a burn-after-reading message countdown starts or advances via sync.
+    BurnStateUpdated {
+        conv_id: String,
+        msg_id: String,
+        extra_json: String,
+    },
+    /// Emitted when a burn-after-reading message expires and has been permanently destroyed.
+    MessageBurned {
+        conv_id: String,
+        msg_id: String,
+        extra_json: String,
+    },
     /// Emitted when sending a DM to a currently offline colleague who pre-synced an `offline_notice`.
     OfflineNoticeShown {
         user_id: UserId,

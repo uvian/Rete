@@ -298,6 +298,9 @@ impl LimesCore {
                 "cannot recall a message sent by another user".into(),
             ));
         }
+        // Clean up `burn_media/` and deadline BEFORE `recall_message`, because SQLite
+        // `recall_message` clears `extra_json = NULL`.
+        cleanup_burn_media_for_message(&self.state, &msg_id).await;
         let changed = self.state.storage.recall_message(msg_id.clone()).await?;
         if !changed {
             return Ok(false);
@@ -2202,6 +2205,404 @@ impl LimesCore {
                 actual: format!("{other:?}"),
             }),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // 7B. Single-Chat Burn-After-Reading (Text + Image)
+    // -----------------------------------------------------------------------
+
+    /// Sends a burn-after-reading text message strictly to a non-self DM peer (`dm:<uid>`).
+    /// Plaintext is excluded from `messages_fts` and masked in previews/notifications.
+    pub async fn send_burn_text_to_user(
+        &self,
+        target_user_id: UserId,
+        text: String,
+        ttl_secs: u32,
+        reply_to_id: Option<String>,
+    ) -> Result<SendMessageReport, CoreError> {
+        let local_uid = self.user_id();
+        if target_user_id == local_uid {
+            return Err(CoreError::InvalidArgument(
+                "文件传输助手不支持阅后即焚，请在同事单聊中使用".to_string(),
+            ));
+        }
+        if self.state.is_user_blocked(&target_user_id) {
+            return Err(CoreError::PeerBlocked);
+        }
+        let ttl_secs = validate_burn_ttl(ttl_secs)?;
+        let clean_text = text.trim().to_string();
+        if clean_text.is_empty() {
+            return Err(CoreError::InvalidArgument("消息内容不能为空".to_string()));
+        }
+
+        let now_ms = now_unix_ms();
+        let local_did = self.device_id();
+        let conv_id = self
+            .state
+            .ensure_dm_conversation(&target_user_id, None, now_ms as i64)
+            .await?;
+        let sort_ts = self.state.next_sort_ts(&conv_id, now_ms as i64).await;
+        let msg_id = ulid::Ulid::new().to_string();
+        let extra_json = BurnExtra::new_unrevealed(ttl_secs).to_extra_json()?;
+
+        let rec = MessageRecord {
+            msg_id: msg_id.clone(),
+            conv_id: conv_id.clone(),
+            sender_uid: id_to_hex(&local_uid),
+            sender_did: id_to_hex(&local_did),
+            msg_type: MessageType::Text,
+            content: clean_text.clone(),
+            reply_to_id: reply_to_id.clone(),
+            status: MessageStatus::Sending,
+            created_at: now_ms as i64,
+            sort_ts,
+            extra_json: Some(extra_json),
+        };
+        self.state.storage.insert_message(rec, None).await?;
+
+        let wire_content = serde_json::to_string(&BurnTextWireEnvelope {
+            limes_kind: "burn_text".to_string(),
+            ttl_secs,
+            text: clean_text,
+            revealed_at_ms: None,
+            expires_at_ms: None,
+            burned: false,
+        })
+        .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+
+        let wire = ChatMessage {
+            msg_id: msg_id.clone(),
+            conv_id: conv_id.clone(),
+            group_id: None,
+            sender_uid: local_uid,
+            sender_did: local_did,
+            msg_type: MessageKind::Text,
+            content: wire_content,
+            reply_to_id,
+            mentions: Vec::new(),
+            mention_all: false,
+            is_auto_reply: false,
+            created_at_ms: now_ms,
+        };
+
+        self.deliver_dm_wire_with_outbox(target_user_id, conv_id, msg_id, wire, now_ms)
+            .await
+    }
+
+    /// Sends a burn-after-reading image strictly to a non-self DM peer (`dm:<uid>`).
+    /// Stores the image solely in `<DataDir>/burn_media/` (never CAS, never modifying the source file)
+    /// and physically deletes it on expiration.
+    pub async fn send_burn_image_to_user(
+        &self,
+        target_user_id: UserId,
+        file_path: PathBuf,
+        ttl_secs: u32,
+        reply_to_id: Option<String>,
+    ) -> Result<SendMessageReport, CoreError> {
+        let local_uid = self.user_id();
+        if target_user_id == local_uid {
+            return Err(CoreError::InvalidArgument(
+                "文件传输助手不支持阅后即焚，请在同事单聊中使用".to_string(),
+            ));
+        }
+        if self.state.is_user_blocked(&target_user_id) {
+            return Err(CoreError::PeerBlocked);
+        }
+        let ttl_secs = validate_burn_ttl(ttl_secs)?;
+
+        let meta = tokio::fs::metadata(&file_path)
+            .await
+            .map_err(|_| CoreError::InvalidArgument("未找到指定的图片文件".to_string()))?;
+        if !meta.is_file() {
+            return Err(CoreError::InvalidArgument(
+                "阅后即焚仅支持发送单张图片文件".to_string(),
+            ));
+        }
+        if meta.len() == 0 {
+            return Err(CoreError::InvalidArgument("图片文件内容为空".to_string()));
+        }
+        if meta.len() as usize > MAX_BURN_IMAGE_INPUT_BYTES {
+            return Err(CoreError::InvalidArgument(
+                "阅后即焚图片不能超过 8 MB".to_string(),
+            ));
+        }
+        let bytes = tokio::fs::read(&file_path).await?;
+        let Some((mime, ext)) = detect_burn_image_mime(&bytes) else {
+            return Err(CoreError::InvalidArgument(
+                "仅支持发送 PNG、JPG、WebP、GIF 或 BMP 格式图片".to_string(),
+            ));
+        };
+        if bytes.len() > MAX_BURN_IMAGE_WIRE_BYTES {
+            return Err(CoreError::InvalidArgument(
+                "阅后即焚图片压缩后仍超过传输上限（2.5 MB），请选择更小的图片".to_string(),
+            ));
+        }
+
+        let now_ms = now_unix_ms();
+        let local_did = self.device_id();
+        let conv_id = self
+            .state
+            .ensure_dm_conversation(&target_user_id, None, now_ms as i64)
+            .await?;
+        let sort_ts = self.state.next_sort_ts(&conv_id, now_ms as i64).await;
+        let msg_id = ulid::Ulid::new().to_string();
+
+        let media_file = write_burn_media_atomic(
+            &self.state.storage.layout().burn_media_dir(),
+            &msg_id,
+            ext,
+            &bytes,
+        )?;
+        let extra_json = BurnExtra::new_unrevealed_image(
+            ttl_secs,
+            media_file.clone(),
+            mime.to_string(),
+            bytes.len() as u64,
+        )
+        .to_extra_json()?;
+
+        let rec = MessageRecord {
+            msg_id: msg_id.clone(),
+            conv_id: conv_id.clone(),
+            sender_uid: id_to_hex(&local_uid),
+            sender_did: id_to_hex(&local_did),
+            msg_type: MessageType::Image,
+            content: BURN_IMAGE_PLACEHOLDER.to_string(),
+            reply_to_id: reply_to_id.clone(),
+            status: MessageStatus::Sending,
+            created_at: now_ms as i64,
+            sort_ts,
+            extra_json: Some(extra_json),
+        };
+        if let Err(err) = self.state.storage.insert_message(rec, None).await {
+            remove_burn_media_if_safe(&self.state.storage.layout().burn_media_dir(), &media_file);
+            return Err(err.into());
+        }
+
+        let wire_content = serde_json::to_string(&BurnImageWireEnvelope {
+            limes_kind: "burn_image".to_string(),
+            ttl_secs,
+            mime_type: mime.to_string(),
+            size_bytes: bytes.len() as u64,
+            data_b64: encode_base64(&bytes),
+            revealed_at_ms: None,
+            expires_at_ms: None,
+            burned: false,
+        })
+        .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
+
+        let wire = ChatMessage {
+            msg_id: msg_id.clone(),
+            conv_id: conv_id.clone(),
+            group_id: None,
+            sender_uid: local_uid,
+            sender_did: local_did,
+            msg_type: MessageKind::Image,
+            content: wire_content,
+            reply_to_id,
+            mentions: Vec::new(),
+            mention_all: false,
+            is_auto_reply: false,
+            created_at_ms: now_ms,
+        };
+
+        self.deliver_dm_wire_with_outbox(target_user_id, conv_id, msg_id, wire, now_ms)
+            .await
+    }
+
+    async fn deliver_dm_wire_with_outbox(
+        &self,
+        target_user_id: UserId,
+        conv_id: String,
+        msg_id: String,
+        wire: ChatMessage,
+        now_ms: u64,
+    ) -> Result<SendMessageReport, CoreError> {
+        let net = self.state.net()?;
+        let target_devices = self.state.online_devices_for_user(&target_user_id);
+        let mut delivered_devices = 0usize;
+        for did in &target_devices {
+            if net.send_chat_to_peer(*did, wire.clone()).await.is_ok() {
+                delivered_devices += 1;
+            }
+        }
+        for own_did in self.state.own_other_online_devices() {
+            let _ = net.send_chat_to_peer(own_did, wire.clone()).await;
+        }
+
+        let mut queued_offline = false;
+        let mut offline_notice = None;
+        if delivered_devices > 0 {
+            let _ = self
+                .state
+                .storage
+                .update_message_status(msg_id.clone(), MessageStatus::Delivered)
+                .await;
+            self.state.emit(CoreEvent::MessageStatusUpdated {
+                msg_id: msg_id.clone(),
+                conv_id: conv_id.clone(),
+                status: MessageStatus::Delivered,
+            });
+        } else {
+            queued_offline = true;
+            let _ = self
+                .state
+                .storage
+                .update_message_status(msg_id.clone(), MessageStatus::Sent)
+                .await;
+            self.state
+                .storage
+                .enqueue_outbox(DeliveryOutboxRecord {
+                    msg_id: msg_id.clone(),
+                    target_user_id: id_to_hex(&target_user_id),
+                    attempts: 0,
+                    next_retry_at: now_ms as i64,
+                    created_at: now_ms as i64,
+                })
+                .await?;
+            if let Ok(Some(peer_rec)) = self
+                .state
+                .storage
+                .get_peer(id_to_hex(&target_user_id))
+                .await
+                && !peer_rec.offline_notice.trim().is_empty()
+            {
+                let notice = peer_rec.offline_notice;
+                self.state.emit(CoreEvent::OfflineNoticeShown {
+                    user_id: target_user_id,
+                    notice: notice.clone(),
+                });
+                offline_notice = Some(notice);
+            }
+        }
+
+        Ok(SendMessageReport {
+            msg_id,
+            conv_id,
+            delivered_devices,
+            queued_offline,
+            offline_notice,
+        })
+    }
+
+    /// Unlocks a received burn-after-reading DM message, starts the synchronized countdown on
+    /// both sender and receiver (plus all own online devices), and schedules permanent destruction.
+    pub async fn reveal_burn_message(&self, msg_id: String) -> Result<String, CoreError> {
+        let Some(msg) = self.state.storage.get_message(msg_id.clone()).await? else {
+            return Err(CoreError::InvalidArgument(
+                "未找到该阅后即焚消息".to_string(),
+            ));
+        };
+        if !is_burn_eligible_conv_id(&msg.conv_id) {
+            return Err(CoreError::InvalidArgument(
+                "仅单聊消息支持阅后即焚".to_string(),
+            ));
+        }
+        let Some(raw_extra) = msg.extra_json.as_deref() else {
+            return Err(CoreError::InvalidArgument(
+                "目标消息不是阅后即焚消息".to_string(),
+            ));
+        };
+        let Some(mut burn) = BurnExtra::parse(raw_extra) else {
+            return Err(CoreError::InvalidArgument(
+                "目标消息不是阅后即焚消息".to_string(),
+            ));
+        };
+        if burn.burned {
+            return Ok(raw_extra.to_string());
+        }
+
+        let local_uid = self.user_id();
+        let local_uid_hex = id_to_hex(&local_uid);
+        if msg.sender_uid.eq_ignore_ascii_case(&local_uid_hex) {
+            return Err(CoreError::InvalidArgument(
+                "需由接收方点击查看后开始销毁倒计时".to_string(),
+            ));
+        }
+
+        let now_ms = now_unix_ms() as i64;
+        let (revealed_at_ms, expires_at_ms, updated_json, newly_revealed) =
+            match (burn.revealed_at_ms, burn.expires_at_ms) {
+                (Some(rev), Some(exp)) => (rev, exp, raw_extra.to_string(), false),
+                _ => {
+                    let rev = now_ms;
+                    let exp = now_ms.saturating_add(i64::from(burn.ttl_secs).saturating_mul(1000));
+                    burn.revealed_at_ms = Some(rev);
+                    burn.expires_at_ms = Some(exp);
+                    let json = burn.to_extra_json()?;
+                    (rev, exp, json, true)
+                }
+            };
+
+        if now_ms >= expires_at_ms {
+            let burned_json = burn_message_now(&self.state, &msg.msg_id)
+                .await?
+                .unwrap_or(updated_json);
+            let sync = BurnRevealSync {
+                msg_id: msg.msg_id,
+                conv_id: msg.conv_id,
+                reader_uid: local_uid,
+                revealed_at_ms,
+                expires_at_ms,
+            };
+            broadcast_burn_reveal_sync(&self.state, sync).await;
+            return Ok(burned_json);
+        }
+
+        if newly_revealed {
+            self.state
+                .storage
+                .update_message_extra_json(msg.msg_id.clone(), Some(updated_json.clone()))
+                .await?;
+            schedule_burn_deadline(&self.state, msg.msg_id.clone(), expires_at_ms);
+            self.state.emit(CoreEvent::BurnStateUpdated {
+                conv_id: msg.conv_id.clone(),
+                msg_id: msg.msg_id.clone(),
+                extra_json: updated_json.clone(),
+            });
+        }
+
+        let sync = BurnRevealSync {
+            msg_id: msg.msg_id,
+            conv_id: msg.conv_id,
+            reader_uid: local_uid,
+            revealed_at_ms,
+            expires_at_ms,
+        };
+        broadcast_burn_reveal_sync(&self.state, sync).await;
+        Ok(updated_json)
+    }
+
+    /// Immediately destroys a burn-after-reading message (used by expiry guards / tests).
+    pub async fn burn_message_now(&self, msg_id: String) -> Result<bool, CoreError> {
+        Ok(burn_message_now(&self.state, &msg_id).await?.is_some())
+    }
+
+    /// Deletes a single message after erasing any associated `burn_media/` file and deadline.
+    pub async fn delete_message(&self, msg_id: String) -> Result<bool, CoreError> {
+        cleanup_burn_media_for_message(&self.state, &msg_id).await;
+        Ok(self.state.storage.delete_message(msg_id).await?)
+    }
+
+    /// Clears all messages in a conversation after erasing any `burn_media/` files and deadlines.
+    pub async fn clear_conversation_messages(&self, conv_id: String) -> Result<usize, CoreError> {
+        cleanup_burn_media_for_conv(&self.state, &conv_id).await;
+        Ok(self
+            .state
+            .storage
+            .clear_conversation_messages(conv_id)
+            .await?)
+    }
+
+    /// Deletes a conversation after erasing any `burn_media/` files and deadlines.
+    pub async fn delete_conversation(&self, conv_id: String) -> Result<bool, CoreError> {
+        if conv_id == SELF_CONV_ID {
+            return Err(CoreError::InvalidArgument(
+                "文件传输助手会话不可删除".to_string(),
+            ));
+        }
+        cleanup_burn_media_for_conv(&self.state, &conv_id).await;
+        Ok(self.state.storage.delete_conversation(conv_id).await?)
     }
 
     // -----------------------------------------------------------------------

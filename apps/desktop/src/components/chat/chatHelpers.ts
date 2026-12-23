@@ -67,7 +67,9 @@ export function estimateStreamItemSize(item: StreamItem | undefined): number {
       ft.state !== "pending_manual" &&
       (msg.msg_type === "image" || isImageName(ft.file_name)),
   );
-  if (msg.sticker) {
+  if (msg.burn_card) {
+    height = msg.burn_card.burned ? 52 : msg.burn_card.is_image ? 220 : 108;
+  } else if (msg.sticker) {
     height = 162;
   } else if (hasImageTransfer || msg.msg_type === "image") {
     height = 212;
@@ -339,7 +341,13 @@ export function buildReplyPreviewFromMessage(msg: MessageDto): ReplyPreviewDto {
   let imagePath: string | null = null;
   let resolvedType = msg.msg_type;
 
-  if (msg.sticker) {
+  if (msg.burn_card) {
+    summary = msg.burn_card.burned
+      ? "[阅后即焚消息已销毁]"
+      : msg.burn_card.is_image
+        ? "[阅后即焚图片]"
+        : "[阅后即焚消息]";
+  } else if (msg.sticker) {
     resolvedType = "image";
     summary = msg.sticker.name ? `[表情] ${msg.sticker.name}` : "[表情]";
   } else if (msg.ack_card) {

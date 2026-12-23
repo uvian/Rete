@@ -25,10 +25,27 @@ pub const MIGRATIONS: &[(i64, &str)] = &[
         5,
         include_str!("../migrations/0005_conversation_hidden.sql"),
     ),
+    (
+        6,
+        include_str!("../migrations/0006_file_transfer_hidden_in_center.sql"),
+    ),
 ];
 
 /// Current highest schema version bundled in `lm-storage`.
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+pub const LATEST_SCHEMA_VERSION: i64 = 6;
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StorageError> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// Computes the automatic pre-migration backup file path (e.g. `limes.db` -> `limes.db.v1.bak`).
 pub fn pre_migration_backup_path(db_path: &Path, from_version: i64) -> PathBuf {
@@ -123,7 +140,8 @@ pub fn run_migrations_with_backup(
             continue;
         }
         let tx = conn.transaction()?;
-        if let Err(err) = tx.execute_batch(sql) {
+        let skip_sql = version == 6 && table_has_column(&tx, "file_transfers", "hidden_in_center")?;
+        if !skip_sql && let Err(err) = tx.execute_batch(sql) {
             return Err(StorageError::MigrationFailed {
                 version,
                 reason: err.to_string(),

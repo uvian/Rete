@@ -96,6 +96,16 @@ pub enum UiCoreEvent {
         conv_id: String,
         extra_json: String,
     },
+    BurnStateUpdated {
+        conv_id: String,
+        msg_id: String,
+        extra_json: String,
+    },
+    MessageBurned {
+        conv_id: String,
+        msg_id: String,
+        extra_json: String,
+    },
     ClipboardHistoryUpdated,
     OfflineNoticeShown {
         user_id: String,
@@ -258,7 +268,7 @@ fn route_summary(route: &Route) -> (UiConnectionKind, String) {
     }
 }
 
-fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
+fn map_core_event(ev: CoreEvent, local_uid_hex: &str) -> Option<UiCoreEvent> {
     match ev {
         CoreEvent::PeerDiscovered {
             user_id,
@@ -351,12 +361,24 @@ fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
             presence: presence.into(),
         }),
         CoreEvent::MessageReceived {
-            message,
+            mut message,
             is_auto_reply,
-        } => Some(UiCoreEvent::MessageReceived {
-            message,
-            is_auto_reply,
-        }),
+        } => {
+            if let Some(burn) = message
+                .extra_json
+                .as_deref()
+                .and_then(lm_core::BurnExtra::parse)
+            {
+                let is_self = message.sender_uid.eq_ignore_ascii_case(local_uid_hex);
+                if burn.burned || (!is_self && burn.revealed_at_ms.is_none()) {
+                    message.content.clear();
+                }
+            }
+            Some(UiCoreEvent::MessageReceived {
+                message,
+                is_auto_reply,
+            })
+        }
         CoreEvent::MessageStatusUpdated {
             msg_id,
             conv_id,
@@ -397,6 +419,24 @@ fn map_core_event(ev: CoreEvent) -> Option<UiCoreEvent> {
         } => Some(UiCoreEvent::CardUpdated {
             msg_id,
             conv_id,
+            extra_json,
+        }),
+        CoreEvent::BurnStateUpdated {
+            conv_id,
+            msg_id,
+            extra_json,
+        } => Some(UiCoreEvent::BurnStateUpdated {
+            conv_id,
+            msg_id,
+            extra_json,
+        }),
+        CoreEvent::MessageBurned {
+            conv_id,
+            msg_id,
+            extra_json,
+        } => Some(UiCoreEvent::MessageBurned {
+            conv_id,
+            msg_id,
             extra_json,
         }),
         CoreEvent::OfflineNoticeShown { user_id, notice } => {
@@ -636,7 +676,8 @@ pub fn spawn_core_event_bridge(app: AppHandle, mut rx: broadcast::Receiver<CoreE
             match rx.recv().await {
                 Ok(ev) => {
                     handle_background_side_effects(&app, &ev).await;
-                    if let Some(dto) = map_core_event(ev)
+                    let local_uid_hex = id_to_hex(&app.state::<DesktopAppState>().core.user_id());
+                    if let Some(dto) = map_core_event(ev, &local_uid_hex)
                         && let Err(err) = app.emit(CORE_EVENT_CHANNEL, dto)
                     {
                         warn!(%err, "failed emitting core event to frontend");
@@ -1266,6 +1307,9 @@ fn format_group_message_notification_preview(
 fn format_notification_message_preview(msg: &MessageRecord) -> String {
     if msg.status == MessageStatus::Recalled {
         return "[消息已撤回]".to_string();
+    }
+    if let Some(burn_label) = lm_core::burn_preview_text(msg) {
+        return burn_label.to_string();
     }
     if msg
         .extra_json

@@ -58,6 +58,24 @@ export interface ChatPaneProps {
     mentions?: string[],
     mentionAll?: boolean,
   ) => Promise<boolean>;
+  onSendBurnText: (
+    convId: string,
+    text: string,
+    ttlSecs: number,
+    replyToId: string | null,
+  ) => Promise<boolean>;
+  onSendBurnImages: (
+    convId: string,
+    paths: string[],
+    ttlSecs: number,
+  ) => Promise<void>;
+  onSendBurnPastedImage: (
+    convId: string,
+    fileName: string,
+    bytes: number[],
+    ttlSecs: number,
+  ) => Promise<void>;
+  onRevealBurn: (msgId: string) => Promise<void>;
   onSendAckNotice: (
     convId: string,
     title: string,

@@ -92,6 +92,10 @@ export const ChatPane = memo(function ChatPane({
   showBackButton = false,
   onBack,
   onSendText,
+  onSendBurnText,
+  onSendBurnImages,
+  onSendBurnPastedImage,
+  onRevealBurn,
   onSendAckNotice,
   onSendPollCard,
   onConfirmAck,
@@ -181,6 +185,7 @@ export const ChatPane = memo(function ChatPane({
   } | null>(null);
   const [ocrTarget, setOcrTarget] = useState<OcrTargetRequest | null>(null);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [lightboxBurnMsgId, setLightboxBurnMsgId] = useState<string | null>(null);
   const [busyTransferIds, setBusyTransferIds] = useState<Set<string>>(
     () => new Set(),
   );
@@ -219,6 +224,7 @@ export const ChatPane = memo(function ChatPane({
     pendingMention,
     onConsumePendingMention,
     onSendText,
+    onSendBurnText,
     onSendAckNotice,
     onSendSticker,
     onSaveDraftLocal,
@@ -234,6 +240,10 @@ export const ChatPane = memo(function ChatPane({
     setReplyTo,
     setAckMode,
     setAckTitle,
+    burnMode,
+    setBurnMode,
+    burnTtlSecs,
+    setBurnTtlSecs,
     pendingDropItems,
     setPendingDropItems,
     pendingPaste,
@@ -403,6 +413,7 @@ export const ChatPane = memo(function ChatPane({
       setPhrasePopoverOpen(false);
       setAckMode(false);
       setAckTitle("");
+      setBurnMode(false);
       setCreatePollOpen(false);
       setCreateRaffleOpen(false);
       setIsDragging(false);
@@ -410,6 +421,7 @@ export const ChatPane = memo(function ChatPane({
       setPendingPaste(null);
       setOcrTarget(null);
       setLightboxIndex(null);
+      setLightboxBurnMsgId(null);
       setFloatingReaction(null);
       setUnreadBelowCount(0);
       setShowScrollBottomBtn(false);
@@ -435,6 +447,7 @@ export const ChatPane = memo(function ChatPane({
     pendingReplyDraftIdRef,
     setAckMode,
     setAckTitle,
+    setBurnMode,
     setIsDragging,
     setPendingDropItems,
     setPendingPaste,
@@ -443,7 +456,7 @@ export const ChatPane = memo(function ChatPane({
   const conversationImages = useMemo<LightboxImageItem[]>(() => {
     const list: LightboxImageItem[] = [];
     for (const m of messages) {
-      if (m.status === "recalled") continue;
+      if (m.status === "recalled" || m.burn_card) continue;
       if (m.sticker) {
         list.push({
           id: `sticker:${m.msg_id}`,
@@ -468,6 +481,50 @@ export const ChatPane = memo(function ChatPane({
     }
     return list;
   }, [messages]);
+
+  const activeBurnLightboxItem = useMemo<LightboxImageItem | null>(() => {
+    if (!lightboxBurnMsgId) return null;
+    const msg = messagesById.get(lightboxBurnMsgId);
+    const burn = msg?.burn_card;
+    if (!msg || !burn || msg.status === "recalled" || !burn.is_image || burn.burned) {
+      return null;
+    }
+    const isSelfMsg = msg.sender_uid === selfUserId;
+    if (!isSelfMsg && burn.revealed_at_ms === null) {
+      return null;
+    }
+    if (burn.expires_at_ms !== null && burn.expires_at_ms <= Date.now()) {
+      return null;
+    }
+    return {
+      id: `burn:${msg.msg_id}`,
+      fileName: "阅后即焚图片",
+      localPath: "",
+      burnMsgId: msg.msg_id,
+      expiresAtMs: burn.expires_at_ms,
+    };
+  }, [lightboxBurnMsgId, messagesById, selfUserId]);
+
+  // Force-close isolated burn lightbox the instant the image expires, is recalled, or is destroyed.
+  useEffect(() => {
+    if (!lightboxBurnMsgId) return;
+    if (!activeBurnLightboxItem) {
+      setLightboxBurnMsgId(null);
+      return;
+    }
+    const exp = activeBurnLightboxItem.expiresAtMs;
+    if (exp !== null && exp !== undefined) {
+      const rem = exp - Date.now();
+      if (rem <= 0) {
+        setLightboxBurnMsgId(null);
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        setLightboxBurnMsgId(null);
+      }, rem);
+      return () => window.clearTimeout(timer);
+    }
+  }, [lightboxBurnMsgId, activeBurnLightboxItem]);
 
   const virtualizer = useVirtualizer({
     count: streamItems.length,
@@ -608,8 +665,10 @@ export const ChatPane = memo(function ChatPane({
             m.reactions.length > 0
               ? m.reactions.map((r) => `${r.emoji}${r.count}`).join(",")
               : "";
-          const cardPart = m.ack_card
-            ? `ack:${m.ack_card.confirmed_count}`
+          const cardPart = m.burn_card
+            ? `burn:${m.burn_card.burned ? 1 : 0}:${m.burn_card.revealed_at_ms ?? 0}`
+            : m.ack_card
+              ? `ack:${m.ack_card.confirmed_count}`
             : m.poll_card
               ? `poll:${m.poll_card.total_participants}:${m.poll_card.closed ? 1 : 0}:${m.poll_card.jielong_entries.length}`
               : m.raffle_card
@@ -1289,7 +1348,15 @@ export const ChatPane = memo(function ChatPane({
                           onDrawBlindBoxLot={onDrawBlindBoxLot}
                           onRevealBlindBoxRaffle={onRevealBlindBoxRaffle}
                           onMediaLoaded={handleMediaLoaded}
-                          onOpenLightbox={setLightboxIndex}
+                          onOpenLightbox={(idx) => {
+                            setLightboxBurnMsgId(null);
+                            setLightboxIndex(idx);
+                          }}
+                          onRevealBurn={onRevealBurn}
+                          onOpenBurnLightbox={(burnMsgId) => {
+                            setLightboxIndex(null);
+                            setLightboxBurnMsgId(burnMsgId);
+                          }}
                           onOpenFile={onOpenFile}
                           onRevealFile={onRevealFile}
                           onRunTransferAction={runTransferAction}
@@ -1357,6 +1424,8 @@ export const ChatPane = memo(function ChatPane({
           replyTo={replyTo}
           ackMode={composer.ackMode}
           ackTitle={composer.ackTitle}
+          burnMode={burnMode}
+          burnTtlSecs={burnTtlSecs}
           sending={composer.sending}
           composerHeight={composer.composerHeight}
           resizingComposer={composer.resizingComposer}
@@ -1379,6 +1448,15 @@ export const ChatPane = memo(function ChatPane({
           onCancelPaste={() => setPendingPaste(null)}
           onConfirmPaste={async (payload) => {
             setPendingPaste(null);
+            if (burnMode && conversation.conv_type === "dm") {
+              await onSendBurnPastedImage(
+                conversation.conv_id,
+                payload.fileName,
+                payload.bytes,
+                burnTtlSecs,
+              );
+              return;
+            }
             await onSendPastedImage(
               conversation.conv_id,
               payload.fileName,
@@ -1441,12 +1519,31 @@ export const ChatPane = memo(function ChatPane({
           onSendNudge={handleSendNudge}
           onOpenCreatePoll={() => setCreatePollOpen(true)}
           onOpenCreateRaffle={() => setCreateRaffleOpen(true)}
-          onToggleAckMode={() => setAckMode((v) => !v)}
+          onToggleAckMode={() =>
+            setAckMode((v) => {
+              const next = !v;
+              if (next) setBurnMode(false);
+              return next;
+            })
+          }
           onAckTitleChange={setAckTitle}
           onExitAckMode={() => {
             setAckMode(false);
             setAckTitle("");
           }}
+          onToggleBurnMode={() => {
+            if (conversation.conv_type !== "dm") return;
+            setBurnMode((v) => {
+              const next = !v;
+              if (next) {
+                setAckMode(false);
+                setAckTitle("");
+              }
+              return next;
+            });
+          }}
+          onBurnTtlChange={setBurnTtlSecs}
+          onExitBurnMode={() => setBurnMode(false)}
           onStartScreenshot={onStartScreenshot}
         />
 
@@ -1455,12 +1552,29 @@ export const ChatPane = memo(function ChatPane({
           pendingDropItems={pendingDropItems}
           onCancelDrop={() => setPendingDropItems(null)}
           onConfirmDrop={async (paths) => {
+            const items = pendingDropItems ?? [];
             setPendingDropItems(null);
+            if (burnMode && conversation.conv_type === "dm") {
+              const hasNonImage = items.some((it) => it.is_dir || !it.is_image);
+              if (hasNonImage) {
+                onNotify(
+                  "阅后即焚目前仅支持文字和图片，请关闭阅后即焚后再发送普通文件或文件夹",
+                  "error",
+                );
+                return;
+              }
+              await onSendBurnImages(conversation.conv_id, paths, burnTtlSecs);
+              return;
+            }
             await onSendFiles(conversation.conv_id, paths);
           }}
           lightboxIndex={lightboxIndex}
           conversationImages={conversationImages}
-          onCloseLightbox={() => setLightboxIndex(null)}
+          activeBurnLightboxItem={activeBurnLightboxItem}
+          onCloseLightbox={() => {
+            setLightboxIndex(null);
+            setLightboxBurnMsgId(null);
+          }}
           onRevealFile={onRevealFile}
           ocrTarget={ocrTarget}
           onSetOcrTarget={setOcrTarget}

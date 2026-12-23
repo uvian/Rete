@@ -352,6 +352,16 @@ export interface QuickPhraseDto {
   updated_at: number;
 }
 
+export interface BurnCardDto {
+  ttl_secs: number;
+  revealed_at_ms: number | null;
+  expires_at_ms: number | null;
+  burned: boolean;
+  is_image: boolean;
+  media_mime: string | null;
+  media_size: number | null;
+}
+
 export interface MessageDto {
   msg_id: string;
   conv_id: string;
@@ -365,6 +375,7 @@ export interface MessageDto {
   ack_card: AckNoticeCardDto | null;
   poll_card: PollCardDto | null;
   raffle_card: RaffleCardDto | null;
+  burn_card: BurnCardDto | null;
   reply_to_id: string | null;
   reply_preview: ReplyPreviewDto | null;
   mentions: string[];
@@ -564,6 +575,18 @@ export type UiCoreEvent =
       type: "card_updated";
       msg_id: string;
       conv_id: string;
+      extra_json: string;
+    }
+  | {
+      type: "burn_state_updated";
+      conv_id: string;
+      msg_id: string;
+      extra_json: string;
+    }
+  | {
+      type: "message_burned";
+      conv_id: string;
+      msg_id: string;
       extra_json: string;
     }
   | {

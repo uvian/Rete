@@ -2663,6 +2663,42 @@ async fn fix6_core_transfer_record_delete_and_clear_scopes() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].0.transfer_id, "t_running");
 
+    // Soft-hide guarantee: chat message bubbles, conversation media library, global search &
+    // direct lookup must STILL return every cleared transfer record with intact `local_path`!
+    let msg_transfers = core
+        .storage()
+        .list_file_transfers_for_message("m_fix6_1".to_string())
+        .await
+        .expect("list for message");
+    assert_eq!(msg_transfers.len(), 4);
+    for tid in ["t_done", "t_fail", "t_cancel", "t_running"] {
+        let hit = msg_transfers
+            .iter()
+            .find(|ft| ft.transfer_id == tid)
+            .expect("cleared transfer must still be linked to chat message");
+        assert_eq!(hit.local_path, real_path);
+        assert_eq!(hit.file_name, "方案.pdf");
+    }
+    let conv_media = core
+        .storage()
+        .list_conversation_transfers(conv_id.clone(), 20)
+        .await
+        .expect("conv media");
+    assert_eq!(conv_media.len(), 4);
+    let search_hits = core
+        .storage()
+        .search_file_transfers("方案".to_string(), None, 20)
+        .await
+        .expect("search transfers");
+    assert_eq!(search_hits.len(), 4);
+    assert!(
+        core.storage()
+            .get_file_transfer("t_done".to_string())
+            .await
+            .expect("get transfer")
+            .is_some()
+    );
+
     core.shutdown().await;
 }
 
@@ -8714,4 +8750,529 @@ async fn group_file_offline_member_syncs_and_pulls_on_demand() {
 
     alice.shutdown().await;
     dave_reborn.shutdown().await;
+}
+
+// ===========================================================================
+// Session 11: Single-Chat Burn-After-Reading E2E + Restart Reaper
+// ===========================================================================
+
+#[tokio::test]
+async fn session11_dm_burn_text_and_image_end_to_end_and_restart_reap() {
+    let dir_a = TempDir::new("s11-burn-alice");
+    let dir_b = TempDir::new("s11-burn-bob");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "Alice",
+            "Alice-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_b.path(),
+            "Bob",
+            "Bob-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    wait_for_user_online(&alice, bob.user_id(), Duration::from_secs(10)).await;
+    wait_for_user_online(&bob, alice.user_id(), Duration::from_secs(10)).await;
+
+    // 1. Validation: reject self (file helper) and out-of-range TTLs.
+    assert!(
+        alice
+            .send_burn_text_to_user(alice.user_id(), "self secret".to_string(), 10, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        alice
+            .send_burn_text_to_user(bob.user_id(), "bad ttl".to_string(), 4, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        alice
+            .send_burn_text_to_user(bob.user_id(), "bad ttl".to_string(), 3601, None)
+            .await
+            .is_err()
+    );
+
+    let mut alice_rx = alice.subscribe();
+    let mut bob_rx = bob.subscribe();
+
+    // Minimal valid 1x1 PNG bytes.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let src_png = dir_a.path().join("original_source_keep.png");
+    std::fs::write(&src_png, TINY_PNG).expect("write source png");
+
+    // 2. Alice sends burn text (ttl=5s) and burn image (ttl=5s) to Bob.
+    let text_rep = alice
+        .send_burn_text_to_user(bob.user_id(), "机密会议口令BURNXYZ".to_string(), 5, None)
+        .await
+        .expect("send burn text");
+    let img_rep = alice
+        .send_burn_image_to_user(bob.user_id(), src_png.clone(), 5, None)
+        .await
+        .expect("send burn image");
+
+    // Wait for Bob to persist both messages.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let got_t = bob
+            .storage()
+            .get_message(text_rep.msg_id.clone())
+            .await
+            .unwrap()
+            .is_some();
+        let got_i = bob
+            .storage()
+            .get_message(img_rep.msg_id.clone())
+            .await
+            .unwrap()
+            .is_some();
+        if got_t && got_i {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bob did not receive both burn messages"
+        );
+        sleep(Duration::from_millis(40)).await;
+    }
+
+    // 3. Before reveal: preview is masked, FTS5 has zero entries, burn_media holds image (not CAS).
+    let bob_text_msg = bob
+        .storage()
+        .get_message(text_rep.msg_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let bob_img_msg = bob
+        .storage()
+        .get_message(img_rep.msg_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        lm_core::burn_preview_text(&bob_text_msg),
+        Some("[阅后即焚消息]")
+    );
+    assert_eq!(
+        lm_core::burn_preview_text(&bob_img_msg),
+        Some("[阅后即焚图片]")
+    );
+    assert!(
+        alice
+            .storage()
+            .search_messages("BURNXYZ".to_string(), None, 10, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        bob.storage()
+            .search_messages("BURNXYZ".to_string(), None, 10, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let alice_burn_file = alice.storage().layout().burn_media_dir().join(
+        lm_core::BurnExtra::parse(
+            alice
+                .storage()
+                .get_message(img_rep.msg_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .extra_json
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap()
+        .media_file
+        .expect("alice media_file"),
+    );
+    let bob_burn_file = bob.storage().layout().burn_media_dir().join(
+        lm_core::BurnExtra::parse(bob_img_msg.extra_json.as_deref().unwrap())
+            .unwrap()
+            .media_file
+            .expect("bob media_file"),
+    );
+    assert!(alice_burn_file.is_file());
+    assert!(bob_burn_file.is_file());
+
+    // Sender cannot unilaterally start countdown via reveal_burn_message.
+    assert!(
+        alice
+            .reveal_burn_message(text_rep.msg_id.clone())
+            .await
+            .is_err()
+    );
+
+    // 4. Bob reveals BOTH messages -> Alice synchronizes exact same `expires_at_ms`.
+    let bob_rev_text_json = bob
+        .reveal_burn_message(text_rep.msg_id.clone())
+        .await
+        .expect("bob reveal text");
+    let bob_rev_img_json = bob
+        .reveal_burn_message(img_rep.msg_id.clone())
+        .await
+        .expect("bob reveal img");
+    let bob_text_exp = lm_core::BurnExtra::parse(&bob_rev_text_json)
+        .unwrap()
+        .expires_at_ms
+        .expect("bob text expires");
+    let bob_img_exp = lm_core::BurnExtra::parse(&bob_rev_img_json)
+        .unwrap()
+        .expires_at_ms
+        .expect("bob img expires");
+
+    let mut alice_synced_text = false;
+    let mut alice_synced_img = false;
+    let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while (!alice_synced_text || !alice_synced_img) && tokio::time::Instant::now() < sync_deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), alice_rx.recv()).await
+            && let CoreEvent::BurnStateUpdated {
+                msg_id, extra_json, ..
+            } = ev
+        {
+            let exp = lm_core::BurnExtra::parse(&extra_json).and_then(|b| b.expires_at_ms);
+            if msg_id == text_rep.msg_id {
+                assert_eq!(exp, Some(bob_text_exp));
+                alice_synced_text = true;
+            } else if msg_id == img_rep.msg_id {
+                assert_eq!(exp, Some(bob_img_exp));
+                alice_synced_img = true;
+            }
+        }
+    }
+    assert!(alice_synced_text, "alice must sync text reveal countdown");
+    assert!(alice_synced_img, "alice must sync image reveal countdown");
+
+    // 5. Wait for expiration -> BOTH sides wipe plaintext, erase burn_media files, emit MessageBurned.
+    let mut alice_burned = std::collections::HashSet::new();
+    let mut bob_burned = std::collections::HashSet::new();
+    let burn_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while (alice_burned.len() < 2 || bob_burned.len() < 2)
+        && tokio::time::Instant::now() < burn_deadline
+    {
+        tokio::select! {
+            res = tokio::time::timeout(Duration::from_millis(200), alice_rx.recv()) => {
+                if let Ok(Ok(CoreEvent::MessageBurned { msg_id, .. })) = res {
+                    alice_burned.insert(msg_id);
+                }
+            }
+            res = tokio::time::timeout(Duration::from_millis(200), bob_rx.recv()) => {
+                if let Ok(Ok(CoreEvent::MessageBurned { msg_id, .. })) = res {
+                    bob_burned.insert(msg_id);
+                }
+            }
+        }
+    }
+    assert!(alice_burned.contains(&text_rep.msg_id));
+    assert!(alice_burned.contains(&img_rep.msg_id));
+    assert!(bob_burned.contains(&text_rep.msg_id));
+    assert!(bob_burned.contains(&img_rep.msg_id));
+
+    for (label, node) in [("alice", &alice), ("bob", &bob)] {
+        let t_after = node
+            .storage()
+            .get_message(text_rep.msg_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let i_after = node
+            .storage()
+            .get_message(img_rep.msg_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t_after.content, "", "{label} text plaintext must be wiped");
+        assert_eq!(
+            i_after.content, "",
+            "{label} image placeholder must be wiped"
+        );
+        assert_eq!(
+            lm_core::burn_preview_text(&t_after),
+            Some("[阅后即焚消息已销毁]")
+        );
+        assert_eq!(
+            lm_core::burn_preview_text(&i_after),
+            Some("[阅后即焚消息已销毁]")
+        );
+    }
+    assert!(
+        !alice_burn_file.exists(),
+        "alice burn_media file must be deleted"
+    );
+    assert!(
+        !bob_burn_file.exists(),
+        "bob burn_media file must be deleted"
+    );
+    assert!(
+        src_png.is_file(),
+        "sender original source file must remain untouched"
+    );
+
+    // 6. Restart reaper test: insert an already-expired unburned message + image file, restart Core.
+    let dir_restart = TempDir::new("s11-burn-restart");
+    let restart_port = reserve_free_udp_ports(1)[0];
+    let restart_sub = SimulatedSubnet::with_port(
+        "lan-s11-restart",
+        Ipv4Addr::new(192, 168, 97, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        restart_port,
+    );
+    let r_cfg1 = fast_loopback_config(
+        dir_restart.path(),
+        "RestartUser",
+        "Restart-PC",
+        DeviceType::Desktop,
+        restart_sub.clone(),
+    );
+    let r_core1 = LimesCore::start(r_cfg1).await.expect("start r_core1");
+    let peer_hex = "cc".repeat(32);
+    let dm_conv = format!("dm:{peer_hex}");
+    r_core1
+        .storage()
+        .upsert_conversation(lm_storage::ConversationRecord {
+            conv_id: dm_conv.clone(),
+            conv_type: lm_storage::ConversationType::Dm,
+            title: "OfflinePeer".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 1000,
+            is_hidden: false,
+        })
+        .await
+        .unwrap();
+    let stale_file = r_core1
+        .storage()
+        .layout()
+        .burn_media_dir()
+        .join("m_stale_burn.png");
+    std::fs::write(&stale_file, TINY_PNG).expect("write stale burn png");
+    let past_ms = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64)
+        - 5_000;
+    let stale_extra = lm_core::BurnExtra {
+        ttl_secs: 10,
+        revealed_at_ms: Some(past_ms - 10_000),
+        expires_at_ms: Some(past_ms),
+        burned: false,
+        media_file: Some("m_stale_burn.png".to_string()),
+        media_mime: Some("image/png".to_string()),
+        media_size: Some(TINY_PNG.len() as u64),
+    }
+    .to_extra_json()
+    .unwrap();
+    r_core1
+        .storage()
+        .insert_message(
+            lm_storage::MessageRecord {
+                msg_id: "m_stale_burn".to_string(),
+                conv_id: dm_conv,
+                sender_uid: peer_hex,
+                sender_did: "dd".repeat(32),
+                msg_type: lm_storage::MessageType::Image,
+                content: "stale secret".to_string(),
+                reply_to_id: None,
+                status: lm_storage::MessageStatus::Delivered,
+                created_at: past_ms - 10_000,
+                sort_ts: past_ms - 10_000,
+                extra_json: Some(stale_extra),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    r_core1.shutdown().await;
+
+    let r_cfg2 = fast_loopback_config(
+        dir_restart.path(),
+        "RestartUser",
+        "Restart-PC",
+        DeviceType::Desktop,
+        restart_sub,
+    );
+    let r_core2 = LimesCore::start(r_cfg2).await.expect("restart r_core2");
+    let reaped = r_core2
+        .storage()
+        .get_message("m_stale_burn".to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reaped.content, "",
+        "expired message must be wiped on startup"
+    );
+    assert!(
+        lm_core::BurnExtra::parse(reaped.extra_json.as_deref().unwrap())
+            .unwrap()
+            .burned,
+        "expired message must be marked burned on startup"
+    );
+    assert!(
+        !stale_file.exists(),
+        "expired burn_media file must be deleted on startup"
+    );
+
+    r_core2.shutdown().await;
+    alice.shutdown().await;
+    bob.shutdown().await;
+}
+
+#[tokio::test]
+async fn session11_core_delete_and_clear_erase_burn_media() {
+    let dir = TempDir::new("s11-burn-del-clear");
+    let sub_port = reserve_free_udp_ports(1)[0];
+    let sub = SimulatedSubnet::with_port(
+        "lan-s11-del-clear",
+        Ipv4Addr::new(192, 168, 98, 0),
+        Ipv4Addr::new(255, 255, 255, 0),
+        sub_port,
+    );
+    let cfg = fast_loopback_config(
+        dir.path(),
+        "Cleaner",
+        "Cleaner-PC",
+        DeviceType::Desktop,
+        sub,
+    );
+    let core = LimesCore::start(cfg).await.expect("start cleaner core");
+    let burn_dir = core.storage().layout().burn_media_dir();
+    let peer_hex = "cc".repeat(32);
+    let conv_id = format!("dm:{peer_hex}");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    core.storage()
+        .upsert_conversation(lm_storage::ConversationRecord {
+            conv_id: conv_id.clone(),
+            conv_type: lm_storage::ConversationType::Dm,
+            title: "Peer".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: now_ms,
+            is_hidden: false,
+        })
+        .await
+        .unwrap();
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    for msg_id in ["m_del_one", "m_clear_two"] {
+        let file_name = format!("{msg_id}.png");
+        std::fs::write(burn_dir.join(&file_name), TINY_PNG).expect("write burn png");
+        let extra = lm_core::BurnExtra::new_unrevealed_image(
+            60,
+            file_name,
+            "image/png".to_string(),
+            TINY_PNG.len() as u64,
+        )
+        .to_extra_json()
+        .unwrap();
+        core.storage()
+            .insert_message(
+                lm_storage::MessageRecord {
+                    msg_id: msg_id.to_string(),
+                    conv_id: conv_id.clone(),
+                    sender_uid: peer_hex.clone(),
+                    sender_did: "dd".repeat(32),
+                    msg_type: lm_storage::MessageType::Image,
+                    content: lm_core::BURN_IMAGE_PLACEHOLDER.to_string(),
+                    reply_to_id: None,
+                    status: lm_storage::MessageStatus::Delivered,
+                    created_at: now_ms,
+                    sort_ts: now_ms,
+                    extra_json: Some(extra),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    assert!(core.delete_message("m_del_one".to_string()).await.unwrap());
+    assert!(
+        !burn_dir.join("m_del_one.png").exists(),
+        "delete_message must erase burn_media file"
+    );
+    assert!(burn_dir.join("m_clear_two.png").exists());
+
+    assert_eq!(
+        core.clear_conversation_messages(conv_id.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        !burn_dir.join("m_clear_two.png").exists(),
+        "clear_conversation_messages must erase burn_media files"
+    );
+
+    // Also verify `delete_conversation` erases remaining burn_media files.
+    std::fs::write(burn_dir.join("m_del_conv.png"), TINY_PNG).expect("write del conv png");
+    let extra_conv = lm_core::BurnExtra::new_unrevealed_image(
+        60,
+        "m_del_conv.png".to_string(),
+        "image/png".to_string(),
+        TINY_PNG.len() as u64,
+    )
+    .to_extra_json()
+    .unwrap();
+    core.storage()
+        .insert_message(
+            lm_storage::MessageRecord {
+                msg_id: "m_del_conv".to_string(),
+                conv_id: conv_id.clone(),
+                sender_uid: peer_hex,
+                sender_did: "dd".repeat(32),
+                msg_type: lm_storage::MessageType::Image,
+                content: lm_core::BURN_IMAGE_PLACEHOLDER.to_string(),
+                reply_to_id: None,
+                status: lm_storage::MessageStatus::Delivered,
+                created_at: now_ms + 1,
+                sort_ts: now_ms + 1,
+                extra_json: Some(extra_conv),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(core.delete_conversation(conv_id).await.unwrap());
+    assert!(
+        !burn_dir.join("m_del_conv.png").exists(),
+        "delete_conversation must erase burn_media files"
+    );
+
+    core.shutdown().await;
 }

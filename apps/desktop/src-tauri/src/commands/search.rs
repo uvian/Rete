@@ -159,6 +159,9 @@ pub async fn global_search(
                 .cloned()
                 .unwrap_or_else(|| m.sender_uid.chars().take(10).collect());
             let created_at = m.effective_sort_ts();
+            let safe_content = lm_core::burn_preview_text(&m)
+                .map(ToString::to_string)
+                .unwrap_or(m.content);
             SearchMessageHitDto {
                 msg_id: m.msg_id,
                 conv_id: m.conv_id,
@@ -166,7 +169,7 @@ pub async fn global_search(
                 sender_uid: m.sender_uid,
                 sender_name,
                 msg_type: m.msg_type,
-                content: m.content,
+                content: safe_content,
                 created_at,
             }
         })

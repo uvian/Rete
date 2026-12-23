@@ -1318,3 +1318,48 @@ fn multi_device_file_policy_and_claim_frames_roundtrip_validation_and_compat() {
         );
     }
 }
+
+#[test]
+fn burn_reveal_sync_roundtrip_validation_and_capability_bit() {
+    use lm_proto::{BurnRevealSync, CAP_BURN_MESSAGE};
+
+    assert_eq!(CAP_BURN_MESSAGE, 1 << 15);
+    assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_BURN_MESSAGE));
+    assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_BURN_MESSAGE));
+
+    let sync = BurnRevealSync {
+        msg_id: "01JBURNMSG0000000000000001".to_string(),
+        conv_id: format!("dm:{}", "aa".repeat(32)),
+        reader_uid: [0x22; 32],
+        revealed_at_ms: 1_766_000_000_000,
+        expires_at_ms: 1_766_000_030_000,
+    };
+    assert!(sync.validate().is_ok());
+
+    let frame = ControlFrame::BurnRevealSync(sync.clone());
+    assert_eq!(encode_postcard(&frame).unwrap()[0], 34);
+    let encoded = encode_length_prefixed(&frame, MAX_CONTROL_FRAME_BYTES).unwrap();
+    let (decoded, consumed): (ControlFrame, usize) =
+        decode_length_prefixed(&encoded, MAX_CONTROL_FRAME_BYTES).unwrap();
+    assert_eq!(consumed, encoded.len());
+    assert_eq!(decoded, frame);
+
+    // Reject invalid timestamps and blank identifiers.
+    let bad_ts = BurnRevealSync {
+        msg_id: "m1".to_string(),
+        conv_id: "dm:aa".to_string(),
+        reader_uid: [0x22; 32],
+        revealed_at_ms: 1000,
+        expires_at_ms: 999,
+    };
+    assert!(bad_ts.validate().is_err());
+
+    let bad_id = BurnRevealSync {
+        msg_id: " bad ".to_string(),
+        conv_id: "dm:aa".to_string(),
+        reader_uid: [0x22; 32],
+        revealed_at_ms: 1000,
+        expires_at_ms: 2000,
+    };
+    assert!(bad_id.validate().is_err());
+}

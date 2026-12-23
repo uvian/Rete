@@ -1,7 +1,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use lm_core::{LimesCore, SELF_CONV_ID, SendMessageReport, dm_conv_id, hex_to_id, id_to_hex};
+use base64::Engine as _;
+use lm_core::{
+    LimesCore, MAX_BURN_IMAGE_INPUT_BYTES, MAX_BURN_IMAGE_WIRE_BYTES, SELF_CONV_ID,
+    SendMessageReport, detect_burn_image_mime, dm_conv_id, hex_to_id, id_to_hex,
+    resolve_safe_burn_media_path,
+};
 use lm_net::PeerRoute;
 use lm_storage::{ConversationRecord, ConversationType, DraftRecord, MessageStatus, MessageType};
 use tauri::{AppHandle, State};
@@ -449,6 +454,34 @@ pub async fn retry_message(
 
     if let Some(uid_hex) = msg.conv_id.strip_prefix("dm:") {
         let uid = parse_user_id(uid_hex)?;
+        if let Some(burn) = msg
+            .extra_json
+            .as_deref()
+            .and_then(lm_core::BurnExtra::parse)
+        {
+            if burn.burned {
+                return Err("该阅后即焚消息已销毁，无法重发".to_string());
+            }
+            if msg.msg_type == MessageType::Image {
+                let Some(media_file) = burn.media_file.as_deref() else {
+                    return Err("原阅后即焚图片已不存在，无法重发".to_string());
+                };
+                let Some(path) = resolve_safe_burn_media_path(
+                    &core.storage().layout().burn_media_dir(),
+                    media_file,
+                ) else {
+                    return Err("原阅后即焚图片路径无效".to_string());
+                };
+                return core
+                    .send_burn_image_to_user(uid, path, burn.ttl_secs, msg.reply_to_id)
+                    .await
+                    .map_err(err_str);
+            }
+            return core
+                .send_burn_text_to_user(uid, msg.content, burn.ttl_secs, msg.reply_to_id)
+                .await
+                .map_err(err_str);
+        }
         let flushed = match core.flush_outbox_for_user(Some(uid)).await {
             Ok(n) => n,
             Err(err) => {
@@ -502,12 +535,7 @@ pub async fn delete_message(
     state: State<'_, DesktopAppState>,
     msg_id: String,
 ) -> Result<bool, String> {
-    state
-        .core
-        .storage()
-        .delete_message(msg_id)
-        .await
-        .map_err(err_str)
+    state.core.delete_message(msg_id).await.map_err(err_str)
 }
 
 #[tauri::command]
@@ -526,6 +554,14 @@ pub async fn forward_message(
         .await
         .map_err(err_str)?
         .ok_or_else(|| "未找到原消息，可能已被删除".to_string())?;
+    if msg
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::BurnExtra::parse)
+        .is_some()
+    {
+        return Err("阅后即焚消息不可转发".to_string());
+    }
 
     let transfers = core
         .storage()
@@ -707,7 +743,6 @@ pub async fn clear_conversation_messages(
 ) -> Result<usize, String> {
     let removed = state
         .core
-        .storage()
         .clear_conversation_messages(conv_id)
         .await
         .map_err(err_str)?;
@@ -726,7 +761,6 @@ pub async fn delete_conversation(
     }
     let ok = state
         .core
-        .storage()
         .delete_conversation(conv_id)
         .await
         .map_err(err_str)?;
@@ -793,6 +827,198 @@ pub async fn send_nudge(
             crate::errors::humanize_core_error(&err)
         })?;
     Ok(format!("{:?}", ack.status))
+}
+
+// ---------------------------------------------------------------------------
+// 4. Single-Chat Burn-After-Reading Commands (Text + Image)
+// ---------------------------------------------------------------------------
+
+fn compress_burn_image_if_needed(raw: Vec<u8>) -> Result<(Vec<u8>, &'static str), String> {
+    if raw.is_empty() {
+        return Err("图片内容为空".to_string());
+    }
+    if raw.len() > MAX_BURN_IMAGE_INPUT_BYTES {
+        return Err("阅后即焚图片不能超过 8 MB".to_string());
+    }
+    let Some((_mime, ext)) = detect_burn_image_mime(&raw) else {
+        return Err("仅支持发送 PNG、JPG、WebP、GIF 或 BMP 格式图片".to_string());
+    };
+    if raw.len() <= MAX_BURN_IMAGE_WIRE_BYTES {
+        return Ok((raw, ext));
+    }
+
+    let decoded = image::load_from_memory(&raw)
+        .map_err(|e| format!("解析图片失败: {e}"))?;
+    let mut max_dim = 1920u32;
+    for _ in 0..4 {
+        let resized = if decoded.width() > max_dim || decoded.height() > max_dim {
+            decoded.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+        } else {
+            decoded.clone()
+        };
+        let rgb = resized.to_rgb8();
+        for quality in [82u8, 70, 58] {
+            let mut out = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+            encoder
+                .encode(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
+                .map_err(|e| format!("压缩阅后即焚图片失败: {e}"))?;
+            if out.len() <= MAX_BURN_IMAGE_WIRE_BYTES {
+                return Ok((out, "jpg"));
+            }
+        }
+        max_dim = (max_dim * 3) / 4;
+    }
+    Err("阅后即焚图片压缩后仍超过传输上限（2.5 MB），请选择更小的图片".to_string())
+}
+
+#[tauri::command]
+pub async fn send_burn_text_message(
+    state: State<'_, DesktopAppState>,
+    target_user_id: String,
+    text: String,
+    ttl_secs: u32,
+    reply_to_id: Option<String>,
+) -> Result<SendMessageReport, String> {
+    let uid = parse_user_id(&target_user_id)?;
+    let report = state
+        .core
+        .send_burn_text_to_user(uid, text, ttl_secs, reply_to_id)
+        .await
+        .map_err(err_str)?;
+    let _ = state.core.storage().delete_draft(report.conv_id.clone()).await;
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn send_burn_image_message(
+    state: State<'_, DesktopAppState>,
+    target_user_id: String,
+    file_path: String,
+    ttl_secs: u32,
+    reply_to_id: Option<String>,
+) -> Result<SendMessageReport, String> {
+    let uid = parse_user_id(&target_user_id)?;
+    let src = PathBuf::from(&file_path);
+    let meta = tokio::fs::metadata(&src)
+        .await
+        .map_err(|_| "未找到指定的图片文件".to_string())?;
+    if !meta.is_file() {
+        return Err("阅后即焚仅支持发送单张图片文件".to_string());
+    }
+    if meta.len() as usize > MAX_BURN_IMAGE_INPUT_BYTES {
+        return Err("阅后即焚图片不能超过 8 MB".to_string());
+    }
+    if meta.len() as usize <= MAX_BURN_IMAGE_WIRE_BYTES {
+        return state
+            .core
+            .send_burn_image_to_user(uid, src, ttl_secs, reply_to_id)
+            .await
+            .map_err(err_str);
+    }
+
+    let raw = tokio::fs::read(&src).await.map_err(err_str)?;
+    let (compressed, ext) = tokio::task::spawn_blocking(move || compress_burn_image_if_needed(raw))
+        .await
+        .map_err(err_str)??;
+    let burn_dir = state.core.storage().layout().burn_media_dir();
+    tokio::fs::create_dir_all(&burn_dir).await.map_err(err_str)?;
+    let staging = burn_dir.join(format!("tmp_{}.{}", ulid::Ulid::new(), ext));
+    tokio::fs::write(&staging, &compressed).await.map_err(err_str)?;
+    let res = state
+        .core
+        .send_burn_image_to_user(uid, staging.clone(), ttl_secs, reply_to_id)
+        .await
+        .map_err(err_str);
+    let _ = tokio::fs::remove_file(&staging).await;
+    res
+}
+
+#[tauri::command]
+pub async fn send_burn_pasted_image(
+    state: State<'_, DesktopAppState>,
+    target_user_id: String,
+    _file_name: String,
+    bytes: Vec<u8>,
+    ttl_secs: u32,
+) -> Result<SendMessageReport, String> {
+    let uid = parse_user_id(&target_user_id)?;
+    let (prepared, ext) = tokio::task::spawn_blocking(move || compress_burn_image_if_needed(bytes))
+        .await
+        .map_err(err_str)??;
+    let burn_dir = state.core.storage().layout().burn_media_dir();
+    tokio::fs::create_dir_all(&burn_dir).await.map_err(err_str)?;
+    let staging = burn_dir.join(format!("tmp_{}.{}", ulid::Ulid::new(), ext));
+    tokio::fs::write(&staging, &prepared).await.map_err(err_str)?;
+    let res = state
+        .core
+        .send_burn_image_to_user(uid, staging.clone(), ttl_secs, None)
+        .await
+        .map_err(err_str);
+    let _ = tokio::fs::remove_file(&staging).await;
+    res
+}
+
+#[tauri::command]
+pub async fn reveal_burn_message(
+    state: State<'_, DesktopAppState>,
+    msg_id: String,
+) -> Result<String, String> {
+    state.core.reveal_burn_message(msg_id).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn read_burn_image(
+    state: State<'_, DesktopAppState>,
+    msg_id: String,
+) -> Result<String, String> {
+    let core = &state.core;
+    let msg = core
+        .storage()
+        .get_message(msg_id.clone())
+        .await
+        .map_err(err_str)?
+        .ok_or_else(|| "未找到该阅后即焚图片".to_string())?;
+    let burn = msg
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::BurnExtra::parse)
+        .ok_or_else(|| "目标消息不是阅后即焚图片".to_string())?;
+    if burn.burned {
+        return Err("该阅后即焚图片已销毁".to_string());
+    }
+    let now = now_unix_ms();
+    if burn.is_expired_at(now) {
+        let _ = core.burn_message_now(msg_id).await;
+        return Err("该阅后即焚图片已销毁".to_string());
+    }
+    let self_uid_hex = id_to_hex(&core.user_id());
+    if !msg.sender_uid.eq_ignore_ascii_case(&self_uid_hex) && burn.revealed_at_ms.is_none() {
+        return Err("请先点击查看后再加载阅后即焚图片".to_string());
+    }
+    let media_file = burn
+        .media_file
+        .as_deref()
+        .ok_or_else(|| "阅后即焚图片文件已不存在".to_string())?;
+    let burn_dir = core.storage().layout().burn_media_dir();
+    let path = resolve_safe_burn_media_path(&burn_dir, media_file)
+        .ok_or_else(|| "无效的阅后即焚图片路径".to_string())?;
+    if !path.is_file() {
+        return Err("阅后即焚图片已被销毁或删除".to_string());
+    }
+    let bytes = tokio::fs::read(&path).await.map_err(err_str)?;
+    let mime = burn
+        .media_mime
+        .as_deref()
+        .filter(|m| m.starts_with("image/"))
+        .unwrap_or("image/png");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:{mime};base64,{encoded}"))
 }
 
 #[tauri::command]

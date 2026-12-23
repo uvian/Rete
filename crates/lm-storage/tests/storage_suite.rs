@@ -1842,7 +1842,7 @@ async fn schema_v1_to_v2_lossless_upgrade_with_auto_backup_and_v1_backup_merge()
         })
         .expect("v3 version");
     assert_eq!(ver, LATEST_SCHEMA_VERSION);
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
 
     let msgs = upgraded
         .list_messages("dm:u_alice".into(), None, 50)
@@ -2367,6 +2367,38 @@ async fn fix6_transfer_history_delete_and_bulk_cleanup_preserves_active_and_disk
     assert_eq!(remaining.len(), 4);
     assert!(remaining.iter().all(|(ft, _)| !ft.state.is_ended()));
     assert!(real_file.is_file(), "disk file must still exist on disk");
+
+    // 5. Soft-hide guarantee: chat message cards, media library, search & direct lookup stay intact!
+    let for_msg = storage
+        .list_file_transfers_for_message("m_ft_1".to_string())
+        .await
+        .expect("list for msg");
+    assert_eq!(
+        for_msg.len(),
+        8,
+        "hidden transfer records must remain linked to owning chat message"
+    );
+    assert!(for_msg.iter().all(|ft| ft.local_path == real_path));
+
+    let conv_media = storage
+        .list_conversation_transfers(conv_id.clone(), 50)
+        .await
+        .expect("conv media");
+    assert_eq!(conv_media.len(), 8);
+
+    let search_hits = storage
+        .search_file_transfers("tr_done_1".to_string(), None, 10)
+        .await
+        .expect("search hidden transfer");
+    assert_eq!(search_hits.len(), 1);
+    assert_eq!(search_hits[0].0.transfer_id, "tr_done_1");
+
+    let direct = storage
+        .get_file_transfer("tr_done_1".to_string())
+        .await
+        .expect("get hidden transfer")
+        .expect("hidden transfer must still exist");
+    assert_eq!(direct.local_path, real_path);
 }
 
 #[tokio::test]
@@ -2927,7 +2959,7 @@ async fn schema_v2_to_v3_upgrade_backup_and_has_remote_copy_mappings() {
             )
         })
         .expect("cur version");
-    assert_eq!(cur_ver, 5);
+    assert_eq!(cur_ver, 6);
     assert_eq!(cur_ver, LATEST_SCHEMA_VERSION);
 
     let send_before = upgraded
@@ -3169,7 +3201,7 @@ async fn schema_v3_to_v4_migration_and_sort_ts_ordering() {
             Ok((ver, idx_count == 1))
         })
         .expect("verify schema v4");
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
     assert_eq!(ver, LATEST_SCHEMA_VERSION);
     assert!(has_sort_idx, "idx_msg_conv_sort index must exist");
 
@@ -3422,7 +3454,7 @@ async fn schema_v4_to_v5_hidden_conversations_auto_unhide_and_clear_keeps_group(
             )
         })
         .expect("read schema version");
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
     assert_eq!(ver, LATEST_SCHEMA_VERSION);
 
     let conv_initial = storage
@@ -3698,4 +3730,192 @@ async fn schema_v4_to_v5_hidden_conversations_auto_unhide_and_clear_keeps_group(
         std::fs::read(&downloaded_file).expect("disk file must survive clear"),
         b"keep-local-file-bytes"
     );
+}
+
+#[tokio::test]
+async fn schema_v6_migration_is_idempotent_with_preexisting_column() {
+    let tmp = TestDir::new("schema-v6-idempotent");
+    let db_path = tmp.path().join("limes.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw db");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            );",
+        )
+        .expect("create schema_migrations");
+        for &(ver, sql) in lm_storage::MIGRATIONS {
+            if ver <= 5 {
+                conn.execute_batch(sql).expect("apply v1..v5");
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 1000)",
+                    rusqlite::params![ver],
+                )
+                .expect("record ver");
+            }
+        }
+        // Simulate a DB where `hidden_in_center` column was already added manually before v6 row existed.
+        conn.execute_batch(
+            "ALTER TABLE file_transfers ADD COLUMN hidden_in_center INTEGER NOT NULL DEFAULT 0;",
+        )
+        .expect("pre-add hidden_in_center");
+    }
+
+    let storage = Storage::open(tmp.path()).expect("upgrade idempotently to v6");
+    let ver: i64 = storage
+        .db()
+        .with_reader(|conn| {
+            Ok(
+                conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .expect("read version");
+    assert_eq!(ver, 6);
+    assert_eq!(ver, LATEST_SCHEMA_VERSION);
+    assert!(storage.layout().burn_media_dir().is_dir());
+}
+
+#[tokio::test]
+async fn burn_messages_are_excluded_from_fts_masked_in_export_and_wiped_atomically() {
+    let tmp = TestDir::new("burn-fts-and-wipe");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+    let conv_id = "dm:u_secret_peer".to_string();
+    storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: conv_id.clone(),
+            conv_type: ConversationType::Dm,
+            title: "保密联系人".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 1000,
+            is_hidden: false,
+        })
+        .await
+        .expect("upsert conv");
+
+    let burn_extra = serde_json::json!({
+        "limes_burn": {
+            "ttl_secs": 30,
+            "revealed_at_ms": null,
+            "expires_at_ms": null,
+            "burned": false
+        }
+    })
+    .to_string();
+    let burned_extra = serde_json::json!({
+        "limes_burn": {
+            "ttl_secs": 30,
+            "revealed_at_ms": 1000,
+            "expires_at_ms": 31000,
+            "burned": true
+        }
+    })
+    .to_string();
+
+    storage
+        .insert_message(
+            MessageRecord {
+                msg_id: "m_burn_1".to_string(),
+                conv_id: conv_id.clone(),
+                sender_uid: "u_me".to_string(),
+                sender_did: "d_me".to_string(),
+                msg_type: MessageType::Text,
+                content: "机密招标底价TOKEN888".to_string(),
+                reply_to_id: None,
+                status: MessageStatus::Delivered,
+                created_at: 1000,
+                sort_ts: 1000,
+                extra_json: Some(burn_extra),
+            },
+            None,
+        )
+        .await
+        .expect("insert burn msg");
+
+    // 1. Plaintext must never be searchable via FTS5.
+    assert!(
+        storage
+            .search_messages("招标底价".to_string(), None, 20, 0)
+            .await
+            .expect("fts cn")
+            .is_empty()
+    );
+    assert!(
+        storage
+            .search_messages("TOKEN888".to_string(), None, 20, 0)
+            .await
+            .expect("fts en")
+            .is_empty()
+    );
+
+    // 2. Rebuilding FTS index must continue excluding unburned burn messages.
+    let rebuilt = storage
+        .db()
+        .with_writer_async(lm_storage::repo::rebuild_fts_index)
+        .await
+        .expect("rebuild fts");
+    assert_eq!(rebuilt, 0);
+
+    // 3. Readable export masks unburned burn plaintext.
+    let md_path = tmp.path().join("export_unburned.md");
+    storage
+        .export_conversation_readable(
+            conv_id.clone(),
+            0,
+            10_000,
+            480,
+            ReadableExportFormat::Markdown,
+            md_path.clone(),
+        )
+        .await
+        .expect("export md");
+    let md = std::fs::read_to_string(&md_path).expect("read md");
+    assert!(!md.contains("TOKEN888"));
+    assert!(md.contains("[阅后即焚消息]"));
+
+    // 4. Atomic burn wipes content, updates extra_json, and keeps message listed in list_burn_messages.
+    assert!(
+        storage
+            .burn_message_atomic("m_burn_1".to_string(), burned_extra)
+            .await
+            .expect("burn atomic")
+    );
+    let after = storage
+        .get_message("m_burn_1".to_string())
+        .await
+        .expect("get msg")
+        .expect("exists");
+    assert_eq!(after.content, "");
+    assert!(
+        after
+            .extra_json
+            .as_deref()
+            .is_some_and(|s| s.contains("\"burned\":true"))
+    );
+    let listed = storage
+        .list_burn_messages(Some(conv_id.clone()))
+        .await
+        .expect("list burn msgs");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].msg_id, "m_burn_1");
+
+    let md_after = tmp.path().join("export_burned.md");
+    storage
+        .export_conversation_readable(
+            conv_id,
+            0,
+            10_000,
+            480,
+            ReadableExportFormat::Markdown,
+            md_after.clone(),
+        )
+        .await
+        .expect("export burned md");
+    let md2 = std::fs::read_to_string(&md_after).expect("read md2");
+    assert!(md2.contains("[阅后即焚消息已销毁]"));
 }

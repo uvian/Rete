@@ -50,6 +50,7 @@ export function useChatComposer({
   pendingMention,
   onConsumePendingMention,
   onSendText,
+  onSendBurnText,
   onSendAckNotice,
   onSendSticker,
   onSaveDraftLocal,
@@ -71,6 +72,12 @@ export function useChatComposer({
     replyToId: string | null,
     mentions?: string[],
     mentionAll?: boolean,
+  ) => Promise<boolean>;
+  onSendBurnText: (
+    convId: string,
+    text: string,
+    ttlSecs: number,
+    replyToId: string | null,
   ) => Promise<boolean>;
   onSendAckNotice: (
     convId: string,
@@ -100,6 +107,8 @@ export function useChatComposer({
   const [resizingComposer, setResizingComposer] = useState(false);
   const [ackMode, setAckMode] = useState(false);
   const [ackTitle, setAckTitle] = useState("");
+  const [burnMode, setBurnMode] = useState(false);
+  const [burnTtlSecs, setBurnTtlSecs] = useState(30);
   const [pendingDropItems, setPendingDropItems] = useState<
     DroppedItemInfoDto[] | null
   >(null);
@@ -470,7 +479,14 @@ export function useChatComposer({
     setSending(true);
     let ok = false;
     try {
-      if (ackMode) {
+      if (burnMode && conversation.conv_type === "dm") {
+        ok = await onSendBurnText(
+          targetConvId,
+          trimmed,
+          burnTtlSecs,
+          replyTo?.msg_id ?? null,
+        );
+      } else if (ackMode) {
         await onSendAckNotice(
           targetConvId,
           ackTitle.trim(),
@@ -616,6 +632,11 @@ export function useChatComposer({
         e.preventDefault();
         setAckMode(false);
         setAckTitle("");
+        return;
+      }
+      if (burnMode) {
+        e.preventDefault();
+        setBurnMode(false);
         return;
       }
     }
@@ -899,6 +920,10 @@ export function useChatComposer({
     setAckMode,
     ackTitle,
     setAckTitle,
+    burnMode,
+    setBurnMode,
+    burnTtlSecs,
+    setBurnTtlSecs,
     pendingDropItems,
     setPendingDropItems,
     pendingPaste,

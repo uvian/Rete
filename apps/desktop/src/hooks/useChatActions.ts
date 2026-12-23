@@ -101,6 +101,7 @@ export function useChatActions({
         ack_card: null,
         poll_card: null,
         raffle_card: null,
+        burn_card: null,
         reply_to_id: replyToId,
         reply_preview: quotedTarget
           ? {
@@ -168,6 +169,156 @@ export function useChatActions({
     } catch (err) {
       notify(`发送消息失败：${String(err)}`, "error");
       return false;
+    }
+  };
+
+  const handleSendBurnText = async (
+    convId: string,
+    text: string,
+    ttlSecs: number,
+    replyToId: string | null,
+  ): Promise<boolean> => {
+    if (!convId.startsWith("dm:")) {
+      notify("阅后即焚仅支持单聊会话", "error");
+      return false;
+    }
+    if (!isTauriRuntime()) {
+      const msg: MessageDto = {
+        msg_id: `preview-burn-${Date.now()}`,
+        conv_id: convId,
+        sender_uid: snapshot?.self_profile.user_id ?? "self",
+        sender_did: "dev-self",
+        sender_name: snapshot?.self_profile.display_name ?? "我",
+        msg_type: "text",
+        content: text,
+        extra_json: JSON.stringify({
+          limes_burn: {
+            ttl_secs: ttlSecs,
+            revealed_at_ms: null,
+            expires_at_ms: null,
+            burned: false,
+          },
+        }),
+        sticker: null,
+        ack_card: null,
+        poll_card: null,
+        raffle_card: null,
+        burn_card: {
+          ttl_secs: ttlSecs,
+          revealed_at_ms: null,
+          expires_at_ms: null,
+          burned: false,
+          is_image: false,
+          media_mime: null,
+          media_size: null,
+        },
+        reply_to_id: replyToId,
+        reply_preview: null,
+        mentions: [],
+        mention_all: false,
+        status: "delivered",
+        created_at: Date.now(),
+        read_count: 0,
+        transfers: [],
+        reactions: [],
+      };
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [convId]: [...(prev[convId] ?? []), msg],
+      }));
+      return true;
+    }
+    try {
+      const uid = convId.slice(3);
+      const rep = await limesApi.sendBurnTextMessage(uid, text, ttlSecs, replyToId);
+      if (rep.offline_notice) {
+        setOfflineNoticesByUser((prev) => ({
+          ...prev,
+          [uid]: rep.offline_notice!,
+        }));
+      }
+      await refreshSnapshot();
+      await loadConversationMessages(convId, false);
+      return true;
+    } catch (err) {
+      notify(`发送阅后即焚消息失败：${String(err)}`, "error");
+      return false;
+    }
+  };
+
+  const handleSendBurnImages = async (
+    convId: string,
+    paths: string[],
+    ttlSecs: number,
+  ) => {
+    if (!convId.startsWith("dm:")) {
+      notify("阅后即焚仅支持单聊会话", "error");
+      return;
+    }
+    await runWithGuard(`send-burn-images:${convId}`, async () => {
+      try {
+        const uid = convId.slice(3);
+        for (const p of paths) {
+          await limesApi.sendBurnImageMessage(uid, p, ttlSecs, null);
+        }
+        await refreshSnapshot();
+        await loadConversationMessages(convId, false);
+      } catch (err) {
+        notify(`发送阅后即焚图片失败：${String(err)}`, "error");
+      }
+    });
+  };
+
+  const handleSendBurnPastedImage = async (
+    convId: string,
+    fileName: string,
+    bytes: number[],
+    ttlSecs: number,
+  ) => {
+    if (!convId.startsWith("dm:")) {
+      notify("阅后即焚仅支持单聊会话", "error");
+      return;
+    }
+    await runWithGuard(`send-burn-image:${convId}`, async () => {
+      try {
+        const uid = convId.slice(3);
+        await limesApi.sendBurnPastedImage(uid, fileName, bytes, ttlSecs);
+        await refreshSnapshot();
+        await loadConversationMessages(convId, false);
+      } catch (err) {
+        notify(`发送阅后即焚图片失败：${String(err)}`, "error");
+      }
+    });
+  };
+
+  const handleRevealBurn = async (msgId: string) => {
+    if (!isTauriRuntime()) {
+      if (!activeConvId) return;
+      const now = Date.now();
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [activeConvId]: (prev[activeConvId] ?? []).map((m) =>
+          m.msg_id === msgId && m.burn_card
+            ? {
+                ...m,
+                burn_card: {
+                  ...m.burn_card,
+                  revealed_at_ms: now,
+                  expires_at_ms: now + m.burn_card.ttl_secs * 1000,
+                },
+              }
+            : m,
+        ),
+      }));
+      return;
+    }
+    try {
+      await limesApi.revealBurnMessage(msgId);
+      if (activeConvIdRef.current) {
+        await loadConversationMessages(activeConvIdRef.current, false);
+      }
+    } catch (err) {
+      notify(`查看阅后即焚消息失败：${String(err)}`, "error");
     }
   };
 
@@ -687,6 +838,10 @@ export function useChatActions({
 
   return {
     handleSendText,
+    handleSendBurnText,
+    handleSendBurnImages,
+    handleSendBurnPastedImage,
+    handleRevealBurn,
     handleSendFiles,
     handleSendPastedImage,
     handleToggleReaction,

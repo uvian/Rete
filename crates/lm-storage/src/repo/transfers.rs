@@ -156,7 +156,8 @@ pub fn list_file_transfers_by_state(
         .collect())
 }
 
-/// Lists all file transfers joined with their owning message's `conv_id` (newest first).
+/// Lists all file transfers visible in Transfer Center joined with their owning message's
+/// `conv_id` (newest first). Soft-hidden rows (`hidden_in_center = 1`) are excluded.
 pub fn list_all_file_transfers_with_conv(
     conn: &Connection,
 ) -> Result<Vec<(FileTransferRecord, Option<String>)>, StorageError> {
@@ -166,6 +167,7 @@ pub fn list_all_file_transfers_with_conv(
                 ft.transferred, ft.state, ft.updated_at, ft.has_remote_copy, m.conv_id
          FROM file_transfers ft
          LEFT JOIN messages m ON m.msg_id = ft.msg_id
+         WHERE ft.hidden_in_center = 0
          ORDER BY ft.updated_at DESC",
     )?;
     collect_rows(stmt, [], |row| {
@@ -175,27 +177,30 @@ pub fn list_all_file_transfers_with_conv(
     })
 }
 
-/// Deletes a single ended (`done`, `failed`, or `canceled`) file transfer history row.
+/// Soft-hides a single ended (`done`, `failed`, or `canceled`) file transfer row from Transfer Center.
 ///
-/// Only removes the database record; never touches any file on disk or the parent message row.
+/// Never deletes the row, never touches any file on disk, and keeps chat images, file cards,
+/// conversation media libraries, global search, and multi-device on-demand pulls fully intact.
 pub fn delete_ended_file_transfer(
     conn: &Connection,
     transfer_id: &str,
 ) -> Result<bool, StorageError> {
     let changed = conn.execute(
-        "DELETE FROM file_transfers
+        "UPDATE file_transfers
+         SET hidden_in_center = 1
          WHERE transfer_id = ?1
-           AND state IN ('done', 'failed', 'canceled')",
+           AND state IN ('done', 'failed', 'canceled')
+           AND hidden_in_center = 0",
         params![transfer_id],
     )?;
     Ok(changed > 0)
 }
 
-/// Bulk-deletes ended file transfer history rows matching `states`.
+/// Bulk soft-hides ended file transfer rows matching `states` from Transfer Center.
 ///
 /// In-progress states (`pending_manual`, `queued`, `transferring`, `paused`) are always filtered
-/// out so active transfers can never be removed. Only removes database records; never deletes
-/// files on disk.
+/// out so active transfers can never be hidden. Never deletes rows or files on disk, keeping chat
+/// image bubbles and file cards intact.
 pub fn clear_ended_file_transfers(
     conn: &Connection,
     states: &[TransferState],
@@ -217,7 +222,9 @@ pub fn clear_ended_file_transfers(
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!("DELETE FROM file_transfers WHERE state IN ({placeholders})");
+    let sql = format!(
+        "UPDATE file_transfers SET hidden_in_center = 1 WHERE state IN ({placeholders}) AND hidden_in_center = 0"
+    );
     let changed = conn.execute(&sql, rusqlite::params_from_iter(allowed))?;
     Ok(changed)
 }

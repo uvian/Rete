@@ -517,6 +517,9 @@ impl LimesCore {
             }
         }
 
+        if delete_chat_history {
+            crate::burn::cleanup_burn_media_for_conv(&self.state, &dm_conv_id(&user_id)).await;
+        }
         let removed = self
             .state
             .storage

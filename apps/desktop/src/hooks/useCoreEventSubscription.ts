@@ -573,6 +573,39 @@ export function useCoreEventSubscription({
           }
           break;
         }
+        case "burn_state_updated": {
+          h.scheduleSnapshotRefresh();
+          if (ctx.activeConvIdRef.current === ev.conv_id) {
+            void h.loadConversationMessages(ev.conv_id, false);
+          }
+          break;
+        }
+        case "message_burned": {
+          // Immediately scrub plaintext & mark burned in memory before the async DB refresh returns.
+          ctx.setMessagesByConv((prev) => {
+            const list = prev[ev.conv_id];
+            if (!list) return prev;
+            let changed = false;
+            const next = list.map((m) => {
+              if (m.msg_id !== ev.msg_id) return m;
+              changed = true;
+              return {
+                ...m,
+                content: "",
+                extra_json: ev.extra_json,
+                burn_card: m.burn_card
+                  ? { ...m.burn_card, burned: true }
+                  : null,
+              };
+            });
+            return changed ? { ...prev, [ev.conv_id]: next } : prev;
+          });
+          h.scheduleSnapshotRefresh();
+          if (ctx.activeConvIdRef.current === ev.conv_id) {
+            void h.loadConversationMessages(ev.conv_id, false);
+          }
+          break;
+        }
         case "clipboard_history_updated": {
           void h.refreshClipboardHistory();
           break;

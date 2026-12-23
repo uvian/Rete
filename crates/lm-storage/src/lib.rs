@@ -612,6 +612,27 @@ impl Storage {
             .await
     }
 
+    pub async fn burn_message_atomic(
+        &self,
+        msg_id: String,
+        burned_extra_json: String,
+    ) -> Result<bool, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::burn_message_atomic(conn, &msg_id, &burned_extra_json)
+            })
+            .await
+    }
+
+    pub async fn list_burn_messages(
+        &self,
+        conv_id: Option<String>,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::list_burn_messages(conn, conv_id.as_deref()))
+            .await
+    }
+
     pub async fn delete_message(&self, msg_id: String) -> Result<bool, StorageError> {
         self.db
             .with_writer_async(move |conn| repo::delete_message(conn, &msg_id))

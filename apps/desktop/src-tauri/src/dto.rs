@@ -607,6 +607,17 @@ pub struct QuickPhraseDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BurnCardDto {
+    pub ttl_secs: u32,
+    pub revealed_at_ms: Option<i64>,
+    pub expires_at_ms: Option<i64>,
+    pub burned: bool,
+    pub is_image: bool,
+    pub media_mime: Option<String>,
+    pub media_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageDto {
     pub msg_id: String,
     pub conv_id: String,
@@ -620,6 +631,7 @@ pub struct MessageDto {
     pub ack_card: Option<AckNoticeCardDto>,
     pub poll_card: Option<PollCardDto>,
     pub raffle_card: Option<RaffleCardDto>,
+    pub burn_card: Option<BurnCardDto>,
     pub reply_to_id: Option<String>,
     pub reply_preview: Option<ReplyPreviewDto>,
     pub mentions: Vec<String>,
@@ -637,8 +649,9 @@ pub struct MessageDto {
 impl MessageDto {
     #[allow(clippy::too_many_arguments)]
     pub fn from_record(
-        rec: MessageRecord,
+        mut rec: MessageRecord,
         sender_name: String,
+        self_uid_hex: &str,
         read_count: usize,
         transfers: Vec<TransferDto>,
         reply_preview: Option<ReplyPreviewDto>,
@@ -648,6 +661,26 @@ impl MessageDto {
         raffle_card: Option<RaffleCardDto>,
         cas_dir: &std::path::Path,
     ) -> Self {
+        let burn_card = rec
+            .extra_json
+            .as_deref()
+            .and_then(lm_core::BurnExtra::parse)
+            .map(|b| BurnCardDto {
+                ttl_secs: b.ttl_secs,
+                revealed_at_ms: b.revealed_at_ms,
+                expires_at_ms: b.expires_at_ms,
+                burned: b.burned,
+                is_image: rec.msg_type == MessageType::Image,
+                media_mime: b.media_mime,
+                media_size: b.media_size,
+            });
+        // Defense-in-depth: never send burned or unrevealed receiver plaintext over IPC.
+        if let Some(ref burn) = burn_card {
+            let is_self = rec.sender_uid.eq_ignore_ascii_case(self_uid_hex);
+            if burn.burned || (!is_self && burn.revealed_at_ms.is_none()) {
+                rec.content.clear();
+            }
+        }
         let sticker = rec
             .extra_json
             .as_deref()
@@ -686,6 +719,7 @@ impl MessageDto {
             ack_card,
             poll_card,
             raffle_card,
+            burn_card,
             reply_to_id: rec.reply_to_id,
             reply_preview,
             mentions,

@@ -15,6 +15,7 @@ import type { LightboxImageItem } from "../ImageLightbox";
 import { Avatar } from "../ui/Avatar";
 import { EmojiGlyph, EmojiText } from "../ui/EmojiGlyph";
 import { Tooltip } from "../ui/Tooltip";
+import { BurnMessageCard } from "./BurnMessageCard";
 import {
   BubbleMetaFooter,
   FileTransferCard,
@@ -86,6 +87,8 @@ interface ChatMessageRowProps {
   onRevealBlindBoxRaffle: (msgId: string) => Promise<void>;
   onMediaLoaded: (msgId: string) => void;
   onOpenLightbox: (index: number) => void;
+  onRevealBurn: (msgId: string) => Promise<void>;
+  onOpenBurnLightbox: (msgId: string) => void;
   onOpenFile: (path: string) => Promise<void>;
   onRevealFile: (path: string) => Promise<void>;
   onRunTransferAction: (
@@ -143,6 +146,8 @@ export function ChatMessageRow({
   onRevealBlindBoxRaffle,
   onMediaLoaded,
   onOpenLightbox,
+  onRevealBurn,
+  onOpenBurnLightbox,
   onOpenFile,
   onRevealFile,
   onRunTransferAction,
@@ -303,7 +308,23 @@ export function ChatMessageRow({
                 : "w-fit"
             }`}
           >
-            {msg.ack_card ? (
+            {msg.burn_card ? (
+              <BurnMessageCard
+                msg={msg}
+                burn={msg.burn_card}
+                isSelf={isSelf}
+                showTail={!groupedWithPrev}
+                radiusClass={getBubbleRadiusClass(
+                  isSelf,
+                  groupedWithPrev,
+                  groupedWithNext,
+                )}
+                metaFooter={renderMetaFooter("card")}
+                onRevealBurn={onRevealBurn}
+                onOpenBurnLightbox={onOpenBurnLightbox}
+                onMediaLoaded={onMediaLoaded}
+              />
+            ) : msg.ack_card ? (
               <div
                 className={`flex min-w-0 max-w-full flex-col ${
                   isSelf ? "items-end" : "items-start"
@@ -582,6 +603,7 @@ export function ChatMessageRow({
             )}
 
             {/* Minimalist hover quick-reaction circular button outside bubble corner (never squeezes layout) */}
+            {!msg.burn_card ? (
             <button
               type="button"
               onClick={(e) => {
@@ -606,6 +628,7 @@ export function ChatMessageRow({
             >
               <SmilePlus size={13} strokeWidth={1.75} />
             </button>
+            ) : null}
           </div>
         </div>
 

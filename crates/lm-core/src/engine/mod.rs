@@ -38,7 +38,7 @@ use lm_net::{
     RawIpv4Interface, RelayStats, Route, RouteEvent, SendFileRequest,
 };
 use lm_proto::{
-    CAP_ALLOW_RELAY, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP,
+    BurnRevealSync, CAP_ALLOW_RELAY, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP,
     CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_ON_DEMAND_FILE_PULL, CAP_PRIMARY_DEVICE, CAP_REACTIONS,
     CAP_SHARE_ACTIVE, CAP_SHARE_CABINET, CAP_SIGNED_UPDATE, CAP_UPDATE_SEEDER, CardAction,
     CardActionKind, ChatMessage, ClipboardPayload, ClipboardSync, ClockSourceKind, ControlFrame,
@@ -68,6 +68,14 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
+use crate::burn::{
+    BURN_IMAGE_PLACEHOLDER, BurnExtra, BurnImageWireEnvelope, BurnTextWireEnvelope,
+    MAX_BURN_IMAGE_INPUT_BYTES, MAX_BURN_IMAGE_WIRE_BYTES, broadcast_burn_reveal_sync,
+    burn_message_now, cleanup_burn_media_for_conv, cleanup_burn_media_for_message,
+    detect_burn_image_mime, is_burn_eligible_conv_id, remove_burn_media_if_safe,
+    scan_and_schedule_pending_burns, schedule_burn_deadline, spawn_burn_reaper_task,
+    sync_pending_burn_states_to_peer, validate_burn_ttl, write_burn_media_atomic,
+};
 use crate::clock::{
     CLOCK_PROBE_SAMPLES, CLOCK_PROBE_TIMEOUT_MS, ClockPeerInput, ClockProbeReport, ClockSample,
     LocalClockAuthority, MAX_ACCEPTABLE_RTT_MS, PeerClockMeasurement, aggregate_peer_samples,
@@ -128,6 +136,7 @@ pub struct LimesCore {
     net_event_task: Option<tokio::task::JoinHandle<()>>,
     outbox_task: Option<tokio::task::JoinHandle<()>>,
     send_queue_task: Option<tokio::task::JoinHandle<()>>,
+    burn_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Scope for bulk-clearing ended file transfer history records.
@@ -334,6 +343,7 @@ impl LimesCore {
             authorized_pulls: Mutex::new(HashMap::new()),
             active_transfer_stops: Mutex::new(HashMap::new()),
             canceled_transfers: Mutex::new(HashSet::new()),
+            burn_deadlines: Mutex::new(HashMap::new()),
             raffle_lock: tokio::sync::Mutex::new(()),
             update_manager: Mutex::new(update_mgr),
             share_manager: Mutex::new(share_mgr),
@@ -450,8 +460,12 @@ impl LimesCore {
             config.outbox_sweep_interval,
             shutdown_rx.clone(),
         );
+        // Destroy any burn-after-reading messages that expired while offline before launching UI.
+        scan_and_schedule_pending_burns(&state).await;
+
         let send_queue_task =
-            spawn_send_queue_worker(Arc::clone(&state), send_queue_rx, shutdown_rx);
+            spawn_send_queue_worker(Arc::clone(&state), send_queue_rx, shutdown_rx.clone());
+        let burn_task = spawn_burn_reaper_task(Arc::clone(&state), shutdown_rx);
 
         // Warm cached file counts/sizes for persisted Shared Cabinets off the async runtime.
         if !limes_cfg.share.cabinets.is_empty() {
@@ -474,6 +488,7 @@ impl LimesCore {
             net_event_task: Some(net_event_task),
             outbox_task: Some(outbox_task),
             send_queue_task: Some(send_queue_task),
+            burn_task: Some(burn_task),
         })
     }
 
@@ -708,6 +723,9 @@ impl LimesCore {
             let _ = h.await;
         }
         if let Some(h) = self.send_queue_task.take() {
+            let _ = h.await;
+        }
+        if let Some(h) = self.burn_task.take() {
             let _ = h.await;
         }
         self.state.clear_transient_transfer_state();
@@ -1276,6 +1294,14 @@ pub(super) fn on_peer_device_online(
         let st = Arc::clone(state);
         tokio::spawn(async move {
             let _ = query_peer_share_meta(&st, peer_did).await;
+        });
+    }
+
+    // 2d. Converge any revealed/expired burn-after-reading countdown states with reconnected peer.
+    {
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            sync_pending_burn_states_to_peer(st, peer_uid, peer_did).await;
         });
     }
 

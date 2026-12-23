@@ -559,11 +559,11 @@ pub fn merge_backup_sync(
                 "INSERT OR IGNORE INTO main.file_transfers (
                     transfer_id, msg_id, direction, peer_did, file_name, rel_path,
                     total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
-                    transferred, state, updated_at, has_remote_copy
+                    transferred, state, updated_at, has_remote_copy, hidden_in_center
                  )
                  SELECT transfer_id, msg_id, direction, peer_did, file_name, rel_path,
                         total_size, chunk_size, blake3_hash, local_path, chunk_bitmap,
-                        transferred, state, updated_at, has_remote_copy
+                        transferred, state, updated_at, has_remote_copy, hidden_in_center
                  FROM src.file_transfers",
                 [],
             )?;
@@ -736,7 +736,12 @@ pub fn export_conversation_readable_sync(
                     .get(&msg.sender_uid)
                     .map(String::as_str)
                     .unwrap_or(&msg.sender_uid);
-                let body = format_message_body(msg.msg_type, &msg.content, msg.status);
+                let body = format_message_body(
+                    msg.msg_type,
+                    &msg.content,
+                    msg.status,
+                    msg.extra_json.as_deref(),
+                );
                 out.push_str(&format!("### [{ts}] {sender}\n\n{body}\n\n"));
             }
         }
@@ -749,7 +754,12 @@ pub fn export_conversation_readable_sync(
                     .get(&msg.sender_uid)
                     .map(String::as_str)
                     .unwrap_or(&msg.sender_uid);
-                let body = format_message_body(msg.msg_type, &msg.content, msg.status);
+                let body = format_message_body(
+                    msg.msg_type,
+                    &msg.content,
+                    msg.status,
+                    msg.extra_json.as_deref(),
+                );
                 out.push_str(&format!("[{ts}] {sender}: {body}\n"));
             }
         }
@@ -763,9 +773,23 @@ fn format_message_body(
     msg_type: MessageType,
     content: &str,
     status: crate::models::MessageStatus,
+    extra_json: Option<&str>,
 ) -> String {
     if status == crate::models::MessageStatus::Recalled {
         return "[消息已撤回]".to_string();
+    }
+    if let Some(raw) = extra_json
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
+        && let Some(burn) = val.get("limes_burn").and_then(|v| v.as_object())
+    {
+        if burn.get("burned").and_then(|v| v.as_bool()) == Some(true) {
+            return "[阅后即焚消息已销毁]".to_string();
+        }
+        return if msg_type == MessageType::Image {
+            "[阅后即焚图片]".to_string()
+        } else {
+            "[阅后即焚消息]".to_string()
+        };
     }
     match msg_type {
         MessageType::Text | MessageType::System => content.to_string(),

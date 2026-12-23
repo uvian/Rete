@@ -32,9 +32,9 @@ use lm_storage::DeviceRecord;
 use tracing::{info, warn};
 
 use self::chat::{
-    handle_incoming_card_action, handle_incoming_chat, handle_incoming_nudge,
-    handle_incoming_raffle_action, handle_incoming_reaction, handle_incoming_read_receipt,
-    handle_incoming_recall,
+    handle_incoming_burn_reveal_sync, handle_incoming_card_action, handle_incoming_chat,
+    handle_incoming_nudge, handle_incoming_raffle_action, handle_incoming_reaction,
+    handle_incoming_read_receipt, handle_incoming_recall,
 };
 use self::file_sync::{
     handle_incoming_file_pull_request, handle_incoming_file_transfer_claim_sync,
@@ -213,6 +213,10 @@ pub(super) async fn handle_control_frame(
         }
         ControlFrame::FileTransferClaimSync(claim) => {
             handle_incoming_file_transfer_claim_sync(state, peer, claim).await;
+            None
+        }
+        ControlFrame::BurnRevealSync(sync) => {
+            handle_incoming_burn_reveal_sync(state, peer, sync).await;
             None
         }
         ControlFrame::Hello(_)

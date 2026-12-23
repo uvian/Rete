@@ -131,6 +131,9 @@ pub(super) fn message_preview_text(msg: &MessageRecord) -> String {
     if msg.status == MessageStatus::Recalled {
         return "[消息已撤回]".to_string();
     }
+    if let Some(burn_label) = lm_core::burn_preview_text(msg) {
+        return burn_label.to_string();
+    }
     if let Some(extra) = msg
         .extra_json
         .as_deref()
@@ -300,6 +303,9 @@ pub(crate) fn format_reply_summary(msg: &MessageRecord) -> (String, Option<Strin
     if msg.status == MessageStatus::Recalled {
         return ("原消息已撤回".to_string(), None);
     }
+    if let Some(burn_label) = lm_core::burn_preview_text(msg) {
+        return (burn_label.to_string(), None);
+    }
     if let Some(extra) = msg
         .extra_json
         .as_deref()
@@ -437,7 +443,9 @@ pub(super) async fn resolve_reply_preview(
 
     let mut image_path = None;
     let mut resolved_msg_type = quoted.msg_type;
+    let is_burn = lm_core::burn_preview_text(quoted).is_some();
     if !is_recalled
+        && !is_burn
         && matches!(
             quoted.msg_type,
             MessageType::Image | MessageType::File | MessageType::Folder
@@ -965,6 +973,7 @@ pub(crate) async fn hydrate_messages(
         out.push(MessageDto::from_record(
             rec,
             sender_name,
+            &self_uid_hex,
             read_count,
             transfers,
             reply_preview,

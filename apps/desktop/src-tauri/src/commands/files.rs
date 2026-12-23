@@ -705,6 +705,11 @@ pub(crate) async fn load_image_thumbnail_data_url(
     p: PathBuf,
     max_dim: u32,
 ) -> Result<String, String> {
+    // Defense-in-depth: never generate or persist disk/RAM thumbnails for burn-after-reading media.
+    let burn_dir = state.data_dir.join("burn_media");
+    if p.starts_with(&burn_dir) {
+        return Err("阅后即焚图片不支持生成缩略图缓存".to_string());
+    }
     let dim = max_dim.clamp(64, 1024);
     let path_display = p.to_string_lossy().into_owned();
     let meta = tokio::fs::metadata(&p)

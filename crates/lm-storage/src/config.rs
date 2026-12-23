@@ -84,7 +84,11 @@ impl DataDirLayout {
         self.root.join("updates")
     }
 
-    /// Creates `<DataDir>` and all standard subdirectories (`cas/`, `RecvFiles/`, `logs/`, `wallpapers/`, `updates/`).
+    pub fn burn_media_dir(&self) -> PathBuf {
+        self.root.join("burn_media")
+    }
+
+    /// Creates `<DataDir>` and all standard subdirectories (`cas/`, `RecvFiles/`, `logs/`, `wallpapers/`, `updates/`, `burn_media/`).
     pub fn ensure_dirs(&self) -> Result<(), StorageError> {
         std::fs::create_dir_all(&self.root)?;
         std::fs::create_dir_all(self.cas_dir())?;
@@ -92,6 +96,7 @@ impl DataDirLayout {
         std::fs::create_dir_all(self.logs_dir())?;
         std::fs::create_dir_all(self.wallpapers_dir())?;
         std::fs::create_dir_all(self.updates_dir())?;
+        std::fs::create_dir_all(self.burn_media_dir())?;
         Ok(())
     }
 }

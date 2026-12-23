@@ -27,6 +27,8 @@ export interface LightboxImageItem {
   fileName: string;
   localPath: string;
   casHash?: string;
+  burnMsgId?: string;
+  expiresAtMs?: number | null;
   src?: string;
 }
 
@@ -81,7 +83,13 @@ export function ImageLightbox({
   const current = items[index];
   const currentPath = current?.localPath ?? "";
   const currentCasHash = current?.casHash ?? "";
-  const cacheKey = currentCasHash ? `cas:${currentCasHash}` : currentPath;
+  const currentBurnMsgId = current?.burnMsgId ?? "";
+  const isBurnItem = Boolean(currentBurnMsgId);
+  const cacheKey = currentBurnMsgId
+    ? `burn:${currentBurnMsgId}`
+    : currentCasHash
+      ? `cas:${currentCasHash}`
+      : currentPath;
   const activeSrc =
     (cacheKey ? fullSrcMap[cacheKey] : undefined) || current?.src || "";
 
@@ -106,11 +114,13 @@ export function ImageLightbox({
     if (requestedKeysRef.current.has(cacheKey)) return;
     requestedKeysRef.current.add(cacheKey);
     let active = true;
-    const loader = currentCasHash
-      ? limesApi.readCasMediaByHash(currentCasHash)
-      : currentPath
-        ? limesApi.readImagePreview(currentPath)
-        : Promise.resolve(null);
+    const loader = currentBurnMsgId
+      ? limesApi.readBurnImage(currentBurnMsgId)
+      : currentCasHash
+        ? limesApi.readCasMediaByHash(currentCasHash)
+        : currentPath
+          ? limesApi.readImagePreview(currentPath)
+          : Promise.resolve(null);
     void loader
       .then((dataUrl) => {
         if (active && dataUrl) {
@@ -119,11 +129,28 @@ export function ImageLightbox({
       })
       .catch(() => {
         requestedKeysRef.current.delete(cacheKey);
+        if (active && currentBurnMsgId) {
+          onClose();
+        }
       });
     return () => {
       active = false;
     };
-  }, [cacheKey, currentCasHash, currentPath]);
+  }, [cacheKey, currentBurnMsgId, currentCasHash, currentPath, onClose]);
+
+  useEffect(() => {
+    const exp = current?.expiresAtMs;
+    if (!currentBurnMsgId || !exp) return;
+    const rem = exp - Date.now();
+    if (rem <= 0) {
+      onClose();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      onClose();
+    }, rem);
+    return () => window.clearTimeout(timer);
+  }, [currentBurnMsgId, current?.expiresAtMs, onClose]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -367,87 +394,95 @@ export function ImageLightbox({
             </button>
           </Tooltip>
 
-          <div className="mx-1 h-4 w-px bg-slate-700" />
+          {!isBurnItem ? (
+            <>
+              <div className="mx-1 h-4 w-px bg-slate-700" />
 
-          <Tooltip label="一键复制图片" side="bottom">
-            <button
-              type="button"
-              onClick={() => void handleCopy()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 lg:px-2.5"
-              aria-label="复制图片"
-            >
-              <Copy size={15} strokeWidth={1.75} />
-              <span className="hidden lg:inline">复制</span>
-            </button>
-          </Tooltip>
-          {current.localPath ? (
-            <Tooltip label="另存为本地文件" side="bottom">
-              <button
-                type="button"
-                onClick={() => void handleSaveAs()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 lg:px-2.5"
-                aria-label="另存为"
-              >
-                <Download size={15} strokeWidth={1.75} />
-                <span className="hidden lg:inline">另存为</span>
-              </button>
-            </Tooltip>
-          ) : null}
-          {current.localPath && onRevealFile ? (
-            <Tooltip label="在文件夹中显示" side="bottom">
-              <button
-                type="button"
-                onClick={() => void onRevealFile(current.localPath)}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 lg:px-2.5"
-                aria-label="定位文件"
-              >
-                <FolderSearch size={15} strokeWidth={1.75} />
-                <span className="hidden lg:inline">定位文件</span>
-              </button>
-            </Tooltip>
-          ) : null}
+              <Tooltip label="一键复制图片" side="bottom">
+                <button
+                  type="button"
+                  onClick={() => void handleCopy()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 lg:px-2.5"
+                  aria-label="复制图片"
+                >
+                  <Copy size={15} strokeWidth={1.75} />
+                  <span className="hidden lg:inline">复制</span>
+                </button>
+              </Tooltip>
+              {current.localPath ? (
+                <Tooltip label="另存为本地文件" side="bottom">
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveAs()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 lg:px-2.5"
+                    aria-label="另存为"
+                  >
+                    <Download size={15} strokeWidth={1.75} />
+                    <span className="hidden lg:inline">另存为</span>
+                  </button>
+                </Tooltip>
+              ) : null}
+              {current.localPath && onRevealFile ? (
+                <Tooltip label="在文件夹中显示" side="bottom">
+                  <button
+                    type="button"
+                    onClick={() => void onRevealFile(current.localPath)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 lg:px-2.5"
+                    aria-label="定位文件"
+                  >
+                    <FolderSearch size={15} strokeWidth={1.75} />
+                    <span className="hidden lg:inline">定位文件</span>
+                  </button>
+                </Tooltip>
+              ) : null}
 
-          <div className="mx-1 h-4 w-px bg-slate-700" />
+              <div className="mx-1 h-4 w-px bg-slate-700" />
 
-          <Tooltip label="将图片钉在桌面置顶（滚轮缩放 / Ctrl+滚轮透明度）" side="bottom">
-            <button
-              type="button"
-              onClick={() => void handlePinToScreen()}
-              className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-white"
-              aria-label="贴图"
-            >
-              <Pin size={14} strokeWidth={1.75} />
-              <span className="hidden lg:inline">贴图</span>
-            </button>
-          </Tooltip>
-          <Tooltip label="识别图片中的文字" side="bottom">
-            <button
-              type="button"
-              onClick={() => {
-                const req: OcrTargetRequest = current.casHash
-                  ? {
-                      fileName: current.fileName,
-                      casHash: current.casHash,
-                      previewSrc: activeSrc || null,
+              <Tooltip label="将图片钉在桌面置顶（滚轮缩放 / Ctrl+滚轮透明度）" side="bottom">
+                <button
+                  type="button"
+                  onClick={() => void handlePinToScreen()}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-white"
+                  aria-label="贴图"
+                >
+                  <Pin size={14} strokeWidth={1.75} />
+                  <span className="hidden lg:inline">贴图</span>
+                </button>
+              </Tooltip>
+              <Tooltip label="识别图片中的文字" side="bottom">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const req: OcrTargetRequest = current.casHash
+                      ? {
+                          fileName: current.fileName,
+                          casHash: current.casHash,
+                          previewSrc: activeSrc || null,
+                        }
+                      : {
+                          fileName: current.fileName,
+                          localPath: current.localPath,
+                          previewSrc: activeSrc || null,
+                        };
+                    if (onRequestOcr) {
+                      onRequestOcr(req);
+                    } else {
+                      setLocalOcrTarget(req);
                     }
-                  : {
-                      fileName: current.fileName,
-                      localPath: current.localPath,
-                      previewSrc: activeSrc || null,
-                    };
-                if (onRequestOcr) {
-                  onRequestOcr(req);
-                } else {
-                  setLocalOcrTarget(req);
-                }
-              }}
-              className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-white"
-              aria-label="识别文字"
-            >
-              <ScanText size={14} strokeWidth={1.75} />
-              <span className="hidden lg:inline">识别文字</span>
-            </button>
-          </Tooltip>
+                  }}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-white"
+                  aria-label="识别文字"
+                >
+                  <ScanText size={14} strokeWidth={1.75} />
+                  <span className="hidden lg:inline">识别文字</span>
+                </button>
+              </Tooltip>
+            </>
+          ) : (
+            <span className="ml-2 rounded-full bg-amber-500/20 px-2.5 py-0.5 text-[11px] font-medium text-amber-300">
+              阅后即焚 · 禁止导出
+            </span>
+          )}
 
           <div className="mx-1 h-4 w-px bg-slate-700" />
 

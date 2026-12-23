@@ -889,6 +889,10 @@ export function App() {
                   showBackButton={isCompact}
                   onBack={() => setCompactView("list")}
                   onSendText={chatActions.handleSendText}
+                  onSendBurnText={chatActions.handleSendBurnText}
+                  onSendBurnImages={chatActions.handleSendBurnImages}
+                  onSendBurnPastedImage={chatActions.handleSendBurnPastedImage}
+                  onRevealBurn={chatActions.handleRevealBurn}
                   onSendAckNotice={collabActions.handleSendAckNotice}
                   onSendPollCard={collabActions.handleSendPollCard}
                   onConfirmAck={collabActions.handleConfirmAck}

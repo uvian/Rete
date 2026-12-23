@@ -72,6 +72,36 @@ export function buildMessageContextMenuGroups({
   if (!conversation || !contextMenuMsg || !msgContextMenu) return [];
   const msg = contextMenuMsg;
   const isSelf = msg.sender_uid === selfUserId;
+  // Burn-after-reading messages strictly prohibit reply, copy, forward, save-as, OCR, or reveal.
+  if (msg.burn_card) {
+    const groups: ContextMenuGroup[] = [];
+    if (isSelf && !msg.burn_card.burned && msg.status !== "recalled") {
+      groups.push({
+        id: "msg-lifecycle",
+        items: [
+          {
+            id: "recall",
+            label: "撤回",
+            icon: Undo2,
+            onSelect: () => void onRecallMessage(msg.msg_id),
+          },
+        ],
+      });
+    }
+    groups.push({
+      id: "msg-danger",
+      items: [
+        {
+          id: "delete",
+          label: "删除",
+          icon: Trash2,
+          danger: true,
+          onSelect: () => void onDeleteMessage(msg.msg_id),
+        },
+      ],
+    });
+    return groups;
+  }
   const hasSelection = msgContextMenu.selectedText.length > 0;
   const mediaTarget = resolveMessageMediaTarget(
     msg,

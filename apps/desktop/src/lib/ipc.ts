@@ -379,6 +379,56 @@ export const limesApi = {
     return invoke<string>("send_nudge", { targetUserId, convId, message });
   },
 
+  sendBurnTextMessage(
+    targetUserId: string,
+    text: string,
+    ttlSecs: number,
+    replyToId: string | null = null,
+  ): Promise<SendMessageReport> {
+    return invoke<SendMessageReport>("send_burn_text_message", {
+      targetUserId,
+      text,
+      ttlSecs,
+      replyToId,
+    });
+  },
+
+  sendBurnImageMessage(
+    targetUserId: string,
+    filePath: string,
+    ttlSecs: number,
+    replyToId: string | null = null,
+  ): Promise<SendMessageReport> {
+    return invoke<SendMessageReport>("send_burn_image_message", {
+      targetUserId,
+      filePath,
+      ttlSecs,
+      replyToId,
+    });
+  },
+
+  sendBurnPastedImage(
+    targetUserId: string,
+    fileName: string,
+    bytes: number[],
+    ttlSecs: number,
+  ): Promise<SendMessageReport> {
+    return invoke<SendMessageReport>("send_burn_pasted_image", {
+      targetUserId,
+      fileName,
+      bytes,
+      ttlSecs,
+    });
+  },
+
+  revealBurnMessage(msgId: string): Promise<string> {
+    return invoke<string>("reveal_burn_message", { msgId });
+  },
+
+  readBurnImage(msgId: string): Promise<string> {
+    return invoke<string>("read_burn_image", { msgId });
+  },
+
   // --- Fix-4: Telegram-Style Reactions & Offline Custom Sticker Library ---
 
   toggleMessageReaction(msgId: string, emoji: string): Promise<boolean> {

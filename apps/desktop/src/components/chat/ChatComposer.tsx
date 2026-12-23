@@ -11,6 +11,7 @@ import {
   ClipboardCheck,
   Dices,
   FileText,
+  Flame,
   Folder,
   FolderUp,
   Image as ImageIcon,
@@ -30,6 +31,7 @@ import {
   buildReplyPreviewFromMessage,
   type PendingPasteImage,
 } from "./chatHelpers";
+import { BURN_TTL_OPTIONS, formatBurnTtl } from "./BurnMessageCard";
 import type { MentionCandidate } from "./mentionHelpers";
 import { MentionPopover } from "./MentionPopover";
 
@@ -40,6 +42,8 @@ interface ChatComposerProps {
   replyTo: MessageDto | null;
   ackMode: boolean;
   ackTitle: string;
+  burnMode: boolean;
+  burnTtlSecs: number;
   sending: boolean;
   composerHeight: number;
   resizingComposer: boolean;
@@ -80,6 +84,9 @@ interface ChatComposerProps {
   onToggleAckMode: () => void;
   onAckTitleChange: (next: string) => void;
   onExitAckMode: () => void;
+  onToggleBurnMode: () => void;
+  onBurnTtlChange: (secs: number) => void;
+  onExitBurnMode: () => void;
   onStartScreenshot: (hideMain: boolean) => void;
 }
 
@@ -90,6 +97,8 @@ export function ChatComposer({
   replyTo,
   ackMode,
   ackTitle,
+  burnMode,
+  burnTtlSecs,
   sending,
   composerHeight,
   resizingComposer,
@@ -130,6 +139,9 @@ export function ChatComposer({
   onToggleAckMode,
   onAckTitleChange,
   onExitAckMode,
+  onToggleBurnMode,
+  onBurnTtlChange,
+  onExitBurnMode,
   onStartScreenshot,
 }: ChatComposerProps) {
   return (
@@ -398,6 +410,23 @@ export function ChatComposer({
               </button>
             </Tooltip>
 
+            {conversation.conv_type === "dm" ? (
+              <Tooltip label="阅后即焚" side="top">
+                <button
+                  type="button"
+                  onClick={onToggleBurnMode}
+                  className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition ${
+                    burnMode
+                      ? "bg-amber-500/15 text-amber-600 dark:bg-amber-400/20 dark:text-amber-300"
+                      : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                  }`}
+                  aria-label="阅后即焚"
+                >
+                  <Flame size={16} strokeWidth={1.75} />
+                </button>
+              </Tooltip>
+            ) : null}
+
             <Tooltip
               label="屏幕截图（Shift+点击隐藏主窗）"
               shortcut="Ctrl+Alt+A"
@@ -418,6 +447,40 @@ export function ChatComposer({
             </Tooltip>
           </div>
         </div>
+
+        {/* Optional Single-Chat Burn-After-Reading Mode Strip */}
+        {burnMode && conversation.conv_type === "dm" ? (
+          <div className="flex flex-wrap items-center gap-2 border-y border-amber-500/20 bg-amber-50/90 px-4 py-1.5 text-xs dark:border-amber-400/20 dark:bg-amber-950/35">
+            <span className="inline-flex shrink-0 items-center gap-1 font-medium text-amber-700 dark:text-amber-300">
+              <Flame size={13} strokeWidth={1.75} />
+              阅后即焚已开启 · 查看后 {formatBurnTtl(burnTtlSecs)} 销毁
+            </span>
+            <div className="flex items-center gap-1">
+              {BURN_TTL_OPTIONS.map((opt) => (
+                <button
+                  key={opt.secs}
+                  type="button"
+                  onClick={() => onBurnTtlChange(opt.secs)}
+                  className={`inline-flex h-5 items-center rounded-full px-2 text-[11px] font-medium transition ${
+                    burnTtlSecs === opt.secs
+                      ? "bg-amber-500 text-white shadow-2xs dark:bg-amber-400 dark:text-amber-950"
+                      : "bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:bg-amber-400/10 dark:text-amber-200 dark:hover:bg-amber-400/20"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={onExitBurnMode}
+              className="ml-auto inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-amber-700/75 hover:bg-amber-500/15 hover:text-amber-900 dark:text-amber-300/75 dark:hover:bg-amber-400/15 dark:hover:text-amber-100"
+              aria-label="关闭阅后即焚模式"
+            >
+              <X size={12} strokeWidth={1.75} />
+            </button>
+          </div>
+        ) : null}
 
         {/* Optional Strong-Ack Mode Strip */}
         {ackMode ? (
@@ -481,9 +544,11 @@ export function ChatComposer({
               fontSize: "var(--lm-chat-font-size)",
             }}
             placeholder={
-              ackMode
-                ? `输入需要「${conversation.title}」确认收到的通知正文...`
-                : `发送给 ${conversation.title}...`
+              burnMode && conversation.conv_type === "dm"
+                ? `输入阅后即焚消息（查看后 ${formatBurnTtl(burnTtlSecs)} 销毁）...`
+                : ackMode
+                  ? `输入需要「${conversation.title}」确认收到的通知正文...`
+                  : `发送给 ${conversation.title}...`
             }
             className="w-full resize-none border-0 bg-transparent p-0 leading-relaxed text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:outline-none"
           />
@@ -495,9 +560,17 @@ export function ChatComposer({
             type="button"
             disabled={sending || !inputText.trim()}
             onClick={() => void onSubmit()}
-            className="inline-flex h-7 shrink-0 items-center justify-center whitespace-nowrap rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
+            className={`inline-flex h-7 shrink-0 items-center justify-center whitespace-nowrap rounded-md px-4 text-xs font-medium transition ${
+              burnMode && conversation.conv_type === "dm"
+                ? "bg-amber-600 text-white hover:bg-amber-700 disabled:bg-amber-500/20 disabled:text-amber-900/75 dark:bg-amber-400 dark:text-amber-950 dark:hover:bg-amber-300 dark:disabled:bg-amber-400/20 dark:disabled:text-amber-200/80"
+                : "bg-[var(--lm-brand)] text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-40"
+            }`}
           >
-            {ackMode ? "发送确认通知" : "发送"}
+            {burnMode && conversation.conv_type === "dm"
+              ? "焚烧发送"
+              : ackMode
+                ? "发送确认通知"
+                : "发送"}
           </button>
         </div>
       </footer>

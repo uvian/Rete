@@ -18,12 +18,12 @@ pub use codec::{
     encode_postcard, encode_udp_datagram,
 };
 pub use control::{
-    CardAction, CardActionKind, ChatMessage, ControlFrame, ControlHello, ControlHelloAck,
-    DeliveryAck, FilePullRequest, FilePullResponse, FileTransferClaimSync, FileTransferMetaItem,
-    FileTransferMetaSync, GroupAnnouncement, GroupMetaSync, HandshakeRejectReason, MessageKind,
-    MessageReaction, MessageRecall, MultiDeviceFileMode, MultiDeviceFilePolicySync, NudgeAck,
-    NudgeAckStatus, NudgeFrame, ProfileRequest, ProfileSync, RaffleAction, RaffleActionKind,
-    ReadReceipt, SyncBatch, SyncRequest, SyncScope,
+    BurnRevealSync, CardAction, CardActionKind, ChatMessage, ControlFrame, ControlHello,
+    ControlHelloAck, DeliveryAck, FilePullRequest, FilePullResponse, FileTransferClaimSync,
+    FileTransferMetaItem, FileTransferMetaSync, GroupAnnouncement, GroupMetaSync,
+    HandshakeRejectReason, MessageKind, MessageReaction, MessageRecall, MultiDeviceFileMode,
+    MultiDeviceFilePolicySync, NudgeAck, NudgeAckStatus, NudgeFrame, ProfileRequest, ProfileSync,
+    RaffleAction, RaffleActionKind, ReadReceipt, SyncBatch, SyncRequest, SyncScope,
 };
 pub use discovery::{BridgeGossip, DiscoveryBeacon, RemotePeerSummary, UdpDatagram, UdpPacketType};
 pub use ephemeral::{
@@ -167,6 +167,8 @@ pub const CAP_PRIMARY_DEVICE: u32 = 1 << 13;
 /// Protocol capability bit indicating support for same-account multi-device file routing policy
 /// synchronization (`MultiDeviceFilePolicySync`) and transfer claim notifications (`FileTransferClaimSync`).
 pub const CAP_MULTI_DEVICE_FILE_POLICY: u32 = 1 << 14;
+/// Protocol capability bit indicating support for DM burn-after-reading countdown sync (`BurnRevealSync`).
+pub const CAP_BURN_MESSAGE: u32 = 1 << 15;
 
 /// Default capability set for desktop clients.
 pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
@@ -180,7 +182,8 @@ pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
     | CAP_SHARE_CABINET
     | CAP_ON_DEMAND_FILE_PULL
     | CAP_MULTI_DEVICE_FILE_PULL
-    | CAP_MULTI_DEVICE_FILE_POLICY;
+    | CAP_MULTI_DEVICE_FILE_POLICY
+    | CAP_BURN_MESSAGE;
 /// Default capability set for Android clients.
 pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
     | CAP_CLIPBOARD
@@ -192,7 +195,8 @@ pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
     | CAP_SHARE_CABINET
     | CAP_ON_DEMAND_FILE_PULL
     | CAP_MULTI_DEVICE_FILE_PULL
-    | CAP_MULTI_DEVICE_FILE_POLICY;
+    | CAP_MULTI_DEVICE_FILE_POLICY
+    | CAP_BURN_MESSAGE;
 
 /// Checks whether all bits in `flag` are set in `capability_flags`.
 pub const fn has_capability(capability_flags: u32, flag: u32) -> bool {
