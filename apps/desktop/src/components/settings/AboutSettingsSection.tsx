@@ -465,7 +465,7 @@ export function AboutSettingsSection({
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs text-[var(--lm-text-secondary)]">
-                      2. 配套更新清单（.limes-release.json）
+                      2. 配套更新清单（.rete-release.json）
                     </span>
                     <button
                       type="button"

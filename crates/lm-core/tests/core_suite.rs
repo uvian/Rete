@@ -3083,7 +3083,7 @@ async fn v11a_signed_lan_p2p_auto_update_e2e_and_security_guards() {
             1_766_000_000_000,
         )
         .expect("sign valid installer");
-    let valid_manifest_path = dir_staging.path().join("Limes_0.2.0.limes-release.json");
+    let valid_manifest_path = dir_staging.path().join("Rete_0.2.0.rete-release.json");
     std::fs::write(
         &valid_manifest_path,
         serde_json::to_string_pretty(&valid_manifest.to_json_model()).unwrap(),
@@ -3115,7 +3115,7 @@ async fn v11a_signed_lan_p2p_auto_update_e2e_and_security_guards() {
             1_766_000_000_000,
         )
         .expect("sign with forged key");
-    let forged_manifest_path = dir_staging.path().join("forged.limes-release.json");
+    let forged_manifest_path = dir_staging.path().join("forged.rete-release.json");
     std::fs::write(
         &forged_manifest_path,
         serde_json::to_string_pretty(&forged_manifest.to_json_model()).unwrap(),

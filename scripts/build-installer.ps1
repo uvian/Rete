@@ -4,6 +4,7 @@ param(
     [string]$OutputDir = "D:\Cache\limes\releases",
     [string]$IsccPath = "D:\Software\Inno Setup 7\ISCC.exe",
     [string]$SignKey = "",
+    [switch]$RequireOfficialKey,
     [string]$MinVersion = "0.1.0",
     [string]$Changelog = "Rete Windows 桌面端正式安装包",
     [switch]$SkipFrontendBuild
@@ -152,25 +153,29 @@ if (-not [string]::IsNullOrWhiteSpace($SignKey)) {
     if (-not (Test-Path -LiteralPath $SignKey)) {
         throw "指定的签名私钥文件不存在: $SignKey"
     }
-    $ManifestOut = Join-Path $OutputDir "${OutputBaseFilename}.limes-release.json"
-    Write-Host "==> [可选] 使用正式发布者私钥签名并校验 .limes-release.json 清单..." -ForegroundColor Cyan
+    $ManifestOut = Join-Path $OutputDir "${OutputBaseFilename}.rete-release.json"
+    Write-Host "==> [可选] 使用正式发布者私钥签名并校验 .rete-release.json 清单..." -ForegroundColor Cyan
     Push-Location $RepoRoot
     try {
-        $CliNodeExe = Join-Path $TargetDir "release\cli-node.exe"
-        if (-not (Test-Path -LiteralPath $CliNodeExe)) {
-            & cargo build --release -p cli-node
-            if ($LASTEXITCODE -ne 0) {
-                throw "编译 cli-node 失败 (exit code: $LASTEXITCODE)"
-            }
+        & cargo build --release -p cli-node
+        if ($LASTEXITCODE -ne 0) {
+            throw "编译 cli-node 失败 (exit code: $LASTEXITCODE)"
         }
-        & $CliNodeExe sign-release `
-            --key $SignKey `
-            --file $FinalInstallerPath `
-            --version $AppVersion `
-            --min-version $MinVersion `
-            --platform "windows-x86_64" `
-            --changelog $Changelog `
-            --out $ManifestOut
+        $CliNodeExe = Join-Path $TargetDir "release\cli-node.exe"
+        $SignArgs = @(
+            "sign-release",
+            "--key", $SignKey,
+            "--file", $FinalInstallerPath,
+            "--version", $AppVersion,
+            "--min-version", $MinVersion,
+            "--platform", "windows-x86_64",
+            "--changelog", $Changelog,
+            "--out", $ManifestOut
+        )
+        if ($RequireOfficialKey) {
+            $SignArgs += "--require-official-key"
+        }
+        & $CliNodeExe @SignArgs
         if ($LASTEXITCODE -ne 0) {
             throw "cli-node sign-release 签名校验失败 (exit code: $LASTEXITCODE)"
         }

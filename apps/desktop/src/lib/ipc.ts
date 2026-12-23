@@ -1189,7 +1189,7 @@ export const limesApi = {
     const selected = await open({
       multiple: false,
       directory: false,
-      title: "选择签名更新清单 (.limes-release.json)",
+      title: "选择签名更新清单 (.rete-release.json)",
       filters: [{ name: "更新清单", extensions: ["json"] }],
     });
     if (!selected || Array.isArray(selected)) return null;

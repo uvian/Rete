@@ -190,7 +190,7 @@ powershell -ExecutionPolicy Bypass -File d:\Anti\Limes\scripts\build-installer.p
 4. 直接归档输出至：
    - `D:\Cache\limes\releases\Rete_<版本号>_x64-setup.exe`
 
-> 如需在打包时**同步签发并校验** `.limes-release.json` 更新清单，可直接传入 `-SignKey` 参数：
+> 如需在打包时**同步签发并校验** `.rete-release.json` 更新清单，可直接传入 `-SignKey` 参数（或在 GitHub 仓库 Secrets 中配置 `RETE_RELEASE_SIGNING_KEY`，推送 `v*` tag 后由 `.github/workflows/release.yml` 自动生成并随 GitHub Release 同步发布 `.rete-release.json`）：
 > ```powershell
 > powershell -ExecutionPolicy Bypass -File d:\Anti\Limes\scripts\build-installer.ps1 `
 >   -SignKey "D:\Secrets\rete-release-publisher.key" `
@@ -208,7 +208,7 @@ powershell -ExecutionPolicy Bypass -File d:\Anti\Limes\scripts\build-installer.p
 将这 4 个文件放到程序安装目录旁的 `assets\models\ocr\`（或在客户端「设置 / `limes.toml`」的 `[ocr].model_dir` 指向内网共享/本地存放目录）即可启用纯离线截图与图片识字；缺失模型时客户端会自动优雅降级，不影响通讯与传文件。
 
 ### 步骤 5：为新版安装包生成 Ed25519 签名清单（用于内网 P2P 自动更新）
-若未在步骤 3 中传入 `-SignKey`，可在打包完成后单独执行签名命令生成 `.limes-release.json` 清单：
+若未在步骤 3 中传入 `-SignKey`，可在打包完成后单独执行签名命令生成 `.rete-release.json` 清单：
 ```powershell
 cargo run --release -p cli-node -- sign-release `
   --key "D:\Secrets\rete-release-publisher.key" `
@@ -217,13 +217,14 @@ cargo run --release -p cli-node -- sign-release `
   --min-version "0.1.0" `
   --platform "windows-x86_64" `
   --changelog "本次版本更新说明" `
-  --out "D:\Cache\limes\releases\Rete_0.1.1_x64-setup.limes-release.json"
+  --require-official-key `
+  --out "D:\Cache\limes\releases\Rete_0.1.1_x64-setup.rete-release.json"
 ```
-命令会自动使用 `D:\Secrets\rete-release-publisher.key` 签名，并立即对清单与安装包执行一轮 Ed25519 签名 + 全文件 BLAKE3 闭环回环校验。
+命令会自动使用 `D:\Secrets\rete-release-publisher.key` 签名，并立即对清单与安装包执行一轮 Ed25519 签名 + 全文件 BLAKE3 闭环回环校验（同时客户端向后兼容旧版 `.limes-release.json` 清单）。
 
 ### 步骤 6：局域网内一键推送更新给全体同事
 1. 在你自己的 **Rete** 桌面端进入 **「设置 → 关于与更新」**；
-2. 点击导入刚才生成的 `Rete_0.1.1_x64-setup.exe` 与 `Rete_0.1.1_x64-setup.limes-release.json`（本地会自动验签与核对 BLAKE3 完整性，通过后开启局域网分享宣告）；
+2. 点击导入刚才生成的 `Rete_0.1.1_x64-setup.exe` 与 `Rete_0.1.1_x64-setup.rete-release.json`（本地会自动验签与核对 BLAKE3 完整性，通过后开启局域网分享宣告）；
 3. 局域网内（含跨网段跃点可达的）同事客户端会自动收到「发现新版本 v0.1.1」提示，点击 **「获取更新」** 即可 P2P 高速断点拉取，校验通过后点击 **「立即重启更新」**，程序会自动完成 SQLite WAL checkpoint 安全退出并拉起新安装包完成原地升级（保留全部聊天记录与设置）。
 
 ---

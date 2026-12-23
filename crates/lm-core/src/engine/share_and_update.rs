@@ -13,9 +13,9 @@ impl LimesCore {
         mgr.snapshot()
     }
 
-    /// Imports and cryptographically verifies an installer package + `.limes-release.json` manifest
-    /// (Ed25519 publisher signature + full-file BLAKE3). Only after both checks pass is the release
-    /// staged locally and broadcast to capable LAN peers.
+    /// Imports and cryptographically verifies an installer package + `.rete-release.json` manifest
+    /// (or legacy `.limes-release.json`, Ed25519 publisher signature + full-file BLAKE3). Only after
+    /// both checks pass is the release staged locally and broadcast to capable LAN peers.
     pub async fn import_signed_release(
         &self,
         package_path: PathBuf,

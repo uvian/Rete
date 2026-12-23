@@ -142,11 +142,59 @@ jobs:
             -OutputDir $outDir `
             -IsccPath "${{ steps.inno.outputs.iscc_path }}"
 
+      - name: Generate signed Windows update manifest (.rete-release.json)
+        shell: pwsh
+        env:
+          RETE_RELEASE_SIGNING_KEY: ${{ secrets.RETE_RELEASE_SIGNING_KEY }}
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $signingKey = if ($env:RETE_RELEASE_SIGNING_KEY) { $env:RETE_RELEASE_SIGNING_KEY.Trim() } else { "" }
+          if ([string]::IsNullOrWhiteSpace($signingKey)) {
+            Write-Host "::warning::RETE_RELEASE_SIGNING_KEY secret is not configured; skipping .rete-release.json manifest generation."
+            exit 0
+          }
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:USERPROFILE ".cargo" }
+          $env:CARGO_TARGET_DIR = Join-Path "${{ github.workspace }}" "apps\desktop\src-tauri\target"
+          $outDir = Join-Path "${{ github.workspace }}" "release-artifacts\windows"
+          $baseName = "Rete_${env:APP_VERSION}_x64-setup"
+          $installerPath = Join-Path $outDir "${baseName}.exe"
+          $manifestPath = Join-Path $outDir "${baseName}.rete-release.json"
+          if (-not (Test-Path -LiteralPath $installerPath)) {
+            throw "Installer not found for signing: $installerPath"
+          }
+
+          $keyFile = Join-Path $env:RUNNER_TEMP "rete-release-publisher.key"
+          try {
+            [System.IO.File]::WriteAllText($keyFile, $signingKey, [System.Text.UTF8Encoding]::new($false))
+            & cargo build --release -p cli-node
+            if ($LASTEXITCODE -ne 0) {
+              throw "cargo build --release -p cli-node failed (exit code: $LASTEXITCODE)"
+            }
+            $cliNodeExe = Join-Path $env:CARGO_TARGET_DIR "release\cli-node.exe"
+            & $cliNodeExe sign-release `
+              --key $keyFile `
+              --file $installerPath `
+              --version $env:APP_VERSION `
+              --min-version "0.1.0" `
+              --platform "windows-x86_64" `
+              --changelog "Rete v${env:APP_VERSION} Windows x64 正式安装包" `
+              --require-official-key `
+              --out $manifestPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "cli-node sign-release failed (exit code: $LASTEXITCODE)"
+            }
+          } finally {
+            Remove-Item -LiteralPath $keyFile -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
         with:
           name: rete-windows-x64
-          path: release-artifacts/windows/*.exe
+          path: |
+            release-artifacts/windows/*.exe
+            release-artifacts/windows/*.rete-release.json
           if-no-files-found: error
 
   build-android:

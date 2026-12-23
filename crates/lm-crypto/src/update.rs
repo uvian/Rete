@@ -25,7 +25,7 @@ pub const OFFICIAL_RELEASE_PUBLISHER_PK: PublicKeyBytes = [
 pub const OFFICIAL_RELEASE_PUBLISHER_PK_HEX: &str =
     "926aaa20bb420b139819bdfffec25d54a23035508b78902a5d06b19237344b0d";
 
-/// Ed25519 keypair used offline by release publishers to sign `.limes-release.json` manifests.
+/// Ed25519 keypair used offline by release publishers to sign `.rete-release.json` manifests.
 pub struct ReleasePublisherKeypair {
     signing_key: SigningKey,
 }

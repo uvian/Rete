@@ -18,7 +18,9 @@ use lm_core::{
     AutoReplyConfig, CoreConfig, CoreEvent, LimesCore, dm_conv_id, hex_to_id, id_to_hex,
     short_id_hex,
 };
-use lm_crypto::{ReleasePublisherKeypair, verify_release_package_file};
+use lm_crypto::{
+    OFFICIAL_RELEASE_PUBLISHER_PK, ReleasePublisherKeypair, ct_eq_hash, verify_release_package_file,
+};
 use lm_net::{
     DEFAULT_MAX_RELAY_MB_PER_SEC, DEFAULT_MAX_RELAY_STREAMS, NicFilterConfig, PeerRoute,
     RelayConfig, Route, SimulatedSubnet,
@@ -1384,7 +1386,7 @@ fn print_usage() {
     println!("Subcommands (V1.1-A Signed Release Tooling):");
     println!("  cli-node keygen-release [--out <KEY_JSON_PATH>]");
     println!(
-        "  cli-node sign-release --key <HEX_OR_FILE> --file <INSTALLER> --version <X.Y.Z> [--min-version <X.Y.Z>] [--platform <PLATFORM>] [--changelog <TEXT|@FILE>] [--out <MANIFEST.limes-release.json>]"
+        "  cli-node sign-release --key <HEX_OR_FILE> --file <INSTALLER> --version <X.Y.Z> [--min-version <X.Y.Z>] [--platform <PLATFORM>] [--changelog <TEXT|@FILE>] [--require-official-key] [--out <MANIFEST.rete-release.json>]"
     );
 }
 
@@ -1435,7 +1437,7 @@ fn run_keygen_release_subcommand(args: &[String]) -> Result<()> {
 }
 
 fn load_publisher_keypair(key_arg: &str) -> Result<ReleasePublisherKeypair> {
-    let trimmed = key_arg.trim();
+    let trimmed = key_arg.trim_start_matches('\u{feff}').trim();
     if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
         return Ok(ReleasePublisherKeypair::from_secret_hex(trimmed)?);
     }
@@ -1444,7 +1446,7 @@ fn load_publisher_keypair(key_arg: &str) -> Result<ReleasePublisherKeypair> {
         bail!("--key must be a 64-char hex Ed25519 secret seed or an existing key file path");
     }
     let raw = std::fs::read_to_string(path)?;
-    let content = raw.trim();
+    let content = raw.trim_start_matches('\u{feff}').trim();
     if content.starts_with('{') {
         let parsed: ReleaseKeyFile = serde_json::from_str(content)?;
         return Ok(ReleasePublisherKeypair::from_secret_hex(
@@ -1462,13 +1464,14 @@ fn run_sign_release_subcommand(args: &[String]) -> Result<()> {
     let mut platform = current_target_platform().to_string();
     let mut changelog = String::new();
     let mut out_path: Option<PathBuf> = None;
+    let mut require_official_key = false;
 
     let mut iter = args.iter().cloned();
     while let Some(flag) = iter.next() {
         match flag.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: cli-node sign-release --key <HEX_OR_FILE> --file <INSTALLER> --version <X.Y.Z> [--min-version <X.Y.Z>] [--platform <PLATFORM>] [--changelog <TEXT|@FILE>] [--out <MANIFEST.limes-release.json>]"
+                    "Usage: cli-node sign-release --key <HEX_OR_FILE> --file <INSTALLER> --version <X.Y.Z> [--min-version <X.Y.Z>] [--platform <PLATFORM>] [--changelog <TEXT|@FILE>] [--require-official-key] [--out <MANIFEST.rete-release.json>]"
                 );
                 return Ok(());
             }
@@ -1485,6 +1488,7 @@ fn run_sign_release_subcommand(args: &[String]) -> Result<()> {
                     changelog = raw;
                 }
             }
+            "--require-official-key" => require_official_key = true,
             "--out" => out_path = Some(PathBuf::from(next_val(&mut iter, "--out")?)),
             other => bail!("unknown sign-release argument: {other}"),
         }
@@ -1498,6 +1502,13 @@ fn run_sign_release_subcommand(args: &[String]) -> Result<()> {
     }
 
     let kp = load_publisher_keypair(&key_arg)?;
+    if require_official_key && !ct_eq_hash(&kp.public_key(), &OFFICIAL_RELEASE_PUBLISHER_PK) {
+        bail!(
+            "signing key public key ({}) does not match built-in OFFICIAL_RELEASE_PUBLISHER_PK ({})",
+            id_to_hex(&kp.public_key()),
+            id_to_hex(&OFFICIAL_RELEASE_PUBLISHER_PK),
+        );
+    }
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1517,7 +1528,7 @@ fn run_sign_release_subcommand(args: &[String]) -> Result<()> {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("release");
-        file_path.with_file_name(format!("{stem}.limes-release.json"))
+        file_path.with_file_name(format!("{stem}.rete-release.json"))
     });
     if let Some(parent) = target_out.parent()
         && !parent.as_os_str().is_empty()
@@ -1532,7 +1543,12 @@ fn run_sign_release_subcommand(args: &[String]) -> Result<()> {
     // Self-verify roundtrip immediately.
     let reparsed_model: ReleaseManifestJson = serde_json::from_str(&json_text)?;
     let reparsed = ReleaseManifest::from_json_model(reparsed_model)?;
-    verify_release_package_file(&reparsed, &file_path, &[kp.public_key()])?;
+    let verify_pk = if require_official_key {
+        OFFICIAL_RELEASE_PUBLISHER_PK
+    } else {
+        kp.public_key()
+    };
+    verify_release_package_file(&reparsed, &file_path, &[verify_pk])?;
 
     println!("[SIGN-RELEASE] signed & verified successfully:");
     println!("  version      = {}", reparsed.version);
@@ -1593,9 +1609,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let key_path = dir.join("publisher-key.json");
-        let installer_path = dir.join("Limes_0.2.0_x64-setup.exe");
-        let manifest_path = dir.join("Limes_0.2.0_x64-setup.limes-release.json");
-        std::fs::write(&installer_path, b"FAKE-LIMES-INSTALLER-PAYLOAD-V0.2.0").unwrap();
+        let installer_path = dir.join("Rete_0.2.0_x64-setup.exe");
+        let default_manifest_path = dir.join("Rete_0.2.0_x64-setup.rete-release.json");
+        std::fs::write(&installer_path, b"FAKE-RETE-INSTALLER-PAYLOAD-V0.2.0").unwrap();
 
         run_keygen_release_subcommand(&[
             "--out".to_string(),
@@ -1604,6 +1620,7 @@ mod tests {
         .expect("keygen-release");
         assert!(key_path.is_file());
 
+        // Default output path uses `.rete-release.json`.
         run_sign_release_subcommand(&[
             "--key".to_string(),
             key_path.to_string_lossy().into_owned(),
@@ -1617,14 +1634,26 @@ mod tests {
             "windows-x86_64".to_string(),
             "--changelog".to_string(),
             "新增局域网离线更新".to_string(),
-            "--out".to_string(),
-            manifest_path.to_string_lossy().into_owned(),
         ])
         .expect("sign-release");
-        assert!(manifest_path.is_file());
+        assert!(default_manifest_path.is_file());
+
+        // Random key must be rejected when `--require-official-key` is passed.
+        assert!(
+            run_sign_release_subcommand(&[
+                "--key".to_string(),
+                key_path.to_string_lossy().into_owned(),
+                "--file".to_string(),
+                installer_path.to_string_lossy().into_owned(),
+                "--version".to_string(),
+                "0.2.0".to_string(),
+                "--require-official-key".to_string(),
+            ])
+            .is_err()
+        );
 
         let kp = load_publisher_keypair(key_path.to_str().unwrap()).unwrap();
-        let raw = std::fs::read_to_string(&manifest_path).unwrap();
+        let raw = std::fs::read_to_string(&default_manifest_path).unwrap();
         let model: ReleaseManifestJson = serde_json::from_str(&raw).unwrap();
         let manifest = ReleaseManifest::from_json_model(model).unwrap();
         verify_release_package_file(&manifest, &installer_path, &[kp.public_key()])

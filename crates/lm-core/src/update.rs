@@ -310,7 +310,13 @@ impl UpdateManagerState {
     }
 }
 
-/// Parses a `.limes-release.json` file from disk into a validated [`ReleaseManifest`].
+/// Canonical filename suffix for Rete signed release manifest files.
+pub const RELEASE_MANIFEST_SUFFIX: &str = ".rete-release.json";
+const CACHED_MANIFEST_FILE_NAME: &str = "manifest.rete-release.json";
+const LEGACY_CACHED_MANIFEST_FILE_NAME: &str = "manifest.limes-release.json";
+
+/// Parses a `.rete-release.json` (or legacy `.limes-release.json`) file from disk into a
+/// validated [`ReleaseManifest`].
 pub fn load_manifest_file(manifest_path: &Path) -> Result<ReleaseManifest, CoreError> {
     let raw = std::fs::read_to_string(manifest_path)?;
     let model: ReleaseManifestJson = serde_json::from_str(&raw)?;
@@ -347,7 +353,7 @@ pub fn stage_verified_release_sync(
     std::fs::create_dir_all(&version_dir)?;
 
     let target_pkg = version_dir.join(&manifest.file_name);
-    let target_manifest = version_dir.join("manifest.limes-release.json");
+    let target_manifest = version_dir.join(CACHED_MANIFEST_FILE_NAME);
 
     // Copy package atomically via sibling `.part` so partial copies are never exposed.
     if package_src != target_pkg {
@@ -371,6 +377,10 @@ pub fn stage_verified_release_sync(
 
     let manifest_json = serde_json::to_string_pretty(&manifest.to_json_model())?;
     atomic_write_file(&target_manifest, manifest_json.as_bytes())?;
+    let legacy_manifest = version_dir.join(LEGACY_CACHED_MANIFEST_FILE_NAME);
+    if legacy_manifest.is_file() {
+        let _ = std::fs::remove_file(&legacy_manifest);
+    }
 
     info!(
         version = %manifest.version,
@@ -395,9 +405,13 @@ pub fn write_verified_manifest_alongside(
         .parent()
         .ok_or_else(|| CoreError::InvalidArgument("invalid download path".to_string()))?;
     std::fs::create_dir_all(parent)?;
-    let manifest_path = parent.join("manifest.limes-release.json");
+    let manifest_path = parent.join(CACHED_MANIFEST_FILE_NAME);
     let json = serde_json::to_string_pretty(&manifest.to_json_model())?;
     atomic_write_file(&manifest_path, json.as_bytes())?;
+    let legacy_manifest = parent.join(LEGACY_CACHED_MANIFEST_FILE_NAME);
+    if legacy_manifest.is_file() {
+        let _ = std::fs::remove_file(&legacy_manifest);
+    }
     Ok(manifest_path)
 }
 
@@ -484,10 +498,15 @@ fn scan_release_subdir(
         if !dir.is_dir() {
             continue;
         }
-        let manifest_path = dir.join("manifest.limes-release.json");
-        if !manifest_path.is_file() {
+        let primary_manifest = dir.join(CACHED_MANIFEST_FILE_NAME);
+        let legacy_manifest = dir.join(LEGACY_CACHED_MANIFEST_FILE_NAME);
+        let manifest_path = if primary_manifest.is_file() {
+            primary_manifest
+        } else if legacy_manifest.is_file() {
+            legacy_manifest
+        } else {
             continue;
-        }
+        };
         let Ok(manifest) = load_manifest_file(&manifest_path) else {
             warn!(path = %manifest_path.display(), "ignoring unreadable cached release manifest");
             continue;
@@ -552,4 +571,84 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         return Err(CoreError::Io(err));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lm_crypto::ReleasePublisherKeypair;
+
+    #[test]
+    fn persisted_release_scanner_supports_rete_and_legacy_limes_manifest_names() {
+        let base = if Path::new("D:\\").exists() {
+            PathBuf::from("D:\\Cache\\limes\\test-tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let updates_dir = base.join(format!("update-manifest-names-{}", ulid::Ulid::new()));
+        let _ = std::fs::remove_dir_all(&updates_dir);
+        std::fs::create_dir_all(&updates_dir).unwrap();
+
+        let publisher = ReleasePublisherKeypair::generate();
+        let trusted = vec![publisher.public_key()];
+
+        // 1. Legacy cached manifest (`manifest.limes-release.json`) must still be recognized.
+        let legacy_dir = updates_dir.join("staged").join("0.2.0");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_pkg = legacy_dir.join("Rete_0.2.0_x64-setup.exe");
+        std::fs::write(&legacy_pkg, b"LEGACY-PKG-V0.2.0").unwrap();
+        let legacy_manifest = publisher
+            .sign_release_file(
+                &legacy_pkg,
+                "0.2.0".to_string(),
+                "0.1.0".to_string(),
+                "windows-x86_64".to_string(),
+                "legacy".to_string(),
+                1_766_000_000_000,
+            )
+            .unwrap();
+        std::fs::write(
+            legacy_dir.join(LEGACY_CACHED_MANIFEST_FILE_NAME),
+            serde_json::to_string_pretty(&legacy_manifest.to_json_model()).unwrap(),
+        )
+        .unwrap();
+
+        let (shared, ready) = load_persisted_verified_releases_sync(
+            &updates_dir,
+            "0.1.5",
+            "windows-x86_64",
+            &trusted,
+        );
+        assert_eq!(
+            shared.as_ref().map(|r| r.manifest.version.as_str()),
+            Some("0.2.0")
+        );
+        assert_eq!(
+            ready.as_ref().map(|r| r.manifest.version.as_str()),
+            Some("0.2.0")
+        );
+
+        // 2. Staging a release writes `manifest.rete-release.json` and cleans up legacy filename.
+        let src_dir = updates_dir.join("incoming");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_pkg = src_dir.join("Rete_0.2.0_x64-setup.exe");
+        std::fs::write(&src_pkg, b"LEGACY-PKG-V0.2.0").unwrap();
+        let src_manifest = src_dir.join("Rete_0.2.0_x64-setup.rete-release.json");
+        std::fs::write(
+            &src_manifest,
+            serde_json::to_string_pretty(&legacy_manifest.to_json_model()).unwrap(),
+        )
+        .unwrap();
+
+        let staged =
+            stage_verified_release_sync(&updates_dir, &src_pkg, &src_manifest, &trusted).unwrap();
+        assert_eq!(
+            staged.manifest_path.file_name().and_then(|s| s.to_str()),
+            Some(CACHED_MANIFEST_FILE_NAME)
+        );
+        assert!(legacy_dir.join(CACHED_MANIFEST_FILE_NAME).is_file());
+        assert!(!legacy_dir.join(LEGACY_CACHED_MANIFEST_FILE_NAME).exists());
+
+        let _ = std::fs::remove_dir_all(&updates_dir);
+    }
 }

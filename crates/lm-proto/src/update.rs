@@ -10,7 +10,7 @@ use crate::{
     MAX_RELEASE_VERSION_BYTES, ProtoError, PublicKeyBytes, SignatureBytes,
 };
 
-/// Signed release manifest distributed over LAN P2P control frames and `.limes-release.json` files.
+/// Signed release manifest distributed over LAN P2P control frames and `.rete-release.json` files.
 ///
 /// The Ed25519 signature covers all fields except `signature`, encoded via canonical Postcard bytes
 /// prefixed with [`DOMAIN_RELEASE_MANIFEST_V1`].
@@ -42,7 +42,7 @@ struct ReleaseManifestSigningPayload<'a> {
     publisher_pk: &'a PublicKeyBytes,
 }
 
-/// Human-readable JSON representation for `.limes-release.json` files on disk, encoding binary
+/// Human-readable JSON representation for `.rete-release.json` files on disk, encoding binary
 /// hashes, public keys, and Ed25519 signatures as lowercase hexadecimal strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseManifestJson {
@@ -132,7 +132,7 @@ impl ReleaseManifest {
         Ok(out)
     }
 
-    /// Converts into the hex-encoded JSON file model (`.limes-release.json`).
+    /// Converts into the hex-encoded JSON file model (`.rete-release.json`).
     pub fn to_json_model(&self) -> ReleaseManifestJson {
         ReleaseManifestJson {
             version: self.version.clone(),
