@@ -1,5 +1,6 @@
 use std::sync::atomic::Ordering;
 
+use lm_storage::ConversationRecord;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -13,8 +14,52 @@ use crate::state::DesktopAppState;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const TRAY_ID: &str = "limes-tray";
+pub const DEFAULT_TRAY_TOOLTIP: &str = "Rete — 局域网办公即时通讯";
+const TRAY_BLINK_INTERVAL_MS: u64 = 550;
 const TRAY_ICON_PNG_BYTES: &[u8] = include_bytes!("../icons/tray.png");
 const APP_ICON_PNG_BYTES: &[u8] = include_bytes!("../icons/icon.png");
+
+/// Returns `true` when the given window is visible, not minimized, and currently focused.
+pub fn is_window_foreground(window: &WebviewWindow) -> bool {
+    window.is_visible().unwrap_or(false)
+        && !window.is_minimized().unwrap_or(false)
+        && window.is_focused().unwrap_or(false)
+}
+
+/// Sums unread counts across visible, unmuted conversations only.
+pub fn compute_unmuted_unread_count(convs: &[ConversationRecord]) -> i64 {
+    convs
+        .iter()
+        .filter(|c| !c.is_hidden && !c.is_muted && c.unread_count > 0)
+        .map(|c| c.unread_count)
+        .sum()
+}
+
+pub fn format_tray_tooltip(unmuted_unread: i64) -> String {
+    if unmuted_unread > 0 {
+        format!("Rete — {unmuted_unread} 条未读消息")
+    } else {
+        DEFAULT_TRAY_TOOLTIP.to_string()
+    }
+}
+
+/// Determines whether the tray icon should actively blink for the current unread/policy state.
+pub fn should_blink_tray(
+    unmuted_unread: i64,
+    effective_style: &str,
+    main_exists: bool,
+    main_focused: bool,
+) -> bool {
+    if unmuted_unread <= 0 || effective_style == "silent" || main_focused {
+        return false;
+    }
+    match effective_style {
+        "popup" | "tray_only" => true,
+        // In `taskbar_only`, blink the tray only when the main window has been closed to tray.
+        "taskbar_only" => !main_exists,
+        _ => false,
+    }
+}
 
 /// Loads the embedded 3D folded ribbon "R" application window icon so the main window,
 /// rebuilt tray window, taskbar, and popups always display the latest brand icon.
@@ -50,51 +95,94 @@ fn load_tray_icon(app: &AppHandle) -> Option<tauri::image::Image<'static>> {
     }
 }
 
-/// Builds a subtle blinking variant of the default tray icon (dimmed base + crisp unread dot
-/// in the upper-right corner) purely in memory with zero external asset files.
-fn build_tray_blink_icon(base: &tauri::image::Image<'_>) -> tauri::image::Image<'static> {
+/// Builds the full-opacity tray icon overlaid with a crisp coral-red unread badge dot and
+/// thin white outline ring in the top-right corner for high visibility on light & dark taskbars.
+fn build_tray_unread_icon(base: &tauri::image::Image<'_>) -> tauri::image::Image<'static> {
     let width = base.width();
     let height = base.height();
     let mut rgba = base.rgba().to_vec();
 
-    // Gently reduce base opacity so the icon visibly pulses without looking harsh.
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px[3] = ((u16::from(px[3]) * 115) / 255) as u8;
-    }
-
-    // Paint a crisp anti-aliased coral-red unread badge dot in the top-right corner.
     let w = width as f32;
     let h = height as f32;
-    let r = (w.min(h) * 0.22).max(2.5);
-    let cx = w - r - 1.0;
-    let cy = r + 1.0;
-    let ring_r = r + 1.1;
+    let min_dim = w.min(h);
+    let r = (min_dim * 0.24).max(2.6);
+    let ring_w = (min_dim * 0.045).max(1.0);
+    let ring_r = r + ring_w;
+    let cx = w - ring_r - 1.0;
+    let cy = ring_r + 1.0;
 
     for y in 0..height {
         for x in 0..width {
             let dx = x as f32 + 0.5 - cx;
             let dy = y as f32 + 0.5 - cy;
             let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= ring_r {
-                let idx = ((y * width + x) * 4) as usize;
-                if idx + 3 < rgba.len() {
-                    if dist <= r {
-                        rgba[idx] = 245;
-                        rgba[idx + 1] = 74;
-                        rgba[idx + 2] = 69;
-                        rgba[idx + 3] = 255;
-                    } else {
-                        rgba[idx] = 255;
-                        rgba[idx + 1] = 255;
-                        rgba[idx + 2] = 255;
-                        rgba[idx + 3] = 235;
-                    }
-                }
+            if dist > ring_r + 1.0 {
+                continue;
+            }
+            let idx = ((y * width + x) * 4) as usize;
+            if idx + 3 >= rgba.len() {
+                continue;
+            }
+            // Anti-aliased source-over compositing for smooth edges at 16x16 and HiDPI sizes.
+            let ring_cov = (ring_r + 0.5 - dist).clamp(0.0, 1.0);
+            if ring_cov > 0.0 {
+                blend_rgba_over(&mut rgba[idx..idx + 4], [255, 255, 255], ring_cov * 0.96);
+            }
+            let dot_cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+            if dot_cov > 0.0 {
+                blend_rgba_over(&mut rgba[idx..idx + 4], [245, 74, 69], dot_cov);
             }
         }
     }
 
     tauri::image::Image::new_owned(rgba, width, height)
+}
+
+fn blend_rgba_over(dst: &mut [u8], src_rgb: [u8; 3], src_a: f32) {
+    let sa = src_a.clamp(0.0, 1.0);
+    let da = f32::from(dst[3]) / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 0.0 {
+        return;
+    }
+    for c in 0..3 {
+        let sc = f32::from(src_rgb[c]) / 255.0;
+        let dc = f32::from(dst[c]) / 255.0;
+        let out_c = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+        dst[c] = (out_c * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+/// Builds a fully transparent blink-off frame matching classic office IM alternating blink.
+fn build_tray_blank_icon(width: u32, height: u32) -> tauri::image::Image<'static> {
+    let byte_len = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    tauri::image::Image::new_owned(vec![0u8; byte_len], width, height)
+}
+
+fn apply_idle_tray_icon(app: &AppHandle, show_unread_badge: bool) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID)
+        && let Some(normal_icon) = load_tray_icon(app)
+    {
+        let target = if show_unread_badge {
+            build_tray_unread_icon(&normal_icon)
+        } else {
+            normal_icon
+        };
+        if let Err(err) = tray.set_icon(Some(target)) {
+            warn!(%err, "failed updating idle tray icon");
+        }
+    }
+}
+
+fn apply_tray_tooltip(app: &AppHandle, tooltip: &str) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID)
+        && let Err(err) = tray.set_tooltip(Some(tooltip))
+    {
+        warn!(%err, "failed updating tray tooltip");
+    }
 }
 
 pub fn format_tray_shortcut_label(base: &str, shortcut: &str) -> String {
@@ -106,8 +194,8 @@ pub fn format_tray_shortcut_label(base: &str, shortcut: &str) -> String {
     }
 }
 
-/// Starts periodic gentle system tray icon blinking until `stop_tray_blink` is called
-/// (when the user clicks the tray icon or opens/focuses the main window).
+/// Starts classic alternating tray icon blinking (`red-badged icon ↔ blank frame` at 550ms)
+/// until `stop_tray_blink` or `sync_tray_unread_state` stops it.
 pub fn start_tray_blink(app: &AppHandle) {
     let state = app.state::<DesktopAppState>();
     state.tray_blinking.store(true, Ordering::Release);
@@ -123,6 +211,7 @@ pub fn start_tray_blink(app: &AppHandle) {
     let app_handle = app.clone();
     let blinking = std::sync::Arc::clone(&state.tray_blinking);
     let running = std::sync::Arc::clone(&state.tray_blink_running);
+    let has_unread = std::sync::Arc::clone(&state.tray_has_unread);
 
     tauri::async_runtime::spawn(async move {
         let normal_icon = load_tray_icon(&app_handle);
@@ -131,11 +220,13 @@ pub fn start_tray_blink(app: &AppHandle) {
             running.store(false, Ordering::Release);
             return;
         };
-        let alt_icon = build_tray_blink_icon(&normal_icon);
+        let unread_icon = build_tray_unread_icon(&normal_icon);
+        let blank_icon = build_tray_blank_icon(normal_icon.width(), normal_icon.height());
 
         loop {
-            let mut show_alt = true;
-            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(650));
+            let mut show_unread = true;
+            let mut ticker =
+                tokio::time::interval(std::time::Duration::from_millis(TRAY_BLINK_INTERVAL_MS));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             while blinking.load(Ordering::Acquire) {
@@ -144,22 +235,27 @@ pub fn start_tray_blink(app: &AppHandle) {
                     break;
                 }
                 if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
-                    let target = if show_alt {
-                        alt_icon.clone()
+                    let target = if show_unread {
+                        unread_icon.clone()
                     } else {
-                        normal_icon.clone()
+                        blank_icon.clone()
                     };
                     if let Err(err) = tray.set_icon(Some(target)) {
                         warn!(%err, "failed updating blinking tray icon");
                     }
                 }
-                show_alt = !show_alt;
+                show_unread = !show_unread;
             }
 
-            if let Some(tray) = app_handle.tray_by_id(TRAY_ID)
-                && let Err(err) = tray.set_icon(Some(normal_icon.clone()))
-            {
-                warn!(%err, "failed restoring normal tray icon");
+            if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
+                let restore = if has_unread.load(Ordering::Acquire) {
+                    unread_icon.clone()
+                } else {
+                    normal_icon.clone()
+                };
+                if let Err(err) = tray.set_icon(Some(restore)) {
+                    warn!(%err, "failed restoring idle tray icon");
+                }
             }
 
             running.store(false, Ordering::Release);
@@ -176,21 +272,82 @@ pub fn start_tray_blink(app: &AppHandle) {
     });
 }
 
-/// Stops tray icon blinking and restores the normal icon + clears any taskbar flash.
+/// Stops tray icon blinking, restores the appropriate idle icon (static unread badge if
+/// unmuted unread messages remain), and clears any taskbar flash.
 pub fn stop_tray_blink(app: &AppHandle) {
     let state = app.state::<DesktopAppState>();
     state.tray_blinking.store(false, Ordering::Release);
-
-    if let Some(tray) = app.tray_by_id(TRAY_ID)
-        && let Some(icon) = load_tray_icon(app)
-        && let Err(err) = tray.set_icon(Some(icon))
-    {
-        warn!(%err, "failed restoring tray icon on stop_tray_blink");
-    }
+    let show_badge = state.tray_has_unread.load(Ordering::Acquire);
+    apply_idle_tray_icon(app, show_badge);
 
     if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         crate::system_win::flash_window_taskbar(&main_win, false);
     }
+}
+
+/// Reconciles tray tooltip, unread icon badge, tray blinking, and taskbar flash against the
+/// persisted SQLite unread totals, notification policy, presence status, and window focus state.
+pub async fn sync_tray_unread_state(app: AppHandle) {
+    let state = app.state::<DesktopAppState>();
+    let seq = state
+        .tray_sync_seq
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+
+    let all_convs = match state.core.storage().list_all_conversations().await {
+        Ok(list) => list,
+        Err(err) => {
+            warn!(%err, "failed querying conversations while syncing tray unread state");
+            return;
+        }
+    };
+
+    if state.tray_sync_seq.load(Ordering::Acquire) != seq {
+        return;
+    }
+
+    let unmuted_unread = compute_unmuted_unread_count(&all_convs);
+    let cfg = state.config_snapshot();
+    let presence = state.core.presence();
+    let (effective_style, _) = crate::notify::resolve_effective_notification_policy(
+        cfg.notifications.desktop_notify,
+        &cfg.notifications.notify_style,
+        cfg.notifications.notify_sound,
+        presence,
+    );
+
+    let active_unread = unmuted_unread > 0 && effective_style != "silent";
+    state
+        .tray_has_unread
+        .store(active_unread, Ordering::Release);
+
+    let tooltip = if active_unread {
+        format_tray_tooltip(unmuted_unread)
+    } else {
+        DEFAULT_TRAY_TOOLTIP.to_string()
+    };
+    apply_tray_tooltip(&app, &tooltip);
+
+    let main_win = app.get_webview_window(MAIN_WINDOW_LABEL);
+    let main_exists = main_win.is_some();
+    let main_focused = main_win.as_ref().is_some_and(is_window_foreground);
+
+    if should_blink_tray(unmuted_unread, effective_style, main_exists, main_focused) {
+        start_tray_blink(&app);
+    } else if active_unread {
+        state.tray_blinking.store(false, Ordering::Release);
+        apply_idle_tray_icon(&app, true);
+    } else {
+        stop_tray_blink(&app);
+    }
+}
+
+/// Non-blocking fire-and-forget wrapper around `sync_tray_unread_state`.
+pub fn spawn_sync_tray_unread_state(app: &AppHandle) {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        sync_tray_unread_state(app_clone).await;
+    });
 }
 
 /// Maps Limes `theme_mode` (`"light" | "dark" | "system"`) to Tauri's native window theme.
@@ -237,10 +394,12 @@ pub fn attach_close_to_tray_handler(window: &WebviewWindow) {
     window.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
-            win_clone
-                .app_handle()
-                .state::<DesktopAppState>()
-                .set_active_conv_id(None);
+            let state = win_clone.app_handle().state::<DesktopAppState>();
+            state.set_active_conv_id(None);
+            // Immediately discard stale pre-close OCR/navigation handoffs so reopening
+            // the main window never revives an outdated modal or conversation jump.
+            let (nav_seq, ocr_seq) = state.pending_handoff_seqs();
+            state.clear_pending_handoffs_up_to(nav_seq, ocr_seq);
             info!("Main window close requested: destroying WebView2 to release RAM while keeping lm-core in tray");
             if let Err(err) = win_clone.destroy() {
                 warn!(%err, "failed to destroy main WebView2 window on close");
@@ -253,11 +412,16 @@ pub fn attach_close_to_tray_handler(window: &WebviewWindow) {
                 state.set_active_conv_id(None);
                 // Safety net: ensure hotkeys never stay suspended if main window closes mid-recording.
                 state.set_hotkeys_suspended(false);
+                spawn_sync_tray_unread_state(app);
             }
         }
         WindowEvent::Focused(true) => {
             crate::system_win::flash_window_taskbar(&win_clone, false);
             stop_tray_blink(win_clone.app_handle());
+            spawn_sync_tray_unread_state(win_clone.app_handle());
+        }
+        WindowEvent::Focused(false) => {
+            spawn_sync_tray_unread_state(win_clone.app_handle());
         }
         _ => {}
     });
@@ -378,7 +542,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
 
     let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip("Rete — 局域网办公即时通讯")
+        .tooltip(DEFAULT_TRAY_TOOLTIP)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| {
             let state = app.state::<DesktopAppState>();
@@ -506,5 +670,95 @@ mod tests {
         let tray_icon =
             tauri::image::Image::from_bytes(TRAY_ICON_PNG_BYTES).expect("embedded tray.png");
         assert!(tray_icon.width() >= 16 && tray_icon.height() >= 16);
+    }
+
+    #[test]
+    fn unread_tray_helpers_filter_muted_hidden_and_respect_policy() {
+        use lm_storage::ConversationType;
+
+        let convs = vec![
+            ConversationRecord {
+                conv_id: "dm:a".to_string(),
+                conv_type: ConversationType::Dm,
+                title: "A".to_string(),
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 2,
+                last_msg_id: None,
+                last_msg_at: 0,
+                is_hidden: false,
+            },
+            ConversationRecord {
+                conv_id: "dm:muted".to_string(),
+                conv_type: ConversationType::Dm,
+                title: "Muted".to_string(),
+                is_pinned: false,
+                is_muted: true,
+                unread_count: 5,
+                last_msg_id: None,
+                last_msg_at: 0,
+                is_hidden: false,
+            },
+            ConversationRecord {
+                conv_id: "dm:hidden".to_string(),
+                conv_type: ConversationType::Dm,
+                title: "Hidden".to_string(),
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 3,
+                last_msg_id: None,
+                last_msg_at: 0,
+                is_hidden: true,
+            },
+            ConversationRecord {
+                conv_id: "grp:team".to_string(),
+                conv_type: ConversationType::Group,
+                title: "Team".to_string(),
+                is_pinned: false,
+                is_muted: false,
+                unread_count: 4,
+                last_msg_id: None,
+                last_msg_at: 0,
+                is_hidden: false,
+            },
+        ];
+
+        assert_eq!(compute_unmuted_unread_count(&convs), 6);
+        assert_eq!(format_tray_tooltip(0), DEFAULT_TRAY_TOOLTIP);
+        assert_eq!(format_tray_tooltip(6), "Rete — 6 条未读消息");
+
+        assert!(should_blink_tray(2, "popup", true, false));
+        assert!(should_blink_tray(2, "popup", false, false));
+        assert!(!should_blink_tray(2, "popup", true, true));
+
+        assert!(!should_blink_tray(2, "taskbar_only", true, false));
+        assert!(should_blink_tray(2, "taskbar_only", false, false));
+
+        assert!(should_blink_tray(2, "tray_only", true, false));
+        assert!(should_blink_tray(2, "tray_only", false, false));
+        assert!(!should_blink_tray(2, "tray_only", true, true));
+
+        assert!(!should_blink_tray(2, "silent", false, false));
+        assert!(!should_blink_tray(0, "popup", false, false));
+    }
+
+    #[test]
+    fn tray_unread_and_blank_frames_have_distinct_alpha() {
+        let tray_icon =
+            tauri::image::Image::from_bytes(TRAY_ICON_PNG_BYTES).expect("embedded tray.png");
+        let unread = build_tray_unread_icon(&tray_icon);
+        let blank = build_tray_blank_icon(tray_icon.width(), tray_icon.height());
+        assert_eq!(unread.width(), tray_icon.width());
+        assert_eq!(blank.height(), tray_icon.height());
+        assert!(blank.rgba().iter().all(|&b| b == 0));
+        // Top-right red unread badge should contain solid coral-red pixels.
+        assert!(
+            unread
+                .rgba()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] == 245 && px[1] == 74 && px[2] == 69 && px[3] == 255)
+        );
     }
 }

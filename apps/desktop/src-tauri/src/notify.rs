@@ -21,7 +21,8 @@ use crate::nudge::{NAVIGATE_CONV_EVENT, NUDGE_WINDOW_LABEL};
 use crate::state::DesktopAppState;
 use crate::tray::{
     MAIN_WINDOW_LABEL, apply_theme_to_window, apply_window_icon, ensure_main_window,
-    resolve_tauri_theme, start_tray_blink, stop_tray_blink,
+    resolve_tauri_theme, spawn_sync_tray_unread_state, start_tray_blink, stop_tray_blink,
+    sync_tray_unread_state,
 };
 
 pub const NOTIFY_WINDOW_LABEL: &str = "notify";
@@ -31,6 +32,7 @@ pub const SETTINGS_UPDATED_EVENT: &str = "limes://settings-updated";
 const COALESCE_WINDOW_MS: i64 = 6_000;
 const DEFAULT_AUTO_DISMISS_MS: u64 = 5_000;
 const SAFETY_WATCHDOG_MS: u64 = 25_000;
+const TRAY_PREVIEW_BLINK_MS: u64 = 3_500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopNotificationDto {
@@ -191,18 +193,58 @@ pub fn dispatch_desktop_notification(app: &AppHandle, input: NotificationDispatc
 /// Executes a specific visual notification style (`popup` / `taskbar_only` / `tray_only` / `silent`).
 pub fn execute_notification_style(app: &AppHandle, style: &str, payload: DesktopNotificationDto) {
     match normalize_notify_style(style) {
-        "popup" => show_desktop_notification_popup(app, payload),
+        "popup" => {
+            show_desktop_notification_popup(app, payload);
+            if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                crate::system_win::flash_window_taskbar(&main_win, true);
+            }
+            spawn_sync_tray_unread_state(app);
+        }
         "taskbar_only" => {
             if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
                 crate::system_win::flash_window_taskbar(&main_win, true);
             } else {
                 // Main window is destroyed to tray, so no taskbar button exists —
-                // fall back gracefully to gentle tray icon blink.
+                // fall back gracefully to tray icon blink.
                 start_tray_blink(app);
+            }
+            spawn_sync_tray_unread_state(app);
+        }
+        "tray_only" | "silent" => {
+            spawn_sync_tray_unread_state(app);
+        }
+        _ => {}
+    }
+}
+
+fn preview_tray_blink_temporarily(app: &AppHandle) {
+    start_tray_blink(app);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(TRAY_PREVIEW_BLINK_MS)).await;
+        sync_tray_unread_state(app_clone).await;
+    });
+}
+
+/// Runs a non-sticky preview of the selected notification style from Settings so clicking
+/// "测试提醒" in the foreground visibly flashes the taskbar or blinks the tray icon.
+pub fn execute_notification_preview(app: &AppHandle, style: &str, payload: DesktopNotificationDto) {
+    match normalize_notify_style(style) {
+        "popup" => {
+            show_desktop_notification_popup(app, payload);
+            if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                crate::system_win::flash_window_taskbar_preview(&main_win);
+            }
+        }
+        "taskbar_only" => {
+            if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                crate::system_win::flash_window_taskbar_preview(&main_win);
+            } else {
+                preview_tray_blink_temporarily(app);
             }
         }
         "tray_only" => {
-            start_tray_blink(app);
+            preview_tray_blink_temporarily(app);
         }
         "silent" => {}
         _ => {}

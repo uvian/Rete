@@ -5,7 +5,7 @@ use tauri::{AppHandle, State};
 use tracing::warn;
 
 use crate::notify::{
-    DesktopNotificationDto, dismiss_notify_popup_if_matches, execute_notification_style,
+    DesktopNotificationDto, dismiss_notify_popup_if_matches, execute_notification_preview,
     normalize_notify_style, open_conversation_from_notify, show_notify_popup_if_ready_inner,
 };
 use crate::nudge::{
@@ -23,12 +23,7 @@ pub fn get_active_nudge(state: State<'_, DesktopAppState>) -> Option<ActiveNudge
 }
 
 #[tauri::command]
-pub async fn nudge_open_conversation(
-    app: AppHandle,
-    state: State<'_, DesktopAppState>,
-    conv_id: String,
-) -> Result<(), String> {
-    state.set_pending_navigation(Some(conv_id.clone()));
+pub async fn nudge_open_conversation(app: AppHandle, conv_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn(async move {
         if let Err(err) = open_conversation_from_nudge(&app, conv_id).await {
             warn!(%err, "failed opening conversation from nudge popup");
@@ -63,12 +58,7 @@ pub fn get_active_notification(
 }
 
 #[tauri::command]
-pub async fn notify_open_conversation(
-    app: AppHandle,
-    state: State<'_, DesktopAppState>,
-    conv_id: String,
-) -> Result<(), String> {
-    state.set_pending_navigation(Some(conv_id.clone()));
+pub async fn notify_open_conversation(app: AppHandle, conv_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn(async move {
         if let Err(err) = open_conversation_from_notify(&app, conv_id).await {
             warn!(%err, "failed opening conversation from notify popup");
@@ -132,7 +122,7 @@ pub async fn preview_desktop_notification(
         crate::system_win::play_message_sound();
     }
 
-    execute_notification_style(
+    execute_notification_preview(
         &app,
         style,
         DesktopNotificationDto {

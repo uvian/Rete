@@ -8,6 +8,7 @@ interface LazyThumbImageProps {
   maxDim?: number;
   previewSrc?: string | null;
   className?: string;
+  placeholderClassName?: string;
   imgClassName?: string;
   iconSize?: number;
   onLoaded?: (dataUrl: string) => void;
@@ -25,6 +26,7 @@ export function LazyThumbImage({
   maxDim = 360,
   previewSrc = null,
   className = "",
+  placeholderClassName = "",
   imgClassName = "h-full w-full object-cover",
   iconSize = 20,
   onLoaded,
@@ -103,14 +105,16 @@ export function LazyThumbImage({
     };
   }, [visible, src, localPath, maxDim, retryAttempt]);
 
+  const showImage = Boolean(src && !failed);
+  const wrapperClass = showImage
+    ? `overflow-hidden ${className}`.trim()
+    : `flex items-center justify-center overflow-hidden ${className} ${placeholderClassName}`.trim();
+
   return (
-    <div
-      ref={hostRef}
-      className={`flex items-center justify-center overflow-hidden ${className}`}
-    >
-      {src && !failed ? (
+    <div ref={hostRef} className={wrapperClass}>
+      {showImage ? (
         <img
-          src={src}
+          src={src!}
           alt={alt}
           loading="lazy"
           decoding="async"

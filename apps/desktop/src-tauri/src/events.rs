@@ -991,6 +991,11 @@ async fn handle_background_side_effects(app: &AppHandle, ev: &CoreEvent) {
             next_cfg.multi_device_file = policy.clone();
             state.replace_config(next_cfg);
         }
+        CoreEvent::ReadReceiptReceived { .. }
+        | CoreEvent::SyncCompleted { .. }
+        | CoreEvent::PresenceChanged { .. } => {
+            crate::tray::spawn_sync_tray_unread_state(app);
+        }
         _ => {}
     }
 }

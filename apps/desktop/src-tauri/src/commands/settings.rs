@@ -649,6 +649,7 @@ pub async fn update_app_settings(
     let mut auto_reply_changed = false;
     let mut network_id_changed = false;
     let mut relay_changed = false;
+    let mut notify_policy_changed = false;
 
     if let Some(mb) = patch.desktop_auto_accept_max_mb {
         cfg.storage.desktop_auto_accept_max_mb = mb.clamp(1, 10_240);
@@ -685,6 +686,7 @@ pub async fn update_app_settings(
     }
     if let Some(v) = patch.desktop_notify {
         cfg.notifications.desktop_notify = v;
+        notify_policy_changed = true;
     }
     if let Some(style) = patch.notify_style
         && matches!(
@@ -696,6 +698,7 @@ pub async fn update_app_settings(
         if patch.desktop_notify.is_none() {
             cfg.notifications.desktop_notify = style != "silent";
         }
+        notify_policy_changed = true;
     }
     if let Some(v) = patch.notify_sound {
         cfg.notifications.notify_sound = v;
@@ -875,6 +878,9 @@ pub async fn update_app_settings(
         if state.get_active_nudge().is_some_and(|n| !n.masked) {
             dismiss_nudge_popup_inner(&app);
         }
+    }
+    if notify_policy_changed {
+        crate::tray::spawn_sync_tray_unread_state(&app);
     }
 
     if theme_changed {

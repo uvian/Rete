@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use lm_core::LimesCore;
 use lm_core::web_share::WebShareManager;
@@ -14,6 +15,84 @@ use tauri::menu::MenuItem;
 use crate::notify::DesktopNotificationDto;
 use crate::nudge::ActiveNudgeDto;
 use crate::system_win::GlobalHotkeyManager;
+
+pub const PENDING_HANDOFF_TTL: Duration = Duration::from_secs(30);
+
+/// Timestamped, sequence-tagged handoff entry preventing stale popup/OCR revival
+/// after long idle gaps or main window close/reopen cycles.
+#[derive(Debug, Clone)]
+pub struct PendingHandoff<T> {
+    pub seq: u64,
+    pub created_at: Instant,
+    pub payload: T,
+}
+
+impl<T> PendingHandoff<T> {
+    pub fn is_expired(&self, now: Instant, ttl: Duration) -> bool {
+        now.saturating_duration_since(self.created_at) > ttl
+    }
+}
+
+/// Single-slot pending handoff buffer with monotonic sequencing and TTL expiry.
+#[derive(Debug)]
+pub struct PendingSlot<T> {
+    next_seq: u64,
+    entry: Option<PendingHandoff<T>>,
+}
+
+impl<T> Default for PendingSlot<T> {
+    fn default() -> Self {
+        Self {
+            next_seq: 0,
+            entry: None,
+        }
+    }
+}
+
+impl<T> PendingSlot<T> {
+    pub fn set(&mut self, value: Option<T>, now: Instant) -> Option<u64> {
+        match value {
+            Some(payload) => {
+                self.next_seq = self.next_seq.saturating_add(1);
+                let seq = self.next_seq;
+                self.entry = Some(PendingHandoff {
+                    seq,
+                    created_at: now,
+                    payload,
+                });
+                Some(seq)
+            }
+            None => {
+                self.entry = None;
+                None
+            }
+        }
+    }
+
+    pub fn take(&mut self, now: Instant, ttl: Duration) -> Option<T> {
+        let handoff = self.entry.take()?;
+        if handoff.is_expired(now, ttl) {
+            None
+        } else {
+            Some(handoff.payload)
+        }
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    pub fn clear_up_to(&mut self, max_seq: u64) {
+        if self.entry.as_ref().is_some_and(|h| h.seq <= max_seq) {
+            self.entry = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn clear(&mut self) {
+        self.entry = None;
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingOcrTargetDto {
@@ -46,8 +125,10 @@ pub struct DesktopAppState {
     pub active_conv_id: Mutex<Option<String>>,
     pub tray_blinking: Arc<AtomicBool>,
     pub tray_blink_running: Arc<AtomicBool>,
-    pub pending_nav_conv: Mutex<Option<String>>,
-    pub pending_ocr_target: Mutex<Option<PendingOcrTargetDto>>,
+    pub tray_has_unread: Arc<AtomicBool>,
+    pub tray_sync_seq: Arc<AtomicU64>,
+    pub pending_nav_conv: Mutex<PendingSlot<String>>,
+    pub pending_ocr_target: Mutex<PendingSlot<PendingOcrTargetDto>>,
     pub hotkeys: Mutex<Option<GlobalHotkeyManager>>,
     pub thumb_cache: Mutex<BoundedThumbCache>,
     pub clipboard_paused: Arc<AtomicBool>,
@@ -174,8 +255,10 @@ impl DesktopAppState {
             active_conv_id: Mutex::new(None),
             tray_blinking: Arc::new(AtomicBool::new(false)),
             tray_blink_running: Arc::new(AtomicBool::new(false)),
-            pending_nav_conv: Mutex::new(None),
-            pending_ocr_target: Mutex::new(None),
+            tray_has_unread: Arc::new(AtomicBool::new(false)),
+            tray_sync_seq: Arc::new(AtomicU64::new(0)),
+            pending_nav_conv: Mutex::new(PendingSlot::default()),
+            pending_ocr_target: Mutex::new(PendingSlot::default()),
             hotkeys: Mutex::new(None),
             thumb_cache: Mutex::new(BoundedThumbCache::default()),
             clipboard_paused: Arc::new(AtomicBool::new(false)),
@@ -307,17 +390,20 @@ impl DesktopAppState {
 
     pub fn set_pending_navigation(&self, conv_id: Option<String>) {
         if let Ok(mut guard) = self.pending_nav_conv.lock() {
-            *guard = conv_id;
+            guard.set(conv_id, Instant::now());
         }
     }
 
     pub fn take_pending_navigation(&self) -> Option<String> {
-        self.pending_nav_conv.lock().ok().and_then(|mut g| g.take())
+        self.pending_nav_conv
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take(Instant::now(), PENDING_HANDOFF_TTL))
     }
 
     pub fn set_pending_ocr_target(&self, target: Option<PendingOcrTargetDto>) {
         if let Ok(mut guard) = self.pending_ocr_target.lock() {
-            *guard = target;
+            guard.set(target, Instant::now());
         }
     }
 
@@ -325,7 +411,33 @@ impl DesktopAppState {
         self.pending_ocr_target
             .lock()
             .ok()
-            .and_then(|mut g| g.take())
+            .and_then(|mut g| g.take(Instant::now(), PENDING_HANDOFF_TTL))
+    }
+
+    /// Returns current monotonic `(nav_seq, ocr_seq)` snapshots for race-free clearing.
+    pub fn pending_handoff_seqs(&self) -> (u64, u64) {
+        let nav_seq = self
+            .pending_nav_conv
+            .lock()
+            .map(|g| g.current_seq())
+            .unwrap_or(0);
+        let ocr_seq = self
+            .pending_ocr_target
+            .lock()
+            .map(|g| g.current_seq())
+            .unwrap_or(0);
+        (nav_seq, ocr_seq)
+    }
+
+    /// Clears lingering pre-close navigation and OCR handoffs whose sequence is `<=` the
+    /// supplied snapshot, guaranteeing fresh post-close handoffs are never discarded.
+    pub fn clear_pending_handoffs_up_to(&self, nav_max_seq: u64, ocr_max_seq: u64) {
+        if let Ok(mut guard) = self.pending_nav_conv.lock() {
+            guard.clear_up_to(nav_max_seq);
+        }
+        if let Ok(mut guard) = self.pending_ocr_target.lock() {
+            guard.clear_up_to(ocr_max_seq);
+        }
     }
 
     pub fn set_hotkey_manager(&self, manager: GlobalHotkeyManager) {
@@ -349,5 +461,72 @@ impl DesktopAppState {
             .lock()
             .map(|mut d| d.mark_if_new(transfer_id, now_ms))
             .unwrap_or(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_slot_expires_after_ttl_and_clears_on_take() {
+        let mut slot = PendingSlot::default();
+        let t0 = Instant::now();
+
+        let seq1 = slot.set(Some("dm:alice".to_string()), t0);
+        assert_eq!(seq1, Some(1));
+        assert_eq!(slot.current_seq(), 1);
+
+        // Exactly at the TTL boundary it is still valid.
+        assert_eq!(
+            slot.take(t0 + PENDING_HANDOFF_TTL, PENDING_HANDOFF_TTL),
+            Some("dm:alice".to_string())
+        );
+        // Consumed once: subsequent take returns None.
+        assert_eq!(
+            slot.take(t0 + Duration::from_secs(1), PENDING_HANDOFF_TTL),
+            None
+        );
+
+        let seq2 = slot.set(Some("grp:old".to_string()), t0);
+        assert_eq!(seq2, Some(2));
+        // Strictly past TTL (> 30s): expired and discarded.
+        assert_eq!(
+            slot.take(
+                t0 + PENDING_HANDOFF_TTL + Duration::from_millis(1),
+                PENDING_HANDOFF_TTL
+            ),
+            None
+        );
+        assert_eq!(slot.take(t0, PENDING_HANDOFF_TTL), None);
+    }
+
+    #[test]
+    fn pending_slot_clear_preserves_newer_post_close_handoff() {
+        let mut slot = PendingSlot::default();
+        let t0 = Instant::now();
+
+        let pre_close_seq = slot.set(Some("old-ocr.png".to_string()), t0).unwrap();
+        assert_eq!(pre_close_seq, 1);
+
+        // CloseRequested clears whatever was queued before the close.
+        slot.clear();
+        assert_eq!(
+            slot.take(t0 + Duration::from_secs(1), PENDING_HANDOFF_TTL),
+            None
+        );
+
+        // A new screenshot/notify trigger after closing writes a fresh entry with higher seq.
+        let post_close_seq = slot
+            .set(Some("new-ocr.png".to_string()), t0 + Duration::from_secs(5))
+            .unwrap();
+        assert!(post_close_seq > pre_close_seq);
+
+        // Even a stale clear targeting pre_close_seq must not wipe out the newer entry.
+        slot.clear_up_to(pre_close_seq);
+        assert_eq!(
+            slot.take(t0 + Duration::from_secs(6), PENDING_HANDOFF_TTL),
+            Some("new-ocr.png".to_string())
+        );
     }
 }

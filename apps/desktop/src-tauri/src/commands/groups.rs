@@ -19,6 +19,7 @@ use crate::state::DesktopAppState;
 
 #[tauri::command]
 pub async fn set_presence(
+    app: AppHandle,
     state: State<'_, DesktopAppState>,
     presence: UiPresence,
 ) -> Result<(), String> {
@@ -26,7 +27,9 @@ pub async fn set_presence(
         .core
         .set_presence(presence.into())
         .await
-        .map_err(err_str)
+        .map_err(err_str)?;
+    crate::tray::spawn_sync_tray_unread_state(&app);
+    Ok(())
 }
 
 #[tauri::command]

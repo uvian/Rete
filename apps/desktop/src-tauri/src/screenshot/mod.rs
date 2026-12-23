@@ -431,19 +431,26 @@ fn dispatch_rgba_to_ocr(app: &AppHandle, rgba: &[u8], width: u32, height: u32, d
         local_path: local_path.clone(),
     };
 
-    // Store in pending slot so even if main WebView2 was destroyed to tray, it opens immediately on mount.
+    // Store in pending slot so if main WebView2 was destroyed to tray, it opens immediately on mount.
+    let main_already_open = app.get_webview_window(MAIN_WINDOW_LABEL).is_some();
     state.set_pending_ocr_target(Some(payload));
-    if let Err(err) = ensure_main_window(app) {
+    let main_res = ensure_main_window(app);
+    if let Err(err) = &main_res {
         warn!(%err, "failed to bring up main window for screenshot OCR");
     }
 
-    let _ = app.emit(
-        CORE_EVENT_CHANNEL,
-        UiCoreEvent::OpenOcrResult {
-            file_name: display_name.to_string(),
-            local_path,
-        },
-    );
+    if let Ok(main_win) = &main_res
+        && main_already_open
+        && let Err(err) = main_win.emit(
+            CORE_EVENT_CHANNEL,
+            UiCoreEvent::OpenOcrResult {
+                file_name: display_name.to_string(),
+                local_path,
+            },
+        )
+    {
+        warn!(%err, "failed emitting OpenOcrResult to main window");
+    }
 }
 
 fn prune_temp_ocr_dir(dir: &PathBuf, keep_latest: usize) {

@@ -70,7 +70,7 @@ export function estimateStreamItemSize(item: StreamItem | undefined): number {
   if (msg.sticker) {
     height = 156;
   } else if (hasImageTransfer || msg.msg_type === "image") {
-    height = 268;
+    height = 232;
   } else if (msg.ack_card || msg.poll_card || msg.raffle_card) {
     height = 180;
   } else if (

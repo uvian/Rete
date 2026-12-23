@@ -703,10 +703,8 @@ pub fn play_message_sound() {}
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
-pub fn flash_window_taskbar(window: &tauri::WebviewWindow, flash: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx,
-    };
+fn run_flash_window_ex(window: &tauri::WebviewWindow, flags: u32, count: u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FLASHWINFO, FlashWindowEx};
 
     let Ok(hwnd) = window.hwnd() else {
         return;
@@ -715,12 +713,8 @@ pub fn flash_window_taskbar(window: &tauri::WebviewWindow, flash: bool) {
     let info = FLASHWINFO {
         cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
         hwnd: hwnd.0 as _,
-        dwFlags: if flash {
-            FLASHW_TRAY | FLASHW_TIMERNOFG
-        } else {
-            FLASHW_STOP
-        },
-        uCount: if flash { 5 } else { 0 },
+        dwFlags: flags,
+        uCount: count,
         dwTimeout: 0,
     };
 
@@ -731,8 +725,38 @@ pub fn flash_window_taskbar(window: &tauri::WebviewWindow, flash: bool) {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn flash_window_taskbar(window: &tauri::WebviewWindow, flash: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY};
+
+    if !flash {
+        run_flash_window_ex(window, FLASHW_STOP, 0);
+        return;
+    }
+
+    if crate::tray::is_window_foreground(window) {
+        // Main window is already foregrounded (user is viewing another conversation):
+        // do a brief 3-pulse flash without sticky `FLASHW_TIMERNOFG` highlight.
+        run_flash_window_ex(window, FLASHW_TRAY, 3);
+    } else {
+        // Main window is unfocused or minimized: keep highlighted until returned to foreground.
+        run_flash_window_ex(window, FLASHW_TRAY | FLASHW_TIMERNOFG, 5);
+    }
+}
+
+/// Triggers a short non-sticky taskbar flash so clicking "测试提醒" in Settings visibly
+/// flashes orange even when the main window is currently focused.
+#[cfg(target_os = "windows")]
+pub fn flash_window_taskbar_preview(window: &tauri::WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FLASHW_TRAY;
+    run_flash_window_ex(window, FLASHW_TRAY, 3);
+}
+
 #[cfg(not(target_os = "windows"))]
 pub fn flash_window_taskbar(_window: &tauri::WebviewWindow, _flash: bool) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn flash_window_taskbar_preview(_window: &tauri::WebviewWindow) {}
 
 // ---------------------------------------------------------------------------
 // HKCU Autostart (Zero Admin Privileges Required)

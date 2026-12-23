@@ -411,6 +411,9 @@ pub fn run() {
                 }
             }
 
+            // Reconcile tray unread badge/tooltip/blink if historical unread messages already exist.
+            tray::spawn_sync_tray_unread_state(&app_handle);
+
             Ok(())
         });
 

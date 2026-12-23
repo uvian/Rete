@@ -556,6 +556,9 @@ export function useCoreEventSubscription({
             fileName: ev.file_name,
             localPath: ev.local_path,
           });
+          // Consume the Rust pending handoff slot so closing & reopening the main window
+          // never revives this OCR modal again.
+          void limesApi.takePendingOcrTarget().catch(() => {});
           break;
         }
         case "message_reaction_updated": {

@@ -3,7 +3,6 @@ import {
   Check,
   Download,
   ExternalLink,
-  Eye,
   FileText,
   Folder,
   FolderOpen,
@@ -256,57 +255,46 @@ export function ImageTransferCard({
   return (
     <div
       onContextMenu={(e) => onContextMenu(e, msg, transfer.transfer_id)}
-      className="relative min-w-0 max-w-full"
+      className="group/img relative w-fit min-w-0 max-w-full"
     >
       <div
-        className={`min-w-0 max-w-full overflow-hidden border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] ${cardRadiusClass}`}
+        className={`w-fit max-w-full overflow-hidden border border-black/[0.08] bg-transparent dark:border-white/[0.1] ${cardRadiusClass}`}
       >
         <button
           type="button"
           onClick={() => {
             if (lbIdx >= 0) onOpenLightbox(lbIdx);
           }}
-          className="block max-w-full overflow-hidden focus:outline-none sm:max-w-xs"
+          aria-label={`查看图片 ${transfer.file_name}`}
+          title={transfer.file_name}
+          className="block w-fit max-w-full cursor-pointer overflow-hidden focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lm-brand)]/40"
         >
           <LazyThumbImage
             localPath={transfer.local_path}
             alt={transfer.file_name}
-            maxDim={480}
-            className="min-h-40 min-w-48 max-w-full bg-[var(--lm-surface)]"
-            imgClassName="max-h-60 max-w-full w-auto object-cover transition hover:opacity-95"
+            maxDim={560}
+            className="max-w-full"
+            placeholderClassName="h-36 w-44 bg-[var(--lm-surface)]"
+            imgClassName="block h-auto w-auto max-h-[260px] max-w-[280px] object-cover transition hover:opacity-95"
             onLoaded={() => onLoaded(msg.msg_id)}
           />
         </button>
-        <div className="flex min-w-0 items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] text-[var(--lm-text-muted)]">
-          <span className="min-w-0 truncate">{transfer.file_name}</span>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <span className="tabular-nums">
-              {formatBytes(transfer.total_size)}
-            </span>
-            {lbIdx >= 0 ? (
-              <Tooltip label="查看原图" side="top">
-                <button
-                  type="button"
-                  onClick={() => onOpenLightbox(lbIdx)}
-                  aria-label="查看原图"
-                  className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-                >
-                  <Eye size={12} strokeWidth={1.75} />
-                </button>
-              </Tooltip>
-            ) : null}
-            <Tooltip label="在文件夹中显示" side="top">
-              <button
-                type="button"
-                onClick={() => void onRevealFile(transfer.local_path)}
-                aria-label="在文件夹中显示"
-                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--lm-text-muted)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
-              >
-                <FolderSearch size={12} strokeWidth={1.75} />
-              </button>
-            </Tooltip>
-          </div>
-        </div>
+      </div>
+
+      <div className="pointer-events-none absolute right-1.5 bottom-1.5 z-10 opacity-0 transition-opacity duration-150 group-hover/img:pointer-events-auto group-hover/img:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
+        <Tooltip label="在文件夹中显示" side="top">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void onRevealFile(transfer.local_path);
+            }}
+            aria-label="在文件夹中显示"
+            className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-black/55 text-white backdrop-blur-xs transition hover:bg-black/75 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+          >
+            <FolderSearch size={13} strokeWidth={1.75} />
+          </button>
+        </Tooltip>
       </div>
     </div>
   );

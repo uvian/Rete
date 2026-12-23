@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use lm_core::{SELF_CONV_ID, SendMessageReport, dm_conv_id, hex_to_id, id_to_hex};
 use lm_net::PeerRoute;
 use lm_storage::{ConversationRecord, ConversationType, DraftRecord};
-use tauri::State;
+use tauri::{AppHandle, State};
 use tracing::{debug, warn};
 
 use super::{
@@ -565,15 +565,18 @@ pub async fn forward_message(
 
 #[tauri::command]
 pub async fn mark_conversation_read(
+    app: AppHandle,
     state: State<'_, DesktopAppState>,
     conv_id: String,
     msg_ids: Vec<String>,
 ) -> Result<usize, String> {
-    state
+    let count = state
         .core
         .mark_messages_read(conv_id, msg_ids)
         .await
-        .map_err(err_str)
+        .map_err(err_str)?;
+    crate::tray::spawn_sync_tray_unread_state(&app);
+    Ok(count)
 }
 
 #[tauri::command]
@@ -612,61 +615,73 @@ pub async fn set_conversation_pinned(
 
 #[tauri::command]
 pub async fn set_conversation_muted(
+    app: AppHandle,
     state: State<'_, DesktopAppState>,
     conv_id: String,
     muted: bool,
 ) -> Result<bool, String> {
-    state
+    let ok = state
         .core
         .storage()
         .set_conversation_muted(conv_id, muted)
         .await
-        .map_err(err_str)
+        .map_err(err_str)?;
+    crate::tray::spawn_sync_tray_unread_state(&app);
+    Ok(ok)
 }
 
 #[tauri::command]
 pub async fn hide_conversation(
+    app: AppHandle,
     state: State<'_, DesktopAppState>,
     conv_id: String,
 ) -> Result<bool, String> {
     if conv_id == SELF_CONV_ID {
         return Err("文件传输助手会话不可隐藏".to_string());
     }
-    state
+    let ok = state
         .core
         .storage()
         .set_conversation_hidden(conv_id, true)
         .await
-        .map_err(err_str)
+        .map_err(err_str)?;
+    crate::tray::spawn_sync_tray_unread_state(&app);
+    Ok(ok)
 }
 
 #[tauri::command]
 pub async fn clear_conversation_messages(
+    app: AppHandle,
     state: State<'_, DesktopAppState>,
     conv_id: String,
 ) -> Result<usize, String> {
-    state
+    let removed = state
         .core
         .storage()
         .clear_conversation_messages(conv_id)
         .await
-        .map_err(err_str)
+        .map_err(err_str)?;
+    crate::tray::spawn_sync_tray_unread_state(&app);
+    Ok(removed)
 }
 
 #[tauri::command]
 pub async fn delete_conversation(
+    app: AppHandle,
     state: State<'_, DesktopAppState>,
     conv_id: String,
 ) -> Result<bool, String> {
     if conv_id == SELF_CONV_ID {
         return Err("文件传输助手会话不可删除".to_string());
     }
-    state
+    let ok = state
         .core
         .storage()
         .delete_conversation(conv_id)
         .await
-        .map_err(err_str)
+        .map_err(err_str)?;
+    crate::tray::spawn_sync_tray_unread_state(&app);
+    Ok(ok)
 }
 
 // ---------------------------------------------------------------------------

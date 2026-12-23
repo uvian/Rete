@@ -41,7 +41,7 @@ export function NotificationSettingsSection({
       id: "popup",
       label: "桌面通知卡片",
       badge: "默认",
-      desc: "右下角弹出紧凑消息卡片，支持点击直达会话与自动淡出",
+      desc: "右下角弹出消息卡片，同时闪烁任务栏与托盘未读提醒",
       icon: MessageSquare,
     },
     {

@@ -448,6 +448,9 @@ export function App() {
     void limesApi
       .subscribeNavigateConv((cid) => {
         if (!active) return;
+        // Consume the Rust pending navigation slot immediately so closing & reopening
+        // the main window never jumps back to this stale conversation.
+        void limesApi.takePendingNavigation().catch(() => {});
         void navigateToConv(cid);
       })
       .then((fn) => {
