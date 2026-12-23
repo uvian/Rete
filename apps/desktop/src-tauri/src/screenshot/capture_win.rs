@@ -81,6 +81,8 @@ pub fn capture_virtual_desktop() -> Result<DesktopCapture, String> {
 
     let mut base_pixmap =
         Pixmap::new(vw as u32, vh as u32).ok_or_else(|| "分配虚拟桌面画布内存失败".to_string())?;
+    let mut dimmed_pixmap =
+        Pixmap::new(vw as u32, vh as u32).ok_or_else(|| "分配遮罩画布内存失败".to_string())?;
 
     // SAFETY: Standard Win32 screen DC -> memory DIB section BitBlt lifecycle; every handle freed.
     unsafe {
@@ -141,18 +143,27 @@ pub fn capture_virtual_desktop() -> Result<DesktopCapture, String> {
 
         if ok != 0 {
             let src = std::slice::from_raw_parts(bits as *const u8, pixel_bytes);
-            let dst = base_pixmap.data_mut();
-            // Convert BGRA (opaque desktop) -> premultiplied RGBA8 (alpha = 255).
-            for (s, d) in src
+            let dst_base = base_pixmap.data_mut();
+            let dst_dim = dimmed_pixmap.data_mut();
+            // Single-pass fused conversion: BGRA -> premultiplied RGBA8 (base) + 46% dimmed backdrop.
+            for ((s, db), dd) in src
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                .zip(dst_base.as_chunks_mut::<4>().0.iter_mut())
+                .zip(dst_dim.as_chunks_mut::<4>().0.iter_mut())
             {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
+                let r = s[2];
+                let g = s[1];
+                let b = s[0];
+                db[0] = r;
+                db[1] = g;
+                db[2] = b;
+                db[3] = 255;
+                dd[0] = ((u16::from(r) * 118) >> 8) as u8;
+                dd[1] = ((u16::from(g) * 118) >> 8) as u8;
+                dd[2] = ((u16::from(b) * 118) >> 8) as u8;
+                dd[3] = 255;
             }
         }
 
@@ -166,22 +177,6 @@ pub fn capture_virtual_desktop() -> Result<DesktopCapture, String> {
         if ok == 0 {
             return Err("桌面图像捕获失败 (BitBlt)".to_string());
         }
-    }
-
-    // Build pre-darkened overlay backdrop once (`rgb * 0.46`) for ultra-fast interactive redraws.
-    let mut dimmed_pixmap =
-        Pixmap::new(vw as u32, vh as u32).ok_or_else(|| "分配遮罩画布内存失败".to_string())?;
-    for (s, d) in base_pixmap
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(dimmed_pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut())
-    {
-        d[0] = ((u16::from(s[0]) * 118) >> 8) as u8;
-        d[1] = ((u16::from(s[1]) * 118) >> 8) as u8;
-        d[2] = ((u16::from(s[2]) * 118) >> 8) as u8;
-        d[3] = 255;
     }
 
     Ok(DesktopCapture {

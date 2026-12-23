@@ -603,7 +603,7 @@ impl SubBarLayout {
         let size_w = px(24.0);
         let value_w = px(38.0);
         let step_w = px(24.0);
-        let font_val_w = px(42.0);
+        let font_val_w = px(54.0);
         let mode_btn_w = px(60.0);
         let mosaic_icon_w = px(28.0);
         let slider_w = px(108.0);

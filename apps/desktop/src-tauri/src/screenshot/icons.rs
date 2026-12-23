@@ -528,7 +528,9 @@ pub enum SubBarIcon {
     MosaicBlur,
     EraserSmudge,
     EraserObject,
+    TextBold,
     TextItalic,
+    TextOutline,
     StepMinus,
     StepPlus,
 }
@@ -682,6 +684,31 @@ pub fn draw_subbar_icon_at(
             pb.line_to(8.5, 15.5);
             draw_stroke(pixmap, pb.finish());
         }
+        SubBarIcon::TextBold => {
+            // Crisp Lucide Bold aligned on the exact same 5.2..18.8 optical baseline as TextItalic & TextOutline.
+            let mut pb = PathBuilder::new();
+            pb.move_to(6.8, 12.0);
+            pb.line_to(14.0, 12.0);
+            pb.cubic_to(16.3, 12.0, 17.6, 10.5, 17.6, 8.6);
+            pb.cubic_to(17.6, 6.7, 16.3, 5.2, 14.0, 5.2);
+            pb.line_to(6.8, 5.2);
+            pb.close();
+            pb.move_to(6.8, 12.0);
+            pb.line_to(14.8, 12.0);
+            pb.cubic_to(17.3, 12.0, 18.8, 13.5, 18.8, 15.4);
+            pb.cubic_to(18.8, 17.3, 17.3, 18.8, 14.8, 18.8);
+            pb.line_to(6.8, 18.8);
+            pb.close();
+            let bold_stroke = Stroke {
+                width: (2.35_f32).max(1.5 / k.max(0.2)),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &paint, &bold_stroke, t, None);
+            }
+        }
         SubBarIcon::TextItalic => {
             // Crisp Lucide Italic (serif top bar + slanted stem + serif bottom bar)
             let mut pb = PathBuilder::new();
@@ -692,6 +719,30 @@ pub fn draw_subbar_icon_at(
             pb.move_to(6.0, 18.8);
             pb.line_to(14.0, 18.8);
             draw_stroke(pixmap, pb.finish());
+        }
+        SubBarIcon::TextOutline => {
+            // Unified vector "A" with crisp outer halo contour on exact 5.2..18.8 optical baseline.
+            let mut pb = PathBuilder::new();
+            pb.move_to(6.2, 18.8);
+            pb.line_to(12.0, 5.2);
+            pb.line_to(17.8, 18.8);
+            pb.move_to(8.4, 14.2);
+            pb.line_to(15.6, 14.2);
+            if let Some(p) = pb.finish() {
+                let mut halo_paint = Paint::default();
+                let mut hc = color;
+                hc.set_alpha((hc.alpha() * 0.28).clamp(0.14, 0.34));
+                halo_paint.set_color(hc);
+                halo_paint.anti_alias = true;
+                let halo_stroke = Stroke {
+                    width: (4.4_f32).max(2.6 / k.max(0.2)),
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&p, &halo_paint, &halo_stroke, t, None);
+                pixmap.stroke_path(&p, &paint, &stroke, t, None);
+            }
         }
         SubBarIcon::StepMinus => {
             let mut pb = PathBuilder::new();

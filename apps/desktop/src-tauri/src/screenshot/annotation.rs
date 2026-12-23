@@ -89,6 +89,9 @@ pub const BADGE_RADIUS_MIN_DP: f32 = 8.0;
 pub const BADGE_RADIUS_MAX_DP: f32 = 36.0;
 pub const FONT_SIZE_MIN_DP: f32 = 12.0;
 pub const FONT_SIZE_MAX_DP: f32 = 72.0;
+pub const TEXT_FONT_SIZE_PRESETS: [f32; 11] = [
+    12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0, 36.0, 48.0, 64.0, 72.0,
+];
 pub const WHEEL_DELTA_STEP: i32 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,11 +443,21 @@ impl ToolSizeState {
             }
             AnnotationTool::Text => {
                 let prev = self.font_size_dp;
-                let next = round_tenth(
-                    (prev + (steps as f32) * 2.0).clamp(FONT_SIZE_MIN_DP, FONT_SIZE_MAX_DP),
-                );
-                self.font_size_dp = next;
-                (next - prev).abs() > 1e-4
+                let mut cur = prev;
+                let count = steps.unsigned_abs();
+                if steps > 0 {
+                    for _ in 0..count {
+                        let inc = if cur >= 24.0 { 4.0 } else { 2.0 };
+                        cur = round_tenth((cur + inc).clamp(FONT_SIZE_MIN_DP, FONT_SIZE_MAX_DP));
+                    }
+                } else {
+                    for _ in 0..count {
+                        let dec = if cur > 24.0 { 4.0 } else { 2.0 };
+                        cur = round_tenth((cur - dec).clamp(FONT_SIZE_MIN_DP, FONT_SIZE_MAX_DP));
+                    }
+                }
+                self.font_size_dp = cur;
+                (cur - prev).abs() > 1e-4
             }
         }
     }
@@ -602,6 +615,7 @@ pub enum AnnotationHandle {
     ArrowStart,
     ArrowEnd,
     Rect(ResizeHandle),
+    TextCorner(ResizeHandle),
 }
 
 /// Category key for coalescing rapid consecutive edits (wheel sizing / arrow-key nudging)
@@ -1164,7 +1178,9 @@ pub fn text_annotation_bounds(
     } else {
         22.0
     };
-    let fpx = safe_fs.round().clamp(12.0, MAX_FONT_SIZE_PX as f32) as i32;
+    let fpx = safe_fs
+        .round()
+        .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32) as i32;
     let (tw, th) = measure_text_edit_control_styled(content, fpx, bold, italic, clip_max_width);
     let pad_x = TEXT_EDIT_MARGIN_X_PX;
     let pad_y = TEXT_EDIT_PAD_Y_PX;
@@ -1305,12 +1321,154 @@ fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
     inside
 }
 
-/// Hit-tests control handles (`ArrowStart`/`ArrowEnd` or 8-direction `Shape` handles) on a single annotation.
+/// Scales a `Text` annotation by dragging one of its 4 corner handles, keeping the opposite
+/// corner anchored and clamping the resulting font size to `FONT_SIZE_MIN_DP..=FONT_SIZE_MAX_DP` (in dp).
+/// Returns `(next_origin, next_font_size_px, next_font_size_dp)`.
+#[allow(clippy::too_many_arguments)]
+pub fn scale_text_annotation_with_corner(
+    orig_origin: (f32, f32),
+    content: &str,
+    orig_font_size: f32,
+    bold: bool,
+    italic: bool,
+    corner: ResizeHandle,
+    cursor_ann: (f32, f32),
+    unit_scale: f32,
+    clip_rect: Option<ScreenRect>,
+) -> ((f32, f32), f32, f32) {
+    let unit = if unit_scale.is_finite() && unit_scale > 0.05 {
+        unit_scale
+    } else {
+        1.0
+    };
+    let safe_orig_fs = if orig_font_size.is_finite() {
+        orig_font_size.clamp(FONT_SIZE_MIN_DP * unit, FONT_SIZE_MAX_DP * unit)
+    } else {
+        22.0 * unit
+    };
+    let max_w = text_max_width_for_clip(orig_origin, clip_rect);
+    let orig_bounds =
+        text_annotation_bounds(orig_origin, content, safe_orig_fs, bold, italic, max_w);
+
+    let (drag_x, drag_y) = corner.anchor_point(orig_bounds);
+    let (anchor_x, anchor_y) = match corner {
+        ResizeHandle::NorthWest => (orig_bounds.right, orig_bounds.bottom),
+        ResizeHandle::NorthEast => (orig_bounds.left, orig_bounds.bottom),
+        ResizeHandle::SouthEast => (orig_bounds.left, orig_bounds.top),
+        ResizeHandle::SouthWest => (orig_bounds.right, orig_bounds.top),
+        _ => (orig_bounds.left, orig_bounds.top),
+    };
+    let dx0 = (drag_x - anchor_x) as f32;
+    let dy0 = (drag_y - anchor_y) as f32;
+    let orig_diag = (dx0 * dx0 + dy0 * dy0).sqrt().max(12.0);
+    let dx1 = cursor_ann.0 - anchor_x as f32;
+    let dy1 = cursor_ann.1 - anchor_y as f32;
+    // Project drag vector onto original diagonal so crossing the anchor shrinks smoothly.
+    let proj = (dx1 * dx0 + dy1 * dy0) / orig_diag;
+    let ratio = (proj / orig_diag).max(0.1);
+    let next_dp =
+        round_tenth(((safe_orig_fs / unit) * ratio).clamp(FONT_SIZE_MIN_DP, FONT_SIZE_MAX_DP));
+    let next_fs = next_dp * unit;
+
+    let clip_limits = clip_rect.map(|clip| {
+        let min_left = clip.left.saturating_add(TEXT_EDIT_EDGE_PAD_PX);
+        let max_right = clip
+            .right
+            .saturating_sub(TEXT_EDIT_EDGE_PAD_PX)
+            .max(min_left);
+        let min_top = clip.top.saturating_add(TEXT_EDIT_EDGE_PAD_PX);
+        let max_bottom = clip
+            .bottom
+            .saturating_sub(TEXT_EDIT_EDGE_PAD_PX)
+            .max(min_top);
+        (min_left, max_right, min_top, max_bottom)
+    });
+
+    // Pass 1: measure with anchor-aware wrap budget.
+    let pass1_max_w = match (corner, clip_limits) {
+        (ResizeHandle::NorthWest | ResizeHandle::SouthWest, Some((min_left, _, _, _))) => {
+            let from_min_left = anchor_x
+                .saturating_sub(min_left)
+                .saturating_sub(TEXT_EDIT_MARGIN_X_PX * 2)
+                .clamp(TEXT_MIN_WRAP_WIDTH_PX, TEXT_MAX_WRAP_WIDTH_PX);
+            Some(from_min_left)
+        }
+        _ => max_w,
+    };
+    let b1 = text_annotation_bounds(orig_origin, content, next_fs, bold, italic, pass1_max_w);
+    let raw_left = match corner {
+        ResizeHandle::NorthWest | ResizeHandle::SouthWest => anchor_x.saturating_sub(b1.width()),
+        _ => anchor_x,
+    };
+    let clamped_left_1 = if let Some((min_left, max_right, _, _)) = clip_limits {
+        raw_left.clamp(min_left, max_right.saturating_sub(b1.width()).max(min_left))
+    } else {
+        raw_left
+    };
+
+    // Pass 2: re-measure using the exact final clamped X's clip wrap width so multi-line height
+    // matches the committed next-frame layout with zero jump on release.
+    let origin_x_2 = clamped_left_1.saturating_add(TEXT_EDIT_MARGIN_X_PX) as f32;
+    let final_max_w = text_max_width_for_clip((origin_x_2, orig_origin.1), clip_rect);
+    let b2 = text_annotation_bounds(
+        (origin_x_2, orig_origin.1),
+        content,
+        next_fs,
+        bold,
+        italic,
+        final_max_w,
+    );
+    let final_left = match corner {
+        ResizeHandle::NorthWest | ResizeHandle::SouthWest => {
+            let l = anchor_x.saturating_sub(b2.width());
+            if let Some((min_left, max_right, _, _)) = clip_limits {
+                l.clamp(min_left, max_right.saturating_sub(b2.width()).max(min_left))
+            } else {
+                l
+            }
+        }
+        _ => {
+            if let Some((min_left, max_right, _, _)) = clip_limits {
+                anchor_x.clamp(min_left, max_right.saturating_sub(b2.width()).max(min_left))
+            } else {
+                anchor_x
+            }
+        }
+    };
+    let raw_top = match corner {
+        ResizeHandle::NorthWest | ResizeHandle::NorthEast => anchor_y.saturating_sub(b2.height()),
+        _ => anchor_y,
+    };
+    let final_top = if let Some((_, _, min_top, max_bottom)) = clip_limits {
+        raw_top.clamp(min_top, max_bottom.saturating_sub(b2.height()).max(min_top))
+    } else {
+        raw_top
+    };
+    let next_origin = (
+        final_left.saturating_add(TEXT_EDIT_MARGIN_X_PX) as f32,
+        final_top.saturating_add(TEXT_EDIT_PAD_Y_PX) as f32,
+    );
+    (next_origin, next_fs, next_dp)
+}
+
+/// Hit-tests control handles (`ArrowStart`/`ArrowEnd`, 8-direction `Shape` handles, or 4 `Text` corner handles).
+#[cfg(test)]
 pub fn hit_test_annotation_handle(
     ann: &Annotation,
     x: f32,
     y: f32,
     hit_radius: f32,
+) -> Option<AnnotationHandle> {
+    hit_test_annotation_handle_with_clip(ann, x, y, hit_radius, None)
+}
+
+/// Clip-aware variant of `hit_test_annotation_handle` matching exact wrapped `Annotation::Text` bounds.
+pub fn hit_test_annotation_handle_with_clip(
+    ann: &Annotation,
+    x: f32,
+    y: f32,
+    hit_radius: f32,
+    clip_rect: Option<ScreenRect>,
 ) -> Option<AnnotationHandle> {
     let r = hit_radius.max(6.0);
     let r_sq = r * r;
@@ -1332,8 +1490,37 @@ pub fn hit_test_annotation_handle(
             hit_test_resize_handle(*rect, x.round() as i32, y.round() as i32, r.round() as i32)
                 .map(AnnotationHandle::Rect)
         }
+        Annotation::Text {
+            origin,
+            content,
+            font_size,
+            bold,
+            italic,
+            ..
+        } => {
+            if content.trim().is_empty() {
+                return None;
+            }
+            let max_w = text_max_width_for_clip(*origin, clip_rect);
+            let bounds =
+                text_annotation_bounds(*origin, content, *font_size, *bold, *italic, max_w);
+            let ri = r.round() as i32;
+            let xi = x.round() as i32;
+            let yi = y.round() as i32;
+            for corner in [
+                ResizeHandle::NorthWest,
+                ResizeHandle::NorthEast,
+                ResizeHandle::SouthEast,
+                ResizeHandle::SouthWest,
+            ] {
+                let (hx, hy) = corner.anchor_point(bounds);
+                if (xi - hx).abs() <= ri && (yi - hy).abs() <= ri {
+                    return Some(AnnotationHandle::TextCorner(corner));
+                }
+            }
+            None
+        }
         Annotation::Pen { .. }
-        | Annotation::Text { .. }
         | Annotation::NumberBadge { .. }
         | Annotation::Mosaic { .. }
         | Annotation::Eraser { .. } => None,
@@ -1891,7 +2078,9 @@ pub fn render_annotation_with_base(
             }
             let x = (origin.0 - origin_x as f32).round() as i32;
             let y = (origin.1 - origin_y as f32).round() as i32;
-            let fpx = font_size.round().clamp(12.0, MAX_FONT_SIZE_PX as f32) as i32;
+            let fpx = font_size
+                .round()
+                .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32) as i32;
             let max_w = clip_local
                 .right
                 .saturating_sub(TEXT_EDIT_EDGE_PAD_PX)
@@ -2771,6 +2960,19 @@ mod tests {
         assert!((sizes.font_size_dp - FONT_SIZE_MAX_DP).abs() < 1e-4);
         sizes.step_by(AnnotationTool::Text, PenKind::Normal, -50);
         assert!((sizes.font_size_dp - FONT_SIZE_MIN_DP).abs() < 1e-4);
+
+        // Verify tiered text font-size stepping: <=24 steps by 2, >24 steps by 4.
+        sizes.font_size_dp = 20.0;
+        assert!(sizes.step_by(AnnotationTool::Text, PenKind::Normal, 1));
+        assert!((sizes.font_size_dp - 22.0).abs() < 1e-4);
+        assert!(sizes.step_by(AnnotationTool::Text, PenKind::Normal, 1));
+        assert!((sizes.font_size_dp - 24.0).abs() < 1e-4);
+        assert!(sizes.step_by(AnnotationTool::Text, PenKind::Normal, 1));
+        assert!((sizes.font_size_dp - 28.0).abs() < 1e-4);
+        assert!(sizes.step_by(AnnotationTool::Text, PenKind::Normal, -1));
+        assert!((sizes.font_size_dp - 24.0).abs() < 1e-4);
+        assert!(sizes.step_by(AnnotationTool::Text, PenKind::Normal, -1));
+        assert!((sizes.font_size_dp - 22.0).abs() < 1e-4);
     }
 
     #[test]
@@ -3183,13 +3385,88 @@ mod tests {
             Some(1)
         );
 
-        // Text bounding box hit.
+        // Text bounding box hit & 4 corner handles + opposite-corner scaling.
         let t_bounds =
             text_annotation_bounds((120.0, 280.0), "测试标注", 22.0, false, false, Some(676));
         let (tcx, tcy) = t_bounds.center();
         assert_eq!(
             hit_test_annotation(&items, tcx as f32, tcy as f32, 6.0, None, Some(clip)),
             Some(2)
+        );
+        for corner in [
+            ResizeHandle::NorthWest,
+            ResizeHandle::NorthEast,
+            ResizeHandle::SouthEast,
+            ResizeHandle::SouthWest,
+        ] {
+            let (hx, hy) = corner.anchor_point(t_bounds);
+            assert_eq!(
+                hit_test_annotation_handle_with_clip(
+                    &items[2],
+                    hx as f32,
+                    hy as f32,
+                    7.0,
+                    Some(clip)
+                ),
+                Some(AnnotationHandle::TextCorner(corner))
+            );
+        }
+        let (se_x, se_y) = ResizeHandle::SouthEast.anchor_point(t_bounds);
+        let (scaled_origin, scaled_fs, scaled_dp) = scale_text_annotation_with_corner(
+            (120.0, 280.0),
+            "测试标注",
+            22.0,
+            false,
+            false,
+            ResizeHandle::SouthEast,
+            (
+                se_x as f32 + t_bounds.width() as f32,
+                se_y as f32 + t_bounds.height() as f32,
+            ),
+            1.0,
+            Some(clip),
+        );
+        assert!((scaled_origin.0 - 120.0).abs() < 1.0);
+        assert!((scaled_origin.1 - 280.0).abs() < 1.0);
+        assert!(scaled_fs > 36.0 && scaled_dp <= FONT_SIZE_MAX_DP);
+
+        // NW corner scaling near top-left edge strictly clamps inside clip_rect and stays height-stable.
+        let near_edge_origin = (clip.left as f32 + 24.0, clip.top as f32 + 20.0);
+        let long_text = "这是一段会在选区边界附近缩放自动折行的多行文本测试内容";
+        let (nw_origin, nw_fs, _) = scale_text_annotation_with_corner(
+            near_edge_origin,
+            long_text,
+            20.0,
+            false,
+            false,
+            ResizeHandle::NorthWest,
+            (clip.left as f32 - 300.0, clip.top as f32 - 300.0),
+            1.0,
+            Some(clip),
+        );
+        let nw_bounds = text_annotation_bounds(
+            nw_origin,
+            long_text,
+            nw_fs,
+            false,
+            false,
+            text_max_width_for_clip(nw_origin, Some(clip)),
+        );
+        assert!(
+            nw_bounds.left >= clip.left + TEXT_EDIT_EDGE_PAD_PX,
+            "NW scaling must clamp left inside clip: {nw_bounds:?} vs {clip:?}"
+        );
+        assert!(
+            nw_bounds.top >= clip.top + TEXT_EDIT_EDGE_PAD_PX,
+            "NW scaling must clamp top inside clip: {nw_bounds:?} vs {clip:?}"
+        );
+        assert!(
+            nw_bounds.right <= clip.right - TEXT_EDIT_EDGE_PAD_PX,
+            "NW scaling must clamp right inside clip: {nw_bounds:?} vs {clip:?}"
+        );
+        assert!(
+            nw_bounds.bottom <= clip.bottom - TEXT_EDIT_EDGE_PAD_PX,
+            "NW scaling must clamp bottom inside clip: {nw_bounds:?} vs {clip:?}"
         );
         assert_eq!(
             hit_test_annotation(

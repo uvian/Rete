@@ -703,38 +703,6 @@ pub fn draw_text_onto_pixmap(
     );
 }
 
-/// Renders anti-aliased text with explicit `bold` and `italic` styling (used by sub-bar `B`/`I`/`A` buttons).
-#[cfg(target_os = "windows")]
-#[allow(clippy::too_many_arguments)]
-pub fn draw_text_onto_pixmap_styled(
-    pixmap: &mut Pixmap,
-    text: &str,
-    dst_x: i32,
-    dst_y: i32,
-    font_px: i32,
-    bold: bool,
-    italic: bool,
-    color: TextColor,
-    outline: Option<(TextColor, i32)>,
-    max_width: Option<i32>,
-    centered_in: Option<(i32, i32)>,
-) {
-    draw_text_onto_pixmap_internal(
-        pixmap,
-        text,
-        dst_x,
-        dst_y,
-        font_px,
-        bold,
-        italic,
-        color,
-        outline,
-        max_width,
-        centered_in,
-        false,
-    );
-}
-
 /// Renders multiline annotation text with `DT_EDITCONTROL | DT_WORDBREAK` so line breaks match
 /// the live Win32 `EDIT` control identically after commit.
 #[cfg(target_os = "windows")]
@@ -766,23 +734,6 @@ pub fn draw_text_onto_pixmap(
     _font_px: i32,
     _bold: bool,
     _color: TextColor,
-    _max_width: Option<i32>,
-    _centered_in: Option<(i32, i32)>,
-) {
-}
-
-#[cfg(not(target_os = "windows"))]
-#[allow(clippy::too_many_arguments)]
-pub fn draw_text_onto_pixmap_styled(
-    _pixmap: &mut Pixmap,
-    _text: &str,
-    _dst_x: i32,
-    _dst_y: i32,
-    _font_px: i32,
-    _bold: bool,
-    _italic: bool,
-    _color: TextColor,
-    _outline: Option<(TextColor, i32)>,
     _max_width: Option<i32>,
     _centered_in: Option<(i32, i32)>,
 ) {
