@@ -713,7 +713,7 @@ impl InlineTextEditor {
     }
 }
 
-const MAX_DIRTY_RECTS: usize = 12;
+const MAX_DIRTY_RECTS: usize = 24;
 
 #[inline]
 fn rect_area_i64(r: ScreenRect) -> i64 {
@@ -9597,7 +9597,18 @@ mod tests {
             monitors: vec![mon],
             window_rects,
         };
-        OverlayState::new(capture).expect("synthetic overlay state")
+        let mut state = OverlayState::new(capture).expect("synthetic overlay state");
+        // Keep synthetic tests 100% deterministic regardless of host/CI physical cursor position.
+        state.cursor_x = 0;
+        state.cursor_y = 0;
+        state.hover_snap_rect = pick_snap_rect(
+            &state.capture.window_rects,
+            &state.capture.monitors,
+            0,
+            0,
+            state.capture.virtual_bounds,
+        );
+        state
     }
 
     #[test]
@@ -11271,9 +11282,9 @@ mod tests {
             }
         }
 
-        // Pushing > 12 rects enforces the MAX_DIRTY_RECTS cap while keeping pairwise disjointness.
+        // Pushing > MAX_DIRTY_RECTS rects enforces the cap while keeping pairwise disjointness.
         let mut many = DirtyRegion::new();
-        for idx in 0..20 {
+        for idx in 0..(MAX_DIRTY_RECTS as i32 + 8) {
             let x = idx * 120;
             let y = idx * 80;
             many.push(ScreenRect::new(x, y, x + 40, y + 30));
@@ -11351,9 +11362,11 @@ mod tests {
         state.dirty = true;
         state.render_frame();
 
-        // Nudge right edge by 2px — interior pixels must NOT be re-rendered.
+        // Nudge right edge by 2px with cursor at CI's (512, 384) midpoint — interior pixels must NOT be re-rendered.
         let sel2 = ScreenRect::new(100, 80, 622, 440);
         state.selection = Some(sel2);
+        state.cursor_x = 512;
+        state.cursor_y = 384;
         state.mode = InteractionMode::ResizingSelection {
             handle: ResizeHandle::East,
             orig_rect: sel1,
@@ -11368,6 +11381,24 @@ mod tests {
             !region.intersects(interior_probe),
             "2px selection edge resize must skip unchanged interior: {:?}",
             region.rects()
+        );
+
+        // Nudge another 2px with cursor directly on the dragged East handle (magnifier flips left
+        // of x=624 around x=442..614, while the untouched left-center interior stays clean).
+        let sel3 = ScreenRect::new(100, 80, 624, 440);
+        state.selection = Some(sel3);
+        state.cursor_x = sel3.right;
+        state.cursor_y = (sel3.top + sel3.bottom) / 2;
+        state.recompute_bars();
+        state.dirty = true;
+        let region2 = state
+            .render_frame_with_paint_region(None)
+            .expect("xor handle resize region");
+        let left_center_probe = ScreenRect::new(160, 140, 400, 360);
+        assert!(
+            !region2.intersects(left_center_probe),
+            "handle-anchored selection resize must skip unchanged interior: {:?}",
+            region2.rects()
         );
 
         // Verify TextCorner drag renders via Transform mode and releases cleanly back to Exact.
