@@ -526,6 +526,103 @@ pub fn measure_font_line_height_styled(font_px: i32, _bold: bool, _italic: bool)
     ((font_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX) as f32) * 1.35).round() as i32
 }
 
+/// Measures cumulative horizontal pixel widths for every UTF-8 character in a single line
+/// (without `\n`) using a single GDI `GetTextExtentExPointW` call backed by `GdiResourcePool`.
+///
+/// Each returned element is `(utf8_char_end_byte, cumulative_x_px)` relative to the start of `line`.
+/// Non-BMP characters (e.g., emoji surrogate pairs) are mapped accurately to their full UTF-8 end
+/// byte offset and complete glyph cumulative width.
+#[cfg(target_os = "windows")]
+pub fn measure_line_char_offsets_styled(
+    line: &str,
+    font_px: i32,
+    bold: bool,
+    italic: bool,
+) -> Vec<(usize, i32)> {
+    use windows_sys::Win32::Foundation::SIZE;
+    use windows_sys::Win32::Graphics::Gdi::GetTextExtentExPointW;
+
+    if line.is_empty() {
+        return Vec::new();
+    }
+
+    let clamped_px = font_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
+    let wide: Vec<u16> = line.encode_utf16().collect();
+    let Ok(wide_len_i32) = i32::try_from(wide.len()) else {
+        return Vec::new();
+    };
+
+    let measured = GDI_RESOURCE_POOL
+        .try_with(|pool| {
+            pool.borrow_mut()
+                .with_dc_and_font(clamped_px, bold, italic, |hdc, _hfont| {
+                    let mut dx = vec![0i32; wide.len()];
+                    let mut size = SIZE { cx: 0, cy: 0 };
+                    // SAFETY: `wide` and `dx` share exact length `wide_len_i32`; passing `lpnFit = null`
+                    // instructs `GetTextExtentExPointW` to populate cumulative extents for every UTF-16 unit.
+                    let ok = unsafe {
+                        GetTextExtentExPointW(
+                            hdc,
+                            wide.as_ptr(),
+                            wide_len_i32,
+                            0,
+                            std::ptr::null_mut(),
+                            dx.as_mut_ptr(),
+                            &mut size,
+                        )
+                    };
+                    (ok != 0).then_some(dx)
+                })
+        })
+        .ok()
+        .flatten()
+        .flatten();
+
+    let mut out = Vec::with_capacity(line.chars().count());
+    let mut u16_end = 0usize;
+    let mut fallback_x = 0i32;
+    for (byte_idx, ch) in line.char_indices() {
+        u16_end += ch.len_utf16();
+        let cum_x = if let Some(ref dx) = measured
+            && let Some(&x) = u16_end.checked_sub(1).and_then(|i| dx.get(i))
+        {
+            x.max(fallback_x)
+        } else {
+            let est = if ch.is_ascii() {
+                (clamped_px * 6 / 10).max(1)
+            } else {
+                clamped_px
+            };
+            fallback_x.saturating_add(est)
+        };
+        fallback_x = cum_x;
+        out.push((byte_idx + ch.len_utf8(), cum_x));
+    }
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn measure_line_char_offsets_styled(
+    line: &str,
+    font_px: i32,
+    _bold: bool,
+    _italic: bool,
+) -> Vec<(usize, i32)> {
+    let clamped_px = font_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
+    let mut out = Vec::with_capacity(line.chars().count());
+    let mut cum_x = 0i32;
+    for (byte_idx, ch) in line.char_indices() {
+        let step = if ch.is_ascii() {
+            (clamped_px * 6 / 10).max(1)
+        } else {
+            clamped_px
+        };
+        cum_x = cum_x.saturating_add(step);
+        out.push((byte_idx + ch.len_utf8(), cum_x));
+    }
+    out
+}
+
 #[cfg(target_os = "windows")]
 fn measure_text_internal(
     text: &str,
@@ -1410,5 +1507,24 @@ mod tests {
         let (_, h_trailing) =
             measure_text_edit_control_styled("abc\n", 24, false, false, Some(260));
         assert!(h_trailing >= h_single + lh - 2);
+    }
+
+    #[test]
+    fn line_char_offsets_are_monotonic_and_respect_utf8_boundaries_including_emoji() {
+        let sample = "Hi中文😀!";
+        let offsets = measure_line_char_offsets_styled(sample, 22, false, false);
+        assert_eq!(offsets.len(), sample.chars().count());
+        let mut prev_x = 0;
+        let mut prev_b = 0;
+        for (end_b, x) in offsets {
+            assert!(end_b > prev_b);
+            assert!(sample.is_char_boundary(end_b));
+            assert!(x >= prev_x);
+            prev_b = end_b;
+            prev_x = x;
+        }
+        assert_eq!(prev_b, sample.len());
+        assert!(prev_x > 0);
+        assert!(measure_line_char_offsets_styled("", 22, false, false).is_empty());
     }
 }

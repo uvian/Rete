@@ -15,9 +15,11 @@ use tiny_skia::{
 };
 
 use super::geometry::{ResizeHandle, ScreenRect, hit_test_resize_handle};
+use super::text_draft::WrappedTextLayout;
 use super::text_gdi::{
     MAX_FONT_SIZE_PX, PaintQuality, TextColor, draw_edit_text_onto_pixmap_styled,
     draw_edit_text_scaled_preview_onto_pixmap, draw_text_onto_pixmap,
+    measure_font_line_height_styled, measure_line_char_offsets_styled,
     measure_text_edit_control_styled,
 };
 
@@ -584,12 +586,6 @@ impl RgbaColor {
             b: self.b,
             a: self.a,
         }
-    }
-
-    /// Returns Win32 `COLORREF` (`0x00BBGGRR`) for styling native Win32 inline text EDIT controls.
-    #[cfg(target_os = "windows")]
-    pub fn to_win32_colorref(self) -> u32 {
-        u32::from(self.r) | (u32::from(self.g) << 8) | (u32::from(self.b) << 16)
     }
 
     pub fn is_very_light(self) -> bool {
@@ -1172,8 +1168,41 @@ fn find_single_changed_index(before: &[Annotation], after: &[Annotation]) -> Opt
     found
 }
 
-/// Computes the padded bounding box of a `Text` annotation in annotation space using GDI
-/// `DT_EDITCONTROL | DT_WORDBREAK` metrics matching both the live editor and committed rendering.
+/// Wraps `content` using the exact same `WrappedTextLayout` algorithm used by the live inline
+/// canvas editor, returning `(explicitly_wrapped_text, width_px, height_px)` so edit mode and
+/// committed `Annotation::Text` rendering match pixel-for-pixel with zero commit jump.
+pub(crate) fn wrap_text_for_annotation(
+    content: &str,
+    fpx: i32,
+    bold: bool,
+    italic: bool,
+    max_width: Option<i32>,
+) -> (String, i32, i32) {
+    if let Some(max_w) = max_width {
+        let line_h = measure_font_line_height_styled(fpx, bold, italic);
+        let layout = WrappedTextLayout::build(content, max_w, line_h, |seg| {
+            measure_line_char_offsets_styled(seg, fpx, bold, italic)
+                .into_iter()
+                .map(|(_, x)| x)
+                .collect()
+        });
+        let (mut tw, th) = layout.content_size();
+        if italic && !content.is_empty() {
+            tw = tw.saturating_add((fpx / 5).max(3));
+        }
+        (
+            layout.wrapped_text(content),
+            tw.max(1),
+            th.max(line_h),
+        )
+    } else {
+        let (tw, th) = measure_text_edit_control_styled(content, fpx, bold, italic, None);
+        (content.to_string(), tw, th)
+    }
+}
+
+/// Computes the padded bounding box of a `Text` annotation in annotation space using the shared
+/// `WrappedTextLayout` metrics matching both the live canvas editor and committed rendering.
 pub fn text_annotation_bounds(
     origin: (f32, f32),
     content: &str,
@@ -1190,7 +1219,7 @@ pub fn text_annotation_bounds(
     let fpx = safe_fs
         .round()
         .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32) as i32;
-    let (tw, th) = measure_text_edit_control_styled(content, fpx, bold, italic, clip_max_width);
+    let (_, tw, th) = wrap_text_for_annotation(content, fpx, bold, italic, clip_max_width);
     let pad_x = TEXT_EDIT_MARGIN_X_PX;
     let pad_y = TEXT_EDIT_PAD_Y_PX;
     let x = origin.0.round() as i32;
@@ -2133,6 +2162,8 @@ pub fn render_annotation_with_quality(
                     .round()
                     .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32)
                     as i32;
+                let (wrapped_orig, _, _) =
+                    wrap_text_for_annotation(content, orig_fpx, *bold, *italic, hint.orig_max_width);
                 let outline_opt = if *outline {
                     let radius = if orig_fpx >= 30 { 2 } else { 1 };
                     let halo_color = if color.is_very_light() {
@@ -2154,7 +2185,7 @@ pub fn render_annotation_with_quality(
                 } else {
                     draw_edit_text_scaled_preview_onto_pixmap(
                         pixmap,
-                        content,
+                        &wrapped_orig,
                         x + 1,
                         y + 1,
                         orig_fpx,
@@ -2168,13 +2199,13 @@ pub fn render_annotation_with_quality(
                             a: if color.is_very_light() { 185 } else { 0 },
                         },
                         None,
-                        hint.orig_max_width,
+                        None,
                     );
                     None
                 };
                 draw_edit_text_scaled_preview_onto_pixmap(
                     pixmap,
-                    content,
+                    &wrapped_orig,
                     x,
                     y,
                     orig_fpx,
@@ -2183,11 +2214,13 @@ pub fn render_annotation_with_quality(
                     *italic,
                     color.to_text_color(),
                     outline_opt,
-                    hint.orig_max_width,
+                    None,
                 );
                 return;
             }
 
+            let (wrapped_content, _, _) =
+                wrap_text_for_annotation(content, fpx, *bold, *italic, Some(max_w));
             let outline_opt = if *outline {
                 let radius = if fpx >= 30 { 2 } else { 1 };
                 let halo_color = if color.is_very_light() {
@@ -2210,7 +2243,7 @@ pub fn render_annotation_with_quality(
                 // Subtle dark shadow behind un-outlined white/light text so it stays legible.
                 draw_edit_text_onto_pixmap_styled(
                     pixmap,
-                    content,
+                    &wrapped_content,
                     x + 1,
                     y + 1,
                     fpx,
@@ -2223,7 +2256,7 @@ pub fn render_annotation_with_quality(
                         a: 185,
                     },
                     None,
-                    Some(max_w),
+                    None,
                 );
                 None
             } else {
@@ -2232,7 +2265,7 @@ pub fn render_annotation_with_quality(
 
             draw_edit_text_onto_pixmap_styled(
                 pixmap,
-                content,
+                &wrapped_content,
                 x,
                 y,
                 fpx,
@@ -2240,7 +2273,7 @@ pub fn render_annotation_with_quality(
                 *italic,
                 color.to_text_color(),
                 outline_opt,
-                Some(max_w),
+                None,
             );
         }
     }

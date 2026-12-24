@@ -7,35 +7,40 @@
 #![cfg(target_os = "windows")]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    CreateFontW, CreatePatternBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, GetDC,
-    HBITMAP, HBRUSH, HDC, HFONT, InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
-    SetBkMode, SetBrushOrgEx, SetTextColor, TRANSPARENT,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, GetDC, HBITMAP, HDC, InvalidateRect,
+    PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::Ime::{
+    CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_CURSORPOS,
+    GCS_RESULTSTR, HIMC, IACE_DEFAULT, ISC_SHOWUICOMPOSITIONWINDOW, ImmAssociateContextEx,
+    ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext,
+    ImmSetCandidateWindow, ImmSetCompositionWindow, NI_COMPOSITIONSTR,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, GetCursorPos,
-    GetMessageW, GetParent, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HCURSOR,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MSG, MoveWindow,
-    PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE,
-    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetCaretBlinkTime, GetCursorPos, GetMessageW, GetWindowLongPtrW, GWLP_USERDATA, HCURSOR,
+    HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
+    SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR, WM_DESTROY,
+    WM_ERASEBKGND, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use super::annotation::{
@@ -54,7 +59,7 @@ use super::capture_win::{
     DesktopCapture, copy_pixmap_rgba_to_bgra_rect, enable_per_monitor_v2_for_thread,
     show_native_save_png_dialog,
 };
-use super::clipboard_img::encode_rgba_to_png;
+use super::clipboard_img::{encode_rgba_to_png, read_text_from_clipboard, write_text_to_clipboard};
 use super::geometry::{
     MonitorInfo, ResizeHandle, ScreenRect, SubBarItem, SubBarKind, SubBarLayout, ToolbarAction,
     ToolbarLayout, compute_magnifier_rect, find_monitor_at, hit_test_resize_handle, pick_snap_rect,
@@ -65,41 +70,25 @@ use super::icons::{
     draw_subbar_icon, draw_subbar_pill_with_pointer, draw_toolbar_icon, fill_rounded_rect,
     stroke_rounded_rect,
 };
+use super::text_draft::{ImePreedit, TextDraft, WrappedTextLayout, utf16_index_to_utf8_byte};
 use super::text_gdi::{
-    MAX_FONT_SIZE_PX, PaintQuality, TextColor, draw_text_onto_pixmap,
-    measure_font_line_height_styled, measure_text, measure_text_edit_control_styled,
+    MAX_FONT_SIZE_PX, PaintQuality, TextColor, draw_edit_text_onto_pixmap_styled,
+    draw_text_onto_pixmap, measure_font_line_height_styled, measure_line_char_offsets_styled,
+    measure_text,
 };
 
 const OVERLAY_CLASS_NAME: &str = "LimesNativeScreenshotOverlayV1";
 const TIMER_TOAST_CLEAR: usize = 101;
 const TIMER_SIZE_HUD_CLEAR: usize = 102;
+const TIMER_CARET_BLINK: usize = 103;
 const SIZE_HUD_DURATION_MS: u64 = 900;
-const WM_COMMIT_INLINE_TEXT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 11;
-const WM_CANCEL_INLINE_TEXT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 12;
-const WM_RESIZE_INLINE_TEXT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 13;
-const WM_STEP_TEXT_FONT_SIZE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 14;
 const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
-const WM_IME_ENDCOMPOSITION_MSG: u32 = 0x010E;
-const WM_IME_COMPOSITION_MSG: u32 = 0x010F;
-const WM_IME_CHAR_MSG: u32 = 0x0286;
-const WM_CUT_MSG: u32 = 0x0300;
-const WM_PASTE_MSG: u32 = 0x0302;
-const WM_CLEAR_MSG: u32 = 0x0303;
-const WM_UNDO_MSG: u32 = 0x0304;
-const EN_CHANGE_CODE: u32 = 0x0300;
-const EM_SETSEL_MSG: u32 = 0x00B1;
-const EM_LINESCROLL_MSG: u32 = 0x00B6;
-const EM_SCROLLCARET_MSG: u32 = 0x00B7;
-const EM_GETLINECOUNT_MSG: u32 = 0x00BA;
-const EM_GETFIRSTVISIBLELINE_MSG: u32 = 0x00CE;
-const EM_SETMARGINS_MSG: u32 = 0x00D3;
-const EC_LEFTMARGIN_FLAG: usize = 0x0001;
-const EC_RIGHTMARGIN_FLAG: usize = 0x0002;
 const VK_F2_KEY: i32 = 0x71;
 const VK_ADD_KEY: i32 = 0x6B;
 const VK_SUBTRACT_KEY: i32 = 0x6D;
 const VK_OEM_PLUS_KEY: i32 = 0xBB;
 const VK_OEM_MINUS_KEY: i32 = 0xBD;
+const VK_PROCESSKEY_CODE: i32 = 0xE5;
 
 fn default_screenshot_file_name(ts: &str) -> String {
     format!("Rete_截图_{ts}.png")
@@ -414,35 +403,87 @@ enum InteractionMode {
         offset_x: i32,
         offset_y: i32,
     },
+    SelectingInlineText,
     ErasingObjects {
         before_snapshot: Vec<Annotation>,
     },
     DraggingMosaicSlider,
 }
 
-struct InlineEditSubclassData {
-    prev_proc: isize,
-    bg_mem_dc: HDC,
-    bg_old_bmp: *mut std::ffi::c_void,
-    bg_hbmp: HBITMAP,
-    bg_w: i32,
-    bg_h: i32,
-    resize_pending: Arc<AtomicBool>,
+/// RAII guard guaranteeing every `ImmGetContext` is paired with `ImmReleaseContext`.
+struct ImmContextGuard {
+    hwnd: HWND,
+    himc: HIMC,
 }
 
+impl ImmContextGuard {
+    fn acquire(hwnd: HWND) -> Option<Self> {
+        if hwnd.is_null() {
+            return None;
+        }
+        // SAFETY: Valid live overlay window handle on this UI thread.
+        let himc = unsafe { ImmGetContext(hwnd) };
+        if himc.is_null() {
+            None
+        } else {
+            Some(Self { hwnd, himc })
+        }
+    }
+
+    fn handle(&self) -> HIMC {
+        self.himc
+    }
+}
+
+impl Drop for ImmContextGuard {
+    fn drop(&mut self) {
+        // SAFETY: Paired strictly with a preceding `ImmGetContext` on the same live HWND.
+        unsafe {
+            let _ = ImmReleaseContext(self.hwnd, self.himc);
+        }
+    }
+}
+
+fn read_imm_composition_utf16(himc: HIMC, index: u32) -> Option<String> {
+    // SAFETY: Queries required byte size first, allocates aligned UTF-16 buffer, then copies data.
+    unsafe {
+        let byte_len = ImmGetCompositionStringW(himc, index, std::ptr::null_mut(), 0);
+        if byte_len <= 0 {
+            return None;
+        }
+        let u16_len = (byte_len as usize).div_ceil(std::mem::size_of::<u16>());
+        let mut buf = vec![0u16; u16_len];
+        let copied = ImmGetCompositionStringW(
+            himc,
+            index,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * std::mem::size_of::<u16>()) as u32,
+        );
+        if copied <= 0 {
+            return None;
+        }
+        let valid_u16 = ((copied as usize) / std::mem::size_of::<u16>()).min(buf.len());
+        Some(String::from_utf16_lossy(&buf[..valid_u16]))
+    }
+}
+
+fn read_imm_cursor_pos(himc: HIMC) -> usize {
+    // SAFETY: `GCS_CURSORPOS` returns the caret offset in UTF-16 code units (or negative on error).
+    let pos = unsafe { ImmGetCompositionStringW(himc, GCS_CURSORPOS, std::ptr::null_mut(), 0) };
+    pos.max(0) as usize
+}
+
+/// Pure-memory canvas-native inline text editor state (zero `HWND`, zero owned GDI handles).
 struct InlineTextEditor {
-    hwnd: HWND,
-    hfont: HFONT,
-    hbrush: HBRUSH,
-    /// Clean 32bpp DIB backing slice aligned 1:1 with the child `EDIT` client rect for true transparency.
-    bg_hbmp: HBITMAP,
-    bg_w: i32,
-    bg_h: i32,
-    bg_origin_x: i32,
-    bg_origin_y: i32,
-    bg_cache_key: Option<SelectionCacheKey>,
-    subclass_data: *mut InlineEditSubclassData,
-    resize_pending: Arc<AtomicBool>,
+    draft: TextDraft,
+    layout: WrappedTextLayout,
+    display_text: String,
+    wrapped_display: String,
+    preedit_range: Option<(usize, usize)>,
+    visual_caret: usize,
+    line_h: i32,
+    caret_visible: bool,
+    pending_high_surrogate: Option<u16>,
     /// Index of the existing `Annotation::Text` being re-edited, or `None` when creating a new one.
     editing_index: Option<usize>,
     /// Unclamped anchor coordinates (preserved during auto-grow so deleting lines restores position).
@@ -463,75 +504,186 @@ struct InlineTextEditor {
     outline: bool,
 }
 
-impl Drop for InlineTextEditor {
-    fn drop(&mut self) {
-        // SAFETY: Restore original WndProc and clear GWLP_USERDATA before destroying the child EDIT
-        // window synchronously, guaranteeing zero subclass callbacks after GDI/heap resources are freed.
-        unsafe {
-            if !self.hwnd.is_null() {
-                if !self.subclass_data.is_null() {
-                    let prev = (*self.subclass_data).prev_proc;
-                    if prev != 0 {
-                        SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, prev);
-                    }
-                }
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                DestroyWindow(self.hwnd);
-                self.hwnd = std::ptr::null_mut();
+impl InlineTextEditor {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        editing_index: Option<usize>,
+        anchor_x: i32,
+        anchor_y: i32,
+        initial_text: &str,
+        color: RgbaColor,
+        font_size: f32,
+        ann_font_size: f32,
+        bold: bool,
+        italic: bool,
+        outline: bool,
+        selection: Option<ScreenRect>,
+        max_wrap_cap: i32,
+        dpi_scale: f32,
+    ) -> Self {
+        let fpx = font_size
+            .round()
+            .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32) as i32;
+        let line_h = measure_font_line_height_styled(fpx, bold, italic);
+        let mut editor = Self {
+            draft: TextDraft::new(initial_text),
+            layout: WrappedTextLayout {
+                lines: Vec::new(),
+                line_h,
+                max_wrap_w: max_wrap_cap.max(TEXT_MIN_WRAP_WIDTH_PX),
+            },
+            display_text: String::new(),
+            wrapped_display: String::new(),
+            preedit_range: None,
+            visual_caret: 0,
+            line_h,
+            caret_visible: true,
+            pending_high_surrogate: None,
+            editing_index,
+            anchor_x,
+            anchor_y,
+            origin_x: anchor_x,
+            origin_y: anchor_y,
+            ann_origin: (
+                (anchor_x + TEXT_EDIT_MARGIN_X_PX) as f32,
+                (anchor_y + TEXT_EDIT_PAD_Y_PX) as f32,
+            ),
+            ann_font_size,
+            width: (52.0 * dpi_scale).round() as i32,
+            height: line_h.saturating_add(TEXT_EDIT_PAD_Y_PX * 2).saturating_add(4),
+            color,
+            font_size,
+            bold,
+            italic,
+            outline,
+        };
+        editor.relayout(selection, max_wrap_cap, dpi_scale);
+        editor
+    }
+
+    fn font_px(&self) -> i32 {
+        self.font_size
+            .round()
+            .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32) as i32
+    }
+
+    fn read_text(&self) -> String {
+        self.draft.text().trim_end_matches('\n').to_string()
+    }
+
+    /// Recomputes `WrappedTextLayout`, explicit wrapped display text, and outer box bounds.
+    fn relayout(&mut self, selection: Option<ScreenRect>, max_wrap_cap: i32, dpi_scale: f32) {
+        let fpx = self.font_px();
+        let line_h = measure_font_line_height_styled(fpx, self.bold, self.italic);
+        let (display_text, preedit_range, visual_caret) = self.draft.display_text_with_preedit();
+        let compute_pass = |wrap_origin_x: i32| {
+            let avail_inner_w =
+                compute_inline_text_wrap_width(wrap_origin_x, selection, max_wrap_cap);
+            let layout = WrappedTextLayout::build(&display_text, avail_inner_w, line_h, |seg| {
+                measure_line_char_offsets_styled(seg, fpx, self.bold, self.italic)
+                    .into_iter()
+                    .map(|(_, x)| x)
+                    .collect()
+            });
+            let (mut tw, th) = layout.content_size();
+            if display_text.is_empty() {
+                tw = (52.0 * dpi_scale).round() as i32;
+            } else if self.italic {
+                tw = tw.saturating_add((fpx / 5).max(3));
             }
-            if !self.subclass_data.is_null() {
-                let data = &mut *self.subclass_data;
-                if !data.bg_mem_dc.is_null() {
-                    if !data.bg_old_bmp.is_null() && data.bg_old_bmp as isize != -1 {
-                        SelectObject(data.bg_mem_dc, data.bg_old_bmp);
-                    }
-                    DeleteDC(data.bg_mem_dc);
-                    data.bg_mem_dc = std::ptr::null_mut();
-                    data.bg_old_bmp = std::ptr::null_mut();
-                }
+            let bounds = compute_inline_text_bounds(
+                wrap_origin_x,
+                self.anchor_y,
+                tw,
+                th,
+                self.font_size,
+                line_h,
+                selection,
+                max_wrap_cap,
+                dpi_scale,
+            );
+            (avail_inner_w, layout, bounds)
+        };
+
+        let (avail_inner_w, mut layout, mut bounds) = compute_pass(self.anchor_x);
+        if bounds.origin_x < self.anchor_x && layout.lines.len() > 1 {
+            let aligned_inner_w =
+                compute_inline_text_wrap_width(bounds.origin_x, selection, max_wrap_cap);
+            if aligned_inner_w != avail_inner_w {
+                let (_, aligned_layout, aligned_bounds) = compute_pass(bounds.origin_x);
+                layout = aligned_layout;
+                bounds = aligned_bounds;
             }
-            if !self.hbrush.is_null() {
-                DeleteObject(self.hbrush as _);
-                self.hbrush = std::ptr::null_mut();
-            }
-            if !self.bg_hbmp.is_null() {
-                DeleteObject(self.bg_hbmp as _);
-                self.bg_hbmp = std::ptr::null_mut();
-            }
-            if !self.hfont.is_null() {
-                DeleteObject(self.hfont as _);
-                self.hfont = std::ptr::null_mut();
-            }
-            if !self.subclass_data.is_null() {
-                drop(Box::from_raw(self.subclass_data));
-                self.subclass_data = std::ptr::null_mut();
-            }
+        }
+        let wrapped_display = layout.wrapped_text(&display_text);
+        self.display_text = display_text;
+        self.wrapped_display = wrapped_display;
+        self.preedit_range = preedit_range;
+        self.visual_caret = visual_caret;
+        self.layout = layout;
+        self.line_h = line_h;
+        self.origin_x = bounds.origin_x;
+        self.origin_y = bounds.origin_y;
+        self.width = bounds.width;
+        self.height = bounds.height;
+    }
+
+    fn inner_viewport_height(&self) -> i32 {
+        (self.height - TEXT_EDIT_PAD_Y_PX * 2).max(self.line_h)
+    }
+
+    /// Computes the minimal line-aligned vertical scroll offset so the caret line stays inside
+    /// the inner viewport when multi-line text overflows a short selection.
+    fn vertical_scroll_y(&self) -> i32 {
+        let inner_h = self.inner_viewport_height();
+        let content_h = self.layout.content_size().1;
+        if content_h <= inner_h {
+            return 0;
+        }
+        let lh = self.line_h.max(1);
+        let (_, caret_y) = self.layout.caret_point(self.visual_caret);
+        let needed = caret_y.saturating_add(lh).saturating_sub(inner_h);
+        if needed <= 0 {
+            0
+        } else {
+            ((needed + lh - 1) / lh).saturating_mul(lh)
         }
     }
-}
 
-impl InlineTextEditor {
-    fn read_text(&self) -> String {
-        // SAFETY: Queries UTF-16 length and text from our live child EDIT control.
-        unsafe {
-            let len = GetWindowTextLengthW(self.hwnd);
-            if len <= 0 {
-                return String::new();
-            }
-            let mut buf = vec![0u16; (len as usize) + 1];
-            let copied = GetWindowTextW(self.hwnd, buf.as_mut_ptr(), buf.len() as i32);
-            if copied <= 0 {
-                return String::new();
-            }
-            String::from_utf16_lossy(&buf[..copied as usize])
-                .replace("\r\n", "\n")
-                .trim_end_matches('\n')
-                .to_string()
-        }
+    fn caret_client_pos(&self, vleft: i32, vtop: i32) -> (i32, i32) {
+        let (cx, cy) = self.layout.caret_point(self.visual_caret);
+        let scroll_y = self.vertical_scroll_y();
+        let inner_h = self.inner_viewport_height();
+        let vis_cy = (cy - scroll_y).clamp(0, inner_h.saturating_sub(self.line_h).max(0));
+        (
+            self.origin_x + TEXT_EDIT_MARGIN_X_PX + cx - vleft,
+            self.origin_y + TEXT_EDIT_PAD_Y_PX + vis_cy - vtop,
+        )
+    }
+
+    fn caret_dirty_rect_local(&self, vleft: i32, vtop: i32) -> ScreenRect {
+        let (cx, cy) = self.caret_client_pos(vleft, vtop);
+        ScreenRect::new(cx - 3, cy - 2, cx + 4, cy + self.line_h + 3)
+    }
+
+    fn hit_interior(&self, vx: i32, vy: i32) -> bool {
+        ScreenRect::new(
+            self.origin_x,
+            self.origin_y,
+            self.origin_x + self.width,
+            self.origin_y + self.height,
+        )
+        .contains(vx, vy)
+    }
+
+    fn point_to_byte(&self, vx: i32, vy: i32) -> usize {
+        let local_x = vx - (self.origin_x + TEXT_EDIT_MARGIN_X_PX);
+        let local_y = vy - (self.origin_y + TEXT_EDIT_PAD_Y_PX) + self.vertical_scroll_y();
+        self.layout.hit_test(local_x, local_y)
     }
 
     /// Returns true if virtual screen point `(vx, vy)` hits the symmetric 6px outer drag border
-    /// around the inline EDIT card so users can reposition effortlessly while typing.
+    /// around the inline text box so users can reposition effortlessly while typing.
     fn hit_drag_border(&self, vx: i32, vy: i32, scale: f32) -> bool {
         let pad = (6.0 * scale).round().max(6.0) as i32;
         let outer = ScreenRect::new(
@@ -549,7 +701,7 @@ impl InlineTextEditor {
         outer.contains(vx, vy) && !inner.contains(vx, vy)
     }
 
-    /// Virtual screen dirty bounds covering the 1px border and symmetric drag hit zone.
+    /// Virtual screen dirty bounds covering the 1px border, outline halo, and symmetric drag hit zone.
     fn chrome_dirty_rect(&self, scale: f32, _monitor_bounds: ScreenRect) -> ScreenRect {
         ScreenRect::new(
             self.origin_x,
@@ -1024,6 +1176,7 @@ impl Drop for OverlayState {
             unsafe {
                 KillTimer(hwnd, TIMER_TOAST_CLEAR);
                 KillTimer(hwnd, TIMER_SIZE_HUD_CLEAR);
+                KillTimer(hwnd, TIMER_CARET_BLINK);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 DestroyWindow(hwnd);
             }
@@ -1815,14 +1968,6 @@ impl OverlayState {
         self.wheel_accum.reset();
         if self.inline_text.is_some() {
             self.sync_inline_text_style();
-            if let Some(ed) = &self.inline_text
-                && !ed.hwnd.is_null()
-            {
-                // SAFETY: Valid live child EDIT control.
-                unsafe {
-                    SetFocus(ed.hwnd);
-                }
-            }
         } else if self.selected_annotation_tool() == Some(AnnotationTool::Text) {
             self.apply_selected_annotation_size(coalesced);
         }
@@ -1848,13 +1993,6 @@ impl OverlayState {
             .step_by(AnnotationTool::Text, self.pen_kind, steps);
         if self.inline_text.is_some() {
             self.sync_inline_text_style();
-            if let Some(ed) = &self.inline_text
-                && !ed.hwnd.is_null()
-            {
-                unsafe {
-                    SetFocus(ed.hwnd);
-                }
-            }
         } else if self.selected_annotation_tool() == Some(AnnotationTool::Text) {
             self.apply_selected_annotation_size(true);
         }
@@ -1877,12 +2015,6 @@ impl OverlayState {
                 self.font_dropdown_open = false;
                 self.hovered_font_preset = None;
                 self.apply_text_font_size_dp(preset, false);
-            } else if let Some(ed) = &self.inline_text
-                && !ed.hwnd.is_null()
-            {
-                unsafe {
-                    SetFocus(ed.hwnd);
-                }
             }
             return true;
         }
@@ -1896,13 +2028,6 @@ impl OverlayState {
                 return true;
             }
             if tb.bar_rect.contains(vx, vy) {
-                if let Some(ed) = &self.inline_text
-                    && !ed.hwnd.is_null()
-                {
-                    unsafe {
-                        SetFocus(ed.hwnd);
-                    }
-                }
                 return true;
             }
         }
@@ -1920,13 +2045,6 @@ impl OverlayState {
             {
                 self.font_dropdown_open = !self.font_dropdown_open;
                 self.hovered_font_preset = None;
-                if let Some(ed) = &self.inline_text
-                    && !ed.hwnd.is_null()
-                {
-                    unsafe {
-                        SetFocus(ed.hwnd);
-                    }
-                }
                 self.request_redraw();
                 return true;
             }
@@ -1945,13 +2063,6 @@ impl OverlayState {
                 return true;
             }
             if sb.bar_rect.contains(vx, vy) {
-                if let Some(ed) = &self.inline_text
-                    && !ed.hwnd.is_null()
-                {
-                    unsafe {
-                        SetFocus(ed.hwnd);
-                    }
-                }
                 return true;
             }
         }
@@ -1960,224 +2071,108 @@ impl OverlayState {
         if self.font_dropdown_open {
             self.font_dropdown_open = false;
             self.hovered_font_preset = None;
-            if let Some(ed) = &self.inline_text
-                && !ed.hwnd.is_null()
-            {
-                unsafe {
-                    SetFocus(ed.hwnd);
-                }
-            }
             self.request_redraw();
             return true;
         }
         false
     }
 
-    /// Builds a 1:1 clean 32bpp top-down DIB backing slice + `CreatePatternBrush` directly from
-    /// `committed_sel_cache` (excluding `excluded_index`) and `dimmed_pixmap` so the native Win32
-    /// `EDIT` control renders with pixel-exact true transparency and zero ghosting.
-    fn build_inline_text_bg_dib(
-        &mut self,
-        edit_vx: i32,
-        edit_vy: i32,
-        edit_w: i32,
-        edit_h: i32,
-        excluded_index: Option<usize>,
-    ) -> Option<(HBITMAP, HBRUSH, SelectionCacheKey)> {
-        if edit_w <= 0 || edit_h <= 0 {
-            return None;
-        }
-        let sel = self.selection?;
-        // Ensure committed selection cache matches `excluded_index` before slicing.
-        let prev_excluded = self.inline_text.as_ref().and_then(|e| e.editing_index);
-        let target_key = SelectionCacheKey {
-            selection: sel,
-            history_rev: self.history.revision(),
-            excluded_index: excluded_index.or(prev_excluded),
-            stitched_scroll_key: self.stitched_scroll_key(),
-        };
-        let needs_rebuild_cache = self
-            .committed_sel_cache
-            .as_ref()
-            .is_none_or(|c| !c.is_reusable(&target_key, &self.history));
-        if needs_rebuild_cache {
-            // Temporarily ensure cache uses the exact desired `excluded_index` even before `self.inline_text` is set.
-            let old_key_override = self.ensure_committed_selection_cache_for_key(sel, target_key);
-            old_key_override?;
-        }
-
-        let ox = self.capture.virtual_bounds.left;
-        let oy = self.capture.virtual_bounds.top;
-        let vw = self.capture.virtual_bounds.width();
-        let vh = self.capture.virtual_bounds.height();
-        let local_dst = ScreenRect::new(0, 0, edit_w, edit_h);
-        let edit_local = ScreenRect::new(
-            edit_vx - ox,
-            edit_vy - oy,
-            edit_vx - ox + edit_w,
-            edit_vy - oy + edit_h,
-        );
-
-        let mut slice = Pixmap::new(edit_w as u32, edit_h as u32)?;
-        // Default background outside selection is the dimmed desktop backdrop.
-        blit_pixmap_rect(
-            &self.capture.dimmed_pixmap,
-            -edit_local.left,
-            -edit_local.top,
-            &mut slice,
-            local_dst,
-        );
-        // Inside selection, copy crisp clean image + committed annotations (excluding current text).
-        let sel_local = sel
-            .offset_by(-ox, -oy)
-            .clamp_to(ScreenRect::new(0, 0, vw, vh));
-        if let Some(cache) = &self.committed_sel_cache {
-            let inter = edit_local.intersect(sel_local);
-            if !inter.is_empty() {
-                let dst_inter = ScreenRect::new(
-                    inter.left - edit_local.left,
-                    inter.top - edit_local.top,
-                    inter.right - edit_local.left,
-                    inter.bottom - edit_local.top,
-                );
-                blit_pixmap_rect(
-                    &cache.pixmap,
-                    cache.local_rect.left - edit_local.left,
-                    cache.local_rect.top - edit_local.top,
-                    &mut slice,
-                    dst_inter,
-                );
-            }
-        }
-
-        // Convert RGBA slice to 32bpp top-down BGRA DIB section + pattern brush.
-        // SAFETY: Allocates owned 32bpp DIB section and matching pattern brush; caller owns both handles.
-        unsafe {
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: edit_w,
-                    biHeight: -edit_h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [std::mem::zeroed(); 1],
-            };
-            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-            let hbmp = CreateDIBSection(
-                std::ptr::null_mut(),
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits_ptr,
-                std::ptr::null_mut(),
-                0,
-            );
-            if hbmp.is_null() || bits_ptr.is_null() {
-                if !hbmp.is_null() {
-                    DeleteObject(hbmp as _);
-                }
-                return None;
-            }
-            let pixel_count = (edit_w as usize).saturating_mul(edit_h as usize);
-            let dst = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, pixel_count * 4);
-            let src = slice.data();
-            for i in 0..pixel_count {
-                let o = i * 4;
-                dst[o] = src[o + 2];
-                dst[o + 1] = src[o + 1];
-                dst[o + 2] = src[o];
-                dst[o + 3] = 255;
-            }
-            let hbrush = CreatePatternBrush(hbmp as _);
-            if hbrush.is_null() {
-                DeleteObject(hbmp as _);
-                return None;
-            }
-            Some((hbmp, hbrush, target_key))
+    fn caret_blink_interval_ms() -> u32 {
+        // SAFETY: Standard Win32 system caret blink time query (`u32::MAX` means blinking disabled).
+        let ms = unsafe { GetCaretBlinkTime() };
+        if ms == 0 || ms == u32::MAX {
+            530
+        } else {
+            ms.clamp(300, 800)
         }
     }
 
-    /// Rebuilds the active inline text editor's transparent backing DIB slice whenever its
-    /// screen position, size, or underlying `committed_sel_cache` key has changed.
-    fn refresh_inline_text_bg(&mut self, force: bool) {
-        let Some(sel) = self.selection else {
-            return;
-        };
-        let Some((hwnd, edit_vx, edit_vy, edit_w, edit_h, editing_index, old_state, old_key)) =
-            self.inline_text.as_ref().map(|ed| {
-                let edit_vy = ed.origin_y + TEXT_EDIT_PAD_Y_PX;
-                let edit_h = (ed.height - TEXT_EDIT_PAD_Y_PX * 2).max(16);
-                (
-                    ed.hwnd,
-                    ed.origin_x,
-                    edit_vy,
-                    ed.width,
-                    edit_h,
-                    ed.editing_index,
-                    (ed.bg_origin_x, ed.bg_origin_y, ed.bg_w, ed.bg_h),
-                    ed.bg_cache_key,
-                )
-            })
-        else {
-            return;
-        };
-        if hwnd.is_null() || edit_w <= 0 || edit_h <= 0 {
-            return;
-        }
-        let target_key = SelectionCacheKey {
-            selection: sel,
-            history_rev: self.history.revision(),
-            excluded_index: editing_index,
-            stitched_scroll_key: self.stitched_scroll_key(),
-        };
-        let key_same = old_key
-            .as_ref()
-            .is_some_and(|k| k.is_compatible_with(&target_key, &self.history));
-        if !force && old_state == (edit_vx, edit_vy, edit_w, edit_h) && key_same {
-            return;
-        }
-        let Some((new_hbmp, new_hbrush, built_key)) =
-            self.build_inline_text_bg_dib(edit_vx, edit_vy, edit_w, edit_h, editing_index)
-        else {
-            return;
-        };
+    fn reset_caret_blink(&mut self) {
         if let Some(ed) = &mut self.inline_text {
-            let old_hbrush = ed.hbrush;
-            let old_bg_hbmp = ed.bg_hbmp;
-            ed.hbrush = new_hbrush;
-            ed.bg_hbmp = new_hbmp;
-            ed.bg_w = edit_w;
-            ed.bg_h = edit_h;
-            ed.bg_origin_x = edit_vx;
-            ed.bg_origin_y = edit_vy;
-            ed.bg_cache_key = Some(built_key);
-            // SAFETY: Subclass data lives exclusively on our UI thread and is destroyed after `DestroyWindow`.
+            ed.caret_visible = true;
+        }
+        if !self.hwnd.is_null() && self.inline_text.is_some() {
+            // SAFETY: Resets the caret blink timer on our live overlay window.
             unsafe {
-                if !ed.subclass_data.is_null() {
-                    let data = &mut *ed.subclass_data;
-                    if !data.bg_mem_dc.is_null() {
-                        let prev_sel = SelectObject(data.bg_mem_dc, new_hbmp as _);
-                        if data.bg_old_bmp.is_null() {
-                            data.bg_old_bmp = prev_sel;
-                        }
-                    }
-                    data.bg_hbmp = new_hbmp;
-                    data.bg_w = edit_w;
-                    data.bg_h = edit_h;
-                }
-                if !old_hbrush.is_null() {
-                    DeleteObject(old_hbrush as _);
-                }
-                if !old_bg_hbmp.is_null() {
-                    DeleteObject(old_bg_hbmp as _);
-                }
-                InvalidateRect(ed.hwnd, std::ptr::null(), 1);
+                SetTimer(
+                    self.hwnd,
+                    TIMER_CARET_BLINK,
+                    Self::caret_blink_interval_ms(),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn stop_caret_blink(&self) {
+        if !self.hwnd.is_null() {
+            // SAFETY: Cleanly stops the caret blink timer if active.
+            unsafe {
+                KillTimer(self.hwnd, TIMER_CARET_BLINK);
+            }
+        }
+    }
+
+    fn set_ime_enabled(&self, enabled: bool) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        // SAFETY: Detaches/re-attaches the default IME context for this overlay HWND only,
+        // without mutating the user's global Chinese/English IME state.
+        unsafe {
+            let _ = ImmAssociateContextEx(
+                self.hwnd,
+                std::ptr::null_mut(),
+                if enabled { IACE_DEFAULT } else { 0 },
+            );
+        }
+    }
+
+    fn sync_ime_candidate_pos(&self) {
+        let Some(ed) = &self.inline_text else {
+            return;
+        };
+        let Some(guard) = ImmContextGuard::acquire(self.hwnd) else {
+            return;
+        };
+        let (cx, cy) = ed.caret_client_pos(
+            self.capture.virtual_bounds.left,
+            self.capture.virtual_bounds.top,
+        );
+        let lh = ed.line_h.max(16);
+        let comp_form = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: POINT { x: cx, y: cy },
+            rcArea: RECT {
+                left: cx,
+                top: cy,
+                right: cx + 2,
+                bottom: cy + lh,
+            },
+        };
+        let cand_form = CANDIDATEFORM {
+            dwIndex: 0,
+            dwStyle: CFS_EXCLUDE,
+            ptCurrentPos: POINT { x: cx, y: cy + lh },
+            rcArea: RECT {
+                left: cx,
+                top: cy,
+                right: cx + 2,
+                bottom: cy + lh,
+            },
+        };
+        // SAFETY: `guard.handle()` is a live HIMC owned by `self.hwnd` for this call duration.
+        unsafe {
+            let _ = ImmSetCompositionWindow(guard.handle(), &comp_form);
+            let _ = ImmSetCandidateWindow(guard.handle(), &cand_form);
+        }
+    }
+
+    fn cancel_ime_composition(&self) {
+        if let Some(guard) = ImmContextGuard::acquire(self.hwnd) {
+            // SAFETY: Cancels any pending un-committed IME composition cleanly.
+            unsafe {
+                let _ = ImmNotifyIME(guard.handle(), NI_COMPOSITIONSTR, CPS_CANCEL, 0);
             }
         }
     }
@@ -2221,97 +2216,6 @@ impl OverlayState {
         }
     }
 
-    /// Applies symmetric horizontal margins (`EM_SETMARGINS`) immediately after `WM_SETFONT`
-    /// or `MoveWindow` so Win32 `EDIT` never falls back to oversized font-dependent margins.
-    unsafe fn apply_edit_margins(hwnd: HWND) {
-        let m = TEXT_EDIT_MARGIN_X_PX as usize;
-        let lparam = (m | (m << 16)) as LPARAM;
-        unsafe {
-            SendMessageW(
-                hwnd,
-                EM_SETMARGINS_MSG,
-                EC_LEFTMARGIN_FLAG | EC_RIGHTMARGIN_FLAG,
-                lparam,
-            );
-        }
-    }
-
-    /// Synchronizes an active inline `EDIT` control's height with its real Win32 `EM_GETLINECOUNT`
-    /// line count, expands vertically if wrapped lines exceed measured height, keeps the first line
-    /// visible when everything fits, and issues a single repaint.
-    #[allow(clippy::too_many_arguments)]
-    fn fit_inline_editor_to_actual_lines(
-        ed: &mut InlineTextEditor,
-        bounds: InlineTextBounds,
-        measured_h: i32,
-        line_h: i32,
-        selection: Option<ScreenRect>,
-        vbounds_left: i32,
-        vbounds_top: i32,
-    ) {
-        let pad_y = TEXT_EDIT_PAD_Y_PX;
-        let edge_pad = TEXT_EDIT_EDGE_PAD_PX;
-        let min_h = line_h.saturating_add(pad_y * 2).saturating_add(2).max(28);
-        let max_h = selection
-            .map(|sel| sel.height().saturating_sub(edge_pad * 2).max(min_h))
-            .unwrap_or_else(|| 600.max(min_h));
-
-        let cx = bounds.origin_x - vbounds_left;
-        let edit_cy = bounds.origin_y - vbounds_top + pad_y;
-        let edit_h = (bounds.height - pad_y * 2).max(line_h.max(16));
-
-        // SAFETY: Valid live child EDIT control owned by our overlay HWND.
-        unsafe {
-            MoveWindow(ed.hwnd, cx, edit_cy, bounds.width, edit_h, 0);
-            Self::apply_edit_margins(ed.hwnd);
-
-            let line_count = (SendMessageW(ed.hwnd, EM_GETLINECOUNT_MSG, 0, 0) as i32).max(1);
-            let actual_req_h = line_count
-                .saturating_mul(line_h)
-                .saturating_add(pad_y * 2)
-                .saturating_add(4);
-            let measured_req_h = measured_h.saturating_add(pad_y * 2).saturating_add(4);
-            let final_h = actual_req_h.max(measured_req_h).clamp(min_h, max_h);
-
-            let mut final_y = bounds.origin_y;
-            if final_h > bounds.height {
-                if let Some(sel) = selection {
-                    let min_y = sel.top.saturating_add(edge_pad);
-                    let max_y = sel
-                        .bottom
-                        .saturating_sub(edge_pad)
-                        .saturating_sub(final_h)
-                        .max(min_y);
-                    final_y = ed.anchor_y.clamp(min_y, max_y);
-                }
-                let final_edit_h = (final_h - pad_y * 2).max(line_h.max(16));
-                MoveWindow(
-                    ed.hwnd,
-                    cx,
-                    final_y - vbounds_top + pad_y,
-                    bounds.width,
-                    final_edit_h,
-                    0,
-                );
-                Self::apply_edit_margins(ed.hwnd);
-            }
-
-            // Guarantee the top line stays visible whenever the entire text fits inside the card.
-            let visible_text_h = final_h.saturating_sub(pad_y * 2);
-            let first_vis = SendMessageW(ed.hwnd, EM_GETFIRSTVISIBLELINE_MSG, 0, 0) as i32;
-            if first_vis > 0 && line_count.saturating_mul(line_h) <= visible_text_h {
-                SendMessageW(ed.hwnd, EM_LINESCROLL_MSG, 0, (-first_vis) as LPARAM);
-            }
-
-            ed.origin_x = bounds.origin_x;
-            ed.origin_y = final_y;
-            ed.width = bounds.width;
-            ed.height = final_h;
-
-            InvalidateRect(ed.hwnd, std::ptr::null(), 1);
-        }
-    }
-
     fn update_inline_editor_ann_origin(&mut self) {
         if let Some(ed) = &mut self.inline_text {
             let tx = ed.origin_x + TEXT_EDIT_MARGIN_X_PX;
@@ -2328,8 +2232,35 @@ impl OverlayState {
         }
     }
 
-    /// Rebuilds the active inline Win32 EDIT control's GDI `HFONT`, bounds, and transparent
-    /// backing DIB slice live when the user scrolls the wheel or switches size/style while typing.
+    /// Recomputes layout/bounds, resets caret blink, syncs IME position, and queues only the
+    /// union of old & new inline editor dirty rectangles (never triggers a full-screen repaint).
+    fn refresh_inline_text_after_edit(&mut self, old_dirty: Option<ScreenRect>, relayout: bool) {
+        let mon = self.active_monitor_for_selection();
+        let s = mon.scale();
+        let selection = self.selection;
+        let max_wrap_cap = self.max_inline_text_wrap_cap();
+        if relayout {
+            if let Some(ed) = &mut self.inline_text {
+                ed.relayout(selection, max_wrap_cap, s);
+            }
+            self.update_inline_editor_ann_origin();
+        }
+        self.reset_caret_blink();
+        self.sync_ime_candidate_pos();
+        let new_dirty = self
+            .inline_text
+            .as_ref()
+            .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
+        let dirty = old_dirty
+            .unwrap_or_default()
+            .union(new_dirty.unwrap_or_default());
+        if !dirty.is_empty() {
+            self.request_redraw_virtual_rect(dirty);
+        }
+    }
+
+    /// Updates the active canvas-native inline text editor's style and layout live when the user
+    /// scrolls the wheel or toggles Bold / Italic / Outline / Color / Font Size while typing.
     fn sync_inline_text_style(&mut self) {
         if self.inline_text.is_none() {
             return;
@@ -2339,8 +2270,6 @@ impl OverlayState {
         let next_font_size = self.tool_sizes.font_size(s);
         let next_ann_font_size = next_font_size * self.ann_scale_factor();
         let next_color = self.current_color();
-        let vbounds_left = self.capture.virtual_bounds.left;
-        let vbounds_top = self.capture.virtual_bounds.top;
         let selection = self.selection;
         let max_wrap_cap = self.max_inline_text_wrap_cap();
         let old_dirty = self
@@ -2349,98 +2278,17 @@ impl OverlayState {
             .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
 
         if let Some(ed) = &mut self.inline_text {
-            let font_changed = (ed.font_size - next_font_size).abs() > 0.05
-                || ed.bold != self.text_bold
-                || ed.italic != self.text_italic;
             ed.font_size = next_font_size;
             ed.ann_font_size = next_ann_font_size;
             ed.color = next_color;
             ed.bold = self.text_bold;
             ed.italic = self.text_italic;
             ed.outline = self.text_outline;
-
-            if !ed.hwnd.is_null() {
-                let fpx = next_font_size
-                    .round()
-                    .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32)
-                    as i32;
-                let fw_weight = if ed.bold { 700 } else { 400 };
-                let fdw_italic = u32::from(ed.italic);
-                if font_changed {
-                    let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
-                    // SAFETY: Assigns replacement GDI HFONT with `bRepaint = 0` to eliminate flicker,
-                    // restores explicit margins immediately, then deletes the old font handle.
-                    unsafe {
-                        let new_hfont = CreateFontW(
-                            -fpx,
-                            0,
-                            0,
-                            0,
-                            fw_weight,
-                            fdw_italic,
-                            0,
-                            0,
-                            1, // DEFAULT_CHARSET
-                            0,
-                            0,
-                            4, // ANTIALIASED_QUALITY
-                            0,
-                            face.as_ptr(),
-                        );
-                        if !new_hfont.is_null() {
-                            let old_hfont = ed.hfont;
-                            ed.hfont = new_hfont;
-                            SendMessageW(ed.hwnd, WM_SETFONT, new_hfont as WPARAM, 0);
-                            Self::apply_edit_margins(ed.hwnd);
-                            if !old_hfont.is_null() {
-                                DeleteObject(old_hfont as _);
-                            }
-                        }
-                    }
-                }
-
-                let text = ed.read_text();
-                let avail_inner_w =
-                    compute_inline_text_wrap_width(ed.anchor_x, selection, max_wrap_cap);
-                let line_h = measure_font_line_height_styled(fpx, ed.bold, ed.italic);
-                let (tw, th) = measure_text_edit_control_styled(
-                    &text,
-                    fpx,
-                    ed.bold,
-                    ed.italic,
-                    Some(avail_inner_w),
-                );
-                let bounds = compute_inline_text_bounds(
-                    ed.anchor_x,
-                    ed.anchor_y,
-                    tw,
-                    th,
-                    next_font_size,
-                    line_h,
-                    selection,
-                    max_wrap_cap,
-                    s,
-                );
-                Self::fit_inline_editor_to_actual_lines(
-                    ed,
-                    bounds,
-                    th,
-                    line_h,
-                    selection,
-                    vbounds_left,
-                    vbounds_top,
-                );
-            }
+            ed.relayout(selection, max_wrap_cap, s);
         }
         self.update_inline_editor_ann_origin();
-        self.refresh_inline_text_bg(false);
-        if let Some(ed) = &self.inline_text
-            && !ed.hwnd.is_null()
-        {
-            unsafe {
-                InvalidateRect(ed.hwnd, std::ptr::null(), 1);
-            }
-        }
+        self.reset_caret_blink();
+        self.sync_ime_candidate_pos();
         let new_dirty = self
             .inline_text
             .as_ref()
@@ -2454,107 +2302,267 @@ impl OverlayState {
         }
         if !dirty.is_empty() {
             self.request_redraw_virtual_rect(dirty);
-        } else {
-            self.request_redraw();
         }
     }
 
-    /// Deduplicates queued `WM_RESIZE_INLINE_TEXT` posts using an `Arc<AtomicBool>` shared with
-    /// `InlineEditSubclassData` so neither `EN_CHANGE` nor the child WndProc ever aliases `*mut OverlayState`.
-    fn schedule_inline_text_resize(&self) {
-        if self.hwnd.is_null() {
-            return;
+    fn handle_inline_text_keydown(&mut self, vk: i32, ctrl: bool, shift: bool) -> bool {
+        if self.inline_text.is_none() {
+            return false;
         }
-        let Some(ed) = &self.inline_text else {
-            return;
-        };
-        if ed
-            .resize_pending
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            // SAFETY: Posts a coalesced resize notification to our live overlay window.
-            unsafe {
-                PostMessageW(self.hwnd, WM_RESIZE_INLINE_TEXT, 0, 0);
+        if vk == VK_PROCESSKEY_CODE {
+            return true;
+        }
+        if vk == VK_ESCAPE as i32 {
+            if self.font_dropdown_open {
+                self.font_dropdown_open = false;
+                self.hovered_font_preset = None;
+                self.request_redraw();
+            } else {
+                self.cancel_inline_text();
             }
+            return true;
         }
-    }
+        if vk == VK_RETURN as i32 && ctrl {
+            self.commit_inline_text();
+            return true;
+        }
+        if ctrl && matches!(vk, VK_OEM_PLUS_KEY | VK_ADD_KEY) {
+            self.adjust_text_font_size_by_step(1);
+            return true;
+        }
+        if ctrl && matches!(vk, VK_OEM_MINUS_KEY | VK_SUBTRACT_KEY) {
+            self.adjust_text_font_size_by_step(-1);
+            return true;
+        }
 
-    /// Recomputes and applies the inline EDIT box size/position asynchronously (invoked via `WM_RESIZE_INLINE_TEXT`).
-    fn resize_inline_text_editor(&mut self) {
         let mon = self.active_monitor_for_selection();
         let s = mon.scale();
-        let selection = self.selection;
-        let vbounds_left = self.capture.virtual_bounds.left;
-        let vbounds_top = self.capture.virtual_bounds.top;
-        let max_wrap_cap = self.max_inline_text_wrap_cap();
-        let mut dirty = ScreenRect::default();
-        let mut changed = false;
+        let old_dirty = self
+            .inline_text
+            .as_ref()
+            .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
 
-        if let Some(ed) = &mut self.inline_text
-            && !ed.hwnd.is_null()
-        {
-            let old_dirty = ed.chrome_dirty_rect(s, mon.bounds);
-            let old_box = (ed.origin_x, ed.origin_y, ed.width, ed.height);
-            let fpx = ed
-                .font_size
-                .round()
-                .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32) as i32;
-            let text = ed.read_text();
-            let avail_inner_w =
-                compute_inline_text_wrap_width(ed.anchor_x, selection, max_wrap_cap);
-            let line_h = measure_font_line_height_styled(fpx, ed.bold, ed.italic);
-            let (tw, th) = measure_text_edit_control_styled(
-                &text,
-                fpx,
-                ed.bold,
-                ed.italic,
-                Some(avail_inner_w),
-            );
-            let bounds = compute_inline_text_bounds(
-                ed.anchor_x,
-                ed.anchor_y,
-                tw,
-                th,
-                ed.font_size,
-                line_h,
-                selection,
-                max_wrap_cap,
-                s,
-            );
-            // Always verify actual `EM_GETLINECOUNT` so EDIT wrapping never clips even when measured size matches.
-            let line_count =
-                unsafe { SendMessageW(ed.hwnd, EM_GETLINECOUNT_MSG, 0, 0) as i32 }.max(1);
-            let min_req_h = line_count
-                .saturating_mul(line_h)
-                .saturating_add(TEXT_EDIT_PAD_Y_PX * 2)
-                .saturating_add(4);
-            let needs_update = bounds.origin_x != ed.origin_x
-                || bounds.origin_y != ed.origin_y
-                || bounds.width != ed.width
-                || bounds.height != ed.height
-                || ed.height < min_req_h;
-            if needs_update {
-                Self::fit_inline_editor_to_actual_lines(
-                    ed,
-                    bounds,
-                    th,
-                    line_h,
-                    selection,
-                    vbounds_left,
-                    vbounds_top,
-                );
-                let new_box = (ed.origin_x, ed.origin_y, ed.width, ed.height);
-                changed = new_box != old_box;
-                if changed {
-                    dirty = old_dirty.union(ed.chrome_dirty_rect(s, mon.bounds));
+        let mut text_changed = false;
+        let mut nav_or_sel_changed = false;
+
+        if let Some(ed) = &mut self.inline_text {
+            if ctrl {
+                match vk {
+                    x if x == 'A' as i32 => {
+                        ed.draft.select_all();
+                        nav_or_sel_changed = true;
+                    }
+                    x if x == 'C' as i32 => {
+                        if let Some(sel_txt) = ed.draft.selected_text() {
+                            let _ = write_text_to_clipboard(sel_txt);
+                        }
+                    }
+                    x if x == 'X' as i32 => {
+                        if let Some(sel_txt) = ed.draft.selected_text().map(str::to_string) {
+                            let _ = write_text_to_clipboard(&sel_txt);
+                            text_changed = ed.draft.delete_selection();
+                        }
+                    }
+                    x if x == 'V' as i32 => {
+                        if let Some(clip_txt) = read_text_from_clipboard() {
+                            ed.draft.insert_text(&clip_txt);
+                            text_changed = true;
+                        }
+                    }
+                    x if x == 'Z' as i32 && shift => {
+                        text_changed = ed.draft.redo();
+                    }
+                    x if x == 'Z' as i32 => {
+                        text_changed = ed.draft.undo();
+                    }
+                    x if x == 'Y' as i32 => {
+                        text_changed = ed.draft.redo();
+                    }
+                    x if x == VK_BACK as i32 => {
+                        let prev_len = ed.draft.text().len();
+                        let had_sel = ed.draft.has_selection();
+                        ed.draft.backspace_word();
+                        text_changed = had_sel || ed.draft.text().len() != prev_len;
+                    }
+                    x if x == VK_DELETE as i32 => {
+                        let prev_len = ed.draft.text().len();
+                        let had_sel = ed.draft.has_selection();
+                        ed.draft.delete_word_forward();
+                        text_changed = had_sel || ed.draft.text().len() != prev_len;
+                    }
+                    x if x == VK_LEFT as i32 => {
+                        ed.draft.move_left(shift, true);
+                        nav_or_sel_changed = true;
+                    }
+                    x if x == VK_RIGHT as i32 => {
+                        ed.draft.move_right(shift, true);
+                        nav_or_sel_changed = true;
+                    }
+                    x if x == VK_UP as i32 => {
+                        ed.draft.move_up(&ed.layout, shift, true);
+                        nav_or_sel_changed = true;
+                    }
+                    x if x == VK_DOWN as i32 => {
+                        ed.draft.move_down(&ed.layout, shift, true);
+                        nav_or_sel_changed = true;
+                    }
+                    x if x == VK_HOME as i32 => {
+                        ed.draft.move_home(&ed.layout, shift, true);
+                        nav_or_sel_changed = true;
+                    }
+                    x if x == VK_END as i32 => {
+                        ed.draft.move_end(&ed.layout, shift, true);
+                        nav_or_sel_changed = true;
+                    }
+                    _ => {}
                 }
+            } else {
+                match vk {
+                    x if x == VK_RETURN as i32 => {
+                        ed.draft.insert_newline();
+                        text_changed = true;
+                    }
+                    x if x == VK_BACK as i32 => {
+                        let prev_len = ed.draft.text().len();
+                        let had_sel = ed.draft.has_selection();
+                        ed.draft.backspace();
+                        text_changed = had_sel || ed.draft.text().len() != prev_len;
+                    }
+                    x if x == VK_DELETE as i32 => {
+                        let prev_len = ed.draft.text().len();
+                        let had_sel = ed.draft.has_selection();
+                        ed.draft.delete_forward();
+                        text_changed = had_sel || ed.draft.text().len() != prev_len;
+                    }
+                    x if x == VK_LEFT as i32 => {
+                        ed.draft.move_left(shift, false);
+                        nav_or_sel_changed = true;
+                    }
+                    x if x == VK_RIGHT as i32 => {
+                        ed.draft.move_right(shift, false);
+                        nav_or_sel_changed = true;
+                    }
+                    x if x == VK_UP as i32 => {
+                        ed.draft.move_up(&ed.layout, shift, false);
+                        nav_or_sel_changed = true;
+                    }
+                    x if x == VK_DOWN as i32 => {
+                        ed.draft.move_down(&ed.layout, shift, false);
+                        nav_or_sel_changed = true;
+                    }
+                    x if x == VK_HOME as i32 => {
+                        ed.draft.move_home(&ed.layout, shift, false);
+                        nav_or_sel_changed = true;
+                    }
+                    x if x == VK_END as i32 => {
+                        ed.draft.move_end(&ed.layout, shift, false);
+                        nav_or_sel_changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if nav_or_sel_changed && !text_changed {
+                ed.visual_caret = ed.draft.display_text_with_preedit().2;
+            }
+        }
+
+        if text_changed || nav_or_sel_changed {
+            self.refresh_inline_text_after_edit(old_dirty, text_changed);
+        }
+        true
+    }
+
+    fn handle_inline_text_char(&mut self, ch_u16: u16, ctrl_no_altgr: bool) -> bool {
+        if self.inline_text.is_none() {
+            return false;
+        }
+        if ctrl_no_altgr || ch_u16 < 0x20 || ch_u16 == 0x7F {
+            return true;
+        }
+        let mon = self.active_monitor_for_selection();
+        let s = mon.scale();
+        let old_dirty = self
+            .inline_text
+            .as_ref()
+            .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
+
+        let mut inserted = false;
+        if let Some(ed) = &mut self.inline_text {
+            if (0xD800..=0xDBFF).contains(&ch_u16) {
+                ed.pending_high_surrogate = Some(ch_u16);
+                return true;
+            }
+            let ch = if (0xDC00..=0xDFFF).contains(&ch_u16) {
+                ed.pending_high_surrogate.take().and_then(|hi| {
+                    char::decode_utf16([hi, ch_u16]).next().and_then(Result::ok)
+                })
+            } else {
+                ed.pending_high_surrogate = None;
+                char::from_u32(u32::from(ch_u16))
+            };
+            if let Some(c) = ch {
+                let mut buf = [0u8; 4];
+                ed.draft.insert_text(c.encode_utf8(&mut buf));
+                inserted = true;
+            }
+        }
+        if inserted {
+            self.refresh_inline_text_after_edit(old_dirty, true);
+        }
+        true
+    }
+
+    fn handle_ime_composition(&mut self, flags: u32) {
+        if self.inline_text.is_none() {
+            return;
+        }
+        let mon = self.active_monitor_for_selection();
+        let s = mon.scale();
+        let old_dirty = self
+            .inline_text
+            .as_ref()
+            .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
+
+        let mut result_str = None;
+        let mut comp_update: Option<Option<ImePreedit>> = None;
+        if let Some(guard) = ImmContextGuard::acquire(self.hwnd) {
+            if (flags & GCS_RESULTSTR) != 0 {
+                result_str = read_imm_composition_utf16(guard.handle(), GCS_RESULTSTR);
+            }
+            if (flags & GCS_COMPSTR) != 0 {
+                let comp = read_imm_composition_utf16(guard.handle(), GCS_COMPSTR)
+                    .unwrap_or_default();
+                if comp.is_empty() {
+                    comp_update = Some(None);
+                } else {
+                    let cursor_u16 = read_imm_cursor_pos(guard.handle());
+                    let cursor_b = utf16_index_to_utf8_byte(&comp, cursor_u16);
+                    comp_update = Some(Some(ImePreedit::new(comp, cursor_b)));
+                }
+            } else if flags == 0 {
+                comp_update = Some(None);
+            }
+        }
+
+        let mut changed = false;
+        if let Some(ed) = &mut self.inline_text {
+            if let Some(res) = result_str
+                && !res.is_empty()
+            {
+                ed.draft.commit_ime_result(&res);
+                changed = true;
+            }
+            if let Some(pre) = comp_update
+                && ed.draft.ime_preedit() != pre.as_ref()
+            {
+                ed.draft.set_ime_preedit(pre);
+                changed = true;
             }
         }
         if changed {
-            self.update_inline_editor_ann_origin();
-            self.refresh_inline_text_bg(false);
-            self.request_redraw_virtual_rect(dirty);
+            self.refresh_inline_text_after_edit(old_dirty, true);
+        } else {
+            self.sync_ime_candidate_pos();
         }
     }
 
@@ -2962,6 +2970,9 @@ impl OverlayState {
 
     fn commit_inline_text(&mut self) {
         if let Some(editor) = self.inline_text.take() {
+            self.stop_caret_blink();
+            self.cancel_ime_composition();
+            self.set_ime_enabled(false);
             self.hovered_inline_border = false;
             self.font_dropdown_open = false;
             self.hovered_font_preset = None;
@@ -3013,18 +3024,15 @@ impl OverlayState {
                 }
             }
             self.recompute_bars();
-            if !self.hwnd.is_null() {
-                // SAFETY: Returns keyboard focus to the overlay window so shortcuts keep working.
-                unsafe {
-                    SetFocus(self.hwnd);
-                }
-            }
             self.request_redraw();
         }
     }
 
     fn cancel_inline_text(&mut self) {
         if let Some(editor) = self.inline_text.take() {
+            self.stop_caret_blink();
+            self.cancel_ime_composition();
+            self.set_ime_enabled(false);
             self.hovered_inline_border = false;
             self.font_dropdown_open = false;
             self.hovered_font_preset = None;
@@ -3039,12 +3047,6 @@ impl OverlayState {
                 }
             }
             self.recompute_bars();
-            if !self.hwnd.is_null() {
-                // SAFETY: Returns keyboard focus to the overlay window.
-                unsafe {
-                    SetFocus(self.hwnd);
-                }
-            }
             self.request_redraw();
         }
     }
@@ -3131,197 +3133,38 @@ impl OverlayState {
         }
         let mon = self.active_monitor_for_selection();
         let s = mon.scale();
-        let fpx = font_size
-            .round()
-            .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32) as i32;
         let max_wrap_cap = self.max_inline_text_wrap_cap();
-        let avail_inner_w = compute_inline_text_wrap_width(anchor_x, self.selection, max_wrap_cap);
-        let line_h = measure_font_line_height_styled(fpx, bold, italic);
-        let (tw, th) = if initial_text.is_empty() {
-            ((52.0 * s).round() as i32, line_h)
-        } else {
-            measure_text_edit_control_styled(initial_text, fpx, bold, italic, Some(avail_inner_w))
-        };
-        let bounds = compute_inline_text_bounds(
+        let ann_font_size = font_size * self.ann_scale_factor();
+        let mut editor = InlineTextEditor::new(
+            editing_index,
             anchor_x,
             anchor_y,
-            tw,
-            th,
+            initial_text,
+            color,
             font_size,
-            line_h,
+            ann_font_size,
+            bold,
+            italic,
+            outline,
             self.selection,
             max_wrap_cap,
             s,
         );
-        let vleft = self.capture.virtual_bounds.left;
-        let vtop = self.capture.virtual_bounds.top;
-        let client_x = bounds.origin_x - vleft;
-        let client_y = bounds.origin_y - vtop + TEXT_EDIT_PAD_Y_PX;
-        let edit_h = (bounds.height - TEXT_EDIT_PAD_Y_PX * 2).max(line_h.max(16));
-
-        // Build clean 1:1 transparent backing DIB slice BEFORE creating the child EDIT control.
-        let (bg_hbmp, hbrush, bg_cache_key) = self
-            .build_inline_text_bg_dib(
-                bounds.origin_x,
-                bounds.origin_y + TEXT_EDIT_PAD_Y_PX,
-                bounds.width,
-                edit_h,
-                editing_index,
-            )
-            .map(|(bmp, br, key)| (bmp, br, Some(key)))
-            .unwrap_or((std::ptr::null_mut(), std::ptr::null_mut(), None));
-
-        let class_edit: Vec<u16> = "EDIT\0".encode_utf16().collect();
-        let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
-        let fw_weight = if bold { 700 } else { 400 };
-        let fdw_italic = u32::from(italic);
-
-        // SAFETY: Creates a child Win32 EDIT control initially hidden (`!WS_VISIBLE`) so font, margins,
-        // subclassing, and transparent backing DIB are 100% ready before the first paint (zero white flash).
-        unsafe {
-            let hinst: HINSTANCE = GetModuleHandleW(std::ptr::null());
-            let edit_hwnd = CreateWindowExW(
-                0,
-                class_edit.as_ptr(),
-                std::ptr::null(),
-                WS_CHILD | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
-                client_x,
-                client_y,
-                bounds.width,
-                edit_h,
-                self.hwnd,
-                std::ptr::null_mut(),
-                hinst,
-                std::ptr::null(),
-            );
-            if edit_hwnd.is_null() {
-                if !hbrush.is_null() {
-                    DeleteObject(hbrush as _);
-                }
-                if !bg_hbmp.is_null() {
-                    DeleteObject(bg_hbmp as _);
-                }
-                return;
-            }
-
-            let hfont = CreateFontW(
-                -fpx,
-                0,
-                0,
-                0,
-                fw_weight,
-                fdw_italic,
-                0,
-                0,
-                1, // DEFAULT_CHARSET
-                0,
-                0,
-                4, // ANTIALIASED_QUALITY
-                0,
-                face.as_ptr(),
-            );
-            if !hfont.is_null() {
-                SendMessageW(edit_hwnd, WM_SETFONT, hfont as WPARAM, 0);
-            }
-            Self::apply_edit_margins(edit_hwnd);
-
-            // Keep a persistent compatible DC with `bg_hbmp` pre-selected for zero-churn WM_ERASEBKGND.
-            let bg_mem_dc = CreateCompatibleDC(std::ptr::null_mut());
-            let bg_old_bmp = if !bg_mem_dc.is_null() && !bg_hbmp.is_null() {
-                SelectObject(bg_mem_dc, bg_hbmp as _)
-            } else {
-                std::ptr::null_mut()
-            };
-
-            // Subclass the EDIT control to paint true transparent backing pixels, intercept Esc / Ctrl+Enter /
-            // Ctrl+± / wheel, and post async resize notifications cleanly.
-            let prev_proc = SetWindowLongPtrW(
-                edit_hwnd,
-                GWLP_WNDPROC,
-                inline_edit_subclass_proc as *const () as usize as isize,
-            );
-            let resize_pending = Arc::new(AtomicBool::new(false));
-            let subclass_data = Box::into_raw(Box::new(InlineEditSubclassData {
-                prev_proc,
-                bg_mem_dc,
-                bg_old_bmp,
-                bg_hbmp,
-                bg_w: bounds.width,
-                bg_h: edit_h,
-                resize_pending: Arc::clone(&resize_pending),
-            }));
-            SetWindowLongPtrW(edit_hwnd, GWLP_USERDATA, subclass_data as isize);
-
-            if !initial_text.is_empty() {
-                // Win32 multiline EDIT expects CRLF line breaks.
-                let crlf = initial_text.replace("\r\n", "\n").replace('\n', "\r\n");
-                let wide: Vec<u16> = crlf.encode_utf16().chain(std::iter::once(0)).collect();
-                let end_pos = wide.len().saturating_sub(1);
-                SetWindowTextW(edit_hwnd, wide.as_ptr());
-                SendMessageW(edit_hwnd, EM_SETSEL_MSG, end_pos, end_pos as LPARAM);
-                SendMessageW(edit_hwnd, EM_SCROLLCARET_MSG, 0, 0);
-            }
-
-            let tx = bounds.origin_x + TEXT_EDIT_MARGIN_X_PX;
-            let ty = bounds.origin_y + TEXT_EDIT_PAD_Y_PX;
-            let ann_origin = self.screen_to_ann_point(tx, ty);
-            let ann_font_size = font_size * self.ann_scale_factor();
-
-            let mut editor = InlineTextEditor {
-                hwnd: edit_hwnd,
-                hfont,
-                hbrush,
-                bg_hbmp,
-                bg_w: bounds.width,
-                bg_h: edit_h,
-                bg_origin_x: bounds.origin_x,
-                bg_origin_y: bounds.origin_y + TEXT_EDIT_PAD_Y_PX,
-                bg_cache_key,
-                subclass_data,
-                resize_pending,
-                editing_index,
-                anchor_x,
-                anchor_y,
-                origin_x: bounds.origin_x,
-                origin_y: bounds.origin_y,
-                ann_origin,
-                ann_font_size,
-                width: bounds.width,
-                height: bounds.height,
-                color,
-                font_size,
-                bold,
-                italic,
-                outline,
-            };
-            if !initial_text.is_empty() {
-                Self::fit_inline_editor_to_actual_lines(
-                    &mut editor,
-                    bounds,
-                    th,
-                    line_h,
-                    self.selection,
-                    vleft,
-                    vtop,
-                );
-            }
-            self.inline_text = Some(editor);
-        }
-        self.update_inline_editor_ann_origin();
-        self.refresh_inline_text_bg(false);
-        if let Some(ed) = &self.inline_text
-            && !ed.hwnd.is_null()
-        {
-            // SAFETY: Reveal and focus the fully configured child EDIT control after `self.inline_text` is set.
-            unsafe {
-                ShowWindow(ed.hwnd, SW_SHOW);
-                SetFocus(ed.hwnd);
-                InvalidateRect(ed.hwnd, std::ptr::null(), 1);
-            }
-        }
+        let tx = editor.origin_x + TEXT_EDIT_MARGIN_X_PX;
+        let ty = editor.origin_y + TEXT_EDIT_PAD_Y_PX;
+        editor.ann_origin = self.screen_to_ann_point(tx, ty);
+        let dirty = editor.chrome_dirty_rect(s, mon.bounds);
+        self.inline_text = Some(editor);
         self.hovered_inline_border = false;
+        self.reset_caret_blink();
+        self.set_ime_enabled(true);
+        self.sync_ime_candidate_pos();
         self.recompute_bars();
-        self.request_redraw();
+        if let Some(sb) = &self.subbar_layout {
+            self.request_redraw_virtual_rect(dirty.union(sb.bar_rect.inflate(24)));
+        } else {
+            self.request_redraw_virtual_rect(dirty);
+        }
     }
 
     /// Resolves a left double-click cleanly regardless of which annotation tool is active:
@@ -3745,15 +3588,6 @@ impl OverlayState {
             self.recompute_bars();
         }
         self.sync_inline_text_style();
-        // Keep keyboard caret active inside the inline text box when clicking style buttons.
-        if let Some(ed) = &self.inline_text
-            && !ed.hwnd.is_null()
-        {
-            // SAFETY: Valid live child EDIT control.
-            unsafe {
-                SetFocus(ed.hwnd);
-            }
-        }
         self.request_redraw();
     }
 
@@ -5252,10 +5086,7 @@ impl OverlayState {
             }
         }
 
-        // 7. Truly transparent inline text editor chrome (minimal 1px soft solid border).
-        if self.inline_text.is_some() {
-            self.refresh_inline_text_bg(false);
-        }
+        // 7. Canvas-native inline text editor (WYSIWYG outline, selection, IME preedit, caret, 1px solid border).
         if cur_inline_dirty.is_some_and(|r| dirty_region.intersects(r)) {
             self.render_inline_text_chrome(mon);
         }
@@ -5365,9 +5196,12 @@ impl OverlayState {
         Some(dirty_region)
     }
 
-    /// Renders the minimal truly-transparent inline text editor chrome: NO opaque fill, NO white
-    /// outer halo, NO dashed stroke, and NO external `×` button — only a crisp `1px` soft solid
-    /// rounded border (`rgba(51,112,255,0.52)` idle, `0.90` on hover/drag).
+    /// Renders the canvas-native inline text editor in exact WYSIWYG order:
+    /// 1) Selection highlight (`rgba(51,112,255,0.26)`),
+    /// 2) Text glyphs with live bold/italic/color/outline halo (shared `TextAlphaMaskCache`),
+    /// 3) Active IME preedit underline (`rgba(51,112,255,0.78)`),
+    /// 4) `1.5px` crisp caret (with subtle contrast guard when outlined or light-colored),
+    /// 5) Minimal `1px` soft solid blue border (`0.52` idle / `0.90` hover or drag, zero dashes).
     fn render_inline_text_chrome(&mut self, mon: MonitorInfo) {
         let Some(ed) = &self.inline_text else {
             return;
@@ -5379,8 +5213,180 @@ impl OverlayState {
         let ly = (ed.origin_y - oy) as f32;
         let w = ed.width as f32;
         let h = ed.height as f32;
+        let tx_i = ed.origin_x + TEXT_EDIT_MARGIN_X_PX - ox;
+        let ty_i = ed.origin_y + TEXT_EDIT_PAD_Y_PX - oy;
+        let tx = tx_i as f32;
+        let ty = ty_i as f32;
+        let fpx = ed.font_px();
         let radius = 2.0 * s;
+        let inner_h = ed.inner_viewport_height();
+        let scroll_y = ed.vertical_scroll_y();
+        let overflows = ed.layout.content_size().1 > inner_h;
+        let clip_y_range = |ry: i32, rh: i32| -> Option<(i32, i32)> {
+            let y0 = (ry - scroll_y).max(0);
+            let y1 = (ry + rh - scroll_y).min(inner_h);
+            (y1 > y0).then_some((y0, y1 - y0))
+        };
 
+        // 1. Selection highlight (hidden while IME preedit temporarily replaces selected text).
+        if ed.preedit_range.is_none()
+            && let Some((sel_lo, sel_hi)) = ed.draft.selection_range()
+        {
+            let mut sel_paint = Paint::default();
+            sel_paint.set_color(Color::from_rgba8(51, 112, 255, 66));
+            for (rx, ry, rw, rh) in ed.layout.selection_rects(sel_lo, sel_hi) {
+                if let Some((cy, ch)) = clip_y_range(ry, rh)
+                    && let Some(rect) = tiny_skia::Rect::from_xywh(
+                        tx + rx as f32,
+                        ty + cy as f32,
+                        rw as f32,
+                        ch as f32,
+                    )
+                {
+                    self.frame_pixmap
+                        .fill_rect(rect, &sel_paint, Transform::identity(), None);
+                }
+            }
+        }
+
+        // 2. Text body (exact parity with committed `Annotation::Text`, including real-time outline).
+        let visible_text: std::borrow::Cow<'_, str> = if overflows {
+            let vis_end = scroll_y.saturating_add(inner_h);
+            let mut buf = String::new();
+            let mut first = true;
+            for line in &ed.layout.lines {
+                if line.y >= scroll_y && line.y.saturating_add(ed.line_h) <= vis_end {
+                    if !first {
+                        buf.push('\n');
+                    }
+                    first = false;
+                    let s_b = line.byte_start.min(ed.display_text.len());
+                    let e_b = line.byte_end.min(ed.display_text.len()).max(s_b);
+                    if ed.display_text.is_char_boundary(s_b)
+                        && ed.display_text.is_char_boundary(e_b)
+                    {
+                        buf.push_str(&ed.display_text[s_b..e_b]);
+                    }
+                }
+            }
+            std::borrow::Cow::Owned(buf)
+        } else {
+            std::borrow::Cow::Borrowed(&ed.wrapped_display)
+        };
+        if !visible_text.is_empty() {
+            let outline_opt = if ed.outline {
+                let halo_r = if fpx >= 30 { 2 } else { 1 };
+                let halo_color = if ed.color.is_very_light() {
+                    TextColor {
+                        r: 15,
+                        g: 23,
+                        b: 42,
+                        a: 235,
+                    }
+                } else {
+                    TextColor {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: 240,
+                    }
+                };
+                Some((halo_color, halo_r))
+            } else if ed.color.is_very_light() {
+                draw_edit_text_onto_pixmap_styled(
+                    &mut self.frame_pixmap,
+                    &visible_text,
+                    tx_i + 1,
+                    ty_i + 1,
+                    fpx,
+                    ed.bold,
+                    ed.italic,
+                    TextColor {
+                        r: 15,
+                        g: 23,
+                        b: 42,
+                        a: 185,
+                    },
+                    None,
+                    None,
+                );
+                None
+            } else {
+                None
+            };
+            draw_edit_text_onto_pixmap_styled(
+                &mut self.frame_pixmap,
+                &visible_text,
+                tx_i,
+                ty_i,
+                fpx,
+                ed.bold,
+                ed.italic,
+                ed.color.to_text_color(),
+                outline_opt,
+                None,
+            );
+        }
+
+        // 3. Active IME composition underline.
+        if let Some((pre_lo, pre_hi)) = ed.preedit_range {
+            let ul_h = (1.0 * s).max(1.0);
+            let ul_hi_i = ul_h.ceil() as i32;
+            let mut ul_paint = Paint::default();
+            ul_paint.set_color(Color::from_rgba8(51, 112, 255, 199));
+            for (rx, ry, rw, rh) in ed.layout.selection_rects(pre_lo, pre_hi) {
+                let ul_y = ry + rh - 2 - scroll_y;
+                if ul_y >= 0
+                    && ul_y.saturating_add(ul_hi_i) <= inner_h
+                    && let Some(rect) =
+                        tiny_skia::Rect::from_xywh(tx + rx as f32, ty + ul_y as f32, rw as f32, ul_h)
+                {
+                    self.frame_pixmap
+                        .fill_rect(rect, &ul_paint, Transform::identity(), None);
+                }
+            }
+        }
+
+        // 4. Crisp 1.5px caret with subtle contrast guard when outlined or light-colored.
+        if ed.caret_visible {
+            let (cx, cy) = ed.layout.caret_point(ed.visual_caret);
+            let raw_h = (ed.line_h - 2).max(12);
+            if let Some((vis_y, vis_h)) = clip_y_range(cy + 1, raw_h) {
+                let caret_w = 1.5_f32;
+                let caret_x = tx + cx as f32 - 0.75;
+                let caret_y = ty + vis_y as f32;
+                let caret_h = vis_h as f32;
+                if ed.outline || ed.color.is_very_light() {
+                    let mut guard_paint = Paint::default();
+                    guard_paint.set_color(if ed.color.is_very_light() {
+                        Color::from_rgba8(15, 23, 42, 190)
+                    } else {
+                        Color::from_rgba8(255, 255, 255, 200)
+                    });
+                    if let Some(g_rect) = tiny_skia::Rect::from_xywh(
+                        caret_x - 1.0,
+                        caret_y - 0.5,
+                        caret_w + 2.0,
+                        caret_h + 1.0,
+                    ) {
+                        self.frame_pixmap
+                            .fill_rect(g_rect, &guard_paint, Transform::identity(), None);
+                    }
+                }
+                let mut caret_paint = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                caret_paint.set_color(ed.color.to_skia());
+                if let Some(c_rect) = tiny_skia::Rect::from_xywh(caret_x, caret_y, caret_w, caret_h)
+                {
+                    self.frame_pixmap
+                        .fill_rect(c_rect, &caret_paint, Transform::identity(), None);
+                }
+            }
+        }
+
+        // 5. Minimal 1px solid soft blue outer border (zero dashed stroke, zero opaque fill).
         let drag_active = self.hovered_inline_border
             || matches!(self.mode, InteractionMode::DraggingInlineText { .. });
 
@@ -7274,16 +7280,13 @@ impl OverlayState {
             InteractionMode::DraggingInlineText { .. } => {
                 self.last_single_click_stamp = None;
                 self.mode = InteractionMode::Ready;
-                self.refresh_inline_text_bg(false);
-                if let Some(ed) = &self.inline_text
-                    && !ed.hwnd.is_null()
-                {
-                    // SAFETY: Returns keyboard focus to the live child EDIT control after repositioning.
-                    unsafe {
-                        SetFocus(ed.hwnd);
-                    }
-                }
+                self.sync_ime_candidate_pos();
                 self.request_redraw();
+            }
+            InteractionMode::SelectingInlineText => {
+                self.last_single_click_stamp = None;
+                self.mode = InteractionMode::Ready;
+                self.sync_ime_candidate_pos();
             }
             InteractionMode::DraggingMosaicSlider => {
                 self.last_single_click_stamp = None;
@@ -7414,7 +7417,9 @@ impl OverlayState {
                     self.request_redraw();
                 }
             }
-            InteractionMode::DraggingInlineText { .. } | InteractionMode::DraggingMosaicSlider => {
+            InteractionMode::DraggingInlineText { .. }
+            | InteractionMode::SelectingInlineText
+            | InteractionMode::DraggingMosaicSlider => {
                 self.last_single_click_stamp = None;
                 self.mode = InteractionMode::Ready;
                 self.request_redraw();
@@ -7474,6 +7479,13 @@ impl OverlayState {
                 .is_some_and(|ed| ed.hit_drag_border(self.cursor_x, self.cursor_y, s))
         {
             IDC_SIZEALL
+        } else if matches!(self.mode, InteractionMode::SelectingInlineText)
+            || self
+                .inline_text
+                .as_ref()
+                .is_some_and(|ed| ed.hit_interior(self.cursor_x, self.cursor_y))
+        {
+            IDC_IBEAM
         } else if let Some(sel) = self.selection {
             let hit_r = (7.0 * s).round() as i32;
             let (ax, ay) = self.screen_to_ann_point(self.cursor_x, self.cursor_y);
@@ -7577,173 +7589,6 @@ fn client_to_virtual(state: &OverlayState, lparam: LPARAM) -> (i32, i32) {
     )
 }
 
-unsafe extern "system" fn inline_edit_subclass_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        inline_edit_subclass_proc_inner(hwnd, msg, wparam, lparam)
-    }));
-    match res {
-        Ok(ret) => ret,
-        Err(payload) => {
-            let reason = super::panic_payload_to_string(&*payload);
-            tracing::error!(msg, %reason, "panic caught in screenshot inline_edit_subclass_proc");
-            0
-        }
-    }
-}
-
-unsafe fn inline_edit_subclass_proc_inner(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let data_ptr =
-        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const InlineEditSubclassData };
-    let prev = if !data_ptr.is_null() {
-        unsafe { (*data_ptr).prev_proc }
-    } else {
-        0
-    };
-    let parent = unsafe { GetParent(hwnd) };
-    match msg {
-        WM_ERASEBKGND => {
-            if !data_ptr.is_null() {
-                let (bg_mem_dc, bg_hbmp, bg_w, bg_h) = unsafe {
-                    (
-                        (*data_ptr).bg_mem_dc,
-                        (*data_ptr).bg_hbmp,
-                        (*data_ptr).bg_w,
-                        (*data_ptr).bg_h,
-                    )
-                };
-                if !bg_mem_dc.is_null() && !bg_hbmp.is_null() && bg_w > 0 && bg_h > 0 {
-                    let hdc = wparam as HDC;
-                    if !hdc.is_null() {
-                        unsafe {
-                            BitBlt(hdc, 0, 0, bg_w, bg_h, bg_mem_dc, 0, 0, SRCCOPY);
-                            return 1;
-                        }
-                    }
-                }
-            }
-            return 1;
-        }
-        WM_KEYDOWN => {
-            let vk = wparam as i32;
-            let ctrl = is_key_down(VK_CONTROL as i32);
-            if vk == VK_ESCAPE as i32 {
-                if !parent.is_null() {
-                    unsafe {
-                        PostMessageW(parent, WM_CANCEL_INLINE_TEXT, 0, 0);
-                    }
-                }
-                return 0;
-            }
-            if vk == VK_RETURN as i32 && ctrl {
-                if !parent.is_null() {
-                    unsafe {
-                        PostMessageW(parent, WM_COMMIT_INLINE_TEXT, 0, 0);
-                    }
-                }
-                return 0;
-            }
-            if ctrl && matches!(vk, VK_OEM_PLUS_KEY | VK_ADD_KEY) {
-                if !parent.is_null() {
-                    unsafe {
-                        PostMessageW(parent, WM_STEP_TEXT_FONT_SIZE, 1, 0);
-                    }
-                }
-                return 0;
-            }
-            if ctrl && matches!(vk, VK_OEM_MINUS_KEY | VK_SUBTRACT_KEY) {
-                if !parent.is_null() {
-                    unsafe {
-                        PostMessageW(parent, WM_STEP_TEXT_FONT_SIZE, (-1isize) as WPARAM, 0);
-                    }
-                }
-                return 0;
-            }
-        }
-        WM_CHAR => {
-            let ctrl = is_key_down(VK_CONTROL as i32);
-            // Suppress beep on Ctrl+Enter (LF = 0x0A), Escape (0x1B), or Ctrl+= / Ctrl++ / Ctrl+-.
-            if wparam == 0x1B
-                || (wparam == 0x0A && ctrl)
-                || (ctrl && matches!(wparam as u8, b'=' | b'+' | b'-'))
-            {
-                return 0;
-            }
-        }
-        WM_MOUSEWHEEL => {
-            // Forward mouse wheel asynchronously to the overlay so font size updates live without reentrancy.
-            if !parent.is_null() {
-                unsafe {
-                    PostMessageW(parent, WM_MOUSEWHEEL, wparam, lparam);
-                }
-                return 0;
-            }
-        }
-        _ => {}
-    }
-
-    type WndProcFn = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
-    let prev_fn: Option<WndProcFn> = if prev != 0 {
-        Some(unsafe { std::mem::transmute::<isize, WndProcFn>(prev) })
-    } else {
-        None
-    };
-    let ret = unsafe { CallWindowProcW(prev_fn, hwnd, msg, wparam, lparam) };
-
-    // Refresh clean transparent backing after edits / IME composition and post async resize request.
-    if matches!(
-        msg,
-        WM_CHAR
-            | WM_KEYDOWN
-            | WM_IME_CHAR_MSG
-            | WM_IME_COMPOSITION_MSG
-            | WM_IME_ENDCOMPOSITION_MSG
-            | WM_CUT_MSG
-            | WM_PASTE_MSG
-            | WM_CLEAR_MSG
-            | WM_UNDO_MSG
-    ) {
-        unsafe {
-            InvalidateRect(hwnd, std::ptr::null(), 1);
-        }
-        if !parent.is_null() {
-            let should_post = if !data_ptr.is_null() {
-                unsafe {
-                    (*data_ptr)
-                        .resize_pending
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                }
-            } else {
-                true
-            };
-            if should_post {
-                unsafe {
-                    PostMessageW(parent, WM_RESIZE_INLINE_TEXT, 0, 0);
-                }
-            }
-        }
-    } else if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP)
-        || (msg == WM_MOUSEMOVE && (wparam & 0x0001) != 0)
-    {
-        // Erase stale blue selection highlights cleanly when clicking or drag-selecting text.
-        unsafe {
-            InvalidateRect(hwnd, std::ptr::null(), 1);
-        }
-    }
-
-    ret
-}
-
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -7775,6 +7620,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 unsafe {
                     KillTimer(hwnd, TIMER_TOAST_CLEAR);
                     KillTimer(hwnd, TIMER_SIZE_HUD_CLEAR);
+                    KillTimer(hwnd, TIMER_CARET_BLINK);
                     if GetCapture() == hwnd {
                         ReleaseCapture();
                     }
@@ -7787,7 +7633,49 @@ unsafe extern "system" fn overlay_wnd_proc(
     }
 }
 
+thread_local! {
+    static OVERLAY_WND_PROC_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct WndProcReentrancyGuard;
+
+impl WndProcReentrancyGuard {
+    fn enter() -> Option<Self> {
+        OVERLAY_WND_PROC_ACTIVE.with(|active| {
+            if active.get() {
+                None
+            } else {
+                active.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for WndProcReentrancyGuard {
+    fn drop(&mut self) {
+        OVERLAY_WND_PROC_ACTIVE.with(|active| active.set(false));
+    }
+}
+
 unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Always suppress default system gray composition popup without touching `OverlayState`.
+    if msg == WM_IME_SETCONTEXT {
+        let masked = lparam & !(ISC_SHOWUICOMPOSITIONWINDOW as isize);
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, masked) };
+    }
+    // Guard against synchronous reentrancy from `ImmAssociateContextEx` / `ImmNotifyIME`
+    // so we never construct an aliasing `&mut OverlayState`.
+    let Some(_reentrancy_guard) = WndProcReentrancyGuard::enter() else {
+        return if matches!(
+            msg,
+            WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION | WM_IME_CHAR
+        ) {
+            0
+        } else {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        };
+    };
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayState };
     if state_ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -7800,50 +7688,61 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             state.update_cursor_shape();
             1
         }
-        WM_CTLCOLOREDIT => {
-            if let Some(ed) = &state.inline_text
-                && !ed.hbrush.is_null()
-            {
-                let hdc = wparam as HDC;
-                unsafe {
-                    SetTextColor(hdc, ed.color.to_win32_colorref());
-                    SetBkMode(hdc, TRANSPARENT as i32);
-                    SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
-                }
-                return ed.hbrush as LRESULT;
+        WM_IME_STARTCOMPOSITION => {
+            if state.inline_text.is_some() {
+                state.sync_ime_candidate_pos();
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        WM_STEP_TEXT_FONT_SIZE => {
-            state.adjust_text_font_size_by_step(wparam as isize as i32);
-            0
+        WM_IME_COMPOSITION => {
+            if state.inline_text.is_some() {
+                state.handle_ime_composition(lparam as u32);
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
-        WM_COMMAND => {
-            let notif = ((wparam >> 16) & 0xFFFF) as u32;
-            if notif == EN_CHANGE_CODE
-                && state
+        WM_IME_ENDCOMPOSITION => {
+            if state.inline_text.is_some() {
+                let mon = state.active_monitor_for_selection();
+                let old_dirty = state
                     .inline_text
                     .as_ref()
-                    .is_some_and(|ed| ed.hwnd == lparam as HWND)
-            {
-                state.schedule_inline_text_resize();
+                    .map(|ed| ed.chrome_dirty_rect(mon.scale(), mon.bounds));
+                let had_preedit = state
+                    .inline_text
+                    .as_ref()
+                    .is_some_and(|ed| ed.draft.ime_preedit().is_some());
+                if let Some(ed) = &mut state.inline_text {
+                    ed.draft.set_ime_preedit(None);
+                }
+                if had_preedit {
+                    state.refresh_inline_text_after_edit(old_dirty, true);
+                }
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
-            0
         }
-        WM_COMMIT_INLINE_TEXT => {
-            state.commit_inline_text();
-            0
-        }
-        WM_CANCEL_INLINE_TEXT => {
-            state.cancel_inline_text();
-            0
-        }
-        WM_RESIZE_INLINE_TEXT => {
-            if let Some(ed) = &state.inline_text {
-                ed.resize_pending.store(false, Ordering::Release);
+        WM_IME_CHAR => {
+            if state.inline_text.is_some() {
+                // Result text is already consumed via `WM_IME_COMPOSITION` (`GCS_RESULTSTR`).
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
-            state.resize_inline_text_editor();
-            0
+        }
+        WM_CHAR => {
+            if state.inline_text.is_some() {
+                let ctrl_no_altgr =
+                    is_key_down(VK_CONTROL as i32) && !is_key_down(VK_MENU as i32);
+                let _ = state.handle_inline_text_char(wparam as u16, ctrl_no_altgr);
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
         WM_TIMER => {
             if wparam == TIMER_TOAST_CLEAR {
@@ -7862,6 +7761,20 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     state.request_redraw_local_rect(prev);
                 } else {
                     state.request_redraw();
+                }
+            } else if wparam == TIMER_CARET_BLINK {
+                let ox = state.capture.virtual_bounds.left;
+                let oy = state.capture.virtual_bounds.top;
+                let caret_dirty = if let Some(ed) = &mut state.inline_text {
+                    ed.caret_visible = !ed.caret_visible;
+                    Some(ed.caret_dirty_rect_local(ox, oy))
+                } else {
+                    None
+                };
+                if let Some(r) = caret_dirty {
+                    state.request_redraw_local_rect(r);
+                } else {
+                    state.stop_caret_blink();
                 }
             }
             0
@@ -8365,62 +8278,20 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     let mon = state.active_monitor_for_selection();
                     let s = mon.scale();
                     let sel = state.selection;
-                    let vleft = state.capture.virtual_bounds.left;
-                    let vtop = state.capture.virtual_bounds.top;
                     let max_wrap_cap = state.max_inline_text_wrap_cap();
                     let old_dirty = state
                         .inline_text
                         .as_ref()
                         .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
                     if let Some(ed) = &mut state.inline_text {
-                        let fpx = ed
-                            .font_size
-                            .round()
-                            .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32)
-                            as i32;
-                        let line_h = measure_font_line_height_styled(fpx, ed.bold, ed.italic);
-                        let desired_x = vx - offset_x;
-                        let desired_y = vy - offset_y;
-                        let text = ed.read_text();
-                        let avail_inner_w =
-                            compute_inline_text_wrap_width(desired_x, sel, max_wrap_cap);
-                        let (tw, th) = if text.is_empty() {
-                            ((52.0 * s).round() as i32, line_h)
-                        } else {
-                            measure_text_edit_control_styled(
-                                &text,
-                                fpx,
-                                ed.bold,
-                                ed.italic,
-                                Some(avail_inner_w),
-                            )
-                        };
-                        let bounds = compute_inline_text_bounds(
-                            desired_x,
-                            desired_y,
-                            tw,
-                            th,
-                            ed.font_size,
-                            line_h,
-                            sel,
-                            max_wrap_cap,
-                            s,
-                        );
-                        ed.anchor_x = bounds.origin_x;
-                        ed.anchor_y = bounds.origin_y;
-                        if !ed.hwnd.is_null() {
-                            OverlayState::fit_inline_editor_to_actual_lines(
-                                ed, bounds, th, line_h, sel, vleft, vtop,
-                            );
-                        } else {
-                            ed.origin_x = bounds.origin_x;
-                            ed.origin_y = bounds.origin_y;
-                            ed.width = bounds.width;
-                            ed.height = bounds.height;
-                        }
+                        ed.anchor_x = vx - offset_x;
+                        ed.anchor_y = vy - offset_y;
+                        ed.relayout(sel, max_wrap_cap, s);
+                        ed.anchor_x = ed.origin_x;
+                        ed.anchor_y = ed.origin_y;
                     }
                     state.update_inline_editor_ann_origin();
-                    state.refresh_inline_text_bg(false);
+                    state.sync_ime_candidate_pos();
                     let new_dirty = state
                         .inline_text
                         .as_ref()
@@ -8428,11 +8299,23 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     let dirty = old_dirty
                         .unwrap_or_default()
                         .union(new_dirty.unwrap_or_default());
-                    if dirty.is_empty() {
-                        state.request_redraw();
-                    } else {
+                    if !dirty.is_empty() {
                         state.request_redraw_virtual_rect(dirty);
                     }
+                }
+                InteractionMode::SelectingInlineText => {
+                    let mon = state.active_monitor_for_selection();
+                    let s = mon.scale();
+                    let old_dirty = state
+                        .inline_text
+                        .as_ref()
+                        .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
+                    if let Some(ed) = &mut state.inline_text {
+                        let byte_idx = ed.point_to_byte(vx, vy);
+                        ed.draft.set_caret(byte_idx, true);
+                        ed.visual_caret = ed.draft.display_text_with_preedit().2;
+                    }
+                    state.refresh_inline_text_after_edit(old_dirty, false);
                 }
                 InteractionMode::Ready => {
                     let mon = state.active_monitor_for_selection();
@@ -8634,7 +8517,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 return 0;
             }
 
-            // While inline text is open: check symmetric 6px outer drag border first.
+            // While inline text is open: check symmetric 6px outer drag border first, then interior hit.
             if let Some(ed) = &state.inline_text {
                 let mon = state.active_monitor_for_selection();
                 let s = mon.scale();
@@ -8643,6 +8526,31 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         offset_x: vx - ed.origin_x,
                         offset_y: vy - ed.origin_y,
                     };
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    return 0;
+                }
+                if ed.hit_interior(vx, vy) {
+                    let old_dirty = Some(ed.chrome_dirty_rect(s, mon.bounds));
+                    let had_preedit = ed.draft.ime_preedit().is_some();
+                    if had_preedit {
+                        state.cancel_ime_composition();
+                    }
+                    let shift = is_key_down(VK_SHIFT as i32);
+                    let max_wrap_cap = state.max_inline_text_wrap_cap();
+                    let sel = state.selection;
+                    if let Some(ed_mut) = &mut state.inline_text {
+                        if had_preedit {
+                            ed_mut.draft.set_ime_preedit(None);
+                            ed_mut.relayout(sel, max_wrap_cap, s);
+                        }
+                        let byte_idx = ed_mut.point_to_byte(vx, vy);
+                        ed_mut.draft.set_caret(byte_idx, shift);
+                        ed_mut.visual_caret = ed_mut.draft.display_text_with_preedit().2;
+                    }
+                    state.mode = InteractionMode::SelectingInlineText;
+                    state.refresh_inline_text_after_edit(old_dirty, false);
                     unsafe {
                         SetCapture(hwnd);
                     }
@@ -8909,6 +8817,25 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         }
         WM_LBUTTONDBLCLK => {
             let (vx, vy) = client_to_virtual(state, lparam);
+            if state
+                .inline_text
+                .as_ref()
+                .is_some_and(|ed| ed.hit_interior(vx, vy))
+            {
+                let mon = state.active_monitor_for_selection();
+                let s = mon.scale();
+                let old_dirty = state
+                    .inline_text
+                    .as_ref()
+                    .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
+                if let Some(ed) = &mut state.inline_text {
+                    let byte_idx = ed.point_to_byte(vx, vy);
+                    ed.draft.select_word_at(byte_idx);
+                    ed.visual_caret = ed.draft.display_text_with_preedit().2;
+                }
+                state.refresh_inline_text_after_edit(old_dirty, false);
+                return 0;
+            }
             match state.resolve_double_click_action(vx, vy) {
                 DoubleClickAction::EditText(hit_idx) => {
                     let _ = state.rollback_recent_single_click_if_matching(
@@ -8995,6 +8922,10 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             let ctrl = is_key_down(VK_CONTROL as i32);
             let shift = is_key_down(VK_SHIFT as i32);
             state.last_single_click_stamp = None;
+
+            if state.handle_inline_text_keydown(vk, ctrl, shift) {
+                return 0;
+            }
 
             // Graded Escape: close font dropdown -> cancel inline text edit -> deselect annotation -> cancel screenshot.
             if vk == VK_ESCAPE as i32 {
@@ -9177,6 +9108,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             unsafe {
                 KillTimer(hwnd, TIMER_TOAST_CLEAR);
                 KillTimer(hwnd, TIMER_SIZE_HUD_CLEAR);
+                KillTimer(hwnd, TIMER_CARET_BLINK);
                 if GetCapture() == hwnd {
                     ReleaseCapture();
                 }
@@ -9257,7 +9189,7 @@ fn run_overlay_state_loop(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_w.as_ptr(),
             title_w.as_ptr(),
-            WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+            WS_POPUP | WS_VISIBLE,
             vbounds.left,
             vbounds.top,
             vbounds.width(),
@@ -9293,6 +9225,7 @@ fn run_overlay_state_loop(
         SetFocus(hwnd);
         InvalidateRect(hwnd, std::ptr::null(), 0);
     }
+    state.set_ime_enabled(false);
 
     // Standard Win32 message loop isolated to this thread (zero conflict with Tauri `tao`).
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -9939,8 +9872,13 @@ mod tests {
         let mut prev_h = 0;
         for fpx in (14..=72).step_by(2) {
             let line_h = measure_font_line_height_styled(fpx, false, false);
-            let (tw, th) =
-                measure_text_edit_control_styled(sample, fpx, false, false, Some(avail_inner_w));
+            let (_, tw, th) = crate::screenshot::annotation::wrap_text_for_annotation(
+                sample,
+                fpx,
+                false,
+                false,
+                Some(avail_inner_w),
+            );
             let b = compute_inline_text_bounds(
                 anchor_x,
                 anchor_y,
@@ -10216,33 +10154,23 @@ mod tests {
         });
         state.select_annotation(0);
         state.hovered_text_index = Some(1);
-        state.inline_text = Some(InlineTextEditor {
-            hwnd: std::ptr::null_mut(),
-            hfont: std::ptr::null_mut(),
-            hbrush: std::ptr::null_mut(),
-            bg_hbmp: std::ptr::null_mut(),
-            bg_w: 0,
-            bg_h: 0,
-            bg_origin_x: 0,
-            bg_origin_y: 0,
-            bg_cache_key: None,
-            subclass_data: std::ptr::null_mut(),
-            resize_pending: Arc::new(AtomicBool::new(false)),
-            editing_index: None,
-            anchor_x: 380,
-            anchor_y: 90,
-            origin_x: 380,
-            origin_y: 90,
-            ann_origin: (386.0, 94.0),
-            ann_font_size: 20.0,
-            width: 220,
-            height: 68,
-            color: ANNOTATION_PALETTE[8],
-            font_size: 20.0,
-            bold: false,
-            italic: false,
-            outline: false,
-        });
+        let mut ed = InlineTextEditor::new(
+            None,
+            380,
+            90,
+            "输入态实时描边 WYSIWYG",
+            ANNOTATION_PALETTE[8],
+            20.0,
+            20.0,
+            false,
+            false,
+            true,
+            Some(sel),
+            TEXT_MAX_WRAP_WIDTH_PX,
+            1.0,
+        );
+        ed.caret_visible = true;
+        state.inline_text = Some(ed);
         state.dirty = true;
         state.render_frame();
         if let Ok(dir) = std::env::var("LIMES_DUMP_VISUAL_CHECK_DIR") {
@@ -10571,6 +10499,8 @@ mod tests {
         assert_eq!(state.history.items(), std::slice::from_ref(&text_ann));
         assert_eq!(state.selected_index, Some(0));
         assert!(!state.history.can_redo());
+        assert!(state.inline_text.is_some());
+        state.cancel_inline_text();
 
         // Case 4: Stamp outside distance (>8px) or expired (>550ms) is NOT rolled back.
         state.active_tool = Some(AnnotationTool::Number);
@@ -10917,36 +10847,27 @@ mod tests {
         let ed_y = 120;
         let ed_w = 140;
         let ed_h = 44;
-        state.inline_text = Some(InlineTextEditor {
-            hwnd: std::ptr::null_mut(),
-            hfont: std::ptr::null_mut(),
-            hbrush: std::ptr::null_mut(),
-            bg_hbmp: std::ptr::null_mut(),
-            bg_w: 0,
-            bg_h: 0,
-            bg_origin_x: 0,
-            bg_origin_y: 0,
-            bg_cache_key: None,
-            subclass_data: std::ptr::null_mut(),
-            resize_pending: Arc::new(AtomicBool::new(false)),
-            editing_index: None,
-            anchor_x: ed_x,
-            anchor_y: ed_y,
-            origin_x: ed_x,
-            origin_y: ed_y,
-            ann_origin: (
-                (ed_x + TEXT_EDIT_MARGIN_X_PX) as f32,
-                (ed_y + TEXT_EDIT_PAD_Y_PX) as f32,
-            ),
-            ann_font_size: 22.0,
-            width: ed_w,
-            height: ed_h,
-            color: ANNOTATION_PALETTE[7], // Pure white text (previously forced opaque dark slate card!)
-            font_size: 22.0,
-            bold: false,
-            italic: false,
-            outline: false,
-        });
+        let mut ed = InlineTextEditor::new(
+            None,
+            ed_x,
+            ed_y,
+            "",
+            ANNOTATION_PALETTE[7],
+            22.0,
+            22.0,
+            false,
+            false,
+            false,
+            Some(sel),
+            TEXT_MAX_WRAP_WIDTH_PX,
+            1.0,
+        );
+        ed.origin_x = ed_x;
+        ed.origin_y = ed_y;
+        ed.width = ed_w;
+        ed.height = ed_h;
+        ed.caret_visible = false;
+        state.inline_text = Some(ed);
 
         state.dirty = true;
         state.render_frame();
@@ -10972,6 +10893,158 @@ mod tests {
             }
         }
         state.inline_text = None;
+    }
+
+    #[test]
+    fn inline_text_live_pixels_match_committed_annotation_zero_shift() {
+        let mut state = make_synthetic_overlay(vec![]);
+        let sel = ScreenRect::new(40, 40, 760, 480);
+        state.selection = Some(sel);
+        state.mode = InteractionMode::Ready;
+        state.active_tool = Some(AnnotationTool::Text);
+        state.recompute_bars();
+
+        let content = "所见即所得 WYSIWYG 中英文混排与自动折行测试 1234567890";
+        let anchor_x = 180;
+        let anchor_y = 140;
+        let mut ed = InlineTextEditor::new(
+            None,
+            anchor_x,
+            anchor_y,
+            content,
+            ANNOTATION_PALETTE[0],
+            22.0,
+            22.0,
+            true,
+            true,
+            true,
+            Some(sel),
+            TEXT_MAX_WRAP_WIDTH_PX,
+            1.0,
+        );
+        let ed_origin_x = ed.origin_x;
+        let ed_origin_y = ed.origin_y;
+        let ed_w = ed.width;
+        let ed_h = ed.height;
+        ed.caret_visible = false;
+        let ann_origin = (
+            (ed_origin_x + TEXT_EDIT_MARGIN_X_PX) as f32,
+            (ed_origin_y + TEXT_EDIT_PAD_Y_PX) as f32,
+        );
+        ed.ann_origin = ann_origin;
+
+        // Verify live editor content dimensions match `text_annotation_bounds` exactly.
+        let committed_max_w = text_max_width_for_clip(ann_origin, Some(sel));
+        let committed_bounds =
+            text_annotation_bounds(ann_origin, content, 22.0, true, true, committed_max_w);
+        assert_eq!(committed_bounds.left, ed_origin_x);
+        assert_eq!(committed_bounds.top, ed_origin_y);
+        assert!(ed_w >= committed_bounds.width());
+        assert!(ed_h >= committed_bounds.height());
+
+        state.inline_text = Some(ed);
+        state.dirty = true;
+        state.render_frame();
+        let live_frame = state.frame_pixmap.data().to_vec();
+
+        // Commit and re-render with no selection chrome so only committed annotation text pixels remain.
+        state.commit_inline_text();
+        state.selected_index = None;
+        state.hovered_text_index = None;
+        state.dirty = true;
+        state.render_frame();
+        let committed_frame = state.frame_pixmap.data();
+
+        // Strictly interior region (excluding the 1px live blue border) must be pixel-identical.
+        let fw = state.frame_pixmap.width() as usize;
+        for y in (ed_origin_y + 2)..(ed_origin_y + ed_h - 2) {
+            for x in (ed_origin_x + 2)..(ed_origin_x + ed_w - 2) {
+                let off = (y as usize * fw + x as usize) * 4;
+                assert_eq!(
+                    &live_frame[off..off + 4],
+                    &committed_frame[off..off + 4],
+                    "live vs committed pixel mismatch at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inline_text_overflow_inside_short_selection_never_bleeds_outside_box() {
+        let mut state = make_synthetic_overlay(vec![]);
+        // Short 320×90 selection forces vertical overflow for 8 lines of text.
+        let sel = ScreenRect::new(120, 80, 440, 170);
+        state.selection = Some(sel);
+        state.mode = InteractionMode::Ready;
+        state.active_tool = Some(AnnotationTool::Text);
+        state.recompute_bars();
+
+        let lines = (1..=8)
+            .map(|i| format!("第{i}行溢出裁剪测试"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ed = InlineTextEditor::new(
+            None,
+            sel.left + TEXT_EDIT_EDGE_PAD_PX,
+            sel.top + TEXT_EDIT_EDGE_PAD_PX,
+            &lines,
+            ANNOTATION_PALETTE[0],
+            20.0,
+            20.0,
+            false,
+            false,
+            true,
+            Some(sel),
+            TEXT_MAX_WRAP_WIDTH_PX,
+            1.0,
+        );
+        assert!(ed.layout.content_size().1 > ed.inner_viewport_height());
+        assert!(ed.vertical_scroll_y() > 0);
+        let box_bottom = ed.origin_y + ed.height;
+        let box_left = ed.origin_x;
+        let box_right = ed.origin_x + ed.width;
+        let tb_rect = state.toolbar_layout.as_ref().map(|t| t.bar_rect);
+        let sb_rect = state.subbar_layout.as_ref().map(|s| s.bar_rect);
+        state.inline_text = Some(ed);
+
+        state.dirty = true;
+        state.render_frame();
+
+        let fw = state.frame_pixmap.width() as usize;
+        let fh = state.frame_pixmap.height() as i32;
+        let frame_data = state.frame_pixmap.data();
+        let dimmed_data = state.capture.dimmed_pixmap.data();
+        let probe_y_start = box_bottom + 6;
+        let mut checked = 0usize;
+        for y in probe_y_start..(probe_y_start + 120).min(fh) {
+            for x in box_left..box_right {
+                // Skip selection bottom resize handles (located around sel.bottom ± 6px) and floating bars.
+                let near_bottom_handle = (y - sel.bottom).abs() <= 6
+                    && ResizeHandle::ALL
+                        .iter()
+                        .any(|h| {
+                            let (hx, hy) = h.anchor_point(sel);
+                            (x - hx).abs() <= 6 && (y - hy).abs() <= 6
+                        });
+                if near_bottom_handle
+                    || tb_rect.is_some_and(|r| r.inflate(24).contains(x, y))
+                    || sb_rect.is_some_and(|r| r.inflate(24).contains(x, y))
+                {
+                    continue;
+                }
+                let off = (y as usize * fw + x as usize) * 4;
+                assert_eq!(
+                    &frame_data[off..off + 4],
+                    &dimmed_data[off..off + 4],
+                    "overflow bleed detected at ({x}, {y}) below editor bottom {box_bottom}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked > 0,
+            "expected unobstructed dimmed pixels below editor box to verify zero bleed"
+        );
     }
 
     #[test]
