@@ -16,9 +16,18 @@ use tiny_skia::{
 
 use super::geometry::{ResizeHandle, ScreenRect, hit_test_resize_handle};
 use super::text_gdi::{
-    MAX_FONT_SIZE_PX, TextColor, draw_edit_text_onto_pixmap_styled, draw_text_onto_pixmap,
+    MAX_FONT_SIZE_PX, PaintQuality, TextColor, draw_edit_text_onto_pixmap_styled,
+    draw_edit_text_scaled_preview_onto_pixmap, draw_text_onto_pixmap,
     measure_text_edit_control_styled,
 };
+
+/// Source glyph metadata used by `PaintQuality::Transform` to scale an already-cached mask
+/// during interactive `TextCorner` dragging with zero GDI re-rasterization and zero outline re-dilation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextTransformHint {
+    pub orig_font_size: f32,
+    pub orig_max_width: Option<i32>,
+}
 
 /// Shared horizontal wrap-width cap and inline EDIT padding constants ensuring live editing
 /// and committed `Annotation::Text` rendering wrap identically with zero layout jump on commit.
@@ -443,17 +452,17 @@ impl ToolSizeState {
             }
             AnnotationTool::Text => {
                 let prev = self.font_size_dp;
-                let mut cur = prev;
+                let mut cur = prev.round();
                 let count = steps.unsigned_abs();
                 if steps > 0 {
                     for _ in 0..count {
                         let inc = if cur >= 24.0 { 4.0 } else { 2.0 };
-                        cur = round_tenth((cur + inc).clamp(FONT_SIZE_MIN_DP, FONT_SIZE_MAX_DP));
+                        cur = (cur + inc).round().clamp(FONT_SIZE_MIN_DP, FONT_SIZE_MAX_DP);
                     }
                 } else {
                     for _ in 0..count {
                         let dec = if cur > 24.0 { 4.0 } else { 2.0 };
-                        cur = round_tenth((cur - dec).clamp(FONT_SIZE_MIN_DP, FONT_SIZE_MAX_DP));
+                        cur = (cur - dec).round().clamp(FONT_SIZE_MIN_DP, FONT_SIZE_MAX_DP);
                     }
                 }
                 self.font_size_dp = cur;
@@ -1366,9 +1375,12 @@ pub fn scale_text_annotation_with_corner(
     // Project drag vector onto original diagonal so crossing the anchor shrinks smoothly.
     let proj = (dx1 * dx0 + dy1 * dy0) / orig_diag;
     let ratio = (proj / orig_diag).max(0.1);
-    let next_dp =
-        round_tenth(((safe_orig_fs / unit) * ratio).clamp(FONT_SIZE_MIN_DP, FONT_SIZE_MAX_DP));
-    let next_fs = next_dp * unit;
+    let next_dp = ((safe_orig_fs / unit) * ratio)
+        .round()
+        .clamp(FONT_SIZE_MIN_DP, FONT_SIZE_MAX_DP);
+    let next_fs = (next_dp * unit)
+        .round()
+        .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32);
 
     let clip_limits = clip_rect.map(|clip| {
         let min_left = clip.left.saturating_add(TEXT_EDIT_EDGE_PAD_PX);
@@ -1796,6 +1808,31 @@ pub fn render_annotation_with_base(
     origin_y: i32,
     clip_rect: Option<ScreenRect>,
 ) {
+    render_annotation_with_quality(
+        pixmap,
+        clean_base,
+        ann,
+        origin_x,
+        origin_y,
+        clip_rect,
+        PaintQuality::Exact,
+        None,
+    );
+}
+
+/// Renders an annotation while honoring `PaintQuality::Transform` for fast cached-mask preview
+/// during interactive `TextCorner` handle dragging (re-rendered with `Exact` on mouse release).
+#[allow(clippy::too_many_arguments)]
+pub fn render_annotation_with_quality(
+    pixmap: &mut Pixmap,
+    clean_base: Option<(&Pixmap, i32, i32)>,
+    ann: &Annotation,
+    origin_x: i32,
+    origin_y: i32,
+    clip_rect: Option<ScreenRect>,
+    text_quality: PaintQuality,
+    transform_hint: Option<TextTransformHint>,
+) {
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
     let clip_local = clip_rect
@@ -2087,6 +2124,69 @@ pub fn render_annotation_with_base(
                 .saturating_sub(TEXT_EDIT_MARGIN_X_PX)
                 .saturating_sub(x)
                 .clamp(TEXT_MIN_WRAP_WIDTH_PX, TEXT_MAX_WRAP_WIDTH_PX);
+
+            if text_quality == PaintQuality::Transform
+                && let Some(hint) = transform_hint
+            {
+                let orig_fpx = hint
+                    .orig_font_size
+                    .round()
+                    .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32)
+                    as i32;
+                let outline_opt = if *outline {
+                    let radius = if orig_fpx >= 30 { 2 } else { 1 };
+                    let halo_color = if color.is_very_light() {
+                        TextColor {
+                            r: 15,
+                            g: 23,
+                            b: 42,
+                            a: 235,
+                        }
+                    } else {
+                        TextColor {
+                            r: 255,
+                            g: 255,
+                            b: 255,
+                            a: 240,
+                        }
+                    };
+                    Some((halo_color, radius))
+                } else {
+                    draw_edit_text_scaled_preview_onto_pixmap(
+                        pixmap,
+                        content,
+                        x + 1,
+                        y + 1,
+                        orig_fpx,
+                        fpx,
+                        *bold,
+                        *italic,
+                        TextColor {
+                            r: 15,
+                            g: 23,
+                            b: 42,
+                            a: if color.is_very_light() { 185 } else { 0 },
+                        },
+                        None,
+                        hint.orig_max_width,
+                    );
+                    None
+                };
+                draw_edit_text_scaled_preview_onto_pixmap(
+                    pixmap,
+                    content,
+                    x,
+                    y,
+                    orig_fpx,
+                    fpx,
+                    *bold,
+                    *italic,
+                    color.to_text_color(),
+                    outline_opt,
+                    hint.orig_max_width,
+                );
+                return;
+            }
 
             let outline_opt = if *outline {
                 let radius = if fpx >= 30 { 2 } else { 1 };

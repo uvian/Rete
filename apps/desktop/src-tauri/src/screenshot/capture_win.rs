@@ -36,7 +36,7 @@ pub struct DesktopCapture {
     pub virtual_bounds: ScreenRect,
     /// Full-resolution virtual desktop captured as premultiplied RGBA (`tiny_skia::Pixmap`).
     pub base_pixmap: Pixmap,
-    /// Pre-darkened copy (`48%` brightness) for O(1) backdrop blitting during interactive redraws.
+    /// Pre-darkened copy (`54%` brightness) for O(1) backdrop blitting during interactive redraws.
     pub dimmed_pixmap: Pixmap,
     pub monitors: Vec<MonitorInfo>,
     /// Visible non-cloaked top-level window bounds in Z-order (front-to-back), shadow-free via DWM.
@@ -145,7 +145,7 @@ pub fn capture_virtual_desktop() -> Result<DesktopCapture, String> {
             let src = std::slice::from_raw_parts(bits as *const u8, pixel_bytes);
             let dst_base = base_pixmap.data_mut();
             let dst_dim = dimmed_pixmap.data_mut();
-            // Single-pass fused conversion: BGRA -> premultiplied RGBA8 (base) + 46% dimmed backdrop.
+            // Single-pass fused conversion: BGRA -> premultiplied RGBA8 (base) + 54% dimmed backdrop.
             for ((s, db), dd) in src
                 .as_chunks::<4>()
                 .0
@@ -160,9 +160,9 @@ pub fn capture_virtual_desktop() -> Result<DesktopCapture, String> {
                 db[1] = g;
                 db[2] = b;
                 db[3] = 255;
-                dd[0] = ((u16::from(r) * 118) >> 8) as u8;
-                dd[1] = ((u16::from(g) * 118) >> 8) as u8;
-                dd[2] = ((u16::from(b) * 118) >> 8) as u8;
+                dd[0] = ((u16::from(r) * 138) >> 8) as u8;
+                dd[1] = ((u16::from(g) * 138) >> 8) as u8;
+                dd[2] = ((u16::from(b) * 138) >> 8) as u8;
                 dd[3] = 255;
             }
         }

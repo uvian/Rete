@@ -202,7 +202,7 @@ pub fn draw_floating_shadow(
 }
 
 /// Draws a refined floating pill with a seamless triangular pointer anchor, soft layered shadow,
-/// pure-white translucent surface (`rgba(255,255,255,0.97)`), and crisp `1px` `#CBD5E1` border.
+/// pure-white translucent surface (`rgba(255,255,255,0.97)`), and soft `1px` `#E2E8F0` border.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_subbar_pill_with_pointer(
     pixmap: &mut Pixmap,
@@ -237,7 +237,7 @@ pub fn draw_subbar_pill_with_pointer(
     pixmap.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
 
     let mut border = Paint::default();
-    border.set_color(Color::from_rgba8(203, 213, 225, 238));
+    border.set_color(Color::from_rgba8(226, 232, 240, 238));
     border.anti_alias = true;
     let stroke = Stroke {
         width: (1.0 * scale).max(1.0),
