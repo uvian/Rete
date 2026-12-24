@@ -124,6 +124,23 @@ impl ScreenRect {
             self.bottom.saturating_add(pad),
         )
     }
+
+    /// Shrinks a non-empty rectangle inward by `pad` pixels on every side using saturating math.
+    /// Returns an empty rectangle if shrinking collapses width or height to `<= 0`.
+    pub const fn deflate(&self, pad: i32) -> ScreenRect {
+        if self.is_empty() || pad <= 0 {
+            return *self;
+        }
+        let left = self.left.saturating_add(pad);
+        let top = self.top.saturating_add(pad);
+        let right = self.right.saturating_sub(pad);
+        let bottom = self.bottom.saturating_sub(pad);
+        if right <= left || bottom <= top {
+            ScreenRect::new(0, 0, 0, 0)
+        } else {
+            ScreenRect::new(left, top, right, bottom)
+        }
+    }
 }
 
 /// Physical bounds & DPI metadata for one display monitor.
@@ -1139,5 +1156,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn screen_rect_deflate_shrinks_and_collapses_cleanly() {
+        let r = ScreenRect::new(100, 80, 300, 220);
+        assert_eq!(r.deflate(12), ScreenRect::new(112, 92, 288, 208));
+        assert_eq!(r.deflate(0), r);
+        assert_eq!(r.deflate(-5), r);
+        assert!(r.deflate(70).is_empty());
+        assert!(r.deflate(100).is_empty());
+        assert!(ScreenRect::default().deflate(10).is_empty());
     }
 }

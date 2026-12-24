@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
     SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR, WM_DESTROY,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_ERASEBKGND, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
@@ -758,23 +758,9 @@ fn subtract_rect(src: ScreenRect, cut: ScreenRect) -> [ScreenRect; 4] {
     out
 }
 
-/// Returns the two exact 1px full-monitor crosshair guide strips in local coordinates.
-fn hover_crosshair_lines_local(
-    cursor_lx: i32,
-    cursor_ly: i32,
-    mon_local: ScreenRect,
-) -> (ScreenRect, ScreenRect) {
-    let clx = cursor_lx.clamp(mon_local.left, mon_local.right.saturating_sub(1));
-    let cly = cursor_ly.clamp(mon_local.top, mon_local.bottom.saturating_sub(1));
-    (
-        ScreenRect::new(mon_local.left, cly, mon_local.right, cly + 1),
-        ScreenRect::new(clx, mon_local.top, clx + 1, mon_local.bottom),
-    )
-}
-
 /// Compact multi-rectangle dirty region modeled on Snow Shot's damage tracking:
 /// keeps up to `MAX_DIRTY_RECTS` strictly pairwise non-overlapping rectangles so distant
-/// small updates (e.g., crosshair strips, magnifier, toolbar) never collapse into a giant
+/// small updates (e.g., magnifier, toolbar, size badge) never collapse into a giant
 /// full-screen bounding box and translucent overlays never double-alpha-blend.
 #[derive(Debug, Clone, Default)]
 struct DirtyRegion {
@@ -890,7 +876,7 @@ impl DirtyRegion {
     fn push_rect_xor_bands(&mut self, old_r: ScreenRect, new_r: ScreenRect, pad: i32) {
         let old_outer = old_r.inflate(pad);
         let new_outer = new_r.inflate(pad);
-        let safe_inner = old_r.inflate(-pad).intersect(new_r.inflate(-pad));
+        let safe_inner = old_r.deflate(pad).intersect(new_r.deflate(pad));
         if safe_inner.is_empty() {
             self.push(old_outer);
             self.push(new_outer);
@@ -1141,7 +1127,6 @@ struct OverlayState {
     last_rendered_dirty_rects: Vec<ScreenRect>,
     prev_active_rect_raw: Option<ScreenRect>,
     prev_active_rect_dirty: Option<ScreenRect>,
-    prev_hover_crosshair_lines: Option<(ScreenRect, ScreenRect)>,
     prev_toolbar_dirty: Option<ScreenRect>,
     prev_subbar_dirty: Option<ScreenRect>,
     prev_font_dropdown_dirty: Option<ScreenRect>,
@@ -1161,6 +1146,7 @@ struct OverlayState {
     /// existing `Text` annotation rolls back the accidental stamp cleanly.
     last_single_click_stamp: Option<(usize, i32, i32, Instant)>,
     dirty: bool,
+    pending_destroy: bool,
     outcome: Option<OverlayOutcome>,
 }
 
@@ -1258,7 +1244,6 @@ impl OverlayState {
             last_rendered_dirty_rects: Vec::new(),
             prev_active_rect_raw: None,
             prev_active_rect_dirty: None,
-            prev_hover_crosshair_lines: None,
             prev_toolbar_dirty: None,
             prev_subbar_dirty: None,
             prev_font_dropdown_dirty: None,
@@ -1275,6 +1260,7 @@ impl OverlayState {
             prev_draft_dirty: None,
             last_single_click_stamp: None,
             dirty: true,
+            pending_destroy: false,
             outcome: None,
         })
     }
@@ -1418,7 +1404,6 @@ impl OverlayState {
             last_rendered_dirty_rects: Vec::new(),
             prev_active_rect_raw: None,
             prev_active_rect_dirty: None,
-            prev_hover_crosshair_lines: None,
             prev_toolbar_dirty: None,
             prev_subbar_dirty: None,
             prev_font_dropdown_dirty: None,
@@ -1435,6 +1420,7 @@ impl OverlayState {
             prev_draft_dirty: None,
             last_single_click_stamp: None,
             dirty: true,
+            pending_destroy: false,
             outcome: None,
         };
         state.recompute_bars();
@@ -2797,8 +2783,6 @@ impl OverlayState {
         }
         for prev in [
             self.prev_active_rect_dirty,
-            self.prev_hover_crosshair_lines.map(|(h, _)| h),
-            self.prev_hover_crosshair_lines.map(|(_, v)| v),
             self.prev_toolbar_dirty,
             self.prev_subbar_dirty,
             self.prev_font_dropdown_dirty,
@@ -3258,12 +3242,30 @@ impl OverlayState {
     }
 
     fn finish_with(&mut self, outcome: OverlayOutcome) {
+        if self.outcome.is_some() {
+            return;
+        }
         self.cancel_inline_text();
         self.outcome = Some(outcome);
         if !self.hwnd.is_null() {
-            // SAFETY: Closes our overlay window and exits the thread message loop.
+            // SAFETY: Stops timers immediately so no further timer callbacks fire during teardown.
             unsafe {
-                DestroyWindow(self.hwnd);
+                KillTimer(self.hwnd, TIMER_TOAST_CLEAR);
+                KillTimer(self.hwnd, TIMER_SIZE_HUD_CLEAR);
+                KillTimer(self.hwnd, TIMER_CARET_BLINK);
+            }
+            if OVERLAY_WND_PROC_ACTIVE.with(|active| active.get()) {
+                // Defer `DestroyWindow` until `overlay_wnd_proc_inner` returns and drops `&mut OverlayState`
+                // and `WndProcReentrancyGuard`, guaranteeing `WM_DESTROY` runs normally and posts `WM_QUIT`.
+                self.pending_destroy = true;
+            } else {
+                // SAFETY: Not inside `overlay_wnd_proc_inner`, so destroying our overlay HWND now is non-reentrant.
+                unsafe {
+                    if GetCapture() == self.hwnd {
+                        ReleaseCapture();
+                    }
+                    DestroyWindow(self.hwnd);
+                }
             }
         }
     }
@@ -4385,20 +4387,6 @@ impl OverlayState {
         // Precompute overlay dirty bounds (frame-local) for fixed-point dirty expansion.
         let cur_active_rect_dirty =
             cur_active_rect_raw.map(|r| r.inflate((20.0 * s).round() as i32));
-        let cur_hover_crosshair_lines = if self.mode == InteractionMode::Hover {
-            let hover_mon = find_monitor_at(
-                &self.capture.monitors,
-                self.cursor_x,
-                self.cursor_y,
-                self.capture.virtual_bounds,
-            );
-            let mon_local = hover_mon.bounds.offset_by(-ox, -oy).clamp_to(full_local);
-            (!mon_local.is_empty()).then(|| {
-                hover_crosshair_lines_local(self.cursor_x - ox, self.cursor_y - oy, mon_local)
-            })
-        } else {
-            None
-        };
         let cur_tb_dirty = self.toolbar_layout.as_ref().map(|tb| {
             tb.bar_rect
                 .offset_by(-ox, -oy)
@@ -4516,17 +4504,6 @@ impl OverlayState {
                             region.push(cur);
                         }
                     }
-                }
-            }
-            // Hover crosshair lines: push strictly the 4 independent 1px strips (old H/V, new H/V).
-            if self.prev_hover_crosshair_lines != cur_hover_crosshair_lines {
-                if let Some((oh, ov)) = self.prev_hover_crosshair_lines {
-                    region.push(oh);
-                    region.push(ov);
-                }
-                if let Some((ch, cv)) = cur_hover_crosshair_lines {
-                    region.push(ch);
-                    region.push(cv);
                 }
             }
             for (prev_opt, cur_opt) in [
@@ -4953,12 +4930,8 @@ impl OverlayState {
                     }
                 }
 
-                // 4. Crisp single-layer solid Rete Indigo selection border (no outer white halo).
-                let border_w = if self.mode == InteractionMode::Hover {
-                    (2.0 * s).max(1.5)
-                } else {
-                    (1.25 * s).max(1.25)
-                };
+                // 4. Crisp single-layer thin black selection border (no outer white halo).
+                let border_w = (1.0 * s).max(1.0);
                 let border_touches_dirty = {
                     let b = border_w.ceil() as i32 + 1;
                     let top_e = ScreenRect::new(
@@ -4992,7 +4965,7 @@ impl OverlayState {
                 };
                 if border_touches_dirty {
                     let mut border_paint = Paint::default();
-                    border_paint.set_color(Color::from_rgba8(51, 112, 255, 255));
+                    border_paint.set_color(Color::from_rgba8(0, 0, 0, 255));
                     border_paint.anti_alias = false;
                     if let Some(rect) = tiny_skia::Rect::from_xywh(
                         local.left as f32 + 0.5,
@@ -5027,7 +5000,7 @@ impl OverlayState {
                     let hpad = (8.0 * s).ceil() as i32;
                     let stroke_w = (1.25 * s).max(1.0);
                     let shadow_color = Color::from_rgba8(15, 23, 42, 42);
-                    let border_color = Color::from_rgba8(51, 112, 255, 255);
+                    let border_color = Color::from_rgba8(0, 0, 0, 255);
                     for handle in ResizeHandle::ALL {
                         let (hx, hy) = handle.anchor_point(sel);
                         let lx = hx - ox;
@@ -5109,42 +5082,6 @@ impl OverlayState {
             self.render_font_dropdown();
         }
 
-        // 8b. Ultra-faint 1px full-monitor crosshair alignment guides during Hover mode (below magnifier).
-        //     Clipped against each strictly disjoint rect in `dirty_region` so zero pixels double-blend.
-        if let Some((h_line, v_line)) = cur_hover_crosshair_lines {
-            let mut guide_p = Paint {
-                anti_alias: false,
-                ..Paint::default()
-            };
-            guide_p.set_color(Color::from_rgba8(51, 112, 255, 86));
-            for &d_rect in dirty_region.rects() {
-                let h_clip = h_line.intersect(d_rect);
-                if !h_clip.is_empty()
-                    && let Some(r) = tiny_skia::Rect::from_xywh(
-                        h_clip.left as f32,
-                        h_clip.top as f32,
-                        h_clip.width() as f32,
-                        h_clip.height() as f32,
-                    )
-                {
-                    self.frame_pixmap
-                        .fill_rect(r, &guide_p, Transform::identity(), None);
-                }
-                let v_clip = v_line.intersect(d_rect);
-                if !v_clip.is_empty()
-                    && let Some(r) = tiny_skia::Rect::from_xywh(
-                        v_clip.left as f32,
-                        v_clip.top as f32,
-                        v_clip.width() as f32,
-                        v_clip.height() as f32,
-                    )
-                {
-                    self.frame_pixmap
-                        .fill_rect(r, &guide_p, Transform::identity(), None);
-                }
-            }
-        }
-
         // 9. Pixel-level magnifier during Hover, Drag-Selecting, or Handle-Resizing.
         if cur_mag_dirty.is_some_and(|r| dirty_region.intersects(r)) {
             self.render_magnifier();
@@ -5165,7 +5102,6 @@ impl OverlayState {
         // Record current overlay footprints so moving/hiding clears them cleanly next frame.
         self.prev_active_rect_raw = cur_active_rect_raw;
         self.prev_active_rect_dirty = cur_active_rect_dirty;
-        self.prev_hover_crosshair_lines = cur_hover_crosshair_lines;
         self.prev_toolbar_dirty = cur_tb_dirty;
         self.prev_subbar_dirty = cur_sb_dirty;
         self.prev_font_dropdown_dirty = cur_font_dropdown_dirty;
@@ -7599,7 +7535,36 @@ unsafe extern "system" fn overlay_wnd_proc(
         overlay_wnd_proc_inner(hwnd, msg, wparam, lparam)
     }));
     match res {
-        Ok(ret) => ret,
+        Ok(ret) => {
+            if msg != WM_DESTROY && !OVERLAY_WND_PROC_ACTIVE.with(|active| active.get()) {
+                let should_destroy = {
+                    let state_ptr =
+                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayState };
+                    if !state_ptr.is_null() {
+                        // SAFETY: `_reentrancy_guard` has dropped and `OVERLAY_WND_PROC_ACTIVE` is false,
+                        // so no `&mut OverlayState` borrow is live. Clear `pending_destroy` before calling
+                        // `DestroyWindow` so nested teardown messages (`WM_WINDOWPOSCHANGING`, etc.) do
+                        // not invoke `DestroyWindow` recursively.
+                        unsafe {
+                            let flag = (*state_ptr).pending_destroy;
+                            (*state_ptr).pending_destroy = false;
+                            flag
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if should_destroy {
+                    unsafe {
+                        if GetCapture() == hwnd {
+                            ReleaseCapture();
+                        }
+                        DestroyWindow(hwnd);
+                    }
+                }
+            }
+            ret
+        }
         Err(payload) => {
             let reason = super::panic_payload_to_string(&*payload);
             tracing::error!(msg, %reason, "panic caught in screenshot overlay_wnd_proc");
@@ -7667,7 +7632,21 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
     // Guard against synchronous reentrancy from `ImmAssociateContextEx` / `ImmNotifyIME`
     // so we never construct an aliasing `&mut OverlayState`.
     let Some(_reentrancy_guard) = WndProcReentrancyGuard::enter() else {
-        return if matches!(
+        return if msg == WM_DESTROY {
+            // SAFETY: External synchronous destroy during reentrancy; never alias `&mut OverlayState`,
+            // while still clearing userdata and posting `WM_QUIT` so `GetMessageW` cannot hang.
+            unsafe {
+                KillTimer(hwnd, TIMER_TOAST_CLEAR);
+                KillTimer(hwnd, TIMER_SIZE_HUD_CLEAR);
+                KillTimer(hwnd, TIMER_CARET_BLINK);
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                PostQuitMessage(0);
+            }
+            0
+        } else if matches!(
             msg,
             WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION | WM_IME_CHAR
         ) {
@@ -7681,8 +7660,15 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
     let state = unsafe { &mut *state_ptr };
+    if state.outcome.is_some() && msg != WM_DESTROY {
+        return 0;
+    }
 
     match msg {
+        WM_CLOSE => {
+            state.finish_with(OverlayOutcome::Cancelled);
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_SETCURSOR => {
             state.update_cursor_shape();
@@ -7898,7 +7884,6 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 InteractionMode::Hover => {
                     let prev_snap = state.hover_snap_rect;
                     let prev_mag = state.prev_magnifier_dirty;
-                    let prev_lines = state.prev_hover_crosshair_lines;
                     let snap = pick_snap_rect(
                         &state.capture.window_rects,
                         &state.capture.monitors,
@@ -7915,15 +7900,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         vy,
                         state.capture.virtual_bounds,
                     );
-                    let mon_local = hover_mon.bounds.offset_by(-ox, -oy);
-                    let (new_h, new_v) = hover_crosshair_lines_local(vx - ox, vy - oy, mon_local);
-                    // Dirty ONLY the 4 thin 1px crosshair strips + old/new magnifier rects.
-                    if let Some((old_h, old_v)) = prev_lines {
-                        state.request_redraw_local_rect(old_h);
-                        state.request_redraw_local_rect(old_v);
-                    }
-                    state.request_redraw_local_rect(new_h);
-                    state.request_redraw_local_rect(new_v);
+                    // Dirty ONLY old/new magnifier rects (no full-monitor crosshair guides).
                     if let Some(pm) = prev_mag {
                         state.request_redraw_local_rect(pm);
                     }
@@ -11298,7 +11275,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_mousemove_4k_crosshair_dirty_area_under_two_percent() {
+    fn hover_mousemove_4k_dirty_area_under_two_percent_and_no_positioning_lines() {
         let w = 3840u32;
         let h = 2160u32;
         let vbounds = ScreenRect::new(0, 0, w as i32, h as i32);
@@ -11326,7 +11303,27 @@ mod tests {
         state.dirty = true;
         state.render_frame();
 
-        // Move cursor within the same snapped window — should dirty only 4 thin 1px strips + old/new magnifiers.
+        // Confirm no full-screen positioning guide line is drawn far away from the cursor/magnifier.
+        let far_guide_probe = state
+            .frame_pixmap
+            .pixel(3000, 600)
+            .expect("far horizontal probe");
+        assert_eq!(
+            (far_guide_probe.red(), far_guide_probe.green(), far_guide_probe.blue()),
+            (130, 134, 140),
+            "hover mode must not draw horizontal positioning guide lines"
+        );
+        let far_v_probe = state
+            .frame_pixmap
+            .pixel(800, 1900)
+            .expect("far vertical probe");
+        assert_eq!(
+            (far_v_probe.red(), far_v_probe.green(), far_v_probe.blue()),
+            (130, 134, 140),
+            "hover mode must not draw vertical positioning guide lines"
+        );
+
+        // Move cursor within the same snapped window — should dirty only old/new magnifiers.
         state.cursor_x = 1400;
         state.cursor_y = 950;
         state.dirty = true;
@@ -11349,6 +11346,230 @@ mod tests {
             for j in (i + 1)..region.rects().len() {
                 assert!(region.rects()[i].intersect(region.rects()[j]).is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn selection_border_is_thin_black_and_resize_or_drag_leaves_zero_trails() {
+        let mut state = make_synthetic_overlay(vec![]);
+        let base_rgb = (240u8, 244u8, 248u8);
+        let dimmed_rgb = (130u8, 134u8, 140u8);
+        state.capture.base_pixmap.fill(Color::from_rgba8(
+            base_rgb.0,
+            base_rgb.1,
+            base_rgb.2,
+            255,
+        ));
+        state.capture.dimmed_pixmap.fill(Color::from_rgba8(
+            dimmed_rgb.0,
+            dimmed_rgb.1,
+            dimmed_rgb.2,
+            255,
+        ));
+
+        let sel1 = ScreenRect::new(100, 80, 500, 380);
+        state.selection = Some(sel1);
+        state.mode = InteractionMode::Ready;
+        state.cursor_x = 10;
+        state.cursor_y = 10;
+        state.recompute_bars();
+        state.dirty = true;
+        state.render_frame();
+
+        // Confirm selection border is crisp thin black (not blue).
+        let border_px = state.frame_pixmap.pixel(499, 200).expect("border pixel");
+        assert_eq!(
+            (border_px.red(), border_px.green(), border_px.blue()),
+            (0, 0, 0),
+            "selection border must be crisp black"
+        );
+
+        // Grow selection right & bottom across multiple steps — old inner edges must revert to base_rgb.
+        for step in [516, 532, 560] {
+            let prev = state.selection;
+            let next = ScreenRect::new(100, 80, step, 380 + (step - 500) / 2);
+            state.selection = Some(next);
+            state.mode = InteractionMode::ResizingSelection {
+                handle: ResizeHandle::SouthEast,
+                orig_rect: sel1,
+            };
+            state.cursor_x = 10;
+            state.cursor_y = 10;
+            state.recompute_bars();
+            state.request_redraw_selection_transition(prev);
+            state.render_frame();
+        }
+        for old_x in [499u32, 515, 531] {
+            let px = state.frame_pixmap.pixel(old_x, 200).expect("old edge");
+            assert_eq!(
+                (px.red(), px.green(), px.blue()),
+                base_rgb,
+                "stale border trail remained at x={old_x} after resizing right"
+            );
+        }
+        for old_y in [379u32, 387, 395] {
+            let px = state.frame_pixmap.pixel(250, old_y).expect("old edge y");
+            assert_eq!(
+                (px.red(), px.green(), px.blue()),
+                base_rgb,
+                "stale border trail remained at y={old_y} after resizing bottom"
+            );
+        }
+
+        // Drag/translate selection down-right — old top/left edges (now outside) must be dimmed,
+        // and old bottom/right edges (if inside) must be base_rgb.
+        let before_drag = state.selection.expect("sel before drag");
+        let after_drag = before_drag.offset_by(24, 18);
+        state.selection = Some(after_drag);
+        state.mode = InteractionMode::MovingSelection {
+            last_x: 300,
+            last_y: 250,
+        };
+        state.recompute_bars();
+        state.request_redraw_selection_transition(Some(before_drag));
+        state.render_frame();
+        let old_left = state
+            .frame_pixmap
+            .pixel(before_drag.left as u32, 240)
+            .expect("old left");
+        assert_eq!(
+            (old_left.red(), old_left.green(), old_left.blue()),
+            dimmed_rgb,
+            "old left border must restore to dimmed backdrop after moving right"
+        );
+        let old_top = state
+            .frame_pixmap
+            .pixel(300, before_drag.top as u32)
+            .expect("old top");
+        assert_eq!(
+            (old_top.red(), old_top.green(), old_top.blue()),
+            dimmed_rgb,
+            "old top border must restore to dimmed backdrop after moving down"
+        );
+
+        // Drag/translate selection up-left so old right/bottom sit inside new selection.
+        let before_drag2 = after_drag;
+        let after_drag2 = before_drag2.offset_by(-20, -16);
+        state.selection = Some(after_drag2);
+        state.recompute_bars();
+        state.request_redraw_selection_transition(Some(before_drag2));
+        state.render_frame();
+        let old_right = state
+            .frame_pixmap
+            .pixel((before_drag2.right - 1) as u32, 240)
+            .expect("old right");
+        assert_eq!(
+            (old_right.red(), old_right.green(), old_right.blue()),
+            dimmed_rgb,
+            "old right border must restore to dimmed backdrop after moving left"
+        );
+
+        // Confirm moving by +6px horizontally puts the old right edge inside the new selection
+        // and still restores it to `base_rgb` instead of leaving a ghost trail.
+        let before_drag3 = after_drag2;
+        let after_drag3 = ScreenRect::new(
+            before_drag3.left + 6,
+            before_drag3.top,
+            before_drag3.right + 12,
+            before_drag3.bottom,
+        );
+        state.selection = Some(after_drag3);
+        state.recompute_bars();
+        state.request_redraw_selection_transition(Some(before_drag3));
+        state.render_frame();
+        let inner_old_right = state
+            .frame_pixmap
+            .pixel((before_drag3.right - 1) as u32, 240)
+            .expect("old inner right");
+        assert_eq!(
+            (inner_old_right.red(), inner_old_right.green(), inner_old_right.blue()),
+            base_rgb,
+            "old right edge inside new selection must restore cleanly to base pixels"
+        );
+        let new_left_inside_old = state
+            .frame_pixmap
+            .pixel(after_drag3.left as u32, 240)
+            .expect("new inner left");
+        assert_eq!(
+            (
+                new_left_inside_old.red(),
+                new_left_inside_old.green(),
+                new_left_inside_old.blue()
+            ),
+            (0, 0, 0),
+            "new left border inside old selection must draw cleanly"
+        );
+    }
+
+    #[test]
+    fn overlay_finish_with_escape_exits_and_reopens_cleanly() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            PM_REMOVE, PeekMessageW, SendMessageW, WM_QUIT,
+        };
+
+        let class_w: Vec<u16> = OVERLAY_CLASS_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let title_w: Vec<u16> = "Limes Test Overlay\0".encode_utf16().collect();
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(std::ptr::null()) };
+        REGISTER_OVERLAY_CLASS.call_once(|| unsafe {
+            let wc = WNDCLASSW {
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(overlay_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_CROSS),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_w.as_ptr(),
+            };
+            RegisterClassW(&wc);
+        });
+
+        for session in 1..=2 {
+            let mut state = Box::new(make_synthetic_overlay(vec![]));
+            let state_ptr = (&mut *state) as *mut OverlayState;
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    class_w.as_ptr(),
+                    title_w.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    160,
+                    120,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    hinst,
+                    std::ptr::null(),
+                )
+            };
+            assert!(!hwnd.is_null(), "session {session}: failed to create overlay hwnd");
+            state.hwnd = hwnd;
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+                SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE as WPARAM, 0);
+            }
+            assert!(
+                state.hwnd.is_null(),
+                "session {session}: WM_DESTROY did not run and clear state.hwnd (outcome={:?}, pending_destroy={})",
+                state.outcome,
+                state.pending_destroy
+            );
+            assert!(
+                matches!(state.outcome, Some(OverlayOutcome::Cancelled)),
+                "session {session}: expected Cancelled outcome"
+            );
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            let got_quit = unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE) };
+            assert_ne!(
+                got_quit, 0,
+                "session {session}: WM_QUIT must be posted so GetMessageW exits and releases CAPTURE_IN_PROGRESS"
+            );
         }
     }
 
