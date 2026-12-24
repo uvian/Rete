@@ -1,6 +1,6 @@
 [package]
 name = "limes-desktop"
-version = "0.1.6"
+version = "0.1.7"
 description = "Limes desktop office workbench (Tauri v2 thin shell over lm-core)"
 authors = ["uvian"]
 license = "MIT OR Apache-2.0"
