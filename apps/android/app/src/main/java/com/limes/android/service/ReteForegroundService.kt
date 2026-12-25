@@ -26,7 +26,10 @@ import androidx.core.content.ContextCompat
 import com.limes.android.MainActivity
 import com.limes.android.R
 import com.limes.android.core.BurnMeta
+import com.limes.android.core.CardParser
+import com.limes.android.core.CollabCard
 import com.limes.android.core.EnginePhase
+import com.limes.android.core.MentionsMeta
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
 import com.limes.android.ffi.FfiConversationType
@@ -85,11 +88,27 @@ class ReteForegroundService : Service() {
                             val state = ReteEngineHolder.uiState.value
                             val convId = ev.message.convId
                             val isMutedConv = state.conversations.firstOrNull { it.convId == convId }?.isMuted == true
-                            if (!isMutedConv) {
+                            val selfUid = state.profile?.userId.orEmpty()
+                            val mentionKind = MentionsMeta.mentionKindFor(
+                                extraJson = ev.message.extraJson,
+                                selfUid = selfUid,
+                                senderUid = ev.message.senderUid,
+                            )
+                            val isDeviceLocked = isDeviceKeyguardLocked()
+                            if (shouldPostMessageNotification(
+                                    isAppInForeground = ReteEngineHolder.isAppInForeground.value,
+                                    activeChatConvId = ReteEngineHolder.activeChatConvId.value,
+                                    targetConvId = convId,
+                                    isMutedConv = isMutedConv,
+                                    mentionKind = mentionKind,
+                                    isAppLocked = state.isAppLocked,
+                                    isDeviceLocked = isDeviceLocked,
+                                )
+                            ) {
                                 val redact = shouldRedactNotification(
                                     isAppLocked = state.isAppLocked,
                                     appLockEnabled = state.appLockEnabled,
-                                    isDeviceLocked = isDeviceKeyguardLocked(),
+                                    isDeviceLocked = isDeviceLocked,
                                 )
                                 if (redact) {
                                     postMessageNotification(
@@ -105,6 +124,7 @@ class ReteForegroundService : Service() {
                                         msgType = ev.message.msgType,
                                         content = ev.message.content,
                                         extraJson = ev.message.extraJson,
+                                        mentionKind = mentionKind,
                                     )
                                     postMessageNotification(
                                         title = senderName,
@@ -561,6 +581,24 @@ class ReteForegroundService : Service() {
         var isRunning: Boolean = false
             private set
 
+        internal fun shouldPostMessageNotification(
+            isAppInForeground: Boolean,
+            activeChatConvId: String?,
+            targetConvId: String,
+            isMutedConv: Boolean,
+            mentionKind: String?,
+            isAppLocked: Boolean,
+            isDeviceLocked: Boolean,
+        ): Boolean {
+            if (isAppInForeground && activeChatConvId == targetConvId && !isAppLocked && !isDeviceLocked) {
+                return false
+            }
+            if (isMutedConv) {
+                return mentionKind == "me" || mentionKind == "all"
+            }
+            return true
+        }
+
         internal fun shouldRedactNotification(
             isAppLocked: Boolean,
             appLockEnabled: Boolean,
@@ -572,6 +610,7 @@ class ReteForegroundService : Service() {
             content: String,
             extraJson: String?,
             nowMs: Long = System.currentTimeMillis(),
+            mentionKind: String? = null,
         ): String {
             val burnMeta = BurnMeta.parse(extraJson)
             if (burnMeta != null) {
@@ -588,12 +627,32 @@ class ReteForegroundService : Service() {
                     BurnMeta.TEXT_PLACEHOLDER
                 }
             }
-            return when (msgType) {
-                FfiMessageType.IMAGE -> "[图片]"
-                FfiMessageType.FILE -> "[文件] ${content.ifBlank { "附件" }}"
-                FfiMessageType.FOLDER -> "[文件夹] ${content.ifBlank { "文件夹" }}"
-                else -> content.ifBlank { "[媒体/文件消息]" }
+            val parsedCard = if (msgType == FfiMessageType.TEXT) {
+                CardParser.parse(extraJson, "")
+            } else {
+                null
             }
+            val basePreview = when (parsedCard) {
+                is CollabCard.AckNotice -> "[收到通知] ${parsedCard.title}"
+                is CollabCard.Poll -> {
+                    val tag = if (parsedCard.mode == "jielong") "接龙" else "投票"
+                    "[$tag] ${parsedCard.title}"
+                }
+                is CollabCard.Raffle -> "[抓阄] ${parsedCard.title}"
+                is CollabCard.Sticker -> "[表情]"
+                null -> when (msgType) {
+                    FfiMessageType.IMAGE -> "[图片]"
+                    FfiMessageType.FILE -> "[文件] ${content.ifBlank { "附件" }}"
+                    FfiMessageType.FOLDER -> "[文件夹] ${content.ifBlank { "文件夹" }}"
+                    else -> content.ifBlank { "[媒体/文件消息]" }
+                }
+            }
+            val prefix = when (mentionKind) {
+                "me" -> "[有人@我] "
+                "all" -> "[@所有人] "
+                else -> ""
+            }
+            return prefix + basePreview
         }
 
         internal fun stableRequestCodeForConv(convId: String): Int =

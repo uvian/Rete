@@ -110,6 +110,7 @@ import com.limes.android.ui.screens.ProfileTabScreen
 import com.limes.android.ui.screens.QrScannerScreen
 import com.limes.android.ui.screens.SharedCabinetScreen
 import com.limes.android.ui.screens.TransfersTabScreen
+import com.limes.android.ui.screens.buildChatRoute
 import com.limes.android.ui.theme.ReteTheme
 import com.limes.android.ui.theme.StatusAway
 import com.limes.android.ui.theme.StatusBusy
@@ -118,9 +119,6 @@ import com.limes.android.ui.theme.StatusOnline
 import com.limes.android.ui.theme.reteColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import java.net.URLDecoder
-import java.net.URLEncoder
-import java.nio.charset.StandardCharsets
 
 private data class PendingChatNavigation(
     val convId: String,
@@ -297,7 +295,7 @@ private enum class ReteTab(
 
 private const val ROUTE_SHARED_CABINETS = "shared_cabinets"
 private const val ROUTE_QR_SCANNER = "qr_scanner"
-private const val ROUTE_CHAT = "chat/{convId}?title={title}"
+private const val ROUTE_CHAT = "chat/{convId}?title={title}&anchorMsgId={anchorMsgId}&anchorTsMs={anchorTsMs}"
 
 @Composable
 private fun ReteAppRoot(
@@ -373,10 +371,20 @@ private fun ReteAppRoot(
         onConsumeClipboardCopy()
     }
 
-    fun openChat(convId: String, title: String) {
-        val encId = URLEncoder.encode(convId, StandardCharsets.UTF_8.name())
-        val encTitle = URLEncoder.encode(title, StandardCharsets.UTF_8.name())
-        navController.navigate("chat/$encId?title=$encTitle") {
+    fun openChat(
+        convId: String,
+        title: String,
+        anchorMsgId: String? = null,
+        anchorTsMs: Long = -1L,
+    ) {
+        navController.navigate(
+            buildChatRoute(
+                convId = convId,
+                title = title,
+                anchorMsgId = anchorMsgId,
+                anchorTsMs = anchorTsMs,
+            ),
+        ) {
             launchSingleTop = true
         }
     }
@@ -421,14 +429,20 @@ private fun ReteAppRoot(
                                 seenPendingTransferIds = seenPendingTransferIds + ids
                             }
                         },
-                        onOpenChat = ::openChat,
+                        onOpenChat = { convId, title -> openChat(convId, title) },
+                        onOpenChatAtMessage = { convId, title, anchorMsgId, anchorTsMs ->
+                            openChat(
+                                convId = convId,
+                                title = title,
+                                anchorMsgId = anchorMsgId,
+                                anchorTsMs = anchorTsMs,
+                            )
+                        },
                         onConversationDeleted = { deletedConvId ->
                             val current = navController.currentBackStackEntry
                             if (current?.destination?.route == ROUTE_CHAT) {
-                                val rawId = current.arguments?.getString("convId").orEmpty()
-                                val activeConvId = runCatching {
-                                    URLDecoder.decode(rawId, StandardCharsets.UTF_8.name())
-                                }.getOrDefault(rawId)
+                                // Navigation 2.8.x already Uri-decodes path arguments once.
+                                val activeConvId = current.arguments?.getString("convId").orEmpty()
                                 if (activeConvId == deletedConvId) {
                                     navController.popBackStack()
                                 }
@@ -448,20 +462,28 @@ private fun ReteAppRoot(
                             type = NavType.StringType
                             defaultValue = ""
                         },
+                        navArgument("anchorMsgId") {
+                            type = NavType.StringType
+                            nullable = true
+                            defaultValue = null
+                        },
+                        navArgument("anchorTsMs") {
+                            type = NavType.LongType
+                            defaultValue = -1L
+                        },
                     ),
                 ) { entry ->
-                    val rawId = entry.arguments?.getString("convId").orEmpty()
-                    val rawTitle = entry.arguments?.getString("title").orEmpty()
-                    val convId = runCatching {
-                        URLDecoder.decode(rawId, StandardCharsets.UTF_8.name())
-                    }.getOrDefault(rawId)
-                    val title = runCatching {
-                        URLDecoder.decode(rawTitle, StandardCharsets.UTF_8.name())
-                    }.getOrDefault(rawTitle)
+                    // Navigation 2.8.x decodes path & query params once via Uri.decode / getQueryParameters.
+                    val convId = entry.arguments?.getString("convId").orEmpty()
+                    val title = entry.arguments?.getString("title").orEmpty()
+                    val anchorMsgId = entry.arguments?.getString("anchorMsgId")?.takeIf { it.isNotBlank() }
+                    val anchorTsMs = entry.arguments?.getLong("anchorTsMs") ?: -1L
                     ChatScreen(
                         convId = convId,
                         initialTitle = title,
                         uiState = uiState,
+                        anchorMsgId = anchorMsgId,
+                        anchorTsMs = anchorTsMs,
                         onBack = { navController.popBackStack() },
                         onBurnSecureActiveChanged = { active -> burnSecureActive = active },
                     )
@@ -574,6 +596,7 @@ private fun ReteTabsHost(
     seenPendingTransferIds: Set<String>,
     onMarkPendingTransfersSeen: (Set<String>) -> Unit,
     onOpenChat: (convId: String, title: String) -> Unit,
+    onOpenChatAtMessage: (convId: String, title: String, anchorMsgId: String, anchorTsMs: Long) -> Unit,
     onConversationDeleted: (convId: String) -> Unit,
     onOpenSharedCabinets: () -> Unit,
     onOpenQrScanner: () -> Unit,
@@ -704,6 +727,7 @@ private fun ReteTabsHost(
                 MessagesTabScreen(
                     uiState = uiState,
                     onOpenChat = onOpenChat,
+                    onOpenChatAtMessage = onOpenChatAtMessage,
                     onConversationDeleted = onConversationDeleted,
                 )
             }

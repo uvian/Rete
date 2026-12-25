@@ -7,50 +7,32 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.ManageSearch
-import androidx.compose.material.icons.rounded.Campaign
-import androidx.compose.material.icons.rounded.Groups
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -63,20 +45,26 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.limes.android.core.BurnMeta
 import com.limes.android.core.CardParser
 import com.limes.android.core.CollabCard
 import com.limes.android.core.FileUriHelper
 import com.limes.android.core.GroupFileMeta
+import com.limes.android.core.MentionCandidate
+import com.limes.android.core.MentionHelper
+import com.limes.android.core.MentionsMeta
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
+import com.limes.android.core.applyLiveTransferProgress
 import com.limes.android.core.mergeConversationTransfers
 import com.limes.android.core.resolveMessageTransferView
 import com.limes.android.core.selectForwardableTransfer
@@ -87,26 +75,31 @@ import com.limes.android.ffi.FfiMessage
 import com.limes.android.ffi.FfiMessageReaction
 import com.limes.android.ffi.FfiMessageStatus
 import com.limes.android.ffi.FfiMessageType
-import com.limes.android.ffi.FfiRouteKind
 import com.limes.android.ffi.FfiTransfer
 import com.limes.android.ffi.FfiTransferState
 import com.limes.android.ui.components.BurnImageViewerDialog
 import com.limes.android.ui.components.ErrorHumanizer
 import com.limes.android.ui.components.ImageViewerDialog
-import com.limes.android.ui.components.RouteChip
 import com.limes.android.ui.components.formatDateDivider
 import com.limes.android.ui.components.isSameCalendarDay
-import com.limes.android.ui.components.presenceLabel
 import com.limes.android.ui.screens.chat.AckNoticeCreateSheet
 import com.limes.android.ui.screens.chat.ChatAttachmentSheet
 import com.limes.android.ui.screens.chat.ChatComposerBar
+import com.limes.android.ui.screens.chat.ChatFloatingJumpPills
 import com.limes.android.ui.screens.chat.ChatMessageRow
+import com.limes.android.ui.screens.chat.ChatTopBar
+import com.limes.android.ui.screens.chat.ConversationMediaCalendarSheet
 import com.limes.android.ui.screens.chat.DeleteMessageConfirmDialog
+import com.limes.android.ui.screens.chat.ForwardMessageSheet
+import com.limes.android.ui.screens.chat.ForwardPayload
+import com.limes.android.ui.screens.chat.GroupInfoSheet
 import com.limes.android.ui.screens.chat.GroupReadStatusSheet
+import com.limes.android.ui.screens.chat.MentionUiCandidate
 import com.limes.android.ui.screens.chat.MessageActionSheet
 import com.limes.android.ui.screens.chat.PollCreateSheet
 import com.limes.android.ui.screens.chat.RaffleCreateSheet
 import com.limes.android.ui.screens.chat.messageContentType
+import com.limes.android.ui.screens.contacts.NudgeSendDialog
 import com.limes.android.ui.theme.reteColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -115,6 +108,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+private const val INITIAL_PAGE_SIZE = 60
+private const val OLDER_PAGE_SIZE = 50
+private const val HEADER_ITEM_COUNT = 1
+private const val SEARCH_HISTORY_LABEL = "搜索消息"
 
 private class BurnImageViewerState(
     val msgId: String,
@@ -131,6 +129,8 @@ fun ChatScreen(
     uiState: ReteUiState,
     onBack: () -> Unit,
     onBurnSecureActiveChanged: (Boolean) -> Unit = {},
+    anchorMsgId: String? = null,
+    anchorTsMs: Long = -1L,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -157,8 +157,12 @@ fun ChatScreen(
     var groupReadCountByMsgId by remember(convId) { mutableStateOf<Map<String, Int>>(emptyMap()) }
     var groupDetail by remember(convId) { mutableStateOf<FfiGroupDetail?>(null) }
 
-    val mergedTransfers = remember(convTransfers, uiState.transfers, convId) {
-        mergeConversationTransfers(convTransfers, uiState.transfers, convId)
+    val progressById by ReteEngineHolder.transferProgressById.collectAsStateWithLifecycle()
+    val mergedTransfers = remember(convTransfers, uiState.transfers, progressById, convId) {
+        applyLiveTransferProgress(
+            mergeConversationTransfers(convTransfers, uiState.transfers, convId),
+            progressById,
+        )
     }
     val transfersByMsgId = remember(mergedTransfers) {
         mergedTransfers.groupBy { it.msgId }
@@ -173,11 +177,33 @@ fun ChatScreen(
         }
     }
 
-    var inputText by remember(convId) { mutableStateOf("") }
+    // Track currently open conversation for foreground smart notification suppression.
+    DisposableEffect(convId) {
+        ReteEngineHolder.setActiveChatConvId(convId)
+        onDispose {
+            ReteEngineHolder.clearActiveChatConvId(convId)
+        }
+    }
+
+    val initialConvSnapshot = remember(convId) {
+        uiState.conversations.firstOrNull { it.convId == convId }
+    }
+    val initialUnreadCount = initialConvSnapshot?.unreadCount ?: 0L
+    val initialUnreadMentionType = if (isGroup && initialUnreadCount > 0L) {
+        initialConvSnapshot?.unreadMentionType
+    } else {
+        null
+    }
+
+    var composerValue by remember(convId) { mutableStateOf(TextFieldValue("")) }
+    val inputText = composerValue.text
+    var mentionedUids by remember(convId) { mutableStateOf<Set<String>>(emptySet()) }
+    var mentionAll by remember(convId) { mutableStateOf(false) }
+    var insertedMentionNames by remember(convId) { mutableStateOf<Map<String, String>>(emptyMap()) }
     var sendingText by remember(convId) { mutableStateOf(false) }
     var burnModeEnabled by remember(convId) { mutableStateOf(false) }
     var burnTtlSecs by remember(convId) { mutableIntStateOf(BurnMeta.DEFAULT_TTL_SECONDS) }
-    var burnInputText by remember(convId) { mutableStateOf("") }
+    var burnInputValue by remember(convId) { mutableStateOf(TextFieldValue("")) }
     var burnNowMs by remember(convId) { mutableLongStateOf(System.currentTimeMillis()) }
     var triggeredAutoBurnIds by remember(convId) { mutableStateOf<Set<String>>(emptySet()) }
     var busyBurnMsgIds by remember(convId) { mutableStateOf<Set<String>>(emptySet()) }
@@ -201,13 +227,111 @@ fun ChatScreen(
     var announcementExpanded by remember(convId) { mutableStateOf(false) }
     var historyBrowseLabel by remember(convId) { mutableStateOf<String?>(null) }
 
+    var initialLoaded by remember(convId) { mutableStateOf(false) }
     var initialScrollDone by remember(convId) { mutableStateOf(false) }
+    var anchorHandled by remember(convId, anchorMsgId, anchorTsMs) { mutableStateOf(false) }
+    var hasMoreOlder by remember(convId) { mutableStateOf(false) }
+    var loadingOlder by remember(convId) { mutableStateOf(false) }
+    var pendingUnreadMention by remember(convId) { mutableStateOf<UnreadMentionTarget?>(null) }
+    var unreadMentionEvaluated by remember(convId) { mutableStateOf(false) }
     var lastObservedMsgId by remember(convId) { mutableStateOf<String?>(null) }
     var unreadWhileScrolledUp by remember(convId) { mutableIntStateOf(0) }
     var highlightedMsgId by remember(convId) { mutableStateOf<String?>(null) }
     var pendingCardMsgIds by remember(convId) { mutableStateOf<Set<String>>(emptySet()) }
     var busyTransferIds by remember(convId) { mutableStateOf<Set<String>>(emptySet()) }
     var pickingFile by remember(convId) { mutableStateOf(false) }
+
+    fun setNormalInput(text: String, cursor: Int = text.length) {
+        val safeCursor = cursor.coerceIn(0, text.length)
+        composerValue = TextFieldValue(text = text, selection = TextRange(safeCursor))
+    }
+
+    val groupMemberNameByUid = remember(isGroup, groupDetail, peersById) {
+        if (!isGroup) {
+            emptyMap()
+        } else {
+            buildMap {
+                groupDetail?.memberUserIds.orEmpty().forEach { uid ->
+                    val peer = peersById[uid]
+                    val name = peer?.remark?.ifBlank { peer.displayName }?.ifBlank { null }
+                        ?: uid.take(8)
+                    put(uid, name)
+                }
+            }
+        }
+    }
+    val groupMentionNamesForHighlight = remember(isGroup, groupMemberNameByUid, peersById) {
+        if (!isGroup) {
+            emptyList()
+        } else {
+            buildSet {
+                addAll(groupMemberNameByUid.values)
+                peersById.values.forEach { p ->
+                    val name = p.remark.ifBlank { p.displayName }.trim()
+                    if (name.isNotEmpty()) add(name)
+                }
+            }.toList()
+        }
+    }
+    val activeMentionTrigger = remember(isGroup, burnModeEnabled, composerValue) {
+        if (!isGroup || burnModeEnabled) {
+            null
+        } else {
+            val sel = composerValue.selection
+            if (sel.collapsed) {
+                MentionHelper.detectMentionTrigger(composerValue.text, sel.start)
+            } else {
+                null
+            }
+        }
+    }
+    val mentionCandidates = remember(isGroup, activeMentionTrigger, groupDetail, peersById, selfUid) {
+        val trigger = activeMentionTrigger ?: return@remember emptyList()
+        if (!isGroup) return@remember emptyList()
+        val q = trigger.query.trim()
+        buildList {
+            if (q.isEmpty() ||
+                MentionsMeta.ALL_LABEL.contains(q, ignoreCase = true) ||
+                "all".contains(q, ignoreCase = true)
+            ) {
+                add(
+                    MentionUiCandidate(
+                        candidate = MentionCandidate(
+                            userId = "",
+                            displayName = MentionsMeta.ALL_LABEL,
+                            isAll = true,
+                        ),
+                        subtitle = "提醒群内所有成员",
+                    ),
+                )
+            }
+            groupDetail?.memberUserIds.orEmpty()
+                .filter { !it.equals(selfUid, ignoreCase = true) }
+                .forEach { uid ->
+                    val peer = peersById[uid]
+                    val displayName = peer?.remark?.ifBlank { peer.displayName }?.ifBlank { null }
+                        ?: uid.take(8)
+                    val matched = q.isEmpty() ||
+                        displayName.contains(q, ignoreCase = true) ||
+                        peer?.displayName?.contains(q, ignoreCase = true) == true ||
+                        peer?.department?.contains(q, ignoreCase = true) == true
+                    if (matched) {
+                        add(
+                            MentionUiCandidate(
+                                candidate = MentionCandidate(
+                                    userId = uid,
+                                    displayName = displayName,
+                                    isAll = false,
+                                ),
+                                subtitle = peer?.department?.takeIf { it.isNotBlank() },
+                                avatarHash = peer?.avatarHash,
+                                isOnline = peer?.isOnline == true,
+                            ),
+                        )
+                    }
+                }
+        }
+    }
 
     val messagesById = remember(messages) { messages.associateBy { it.msgId } }
     val messageIndexById = remember(messages) {
@@ -253,7 +377,7 @@ fun ChatScreen(
         val loaded = ReteEngineHolder.loadDraft(convId) ?: uiState.draftsByConv[convId]
         if (loaded != null && !userEditedDraft) {
             if (inputText.isEmpty() && loaded.content.isNotEmpty()) {
-                inputText = loaded.content
+                setNormalInput(loaded.content)
             }
             if (replyTarget == null && pendingReplyId == null && !loaded.replyToId.isNullOrBlank()) {
                 pendingReplyId = loaded.replyToId
@@ -329,14 +453,7 @@ fun ChatScreen(
                 }
                 .takeLast(30)
                 .map { it.msgId }
-            val counts = buildMap {
-                myGroupMsgIds.forEach { mid ->
-                    ReteEngineHolder.loadGroupReadStatus(groupId, mid).getOrNull()?.let { st ->
-                        put(mid, st.readCount.toInt())
-                    }
-                }
-            }
-            groupReadCountByMsgId = counts
+            groupReadCountByMsgId = ReteEngineHolder.loadGroupReadCounts(groupId, myGroupMsgIds)
         }
     }
 
@@ -352,7 +469,7 @@ fun ChatScreen(
     suspend fun performReload(markRead: Boolean) {
         refreshConvTransfers()
         if (isViewingHistory) {
-            // Keep jumped calendar window intact while refreshing group meta if needed.
+            // Keep jumped calendar / search window intact while refreshing group meta if needed.
             if (groupId != null) {
                 groupDetail = ReteEngineHolder.loadGroupDetail(groupId)
             }
@@ -361,10 +478,39 @@ fun ChatScreen(
             }
             return
         }
-        val loaded = ReteEngineHolder.loadMessages(convId, 200u)
-        messages = loaded
+        val baseLimit = if (!initialLoaded && initialUnreadCount > INITIAL_PAGE_SIZE) {
+            (initialUnreadCount.toInt() + 20).coerceAtMost(200)
+        } else {
+            INITIAL_PAGE_SIZE
+        }
+        val targetLimit = maxOf(baseLimit, messages.size).coerceAtMost(500)
+        val loaded = ReteEngineHolder.loadMessages(convId, targetLimit.toUInt())
+        if (!initialLoaded) {
+            hasMoreOlder = loaded.size >= targetLimit
+            messages = loaded
+        } else if (loaded.isNotEmpty()) {
+            val cutoffTs = loaded.first().createdAtMs
+            val loadedIds = loaded.mapTo(HashSet(loaded.size)) { it.msgId }
+            val preservedOlder = messages.filter { it.createdAtMs < cutoffTs && it.msgId !in loadedIds }
+            messages = preservedOlder + loaded
+        } else {
+            messages = loaded
+        }
         burnNowMs = System.currentTimeMillis()
         hydrateReactionsAndReads(loaded)
+        if (!unreadMentionEvaluated) {
+            unreadMentionEvaluated = true
+            if (isGroup && initialUnreadMentionType != null) {
+                pendingUnreadMention = findUnreadMentionTarget(
+                    messagesOldestFirst = loaded,
+                    unreadCount = initialUnreadCount,
+                    selfUid = selfUid,
+                )
+            }
+        }
+        if (!initialLoaded) {
+            initialLoaded = true
+        }
         if (markRead) {
             ReteEngineHolder.markConversationRead(convId)
         }
@@ -373,12 +519,13 @@ fun ChatScreen(
     fun returnToLatestMessages() {
         historyBrowseLabel = null
         scope.launch {
-            val loaded = ReteEngineHolder.loadMessages(convId, 200u)
+            val loaded = ReteEngineHolder.loadMessages(convId, INITIAL_PAGE_SIZE.toUInt())
             messages = loaded
+            hasMoreOlder = loaded.size >= INITIAL_PAGE_SIZE
             hydrateReactionsAndReads(loaded)
             if (loaded.isNotEmpty()) {
                 lastObservedMsgId = loaded.last().msgId
-                listState.scrollToItem(loaded.lastIndex)
+                listState.scrollToItem(loaded.lastIndex + HEADER_ITEM_COUNT)
             }
             unreadWhileScrolledUp = 0
             ReteEngineHolder.markConversationRead(convId)
@@ -388,7 +535,7 @@ fun ChatScreen(
     fun jumpToCalendarDate(year: Int, month: Int, day: Int) {
         scope.launch {
             val (dayStartMs, dayEndMs) = dayRangeEpochMs(year, month, day)
-            val firstHits = ReteEngineHolder.getMessagesAround(
+            val firstHits = ReteEngineHolder.loadMessagesAround(
                 convId = convId,
                 anchorTsMs = dayStartMs - 1L,
                 beforeLimit = 0u,
@@ -399,7 +546,7 @@ fun ChatScreen(
                 Toast.makeText(context, "该日期暂无消息记录", Toast.LENGTH_SHORT).show()
                 return@launch
             }
-            val around = ReteEngineHolder.getMessagesAround(
+            val around = ReteEngineHolder.loadMessagesAround(
                 convId = convId,
                 anchorTsMs = firstMsg.createdAtMs,
                 beforeLimit = 30u,
@@ -410,12 +557,13 @@ fun ChatScreen(
                 return@launch
             }
             messages = around
+            hasMoreOlder = false
             hydrateReactionsAndReads(around)
             historyBrowseLabel = "${year}年${month}月${day}日"
             unreadWhileScrolledUp = 0
             val targetIdx = around.indexOfFirst { it.msgId == firstMsg.msgId }.coerceAtLeast(0)
             lastObservedMsgId = around.last().msgId
-            listState.scrollToItem(targetIdx)
+            listState.scrollToItem(targetIdx + HEADER_ITEM_COUNT)
             highlightedMsgId = firstMsg.msgId
         }
     }
@@ -431,7 +579,15 @@ fun ChatScreen(
     LaunchedEffect(convId) {
         ReteEngineHolder.events.collect { ev ->
             when (ev) {
-                is FfiCoreEvent.MessageReceived -> if (ev.message.convId == convId) requestReload(markRead = true)
+                is FfiCoreEvent.MessageReceived -> if (ev.message.convId == convId) {
+                    if (isGroup && !isNearBottom) {
+                        val kind = MentionsMeta.mentionKindFor(ev.message.extraJson, selfUid, ev.message.senderUid)
+                        if (kind == "me" || (kind == "all" && pendingUnreadMention?.kind != "me")) {
+                            pendingUnreadMention = UnreadMentionTarget(ev.message.msgId, kind)
+                        }
+                    }
+                    requestReload(markRead = true)
+                }
                 is FfiCoreEvent.MessageStatusUpdated -> if (ev.convId == convId) requestReload(markRead = false)
                 is FfiCoreEvent.MessageRecalled -> if (ev.convId == convId) requestReload(markRead = false)
                 is FfiCoreEvent.MessageReactionUpdated -> if (ev.convId == convId) requestReload(markRead = false)
@@ -488,23 +644,59 @@ fun ChatScreen(
                 is FfiCoreEvent.FileTransferCompleted,
                 is FfiCoreEvent.FileTransferFailed,
                 is FfiCoreEvent.FileTransferRejected,
-                -> {
-                    ReteEngineHolder.refreshTransfersAsync()
-                    requestReload(markRead = false)
-                }
+                -> requestReload(markRead = false)
                 else -> Unit
             }
         }
     }
 
+    // Jump cleanly to FTS search hit once initial page finishes loading.
+    LaunchedEffect(convId, anchorMsgId, anchorTsMs, initialLoaded) {
+        val targetId = anchorMsgId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (!initialLoaded || anchorHandled) return@LaunchedEffect
+        anchorHandled = true
+        val existingIdx = messages.indexOfFirst { it.msgId == targetId }
+        if (existingIdx >= 0) {
+            initialScrollDone = true
+            if (messages.isNotEmpty()) lastObservedMsgId = messages.last().msgId
+            unreadWhileScrolledUp = 0
+            listState.scrollToItem(existingIdx + HEADER_ITEM_COUNT)
+            highlightedMsgId = targetId
+            return@LaunchedEffect
+        }
+        if (anchorTsMs > 0L) {
+            val around = ReteEngineHolder.loadMessagesAround(
+                convId = convId,
+                anchorTsMs = anchorTsMs,
+                beforeLimit = 30u,
+                afterLimit = 30u,
+            ).getOrDefault(emptyList())
+            if (around.isNotEmpty()) {
+                messages = around
+                hasMoreOlder = false
+                hydrateReactionsAndReads(around)
+                historyBrowseLabel = SEARCH_HISTORY_LABEL
+                unreadWhileScrolledUp = 0
+                initialScrollDone = true
+                lastObservedMsgId = around.last().msgId
+                val aroundIdx = around.indexOfFirst { it.msgId == targetId }.coerceAtLeast(0)
+                listState.scrollToItem(aroundIdx + HEADER_ITEM_COUNT)
+                highlightedMsgId = targetId
+                return@LaunchedEffect
+            }
+        }
+        Toast.makeText(context, "原消息已删除或不在当前记录中", Toast.LENGTH_SHORT).show()
+    }
+
     // Smart auto-scroll: snap on initial load, smooth scroll on own send or when already near bottom,
-    // and never yank users reading history or browsing a jumped calendar date!
-    LaunchedEffect(messages.lastOrNull()?.msgId, messages.size) {
-        if (messages.isEmpty()) return@LaunchedEffect
+    // and never yank users reading history or browsing a jumped calendar/search window!
+    LaunchedEffect(messages.lastOrNull()?.msgId, messages.size, initialLoaded, anchorHandled) {
+        if (!initialLoaded || messages.isEmpty()) return@LaunchedEffect
+        if (!anchorMsgId.isNullOrBlank() && !anchorHandled) return@LaunchedEffect
         val lastMsg = messages.last()
         val prevId = lastObservedMsgId
         if (!initialScrollDone) {
-            listState.scrollToItem(messages.lastIndex)
+            listState.scrollToItem(messages.lastIndex + HEADER_ITEM_COUNT)
             initialScrollDone = true
             lastObservedMsgId = lastMsg.msgId
             unreadWhileScrolledUp = 0
@@ -513,11 +705,65 @@ fun ChatScreen(
         if (isViewingHistory || lastMsg.msgId == prevId) return@LaunchedEffect
         lastObservedMsgId = lastMsg.msgId
         if (lastMsg.senderUid == selfUid || isNearBottom) {
-            listState.animateScrollToItem(messages.lastIndex)
+            listState.animateScrollToItem(messages.lastIndex + HEADER_ITEM_COUNT)
             unreadWhileScrolledUp = 0
         } else {
             unreadWhileScrolledUp += 1
         }
+    }
+
+    // Upward pagination using `before_seq` cursor while preserving reading anchor position.
+    LaunchedEffect(convId, initialScrollDone, isViewingHistory, hasMoreOlder) {
+        if (!initialScrollDone || isViewingHistory || !hasMoreOlder) return@LaunchedEffect
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .collect { firstIdx ->
+                if (firstIdx <= 2 && !loadingOlder && hasMoreOlder && !isViewingHistory && messages.isNotEmpty()) {
+                    val oldestTs = messages.first().createdAtMs
+                    val prevIndex = listState.firstVisibleItemIndex
+                    val prevOffset = listState.firstVisibleItemScrollOffset
+                    val anchorIndex = prevIndex.coerceAtLeast(HEADER_ITEM_COUNT)
+                    val anchorOffset = if (prevIndex >= HEADER_ITEM_COUNT) prevOffset else 0
+                    loadingOlder = true
+                    try {
+                        val older = ReteEngineHolder.loadMessages(
+                            convId = convId,
+                            limit = OLDER_PAGE_SIZE.toUInt(),
+                            beforeSeq = oldestTs,
+                        )
+                        if (isViewingHistory) return@collect
+                        val mergeResult = mergeOlderMessages(
+                            existing = messages,
+                            olderPage = older,
+                            requestedPageSize = OLDER_PAGE_SIZE,
+                        )
+                        hasMoreOlder = mergeResult.hasMoreOlder
+                        if (mergeResult.addedCount > 0) {
+                            messages = mergeResult.merged
+                            listState.scrollToItem(anchorIndex + mergeResult.addedCount, anchorOffset)
+                            val olderRxns = ReteEngineHolder.loadReactions(older.map { it.msgId })
+                                .filter { !it.removed }
+                                .groupBy { it.msgId }
+                            if (olderRxns.isNotEmpty()) {
+                                reactionsByMsgId = reactionsByMsgId + olderRxns
+                            }
+                        }
+                    } finally {
+                        loadingOlder = false
+                    }
+                }
+            }
+    }
+
+    // Hide unread `@` floating pill automatically once the mentioned message enters viewport.
+    LaunchedEffect(pendingUnreadMention?.msgId, initialScrollDone) {
+        val targetId = pendingUnreadMention?.msgId ?: return@LaunchedEffect
+        if (!initialScrollDone) return@LaunchedEffect
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.map { it.key } }
+            .collect { visibleKeys ->
+                if (targetId in visibleKeys) {
+                    pendingUnreadMention = null
+                }
+            }
     }
 
     LaunchedEffect(isNearBottom) {
@@ -531,12 +777,12 @@ fun ChatScreen(
     var prevImeBottomPx by remember { mutableIntStateOf(0) }
     LaunchedEffect(imeBottomPx) {
         if (imeBottomPx > prevImeBottomPx && isNearBottom && messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+            listState.animateScrollToItem(messages.lastIndex + HEADER_ITEM_COUNT)
         }
         prevImeBottomPx = imeBottomPx
     }
 
-    // Clear temporary highlight after jumping to a quoted message.
+    // Clear temporary highlight after jumping to a quoted/anchored message.
     LaunchedEffect(highlightedMsgId) {
         if (highlightedMsgId != null) {
             delay(1_600L)
@@ -551,7 +797,7 @@ fun ChatScreen(
             return
         }
         scope.launch {
-            listState.animateScrollToItem(targetIndex)
+            listState.animateScrollToItem(targetIndex + HEADER_ITEM_COUNT)
             highlightedMsgId = msgId
         }
     }
@@ -854,193 +1100,37 @@ fun ChatScreen(
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            Column(modifier = Modifier.background(MaterialTheme.colorScheme.surface)) {
-                TopAppBar(
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
-                        }
-                    },
-                    title = {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    text = headerTitle,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                if (activePeer != null && activePeer.routeKind != FfiRouteKind.OFFLINE) {
-                                    RouteChip(routeKind = activePeer.routeKind)
-                                }
-                            }
-                            val subtitle = when {
-                                isSelfChat -> "同账号设备间离线直传"
-                                isGroup -> groupDetail?.let { "${it.memberUserIds.size} 位成员" } ?: "群聊"
-                                activePeer != null -> {
-                                    val st = presenceLabel(activePeer.isOnline, activePeer.presence)
-                                    val sig = activePeer.statusText.takeIf { it.isNotBlank() }
-                                    if (sig != null) "$st · $sig" else st
-                                }
-                                else -> "局域网会话"
-                            }
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    },
-                    actions = {
-                        if (activePeer != null && activePeer.isOnline && !activePeer.isBlocked) {
-                            IconButton(onClick = { showNudgeDialog = true }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.NotificationsActive,
-                                    contentDescription = "震动呼唤",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                        }
-                        IconButton(onClick = { showMediaCalendarSheet = true }) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ManageSearch,
-                                contentDescription = "文件与记录",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (isGroup) {
-                            IconButton(
-                                enabled = groupDetail != null,
-                                onClick = { showGroupInfoSheet = true },
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Groups,
-                                    contentDescription = "群信息",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                    ),
-                )
-                HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
-
-                // Group pinned announcement banner
-                val announcement = groupDetail?.announcement.orEmpty()
-                if (isGroup && announcement.isNotBlank()) {
-                    Surface(
-                        color = MaterialTheme.reteColors.bannerBg,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { announcementExpanded = !announcementExpanded },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.Top,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Campaign,
-                                contentDescription = "群公告",
-                                tint = MaterialTheme.reteColors.bannerFg,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = announcement,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.reteColors.bannerFg,
-                                maxLines = if (announcementExpanded) 10 else 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-                    HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
-                }
-
-                // Peer offline notice banner
-                if (activePeer != null && !activePeer.isOnline && activePeer.offlineNotice.isNotBlank()) {
-                    Surface(
-                        color = MaterialTheme.reteColors.bannerBg,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = "对方当前离线：${activePeer.offlineNotice}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.reteColors.bannerFg,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        )
-                    }
-                    HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
-                }
-
-                if (historyBrowseLabel != null) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "正在查看 ${historyBrowseLabel.orEmpty()} 的历史消息",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.reteColors.brandText,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(
-                                onClick = ::returnToLatestMessages,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.height(28.dp),
-                            ) {
-                                Text(
-                                    text = "返回最新消息",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.reteColors.brandText,
-                                )
-                            }
-                        }
-                    }
-                    HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
-                }
-
-                if (pickingFile) {
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(2.dp),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                    )
-                }
-            }
+            ChatTopBar(
+                headerTitle = headerTitle,
+                isSelfChat = isSelfChat,
+                isGroup = isGroup,
+                groupMemberCount = groupDetail?.memberUserIds?.size,
+                groupDetailLoaded = groupDetail != null,
+                activePeer = activePeer,
+                announcement = groupDetail?.announcement.orEmpty(),
+                announcementExpanded = announcementExpanded,
+                historyBrowseLabel = historyBrowseLabel,
+                isSearchHistoryWindow = historyBrowseLabel == SEARCH_HISTORY_LABEL,
+                pickingFile = pickingFile,
+                onBack = onBack,
+                onToggleAnnouncementExpanded = { announcementExpanded = !announcementExpanded },
+                onOpenNudgeDialog = { showNudgeDialog = true },
+                onOpenMediaCalendar = { showMediaCalendarSheet = true },
+                onOpenGroupInfo = { showGroupInfoSheet = true },
+                onReturnToLatest = ::returnToLatestMessages,
+            )
         },
         bottomBar = {
             val activeBurnComposer = burnSupported && burnModeEnabled
             ChatComposerBar(
-                text = if (activeBurnComposer) burnInputText else inputText,
+                textValue = if (activeBurnComposer) burnInputValue else composerValue,
                 sending = sendingText,
-                onTextChange = { updated ->
+                onTextValueChange = { updated ->
                     if (activeBurnComposer) {
-                        burnInputText = updated
+                        burnInputValue = updated
                     } else {
                         userEditedDraft = true
-                        inputText = updated
+                        composerValue = updated
                     }
                 },
                 replyTarget = if (activeBurnComposer) null else replyTarget,
@@ -1065,14 +1155,33 @@ fun ChatScreen(
                     }
                 },
                 onSelectBurnTtl = { ttl -> burnTtlSecs = ttl },
+                showMentionPicker = isGroup && !activeBurnComposer && activeMentionTrigger != null && mentionCandidates.isNotEmpty(),
+                mentionCandidates = mentionCandidates,
+                onSelectMention = { candidate ->
+                    val trigger = activeMentionTrigger ?: return@ChatComposerBar
+                    val applied = MentionHelper.applyMentionSelection(
+                        text = composerValue.text,
+                        trigger = trigger,
+                        candidate = candidate,
+                        currentMentionedUids = mentionedUids,
+                        currentMentionAll = mentionAll,
+                    )
+                    userEditedDraft = true
+                    mentionedUids = applied.mentionedUids
+                    mentionAll = applied.mentionAll
+                    if (!candidate.isAll && candidate.userId.isNotBlank()) {
+                        insertedMentionNames = insertedMentionNames + (candidate.userId to candidate.displayName)
+                    }
+                    setNormalInput(applied.text, applied.cursorIndex)
+                },
                 onSend = {
                     if (activeBurnComposer) {
                         val targetUid = peerUid ?: return@ChatComposerBar
-                        val trimmed = burnInputText.trim()
+                        val trimmed = burnInputValue.text.trim()
                         if (trimmed.isEmpty() || sendingText) return@ChatComposerBar
-                        val draftBackup = burnInputText
+                        val draftBackup = burnInputValue
                         val ttl = burnTtlSecs.toUInt()
-                        burnInputText = ""
+                        burnInputValue = TextFieldValue("")
                         sendingText = true
                         scope.launch {
                             ReteEngineHolder.sendBurnTextMessage(targetUid, trimmed, ttl, null)
@@ -1087,7 +1196,7 @@ fun ChatScreen(
                                     }
                                 }
                                 .onFailure { err ->
-                                    if (burnInputText.isEmpty()) burnInputText = draftBackup
+                                    if (burnInputValue.text.isEmpty()) burnInputValue = draftBackup
                                     Toast.makeText(
                                         context,
                                         ErrorHumanizer.humanize(err, "发送阅后即焚消息失败，内容已保留"),
@@ -1101,17 +1210,44 @@ fun ChatScreen(
 
                     val trimmed = inputText.trim()
                     if (trimmed.isEmpty() || sendingText) return@ChatComposerBar
-                    val draftBackup = inputText
+                    val draftBackup = composerValue
                     val replyBackup = replyTarget
                     val pendingReplyBackup = pendingReplyId
                     val replyId = replyBackup?.msgId ?: pendingReplyBackup
+                    val mentionedUidsBackup = mentionedUids
+                    val mentionAllBackup = mentionAll
+                    val insertedNamesBackup = insertedMentionNames
+                    val filteredMentions = if (isGroup) {
+                        MentionHelper.filterActiveMentions(
+                            text = trimmed,
+                            mentionedUids = mentionedUids,
+                            mentionAll = mentionAll,
+                            nameByUid = groupMemberNameByUid + insertedMentionNames,
+                        )
+                    } else {
+                        null
+                    }
                     userEditedDraft = true
-                    inputText = ""
+                    setNormalInput("")
                     replyTarget = null
                     pendingReplyId = null
+                    mentionedUids = emptySet()
+                    mentionAll = false
+                    insertedMentionNames = emptyMap()
                     sendingText = true
                     scope.launch {
-                        ReteEngineHolder.sendText(convId, trimmed, replyId)
+                        val sendRes = if (isGroup && groupId != null && filteredMentions != null) {
+                            ReteEngineHolder.sendGroupText(
+                                groupId = groupId,
+                                text = trimmed,
+                                replyToId = replyId,
+                                mentions = filteredMentions.userIds,
+                                mentionAll = filteredMentions.mentionAll,
+                            )
+                        } else {
+                            ReteEngineHolder.sendText(convId, trimmed, replyId)
+                        }
+                        sendRes
                             .onSuccess { res ->
                                 ReteEngineHolder.deleteDraft(convId)
                                 if (isViewingHistory) {
@@ -1124,10 +1260,13 @@ fun ChatScreen(
                                 }
                             }
                             .onFailure { err ->
-                                // Restore draft on failure so user never loses typed text.
-                                if (inputText.isEmpty()) inputText = draftBackup
+                                // Restore draft & mention metadata on failure so user never loses typed text.
+                                if (inputText.isEmpty()) composerValue = draftBackup
                                 if (replyTarget == null) replyTarget = replyBackup
                                 if (pendingReplyId == null) pendingReplyId = pendingReplyBackup
+                                if (mentionedUids.isEmpty()) mentionedUids = mentionedUidsBackup
+                                if (!mentionAll) mentionAll = mentionAllBackup
+                                if (insertedMentionNames.isEmpty()) insertedMentionNames = insertedNamesBackup
                                 Toast.makeText(
                                     context,
                                     ErrorHumanizer.humanize(err, "发送失败，内容已保留在输入框"),
@@ -1154,6 +1293,46 @@ fun ChatScreen(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                item(key = "history_header", contentType = "history_header") {
+                    when {
+                        loadingOlder -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "正在加载历史消息…",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        !hasMoreOlder && messages.isNotEmpty() && !isViewingHistory -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "已显示全部历史消息",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                )
+                            }
+                        }
+                    }
+                }
+
                 itemsIndexed(
                     items = messages,
                     key = { _, m -> m.msgId },
@@ -1233,6 +1412,7 @@ fun ChatScreen(
                             selfUid = selfUid,
                             peersById = peersById,
                             isGroup = isGroup,
+                            groupMemberNames = groupMentionNamesForHighlight,
                             groupReadCount = groupReadCountByMsgId[msg.msgId] ?: 0,
                             groupTargetCount = groupTotal,
                             transferView = transferView,
@@ -1250,7 +1430,7 @@ fun ChatScreen(
                                     msg.content.isNotBlank()
                                 ) {
                                     userEditedDraft = true
-                                    inputText = msg.content
+                                    setNormalInput(msg.content)
                                     Toast.makeText(context, "已填入输入框，可重新发送", Toast.LENGTH_SHORT).show()
                                 }
                             },
@@ -1405,69 +1585,60 @@ fun ChatScreen(
                             onRevealBurnText = { revealBurnText(msg) },
                             onOpenBurnImage = { openBurnImage(msg) },
                             onBurnNow = { runBurnNow(msg.msgId) },
+                            onLongPressAvatar = if (isGroup && !isMine) {
+                                {
+                                    val cursor = if (composerValue.selection.collapsed) {
+                                        composerValue.selection.start
+                                    } else {
+                                        composerValue.selection.end
+                                    }
+                                    val inserted = MentionHelper.insertAvatarMention(
+                                        text = composerValue.text,
+                                        cursorIndex = cursor,
+                                        userId = msg.senderUid,
+                                        displayName = senderName,
+                                        currentMentionedUids = mentionedUids,
+                                        currentMentionAll = mentionAll,
+                                    )
+                                    userEditedDraft = true
+                                    mentionedUids = inserted.mentionedUids
+                                    mentionAll = inserted.mentionAll
+                                    insertedMentionNames = insertedMentionNames + (msg.senderUid to senderName)
+                                    setNormalInput(inserted.text, inserted.cursorIndex)
+                                }
+                            } else {
+                                null
+                            },
                         )
                     }
                 }
             }
 
-            // Floating pill to return to bottom (and show new message count when scrolled up)
-            AnimatedVisibility(
-                visible = (!isNearBottom || isViewingHistory) && messages.isNotEmpty(),
-                enter = fadeIn() + slideInVertically { it / 2 },
-                exit = fadeOut() + slideOutVertically { it / 2 },
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 14.dp, bottom = 14.dp),
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (unreadWhileScrolledUp > 0) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.surface
-                    },
-                    shadowElevation = 3.dp,
-                    border = if (unreadWhileScrolledUp > 0) null else BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.clickable {
-                        if (isViewingHistory) {
-                            returnToLatestMessages()
-                        } else {
-                            scope.launch {
-                                listState.animateScrollToItem(messages.lastIndex)
-                                unreadWhileScrolledUp = 0
-                            }
-                        }
-                    },
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        val fg = if (unreadWhileScrolledUp > 0) {
-                            MaterialTheme.colorScheme.onPrimary
-                        } else {
-                            MaterialTheme.colorScheme.primary
-                        }
-                        Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = "回到底部",
-                            tint = fg,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = when {
-                                unreadWhileScrolledUp > 0 -> "$unreadWhileScrolledUp 条新消息"
-                                isViewingHistory -> "返回最新"
-                                else -> "回到底部"
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = fg,
-                            maxLines = 1,
-                        )
-                    }
-                }
+            // Bottom-end stacked floating pills so unread `@` jump never overlaps return-to-bottom.
+            val activeUnreadMention = pendingUnreadMention?.takeIf { target ->
+                initialScrollDone && !isViewingHistory && target.msgId in messageIndexById
             }
+            ChatFloatingJumpPills(
+                activeUnreadMention = activeUnreadMention,
+                showScrollToBottom = (!isNearBottom || isViewingHistory) && messages.isNotEmpty(),
+                isViewingHistory = isViewingHistory,
+                unreadWhileScrolledUp = unreadWhileScrolledUp,
+                onJumpToMention = { targetMsgId ->
+                    pendingUnreadMention = null
+                    jumpToMessage(targetMsgId)
+                },
+                onScrollToBottom = {
+                    if (isViewingHistory) {
+                        returnToLatestMessages()
+                    } else {
+                        scope.launch {
+                            listState.animateScrollToItem(messages.lastIndex + HEADER_ITEM_COUNT)
+                            unreadWhileScrolledUp = 0
+                        }
+                    }
+                },
+                modifier = Modifier.align(Alignment.BottomEnd),
+            )
         }
     }
 
@@ -1498,7 +1669,7 @@ fun ChatScreen(
             onRetryEdit = {
                 if (!BurnMeta.hasBurnMarker(target.extraJson)) {
                     userEditedDraft = true
-                    inputText = target.content
+                    setNormalInput(target.content)
                 }
                 actionTarget = null
             },

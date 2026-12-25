@@ -63,10 +63,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.limes.android.core.AndroidTransferCardKind
 import com.limes.android.core.FileUriHelper
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
+import com.limes.android.core.applyLiveTransferProgress
 import com.limes.android.core.classifyAndroidTransferCard
 import com.limes.android.ffi.FfiTransfer
 import com.limes.android.ffi.FfiTransferCleanupScope
@@ -159,12 +161,16 @@ fun TransfersTabScreen(uiState: ReteUiState) {
     var busyIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val speedEstimator = remember { TransferSpeedEstimator() }
     var speedById by remember { mutableStateOf<Map<String, Double>>(emptyMap()) }
+    val progressById by ReteEngineHolder.transferProgressById.collectAsStateWithLifecycle()
+    val effectiveTransfers = remember(uiState.transfers, progressById) {
+        applyLiveTransferProgress(uiState.transfers, progressById)
+    }
 
-    LaunchedEffect(uiState.transfers) {
+    LaunchedEffect(effectiveTransfers) {
         val now = SystemClock.elapsedRealtime()
         val activeIds = HashSet<String>()
         val nextSpeeds = HashMap<String, Double>()
-        uiState.transfers.forEach { tr ->
+        effectiveTransfers.forEach { tr ->
             val isActive = tr.state == FfiTransferState.TRANSFERRING
             if (isActive) activeIds.add(tr.transferId)
             val rate = speedEstimator.record(
@@ -181,16 +187,16 @@ fun TransfersTabScreen(uiState: ReteUiState) {
         speedById = nextSpeeds
     }
 
-    val endedCount = remember(uiState.transfers) {
-        uiState.transfers.count {
+    val endedCount = remember(effectiveTransfers) {
+        effectiveTransfers.count {
             it.state == FfiTransferState.DONE ||
                 it.state == FfiTransferState.FAILED ||
                 it.state == FfiTransferState.CANCELED
         }
     }
 
-    val sorted = remember(uiState.transfers, filter, searchQuery) {
-        uiState.transfers
+    val sorted = remember(effectiveTransfers, filter, searchQuery) {
+        effectiveTransfers
             .filter { tr ->
                 val matchesTab = when (filter) {
                     TransferFilter.All -> true

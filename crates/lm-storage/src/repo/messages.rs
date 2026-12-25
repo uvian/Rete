@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, Row, params, types::Value as SqlValue};
 
@@ -253,6 +253,8 @@ pub fn insert_messages_batch(
     Ok(inserted_count)
 }
 
+const SQL_IN_BATCH_SIZE: usize = 200;
+
 pub fn get_message(conn: &Connection, msg_id: &str) -> Result<Option<MessageRecord>, StorageError> {
     let mut stmt = conn.prepare(
         "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
@@ -263,6 +265,45 @@ pub fn get_message(conn: &Connection, msg_id: &str) -> Result<Option<MessageReco
         Some(row) => Ok(Some(map_message(row)?)),
         None => Ok(None),
     }
+}
+
+/// Fetches messages for multiple `msg_id`s in batches of 200 to avoid SQLite bind-parameter limits.
+pub fn get_messages_by_ids(
+    conn: &Connection,
+    msg_ids: &[String],
+) -> Result<HashMap<String, MessageRecord>, StorageError> {
+    if msg_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut seen = HashSet::with_capacity(msg_ids.len());
+    let unique_ids: Vec<&str> = msg_ids
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty() && seen.insert(*s))
+        .collect();
+    if unique_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut out = HashMap::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(SQL_IN_BATCH_SIZE) {
+        let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "SELECT msg_id, conv_id, sender_uid, sender_did, msg_type, content, reply_to_id, status, created_at, extra_json, sort_ts
+             FROM messages WHERE msg_id IN ({})",
+            placeholders.join(", ")
+        );
+        let values: Vec<SqlValue> = chunk
+            .iter()
+            .map(|s| SqlValue::Text((*s).to_string()))
+            .collect();
+        let stmt = conn.prepare(&sql)?;
+        let rows = collect_rows(stmt, rusqlite::params_from_iter(values), map_message)?;
+        for msg in rows {
+            out.insert(msg.msg_id.clone(), msg);
+        }
+    }
+    Ok(out)
 }
 
 pub fn list_messages(
@@ -1363,6 +1404,57 @@ pub fn get_group_message_read_status(
         unread_count,
         total_target_count: read_count + unread_count,
     })
+}
+
+/// Counts distinct group members (excluding `exclude_uid`) who have read receipts for each
+/// requested `msg_id`, batched in chunks of 200 to stay below SQLite bind-parameter limits.
+pub fn count_group_read_receipts_for_messages(
+    conn: &Connection,
+    group_id: &str,
+    msg_ids: &[String],
+    exclude_uid: &str,
+) -> Result<HashMap<String, u32>, StorageError> {
+    if group_id.is_empty() || msg_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut seen = HashSet::with_capacity(msg_ids.len());
+    let unique_ids: Vec<&str> = msg_ids
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty() && seen.insert(*s))
+        .collect();
+    if unique_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut out = HashMap::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(SQL_IN_BATCH_SIZE) {
+        let placeholders: Vec<String> = (3..=(chunk.len() + 2)).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "SELECT msg_id, COUNT(DISTINCT user_id)
+             FROM message_read_receipts
+             WHERE user_id != ?1
+               AND user_id IN (SELECT user_id FROM group_members WHERE group_id = ?2)
+               AND msg_id IN ({})
+             GROUP BY msg_id",
+            placeholders.join(", ")
+        );
+        let mut values = Vec::with_capacity(chunk.len() + 2);
+        values.push(SqlValue::Text(exclude_uid.to_string()));
+        values.push(SqlValue::Text(group_id.to_string()));
+        for id in chunk {
+            values.push(SqlValue::Text((*id).to_string()));
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+        while let Some(row) = rows.next()? {
+            let msg_id: String = row.get(0)?;
+            let count_i64: i64 = row.get(1)?;
+            let count = u32::try_from(count_i64).unwrap_or(u32::MAX);
+            out.insert(msg_id, count);
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------

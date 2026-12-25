@@ -1,5 +1,11 @@
 package com.limes.android.ui.screens
 
+import com.limes.android.core.MentionsMeta
+import com.limes.android.ffi.FfiMessage
+import com.limes.android.ffi.FfiMessageStatus
+import com.limes.android.ffi.FfiMessageType
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
@@ -80,4 +86,116 @@ internal fun matchesTransferSearch(fileName: String, relPath: String, query: Str
     val q = query.trim().lowercase()
     if (q.isEmpty()) return true
     return fileName.lowercase().contains(q) || relPath.lowercase().contains(q)
+}
+
+internal data class OlderPageMergeResult(
+    val merged: List<FfiMessage>,
+    val addedCount: Int,
+    val hasMoreOlder: Boolean,
+)
+
+/**
+ * Prepends an older history page (`before_seq`) ahead of [existing], deduplicating by `msgId`
+ * while preserving chronological oldest-to-newest order.
+ */
+internal fun mergeOlderMessages(
+    existing: List<FfiMessage>,
+    olderPage: List<FfiMessage>,
+    requestedPageSize: Int,
+): OlderPageMergeResult {
+    if (olderPage.isEmpty()) {
+        return OlderPageMergeResult(
+            merged = existing,
+            addedCount = 0,
+            hasMoreOlder = false,
+        )
+    }
+    val existingIds = existing.mapTo(HashSet(existing.size)) { it.msgId }
+    val uniqueOlder = ArrayList<FfiMessage>(olderPage.size)
+    val seenInOlder = HashSet<String>(olderPage.size)
+    for (msg in olderPage) {
+        if (msg.msgId !in existingIds && seenInOlder.add(msg.msgId)) {
+            uniqueOlder.add(msg)
+        }
+    }
+    if (uniqueOlder.isEmpty()) {
+        return OlderPageMergeResult(
+            merged = existing,
+            addedCount = 0,
+            hasMoreOlder = false,
+        )
+    }
+    val hasMore = olderPage.size >= requestedPageSize
+    return OlderPageMergeResult(
+        merged = uniqueOlder + existing,
+        addedCount = uniqueOlder.size,
+        hasMoreOlder = hasMore,
+    )
+}
+
+internal data class UnreadMentionTarget(
+    val msgId: String,
+    val kind: String, // "me" | "all"
+)
+
+/**
+ * Finds the most recent unread mention targeting [selfUid] within the latest [unreadCount]
+ * valid incoming messages (skipping self, recalled, and system messages). Direct `"me"` takes
+ * precedence over `"all"`, matching `lm-ffi::compute_unread_mention_type`.
+ */
+internal fun findUnreadMentionTarget(
+    messagesOldestFirst: List<FfiMessage>,
+    unreadCount: Long,
+    selfUid: String,
+): UnreadMentionTarget? {
+    if (unreadCount <= 0L || selfUid.isBlank() || messagesOldestFirst.isEmpty()) return null
+    val targetCount = unreadCount.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    var checkedIncoming = 0
+    var fallbackAll: UnreadMentionTarget? = null
+    for (i in messagesOldestFirst.lastIndex downTo 0) {
+        val msg = messagesOldestFirst[i]
+        if (msg.senderUid.equals(selfUid, ignoreCase = true) ||
+            msg.status == FfiMessageStatus.RECALLED ||
+            msg.msgType == FfiMessageType.SYSTEM
+        ) {
+            continue
+        }
+        val kind = MentionsMeta.mentionKindFor(msg.extraJson, selfUid, msg.senderUid)
+        if (kind == "me") {
+            return UnreadMentionTarget(msgId = msg.msgId, kind = "me")
+        }
+        if (kind == "all" && fallbackAll == null) {
+            fallbackAll = UnreadMentionTarget(msgId = msg.msgId, kind = "all")
+        }
+        checkedIncoming++
+        if (checkedIncoming >= targetCount) break
+    }
+    return fallbackAll
+}
+
+/**
+ * RFC 3986 percent-encoding compatible with Android Navigation Compose (`Uri.decode` /
+ * `Uri.getQueryParameters`): spaces become `%20` instead of `+` so titles with literal `+` or `%`
+ * never get corrupted by double-decoding.
+ */
+internal fun encodeRouteComponent(raw: String): String =
+    URLEncoder.encode(raw, StandardCharsets.UTF_8.name()).replace("+", "%20")
+
+internal fun buildChatRoute(
+    convId: String,
+    title: String,
+    anchorMsgId: String? = null,
+    anchorTsMs: Long = -1L,
+): String {
+    val encId = encodeRouteComponent(convId)
+    val encTitle = encodeRouteComponent(title)
+    val params = ArrayList<String>(3)
+    params.add("title=$encTitle")
+    if (!anchorMsgId.isNullOrBlank()) {
+        params.add("anchorMsgId=${encodeRouteComponent(anchorMsgId)}")
+    }
+    if (anchorTsMs > 0L) {
+        params.add("anchorTsMs=$anchorTsMs")
+    }
+    return "chat/$encId?${params.joinToString("&")}"
 }

@@ -257,6 +257,7 @@ pub struct FfiConversation {
     pub last_msg_id: Option<String>,
     pub last_msg_preview: Option<String>,
     pub last_msg_at_ms: i64,
+    pub unread_mention_type: Option<String>,
 }
 
 impl From<ConversationRecord> for FfiConversation {
@@ -271,6 +272,7 @@ impl From<ConversationRecord> for FfiConversation {
             last_msg_id: r.last_msg_id,
             last_msg_preview: None,
             last_msg_at_ms: r.last_msg_at,
+            unread_mention_type: None,
         }
     }
 }
@@ -301,6 +303,12 @@ pub struct FfiGroupReadStatus {
     pub read_count: u32,
     pub unread_count: u32,
     pub total_target_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiGroupReadCount {
+    pub msg_id: String,
+    pub read_count: u32,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

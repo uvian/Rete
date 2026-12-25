@@ -511,6 +511,15 @@ impl Storage {
             .await
     }
 
+    pub async fn get_messages_by_ids(
+        &self,
+        msg_ids: Vec<String>,
+    ) -> Result<std::collections::HashMap<String, MessageRecord>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::get_messages_by_ids(conn, &msg_ids))
+            .await
+    }
+
     pub async fn list_messages(
         &self,
         conv_id: String,
@@ -771,6 +780,24 @@ impl Storage {
                     &group_id,
                     &msg_id,
                     exclude_sender_uid.as_deref(),
+                )
+            })
+            .await
+    }
+
+    pub async fn count_group_read_receipts_for_messages(
+        &self,
+        group_id: String,
+        msg_ids: Vec<String>,
+        exclude_uid: String,
+    ) -> Result<std::collections::HashMap<String, u32>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| {
+                repo::count_group_read_receipts_for_messages(
+                    conn,
+                    &group_id,
+                    &msg_ids,
+                    &exclude_uid,
                 )
             })
             .await

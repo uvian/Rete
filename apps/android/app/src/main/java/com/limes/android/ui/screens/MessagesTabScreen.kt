@@ -50,6 +50,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,12 +86,13 @@ const val SELF_CONV_ID = "self"
 fun MessagesTabScreen(
     uiState: ReteUiState,
     onOpenChat: (convId: String, title: String) -> Unit,
+    onOpenChatAtMessage: (convId: String, title: String, anchorMsgId: String, anchorTsMs: Long) -> Unit = { c, t, _, _ -> onOpenChat(c, t) },
     onConversationDeleted: (convId: String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var searchQuery by remember { mutableStateOf("") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<FfiMessage>>(emptyList()) }
     var isSearching by remember { mutableStateOf(false) }
     var completedQuery by remember { mutableStateOf("") }
@@ -128,6 +130,7 @@ fun MessagesTabScreen(
                 lastMsgId = null,
                 lastMsgPreview = "在自己的电脑与手机间互传文字和文件",
                 lastMsgAtMs = 0L,
+                unreadMentionType = null,
             )
     }
 
@@ -213,7 +216,7 @@ fun MessagesTabScreen(
                 convTitleById = convTitleById,
                 onSelect = { msg ->
                     val title = convTitleById[msg.convId] ?: "会话"
-                    onOpenChat(msg.convId, title)
+                    onOpenChatAtMessage(msg.convId, title, msg.msgId, msg.createdAtMs)
                 },
             )
         } else {
@@ -278,6 +281,7 @@ fun MessagesTabScreen(
                                 "点击发送消息"
                             },
                         draftPreview = draftPreview,
+                        unreadMentionType = if (conv.unreadCount > 0L) conv.unreadMentionType else null,
                         timestampMs = conv.lastMsgAtMs,
                         unreadCount = conv.unreadCount,
                         seed = conv.convId,
@@ -665,6 +669,7 @@ private fun ConversationRow(
     title: String,
     preview: String,
     draftPreview: String?,
+    unreadMentionType: String? = null,
     timestampMs: Long,
     unreadCount: Long,
     seed: String,
@@ -761,9 +766,30 @@ private fun ConversationRow(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    val mentionPrefix = when {
+                        unreadCount <= 0L -> null
+                        unreadMentionType == "me" -> "[有人@我] "
+                        unreadMentionType == "all" -> "[@所有人] "
+                        else -> null
+                    }
+                    val mentionColor = if (unreadMentionType == "me") {
+                        MaterialTheme.reteColors.statusBusyText
+                    } else {
+                        brandTextColor
+                    }
                     if (draftPreview != null) {
-                        val draftText = remember(draftPreview, brandTextColor, draftBodyColor) {
+                        val draftText = remember(mentionPrefix, mentionColor, draftPreview, brandTextColor, draftBodyColor) {
                             buildAnnotatedString {
+                                if (mentionPrefix != null) {
+                                    withStyle(
+                                        SpanStyle(
+                                            color = mentionColor,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                    ) {
+                                        append(mentionPrefix)
+                                    }
+                                }
                                 withStyle(
                                     SpanStyle(
                                         color = brandTextColor,
@@ -779,6 +805,30 @@ private fun ConversationRow(
                         }
                         Text(
                             text = draftText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else if (mentionPrefix != null) {
+                        val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
+                        val mentionedText = remember(mentionPrefix, mentionColor, preview, mutedColor) {
+                            buildAnnotatedString {
+                                withStyle(
+                                    SpanStyle(
+                                        color = mentionColor,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                ) {
+                                    append(mentionPrefix)
+                                }
+                                withStyle(SpanStyle(color = mutedColor)) {
+                                    append(preview)
+                                }
+                            }
+                        }
+                        Text(
+                            text = mentionedText,
                             style = MaterialTheme.typography.bodyMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,

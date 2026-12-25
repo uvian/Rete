@@ -8,20 +8,27 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -36,17 +43,27 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.limes.android.core.BurnMeta
+import com.limes.android.core.MentionCandidate
 import com.limes.android.ffi.FfiMessage
+import com.limes.android.ui.components.AvatarBadge
 import com.limes.android.ui.theme.reteColors
+
+internal data class MentionUiCandidate(
+    val candidate: MentionCandidate,
+    val subtitle: String? = null,
+    val avatarHash: String? = null,
+    val isOnline: Boolean = false,
+)
 
 @Composable
 internal fun ChatComposerBar(
-    text: String,
+    textValue: TextFieldValue,
     sending: Boolean,
-    onTextChange: (String) -> Unit,
+    onTextValueChange: (TextFieldValue) -> Unit,
     replyTarget: FfiMessage?,
     replySenderName: String?,
     onClearReply: () -> Unit,
@@ -57,6 +74,9 @@ internal fun ChatComposerBar(
     burnTtlSecs: Int = BurnMeta.DEFAULT_TTL_SECONDS,
     onToggleBurnMode: () -> Unit = {},
     onSelectBurnTtl: (Int) -> Unit = {},
+    showMentionPicker: Boolean = false,
+    mentionCandidates: List<MentionUiCandidate> = emptyList(),
+    onSelectMention: (MentionCandidate) -> Unit = {},
 ) {
     val activeBurn = burnSupported && burnModeEnabled
 
@@ -68,6 +88,107 @@ internal fun ChatComposerBar(
             .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
     ) {
         Column {
+            if (!activeBurn && showMentionPicker && mentionCandidates.isNotEmpty()) {
+                HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp),
+                    ) {
+                        itemsIndexed(
+                            items = mentionCandidates,
+                            key = { _, item -> if (item.candidate.isAll) "__all__" else item.candidate.userId },
+                        ) { index, item ->
+                            val cand = item.candidate
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelectMention(cand) }
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (cand.isAll) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        modifier = Modifier.size(32.dp),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Groups,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    AvatarBadge(
+                                        name = cand.displayName,
+                                        seed = cand.userId,
+                                        size = 32.dp,
+                                        avatarHash = item.avatarHash,
+                                        isOnline = item.isOnline,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = cand.displayName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (cand.isAll) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = MaterialTheme.colorScheme.primaryContainer,
+                                            ) {
+                                                Text(
+                                                    text = "@所有人",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.reteColors.brandText,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    item.subtitle?.takeIf { it.isNotBlank() }?.let { sub ->
+                                        Text(
+                                            text = sub,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                            if (index < mentionCandidates.lastIndex) {
+                                HorizontalDivider(
+                                    color = MaterialTheme.reteColors.subtleDivider,
+                                    thickness = 0.5.dp,
+                                    modifier = Modifier.padding(start = 60.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
 
             if (activeBurn) {
@@ -198,8 +319,8 @@ internal fun ChatComposerBar(
                     }
                 }
                 OutlinedTextField(
-                    value = text,
-                    onValueChange = onTextChange,
+                    value = textValue,
+                    onValueChange = onTextValueChange,
                     placeholder = {
                         Text(
                             text = if (activeBurn) "输入阅后即焚消息…" else "输入消息…",
@@ -223,7 +344,7 @@ internal fun ChatComposerBar(
                     ),
                     modifier = Modifier.weight(1f),
                 )
-                val canSend = text.isNotBlank() && !sending
+                val canSend = textValue.text.isNotBlank() && !sending
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,

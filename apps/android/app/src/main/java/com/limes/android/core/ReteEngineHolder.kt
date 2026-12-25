@@ -44,6 +44,7 @@ import com.limes.android.ffi.FfiShareListResponse
 import com.limes.android.ffi.FfiSharePullStart
 import com.limes.android.ffi.FfiTransfer
 import com.limes.android.ffi.FfiTransferCleanupScope
+import com.limes.android.ffi.FfiTransferState
 import com.limes.android.ffi.ReteMobileEngine
 import com.limes.android.ffi.startEngine
 import kotlinx.coroutines.CoroutineScope
@@ -80,6 +81,11 @@ data class IncomingClipboardItem(
     val sentAtMs: Long,
 )
 
+data class TransferProgressSnapshot(
+    val transferred: ULong,
+    val totalSize: ULong,
+)
+
 data class ReteUiState(
     val phase: EnginePhase = EnginePhase.Stopped,
     val errorMessage: String? = null,
@@ -98,7 +104,6 @@ data class ReteUiState(
     val remoteCabinets: List<FfiRemoteShareCabinet> = emptyList(),
     val wifiHintIp: String? = null,
     val wifiHintInterface: String? = null,
-    val eventCount: Long = 0L,
     val defaultSaveDir: String = "",
     val accentHex: String = AppearancePrefs.DEFAULT_ACCENT_HEX,
     val themeMode: ThemeMode = AppearancePrefs.DEFAULT_THEME_MODE,
@@ -122,6 +127,7 @@ data class ReteUiState(
  */
 object ReteEngineHolder {
     private const val TAG = "ReteEngineHolder"
+    private const val MAX_CAS_PATH_CACHE_SIZE = 256
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
@@ -154,6 +160,10 @@ object ReteEngineHolder {
 
     private val activeLanNetworks = ConcurrentHashMap<Network, LinkProperties>()
     private val draftRevisions = ConcurrentHashMap<String, AtomicLong>()
+    private val casPathCache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+            size > MAX_CAS_PATH_CACHE_SIZE
+    }
     private val clipboardIdSeq = AtomicLong(1L)
     private val clipboardItemsById = LinkedHashMap<Long, IncomingClipboardItem>()
     private val clipboardMapLock = Any()
@@ -161,8 +171,22 @@ object ReteEngineHolder {
     private val _isAppInForeground = MutableStateFlow(false)
     val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
 
+    private val _activeChatConvId = MutableStateFlow<String?>(null)
+    val activeChatConvId: StateFlow<String?> = _activeChatConvId.asStateFlow()
+
+    fun setActiveChatConvId(convId: String?) {
+        _activeChatConvId.value = convId
+    }
+
+    fun clearActiveChatConvId(convId: String) {
+        _activeChatConvId.update { current -> if (current == convId) null else current }
+    }
+
     private val _incomingClipboardBanner = MutableStateFlow<IncomingClipboardItem?>(null)
     val incomingClipboardBanner: StateFlow<IncomingClipboardItem?> = _incomingClipboardBanner.asStateFlow()
+
+    private val _transferProgressById = MutableStateFlow<Map<String, TransferProgressSnapshot>>(emptyMap())
+    val transferProgressById: StateFlow<Map<String, TransferProgressSnapshot>> = _transferProgressById.asStateFlow()
 
     private val _uiState = MutableStateFlow(ReteUiState())
     val uiState: StateFlow<ReteUiState> = _uiState.asStateFlow()
@@ -179,7 +203,6 @@ object ReteEngineHolder {
                 recordIncomingClipboard(event.senderDid, event.text, event.sentAtMs.toLong())
             }
             _events.tryEmit(event)
-            _uiState.update { it.copy(eventCount = it.eventCount + 1L) }
             when (event) {
                 is FfiCoreEvent.PeerChanged,
                 is FfiCoreEvent.PeerProfileUpdated,
@@ -267,6 +290,9 @@ object ReteEngineHolder {
                                 else -> null
                             }
                             if (terminalId != null) {
+                                _transferProgressById.update { current ->
+                                    if (terminalId in current) current - terminalId else current
+                                }
                                 _uiState.update { st ->
                                     st.copy(
                                         promptedTransferIds = st.promptedTransferIds - terminalId,
@@ -450,10 +476,14 @@ object ReteEngineHolder {
     // Typed Suspend Wrappers for Compose Screens
     // -----------------------------------------------------------------------
 
-    suspend fun loadMessages(convId: String, limit: UInt = 150u): List<FfiMessage> =
+    suspend fun loadMessages(
+        convId: String,
+        limit: UInt = 100u,
+        beforeSeq: Long? = null,
+    ): List<FfiMessage> =
         withContext(Dispatchers.IO) {
             val active = engine ?: return@withContext emptyList()
-            runCatching { active.getMessages(convId, limit, null) }.getOrDefault(emptyList())
+            runCatching { active.getMessages(convId, limit, beforeSeq) }.getOrDefault(emptyList())
         }
 
     suspend fun loadReactions(msgIds: List<String>): List<FfiMessageReaction> =
@@ -472,12 +502,34 @@ object ReteEngineHolder {
     suspend fun loadGroupReadStatus(groupId: String, msgId: String): Result<FfiGroupReadStatus> =
         ioCall { it.getGroupMessageReadStatus(groupId, msgId) }
 
+    suspend fun loadGroupReadCounts(groupId: String, msgIds: List<String>): Map<String, Int> =
+        withContext(Dispatchers.IO) {
+            val active = engine ?: return@withContext emptyMap()
+            if (groupId.isBlank() || msgIds.isEmpty()) return@withContext emptyMap()
+            runCatching {
+                active.listGroupReadCounts(groupId, msgIds)
+                    .associate { it.msgId to it.readCount.toInt() }
+            }.getOrDefault(emptyMap())
+        }
+
     suspend fun sendText(convId: String, text: String, replyToId: String?): Result<FfiSendResult> =
         ioCall {
             val res = it.sendText(convId, text, replyToId)
             refreshCoordinator.awaitConversationsNow()
             res
         }
+
+    suspend fun sendGroupText(
+        groupId: String,
+        text: String,
+        replyToId: String?,
+        mentions: List<String>,
+        mentionAll: Boolean,
+    ): Result<FfiSendResult> = ioCall {
+        val res = it.sendGroupText(groupId, text, replyToId, mentions, mentionAll)
+        refreshCoordinator.awaitConversationsNow()
+        res
+    }
 
     suspend fun sendBurnTextMessage(
         targetUserId: String,
@@ -791,7 +843,7 @@ object ReteEngineHolder {
         it.listActiveDatesInMonth(convId, year, month.toUInt(), tzOffsetMinutes)
     }
 
-    suspend fun getMessagesAround(
+    suspend fun loadMessagesAround(
         convId: String,
         anchorTsMs: Long,
         beforeLimit: UInt,
@@ -799,6 +851,13 @@ object ReteEngineHolder {
     ): Result<List<FfiMessage>> = ioCall {
         it.getMessagesAround(convId, anchorTsMs, beforeLimit, afterLimit)
     }
+
+    suspend fun getMessagesAround(
+        convId: String,
+        anchorTsMs: Long,
+        beforeLimit: UInt,
+        afterLimit: UInt,
+    ): Result<List<FfiMessage>> = loadMessagesAround(convId, anchorTsMs, beforeLimit, afterLimit)
 
     suspend fun submitCardAck(msgId: String): Result<String> =
         ioCall { it.submitCardAck(msgId) }
@@ -906,8 +965,27 @@ object ReteEngineHolder {
 
     suspend fun resolveCasFilePath(hashHex: String): String? =
         withContext(Dispatchers.IO) {
+            val key = hashHex.trim().lowercase()
+            if (key.isEmpty()) return@withContext null
+            val cached = synchronized(casPathCache) { casPathCache[key] }
+            if (cached != null) {
+                if (File(cached).isFile) {
+                    return@withContext cached
+                }
+                synchronized(casPathCache) {
+                    if (casPathCache[key] == cached) {
+                        casPathCache.remove(key)
+                    }
+                }
+            }
             val active = engine ?: return@withContext null
-            runCatching { active.resolveCasFilePath(hashHex) }.getOrNull()
+            val resolved = runCatching { active.resolveCasFilePath(hashHex) }.getOrNull()
+            if (!resolved.isNullOrBlank() && engine === active) {
+                synchronized(casPathCache) {
+                    casPathCache[key] = resolved
+                }
+            }
+            resolved
         }
 
     suspend fun addManualPeer(ip: String, port: UShort): Result<FfiPeerRoute> =
@@ -1285,15 +1363,21 @@ object ReteEngineHolder {
             lifecycleMutex.withLock {
                 refreshCoordinator.reset()
                 draftRevisions.clear()
+                activeLanNetworks.clear()
+                _activeChatConvId.value = null
                 unregisterNetworkCallback()
                 val active = engine
                 engine = null
+                synchronized(casPathCache) { casPathCache.clear() }
                 try {
                     active?.clearEventListener()
                     active?.shutdown()
                 } catch (t: Throwable) {
                     Log.w(TAG, "Error during engine shutdown", t)
                 }
+                activeLanNetworks.clear()
+                _transferProgressById.value = emptyMap()
+                synchronized(casPathCache) { casPathCache.clear() }
                 val ctx = appContextRef
                 val cachedLockEnabled = ctx?.let { AppLockPrefs.isCachedLockEnabled(it) } ?: false
                 val bioEnabled = ctx?.let { AppLockPrefs.isBiometricEnabled(it) } ?: false
@@ -1358,6 +1442,7 @@ object ReteEngineHolder {
             if (canApplyLockStatus) {
                 appContextRef?.let { ctx -> AppLockPrefs.setCachedLockEnabled(ctx, lockStatus.enabled) }
             }
+            pruneStaleTransferProgress(transfers)
             _uiState.update {
                 it.copy(
                     profile = profile,
@@ -1411,6 +1496,7 @@ object ReteEngineHolder {
             list to localExistsMap
         }.onSuccess { (list, localExistsMap) ->
             transfersLoadedFromCore.set(true)
+            pruneStaleTransferProgress(list)
             _uiState.update {
                 it.copy(
                     transfers = list,
@@ -1420,19 +1506,40 @@ object ReteEngineHolder {
         }
     }
 
-    private fun patchTransferProgress(transferId: String, transferred: ULong, total: ULong) {
-        var found = false
-        _uiState.update { state ->
-            val patched = applyTransferProgressPatch(
-                transfers = state.transfers,
-                transferId = transferId,
-                transferred = transferred,
-                total = total,
-            )
-            found = patched.found
-            state.copy(transfers = patched.transfers)
+    private fun pruneStaleTransferProgress(transfers: List<FfiTransfer>) {
+        val activeIds = HashSet<String>(transfers.size)
+        for (tr in transfers) {
+            if (tr.state != FfiTransferState.DONE &&
+                tr.state != FfiTransferState.FAILED &&
+                tr.state != FfiTransferState.CANCELED
+            ) {
+                activeIds.add(tr.transferId)
+            }
         }
-        if (!found) {
+        _transferProgressById.update { current ->
+            if (current.isEmpty() || current.keys.all { it in activeIds }) {
+                current
+            } else {
+                current.filterKeys { it in activeIds }
+            }
+        }
+    }
+
+    private fun patchTransferProgress(transferId: String, transferred: ULong, total: ULong) {
+        _transferProgressById.update { current ->
+            val prev = current[transferId]
+            val resolvedTotal = if (total > 0uL) total else prev?.totalSize ?: 0uL
+            if (prev != null && prev.transferred == transferred && prev.totalSize == resolvedTotal) {
+                current
+            } else {
+                current + (transferId to TransferProgressSnapshot(
+                    transferred = transferred,
+                    totalSize = resolvedTotal,
+                ))
+            }
+        }
+        val known = _uiState.value.transfers.any { it.transferId == transferId }
+        if (!known) {
             refreshCoordinator.requestTransfers(immediate = false)
         }
     }

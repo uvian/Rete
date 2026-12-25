@@ -4772,3 +4772,235 @@ async fn session16_list_protected_outgoing_paths_respects_hidden_state_and_cutof
         ]
     );
 }
+
+#[tokio::test]
+async fn session19_get_messages_by_ids_batches_over_200_and_handles_mixed_ids() {
+    let tmp = TestDir::new("s19-get-messages-by-ids");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    let conv_id = "dm:u_batch".to_string();
+    storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: conv_id.clone(),
+            conv_type: ConversationType::Dm,
+            title: "Batch Test".into(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 0,
+            is_hidden: false,
+        })
+        .await
+        .unwrap();
+
+    // Empty input returns empty map without hitting SQL errors.
+    assert!(
+        storage
+            .get_messages_by_ids(Vec::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        storage
+            .get_messages_by_ids(vec![String::new()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Seed 260 messages (> single 200-item SQL IN batch).
+    let base_ts = 1_750_000_000_000i64;
+    let total = 260usize;
+    let mut records = Vec::with_capacity(total);
+    for i in 0..total {
+        records.push(MessageRecord {
+            msg_id: format!("m_batch_{i:03}"),
+            conv_id: conv_id.clone(),
+            sender_uid: "u_sender".into(),
+            sender_did: "d_sender".into(),
+            msg_type: MessageType::Text,
+            content: format!("payload-{i}"),
+            reply_to_id: None,
+            status: MessageStatus::Sent,
+            created_at: base_ts + i as i64,
+            sort_ts: base_ts + i as i64,
+            extra_json: None,
+        });
+    }
+    storage.insert_messages_batch(records).await.unwrap();
+
+    // Mix existing IDs across batch boundary, duplicates, empty strings, and missing IDs.
+    let mut query_ids: Vec<String> = (0..total).map(|i| format!("m_batch_{i:03}")).collect();
+    query_ids.push("m_batch_000".into());
+    query_ids.push("m_batch_205".into());
+    query_ids.push("m_missing_1".into());
+    query_ids.push("m_missing_2".into());
+    query_ids.push(String::new());
+
+    let found = storage.get_messages_by_ids(query_ids).await.unwrap();
+    assert_eq!(found.len(), total);
+    assert_eq!(found.get("m_batch_000").unwrap().content, "payload-0");
+    assert_eq!(found.get("m_batch_199").unwrap().content, "payload-199");
+    assert_eq!(found.get("m_batch_200").unwrap().content, "payload-200");
+    assert_eq!(found.get("m_batch_259").unwrap().content, "payload-259");
+    assert!(!found.contains_key("m_missing_1"));
+    assert!(!found.contains_key("m_missing_2"));
+}
+
+#[tokio::test]
+async fn session19_count_group_read_receipts_filters_sender_outsiders_and_batches() {
+    let tmp = TestDir::new("s19-group-read-counts");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    let gid = "g_s19_counts".to_string();
+    let conv_id = format!("grp:{gid}");
+    let base_ts = 1_750_000_000_000i64;
+    storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: conv_id.clone(),
+            conv_type: ConversationType::Group,
+            title: "Read Count Group".into(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 0,
+            is_hidden: false,
+        })
+        .await
+        .unwrap();
+    storage
+        .upsert_group_with_members(
+            GroupRecord {
+                group_id: gid.clone(),
+                conv_id: conv_id.clone(),
+                owner_uid: "u_sender".into(),
+                member_version: 1,
+                announcement: String::new(),
+                announcement_at: 0,
+                updated_at: base_ts,
+            },
+            vec![
+                GroupMemberRecord {
+                    group_id: gid.clone(),
+                    user_id: "u_sender".into(),
+                    role: GroupRole::Owner,
+                    joined_at: base_ts,
+                },
+                GroupMemberRecord {
+                    group_id: gid.clone(),
+                    user_id: "u_m1".into(),
+                    role: GroupRole::Member,
+                    joined_at: base_ts,
+                },
+                GroupMemberRecord {
+                    group_id: gid.clone(),
+                    user_id: "u_m2".into(),
+                    role: GroupRole::Member,
+                    joined_at: base_ts,
+                },
+                GroupMemberRecord {
+                    group_id: gid.clone(),
+                    user_id: "u_m3".into(),
+                    role: GroupRole::Member,
+                    joined_at: base_ts,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Empty message list returns empty map.
+    assert!(
+        storage
+            .count_group_read_receipts_for_messages(gid.clone(), Vec::new(), "u_sender".into())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Seed 215 messages to verify >200 chunking as well.
+    let mut msg_ids = Vec::with_capacity(215);
+    let mut records = Vec::with_capacity(215);
+    for i in 0..215usize {
+        let mid = format!("m_rc_{i:03}");
+        msg_ids.push(mid.clone());
+        records.push(MessageRecord {
+            msg_id: mid,
+            conv_id: conv_id.clone(),
+            sender_uid: "u_sender".into(),
+            sender_did: "d_sender".into(),
+            msg_type: MessageType::Text,
+            content: format!("msg {i}"),
+            reply_to_id: None,
+            status: MessageStatus::Sent,
+            created_at: base_ts + i as i64,
+            sort_ts: base_ts + i as i64,
+            extra_json: None,
+        });
+    }
+    storage.insert_messages_batch(records).await.unwrap();
+
+    // m_rc_000: u_sender (excluded), u_m1 (twice -> dedup), u_m2, u_outsider (excluded) => 2.
+    // m_rc_001: u_outsider only => omitted (0).
+    // m_rc_210 (second batch): u_m1, u_m2, u_m3 => 3.
+    storage
+        .record_read_receipts(vec!["m_rc_000".into()], "u_sender".into(), base_ts + 10)
+        .await
+        .unwrap();
+    storage
+        .record_read_receipts(
+            vec!["m_rc_000".into(), "m_rc_210".into()],
+            "u_m1".into(),
+            base_ts + 11,
+        )
+        .await
+        .unwrap();
+    storage
+        .record_read_receipts(vec!["m_rc_000".into()], "u_m1".into(), base_ts + 12)
+        .await
+        .unwrap();
+    storage
+        .record_read_receipts(
+            vec!["m_rc_000".into(), "m_rc_210".into()],
+            "u_m2".into(),
+            base_ts + 13,
+        )
+        .await
+        .unwrap();
+    storage
+        .record_read_receipts(vec!["m_rc_210".into()], "u_m3".into(), base_ts + 14)
+        .await
+        .unwrap();
+    storage
+        .record_read_receipts(
+            vec!["m_rc_000".into(), "m_rc_001".into(), "m_rc_210".into()],
+            "u_outsider".into(),
+            base_ts + 15,
+        )
+        .await
+        .unwrap();
+
+    let counts = storage
+        .count_group_read_receipts_for_messages(gid.clone(), msg_ids, "u_sender".into())
+        .await
+        .unwrap();
+    assert_eq!(counts.get("m_rc_000").copied(), Some(2));
+    assert_eq!(counts.get("m_rc_001"), None);
+    assert_eq!(counts.get("m_rc_210").copied(), Some(3));
+    assert_eq!(counts.len(), 2);
+
+    // Verify exact parity with get_group_message_read_status.
+    let detail_0 = storage
+        .get_group_message_read_status(gid.clone(), "m_rc_000".into(), Some("u_sender".into()))
+        .await
+        .unwrap();
+    assert_eq!(detail_0.read_count as u32, counts["m_rc_000"]);
+    let detail_210 = storage
+        .get_group_message_read_status(gid, "m_rc_210".into(), Some("u_sender".into()))
+        .await
+        .unwrap();
+    assert_eq!(detail_210.read_count as u32, counts["m_rc_210"]);
+}

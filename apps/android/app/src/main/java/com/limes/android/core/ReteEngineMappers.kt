@@ -15,11 +15,6 @@ import java.net.Inet4Address
 import java.util.concurrent.atomic.AtomicLong
 
 /** Pure DTO mapping, cache protection, draft merge, and network-hint helpers for [ReteEngineHolder]. */
-internal data class TransferProgressPatchResult(
-    val transfers: List<FfiTransfer>,
-    val found: Boolean,
-)
-
 internal data class LanIpv4Hint(
     val ifaceName: String,
     val ip: String,
@@ -290,30 +285,45 @@ internal fun selectForwardableTransfer(
         ?: candidates.first()
 }
 
-internal fun applyTransferProgressPatch(
+/**
+ * Overlays high-frequency in-memory transfer progress snapshots onto a discrete transfer snapshot
+ * without forcing app-wide [ReteUiState] recompositions.
+ */
+internal fun applyLiveTransferProgress(
     transfers: List<FfiTransfer>,
-    transferId: String,
-    transferred: ULong,
-    total: ULong,
-): TransferProgressPatchResult {
-    var found = false
+    progressById: Map<String, TransferProgressSnapshot>,
+): List<FfiTransfer> {
+    if (transfers.isEmpty() || progressById.isEmpty()) return transfers
+    var changed = false
     val updated = transfers.map { tr ->
-        if (tr.transferId == transferId) {
-            found = true
-            tr.copy(
-                transferred = transferred,
-                totalSize = if (total > 0uL) total else tr.totalSize,
-                state = if (tr.state == FfiTransferState.QUEUED) {
-                    FfiTransferState.TRANSFERRING
-                } else {
-                    tr.state
-                },
-            )
+        val snap = progressById[tr.transferId] ?: return@map tr
+        if (tr.state == FfiTransferState.DONE ||
+            tr.state == FfiTransferState.FAILED ||
+            tr.state == FfiTransferState.CANCELED
+        ) {
+            return@map tr
+        }
+        val nextTotal = if (snap.totalSize > 0uL) snap.totalSize else tr.totalSize
+        val nextState = if (tr.state == FfiTransferState.QUEUED && snap.transferred > 0uL) {
+            FfiTransferState.TRANSFERRING
         } else {
+            tr.state
+        }
+        if (tr.transferred == snap.transferred &&
+            tr.totalSize == nextTotal &&
+            tr.state == nextState
+        ) {
             tr
+        } else {
+            changed = true
+            tr.copy(
+                transferred = snap.transferred,
+                totalSize = nextTotal,
+                state = nextState,
+            )
         }
     }
-    return TransferProgressPatchResult(transfers = updated, found = found)
+    return if (changed) updated else transfers
 }
 
 internal fun normalizeReplyToId(replyToId: String?): String? =

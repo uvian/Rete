@@ -549,3 +549,281 @@ object CardParser {
         }
     }
 }
+
+/**
+ * Pure Kotlin structured `@` mention metadata parsed from `extra_json["limes_mentions"]`.
+ * Matches `crates/lm-core::MentionsExtra` contract identically.
+ */
+data class MentionsMeta(
+    val userIds: List<String>,
+    val all: Boolean,
+) {
+    companion object {
+        const val EXTRA_KEY = "limes_mentions"
+        const val MAX_MENTIONS = 64
+        const val ALL_LABEL = "所有人"
+        private val HEX_64_REGEX = Regex("^[0-9a-fA-F]{64}$")
+        private val ZERO_UID_HEX = "0".repeat(64)
+
+        fun parse(extraJson: String?): MentionsMeta? {
+            if (extraJson.isNullOrBlank() || !extraJson.contains(EXTRA_KEY)) return null
+            val root = parseJsonObjectOrNull(extraJson) ?: return null
+            val nested = root.optMap(EXTRA_KEY) ?: return null
+            val all = nested.optBoolean("all", false)
+            val seen = LinkedHashSet<String>()
+            nested.optList("user_ids")?.forEach { raw ->
+                val hex = (raw as? String)?.trim()?.lowercase(java.util.Locale.US) ?: return@forEach
+                if (HEX_64_REGEX.matches(hex) && hex != ZERO_UID_HEX && seen.size < MAX_MENTIONS) {
+                    seen.add(hex)
+                }
+            }
+            if (seen.isEmpty() && !all) return null
+            return MentionsMeta(userIds = seen.toList(), all = all)
+        }
+
+        /**
+         * Returns `"me"`, `"all"`, or `null` for [selfUid]. Direct `@me` takes precedence over
+         * `@所有人`; self-sent messages always return `null`.
+         */
+        fun mentionKindFor(
+            extraJson: String?,
+            selfUid: String,
+            senderUid: String,
+        ): String? {
+            if (selfUid.isBlank() || senderUid.equals(selfUid, ignoreCase = true)) {
+                return null
+            }
+            val meta = parse(extraJson) ?: return null
+            return when {
+                meta.userIds.any { it.equals(selfUid, ignoreCase = true) } -> "me"
+                meta.all -> "all"
+                else -> null
+            }
+        }
+    }
+}
+
+data class MentionTrigger(
+    val atIndex: Int,
+    val endIndex: Int,
+    val query: String,
+)
+
+data class MentionCandidate(
+    val userId: String,
+    val displayName: String,
+    val isAll: Boolean = false,
+)
+
+data class MentionDraftSelection(
+    val text: String,
+    val cursorIndex: Int,
+    val mentionedUids: Set<String>,
+    val mentionAll: Boolean,
+)
+
+data class FilteredMentions(
+    val userIds: List<String>,
+    val mentionAll: Boolean,
+)
+
+/**
+ * Pure Kotlin helpers for group `@` trigger detection, candidate insertion, stale mention pruning,
+ * and safe bubble highlight range computation (never false-positives on email addresses).
+ */
+object MentionHelper {
+    private const val MAX_TRIGGER_QUERY_LEN = 32
+
+    private fun Char.isAsciiLetter(): Boolean = this in 'a'..'z' || this in 'A'..'Z'
+
+    private fun isEmailLocalChar(ch: Char): Boolean =
+        ch.isAsciiLetter() || ch in '0'..'9' || ch == '.' || ch == '_' || ch == '%' || ch == '+' || ch == '-'
+
+    private fun isValidMentionEnd(text: String, endIndex: Int): Boolean {
+        if (endIndex >= text.length) return true
+        val next = text[endIndex]
+        if (next.isLetterOrDigit()) return false
+        if (next == '.' && endIndex + 1 < text.length && text[endIndex + 1].isAsciiLetter()) {
+            return false
+        }
+        return true
+    }
+
+    private fun containsMentionToken(text: String, label: String): Boolean {
+        if (label.isBlank() || text.isEmpty()) return false
+        val needle = "@$label"
+        var searchFrom = 0
+        while (searchFrom < text.length) {
+            val idx = text.indexOf(needle, startIndex = searchFrom)
+            if (idx < 0) return false
+            val prevOk = idx == 0 || !isEmailLocalChar(text[idx - 1])
+            val endIdx = idx + needle.length
+            if (prevOk && isValidMentionEnd(text, endIdx)) {
+                return true
+            }
+            searchFrom = idx + 1
+        }
+        return false
+    }
+
+    /**
+     * Detects an active `@query` mention trigger immediately preceding [cursorIndex].
+     * Returns `null` when inside an email address (`a@b`) or after whitespace.
+     */
+    fun detectMentionTrigger(text: String, cursorIndex: Int = text.length): MentionTrigger? {
+        if (text.isEmpty()) return null
+        val cursor = cursorIndex.coerceIn(0, text.length)
+        for (i in cursor - 1 downTo 0) {
+            val ch = text[i]
+            if (ch.isWhitespace()) return null
+            if (ch == '@') {
+                if (i > 0 && isEmailLocalChar(text[i - 1])) return null
+                val query = text.substring(i + 1, cursor)
+                if (query.length > MAX_TRIGGER_QUERY_LEN) return null
+                return MentionTrigger(atIndex = i, endIndex = cursor, query = query)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Replaces [trigger] in [text] with `@displayName ` (or `@所有人 `) and updates mention state.
+     */
+    fun applyMentionSelection(
+        text: String,
+        trigger: MentionTrigger,
+        candidate: MentionCandidate,
+        currentMentionedUids: Set<String>,
+        currentMentionAll: Boolean,
+    ): MentionDraftSelection {
+        val safeStart = trigger.atIndex.coerceIn(0, text.length)
+        val safeEnd = trigger.endIndex.coerceIn(safeStart, text.length)
+        val label = if (candidate.isAll) MentionsMeta.ALL_LABEL else candidate.displayName.trim()
+        if (label.isEmpty() || (!candidate.isAll && candidate.userId.isBlank())) {
+            return MentionDraftSelection(text, safeEnd, currentMentionedUids, currentMentionAll)
+        }
+        val inserted = "@$label "
+        val nextText = text.substring(0, safeStart) + inserted + text.substring(safeEnd)
+        val nextUids = if (candidate.isAll) {
+            currentMentionedUids
+        } else {
+            LinkedHashSet(currentMentionedUids).apply { add(candidate.userId) }
+        }
+        val nextAll = currentMentionAll || candidate.isAll
+        return MentionDraftSelection(
+            text = nextText,
+            cursorIndex = safeStart + inserted.length,
+            mentionedUids = nextUids,
+            mentionAll = nextAll,
+        )
+    }
+
+    /**
+     * Inserts `@displayName ` at [cursorIndex] (e.g., on avatar long-press) with smart spacing.
+     */
+    fun insertAvatarMention(
+        text: String,
+        cursorIndex: Int,
+        userId: String,
+        displayName: String,
+        currentMentionedUids: Set<String>,
+        currentMentionAll: Boolean,
+    ): MentionDraftSelection {
+        val label = displayName.trim()
+        val cursor = cursorIndex.coerceIn(0, text.length)
+        if (label.isEmpty() || userId.isBlank()) {
+            return MentionDraftSelection(text, cursor, currentMentionedUids, currentMentionAll)
+        }
+        val needsLeadingSpace = cursor > 0 && !text[cursor - 1].isWhitespace()
+        val inserted = (if (needsLeadingSpace) " " else "") + "@$label "
+        val nextText = text.substring(0, cursor) + inserted + text.substring(cursor)
+        val nextUids = LinkedHashSet(currentMentionedUids).apply { add(userId) }
+        return MentionDraftSelection(
+            text = nextText,
+            cursorIndex = cursor + inserted.length,
+            mentionedUids = nextUids,
+            mentionAll = currentMentionAll,
+        )
+    }
+
+    /**
+     * Filters out stale `mentionedUids` / `mentionAll` whose corresponding `@name` / `@所有人`
+     * token was manually removed from [text] before sending.
+     */
+    fun filterActiveMentions(
+        text: String,
+        mentionedUids: Set<String>,
+        mentionAll: Boolean,
+        nameByUid: Map<String, String>,
+    ): FilteredMentions {
+        val activeAll = mentionAll && containsMentionToken(text, MentionsMeta.ALL_LABEL)
+        val activeUids = ArrayList<String>()
+        val seen = LinkedHashSet<String>()
+        for (uid in mentionedUids) {
+            if (uid.isBlank() || uid in seen) continue
+            val name = nameByUid[uid]?.trim().orEmpty()
+            if (name.isNotEmpty() && containsMentionToken(text, name)) {
+                seen.add(uid)
+                activeUids.add(uid)
+                if (activeUids.size >= MentionsMeta.MAX_MENTIONS) break
+            }
+        }
+        return FilteredMentions(userIds = activeUids, mentionAll = activeAll)
+    }
+
+    /**
+     * Computes non-overlapping highlight ranges for `@所有人` and member `@昵称` tokens in a group
+     * text bubble. Returns empty for direct chats and ignores email addresses like `a@b.com`.
+     */
+    fun findMentionHighlightRanges(
+        text: String,
+        isGroup: Boolean,
+        mentionsMeta: MentionsMeta?,
+        memberDisplayNames: Collection<String>,
+    ): List<IntRange> {
+        if (!isGroup || text.isEmpty() || !text.contains('@')) return emptyList()
+        val targets = buildSet {
+            add(MentionsMeta.ALL_LABEL)
+            memberDisplayNames.forEach { raw ->
+                val clean = raw.trim()
+                if (clean.isNotEmpty()) add(clean)
+            }
+        }.sortedWith(compareByDescending<String> { it.length }.thenBy { it })
+
+        val ranges = ArrayList<IntRange>()
+        var i = 0
+        while (i < text.length) {
+            if (text[i] != '@') {
+                i++
+                continue
+            }
+            val prev = if (i > 0) text[i - 1] else null
+            val prevIsStartOrSpace = prev == null || prev.isWhitespace()
+            val prevIsNotEmailLocal = prev == null || !isEmailLocalChar(prev)
+            var matchedEnd = -1
+            for (target in targets) {
+                val isAll = target == MentionsMeta.ALL_LABEL
+                val allowPrev = prevIsStartOrSpace || (
+                    prevIsNotEmailLocal && (if (isAll) mentionsMeta?.all == true else mentionsMeta != null)
+                    )
+                if (!allowPrev) continue
+                val startName = i + 1
+                val endIdx = startName + target.length
+                if (endIdx <= text.length &&
+                    text.regionMatches(startName, target, 0, target.length) &&
+                    isValidMentionEnd(text, endIdx)
+                ) {
+                    matchedEnd = endIdx
+                    break
+                }
+            }
+            if (matchedEnd > i) {
+                ranges.add(i until matchedEnd)
+                i = matchedEnd
+            } else {
+                i++
+            }
+        }
+        return ranges
+    }
+}

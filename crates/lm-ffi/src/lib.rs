@@ -625,21 +625,26 @@ impl ReteMobileEngine {
     pub fn list_conversations(&self) -> Result<Vec<FfiConversation>, FfiError> {
         let core = self.core_handle()?;
         self.block_on(async move {
+            let self_uid_hex = id_to_hex(&core.user_id());
             let list = core.storage().list_conversations().await?;
+            let last_msg_ids: Vec<String> = list
+                .iter()
+                .filter_map(|conv| conv.last_msg_id.clone())
+                .filter(|id| !id.is_empty())
+                .collect();
+            let last_msgs_by_id = core.storage().get_messages_by_ids(last_msg_ids).await?;
             let mut out = Vec::with_capacity(list.len());
             for conv in list {
-                let preview = if let Some(ref mid) = conv.last_msg_id {
-                    core.storage()
-                        .get_message(mid.clone())
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|m| summarize_message_preview(&m))
-                } else {
-                    None
-                };
+                let preview = conv
+                    .last_msg_id
+                    .as_deref()
+                    .and_then(|mid| last_msgs_by_id.get(mid))
+                    .map(summarize_message_preview);
+                let unread_mention_type =
+                    compute_unread_mention_type(&core, &conv, &self_uid_hex).await;
                 let mut item: FfiConversation = conv.into();
                 item.last_msg_preview = preview;
+                item.unread_mention_type = unread_mention_type;
                 out.push(item);
             }
             Ok(out)
@@ -1005,6 +1010,35 @@ impl ReteMobileEngine {
         })
     }
 
+    /// Batch-counts distinct group members (excluding self) who have read receipts for `msg_ids`.
+    pub fn list_group_read_counts(
+        &self,
+        group_id: String,
+        msg_ids: Vec<String>,
+    ) -> Result<Vec<FfiGroupReadCount>, FfiError> {
+        if msg_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clean_gid = group_id.trim().to_string();
+        if clean_gid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let core = self.core_handle()?;
+        let self_uid_hex = id_to_hex(&core.user_id());
+        self.block_on(async move {
+            let counts = core
+                .storage()
+                .count_group_read_receipts_for_messages(clean_gid, msg_ids, self_uid_hex)
+                .await?;
+            let mut out: Vec<FfiGroupReadCount> = counts
+                .into_iter()
+                .map(|(msg_id, read_count)| FfiGroupReadCount { msg_id, read_count })
+                .collect();
+            out.sort_by(|a, b| a.msg_id.cmp(&b.msg_id));
+            Ok(out)
+        })
+    }
+
     pub fn list_message_reactions(
         &self,
         msg_ids: Vec<String>,
@@ -1244,6 +1278,34 @@ impl ReteMobileEngine {
                     msg: format!("unsupported conversation id: {conv_id}"),
                 });
             };
+            Ok(map_send_report(report))
+        })
+    }
+
+    /// Sends a group text message with optional `@` mentions and `@所有人` metadata.
+    pub fn send_group_text(
+        &self,
+        group_id: String,
+        text: String,
+        reply_to_id: Option<String>,
+        mentions: Vec<String>,
+        mention_all: bool,
+    ) -> Result<FfiSendResult, FfiError> {
+        let clean_gid = group_id.trim().to_string();
+        if clean_gid.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "group_id must not be empty".to_string(),
+            });
+        }
+        let mut mention_uids = Vec::with_capacity(mentions.len());
+        for raw in mentions {
+            mention_uids.push(parse_hex_id(&raw, "mentions[]")?);
+        }
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let report = core
+                .send_group_message(clean_gid, text, reply_to_id, mention_uids, mention_all)
+                .await?;
             Ok(map_send_report(report))
         })
     }
@@ -2871,6 +2933,55 @@ fn sanitize_burn_extra_json_for_ffi(extra_json: &str, force_burned: bool) -> Str
             .to_string()
     } else {
         extra_json.to_string()
+    }
+}
+
+async fn compute_unread_mention_type(
+    core: &LimesCore,
+    conv: &ConversationRecord,
+    self_uid_hex: &str,
+) -> Option<String> {
+    if conv.unread_count <= 0 || conv.conv_type != ConversationType::Group {
+        return None;
+    }
+    let target_count = conv.unread_count as usize;
+    let fetch_limit = target_count.saturating_add(20).clamp(20, 200);
+    // `storage.list_messages` returns rows ordered newest-first (`ORDER BY sort_ts DESC, msg_id DESC`).
+    let recent = core
+        .storage()
+        .list_messages(conv.conv_id.clone(), None, fetch_limit)
+        .await
+        .ok()?;
+    let mut checked_incoming = 0usize;
+    let mut saw_all = false;
+    for msg in &recent {
+        if msg.sender_uid.eq_ignore_ascii_case(self_uid_hex)
+            || msg.status == MessageStatus::Recalled
+            || msg.msg_type == MessageType::System
+        {
+            continue;
+        }
+        if let Some(kind) = lm_core::MentionsExtra::mention_kind_for(
+            msg.extra_json.as_deref(),
+            self_uid_hex,
+            &msg.sender_uid,
+        ) {
+            if kind == "me" {
+                return Some("me".to_string());
+            }
+            if kind == "all" {
+                saw_all = true;
+            }
+        }
+        checked_incoming += 1;
+        if checked_incoming >= target_count {
+            break;
+        }
+    }
+    if saw_all {
+        Some("all".to_string())
+    } else {
+        None
     }
 }
 
@@ -4923,6 +5034,444 @@ mod tests {
         );
         assert!(engine.read_burn_image("m_recv_img".into()).is_err());
         assert!(!burn_dir.join("m_recv_img.png").exists());
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session18_send_group_text_and_unread_mention_type() {
+        let dir = temp_data_dir("rete_ffi_s18_mentions");
+        let engine = start_isolated_test_engine(&dir, "S18-Mentions").expect("start");
+        let core = engine.core_handle().expect("core");
+        let self_uid = core.user_id();
+        let self_uid_hex = id_to_hex(&self_uid);
+        let peer_a = [0xA1u8; 32];
+        let peer_a_hex = id_to_hex(&peer_a);
+        let peer_b = [0xB2u8; 32];
+        let peer_b_hex = id_to_hex(&peer_b);
+
+        // Validation errors on blank group_id and invalid hex mention entry.
+        assert!(matches!(
+            engine.send_group_text("   ".into(), "hi".into(), None, vec![], false),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            engine.send_group_text(
+                "grp1".into(),
+                "hi".into(),
+                None,
+                vec!["bad-hex".into()],
+                false
+            ),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+
+        let group = engine
+            .create_group(
+                "S18提及测试群".into(),
+                vec![peer_a_hex.clone(), peer_b_hex.clone()],
+            )
+            .expect("create group");
+
+        // send_group_text persists structured limes_mentions with peer UIDs and all=true, excluding self.
+        let sent = engine
+            .send_group_text(
+                group.group_id.clone(),
+                "@所有人 @同事A 请核对".into(),
+                None,
+                vec![self_uid_hex.clone(), peer_a_hex.clone(), peer_a_hex.clone()],
+                true,
+            )
+            .expect("send_group_text");
+        let stored_sent = engine
+            .get_messages(group.conv_id.clone(), 20, None)
+            .expect("get_messages")
+            .into_iter()
+            .find(|m| m.msg_id == sent.msg_id)
+            .expect("sent msg");
+        let parsed =
+            lm_core::MentionsExtra::parse(stored_sent.extra_json.as_deref().expect("extra_json"))
+                .expect("parse mentions");
+        assert!(parsed.all);
+        assert_eq!(parsed.user_ids, vec![peer_a_hex.clone()]);
+
+        // Direct mention-only send (mention_all = false).
+        let sent_direct = engine
+            .send_group_text(
+                group.group_id.clone(),
+                "@同事B 看一下".into(),
+                Some(sent.msg_id),
+                vec![peer_b_hex.clone()],
+                false,
+            )
+            .expect("send_group_text direct");
+        let stored_direct = engine
+            .get_messages(group.conv_id.clone(), 20, None)
+            .expect("get_messages")
+            .into_iter()
+            .find(|m| m.msg_id == sent_direct.msg_id)
+            .expect("direct msg");
+        let parsed_direct =
+            lm_core::MentionsExtra::parse(stored_direct.extra_json.as_deref().expect("extra_json"))
+                .expect("parse direct mentions");
+        assert!(!parsed_direct.all);
+        assert_eq!(parsed_direct.user_ids, vec![peer_b_hex.clone()]);
+
+        let conv_id = group.conv_id.clone();
+        let peer_did = id_to_hex(&[0xC3u8; 32]);
+        let base_ts = now_unix_ms() as i64 + 10_000;
+        let mention_me_extra =
+            lm_core::MentionsExtra::merge_into_extra_json(None, &[self_uid], false, &peer_a)
+                .expect("me extra");
+        let mention_all_extra =
+            lm_core::MentionsExtra::merge_into_extra_json(None, &[], true, &peer_a)
+                .expect("all extra");
+        let self_mention_extra =
+            serde_json::json!({"limes_mentions":{"user_ids":[self_uid_hex],"all":true}})
+                .to_string();
+
+        // Helper closure to set unread count and read back group unread_mention_type.
+        let check_badge = |unread: i64| -> Option<String> {
+            let core_c = engine.core_handle().expect("core");
+            let cid = conv_id.clone();
+            let gtitle = group.title.clone();
+            engine
+                .block_on(async move {
+                    let mut conv = core_c
+                        .storage()
+                        .get_conversation(cid.clone())
+                        .await?
+                        .unwrap_or(ConversationRecord {
+                            conv_id: cid,
+                            conv_type: ConversationType::Group,
+                            title: gtitle,
+                            is_pinned: false,
+                            is_muted: false,
+                            unread_count: unread,
+                            last_msg_id: None,
+                            last_msg_at: base_ts,
+                            is_hidden: false,
+                        });
+                    conv.unread_count = unread;
+                    core_c.storage().upsert_conversation(conv).await?;
+                    Ok(())
+                })
+                .expect("update unread");
+            engine
+                .list_conversations()
+                .expect("list_conversations")
+                .into_iter()
+                .find(|c| c.conv_id == conv_id)
+                .expect("group conv")
+                .unread_mention_type
+        };
+
+        // Insert messages chronologically:
+        // 1. @me (older)
+        // 2. @all (newer)
+        // 3. normal incoming (newest valid)
+        // 4. self-sent @me+@all (must be skipped)
+        // 5. recalled @me (must be skipped)
+        // 6. system @me (must be skipped)
+        let conv_seed = conv_id.clone();
+        let peer_a_seed = peer_a_hex.clone();
+        let peer_b_seed = peer_b_hex.clone();
+        let self_seed = self_uid_hex.clone();
+        let did_seed = peer_did.clone();
+        engine
+            .block_on(async move {
+                for (id, sender, mt, status, content, extra, ts) in [
+                    (
+                        "m_s18_me",
+                        peer_a_seed.as_str(),
+                        MessageType::Text,
+                        MessageStatus::Delivered,
+                        "@我 旧",
+                        Some(mention_me_extra.clone()),
+                        base_ts + 1,
+                    ),
+                    (
+                        "m_s18_all",
+                        peer_b_seed.as_str(),
+                        MessageType::Text,
+                        MessageStatus::Delivered,
+                        "@所有人",
+                        Some(mention_all_extra),
+                        base_ts + 2,
+                    ),
+                    (
+                        "m_s18_plain",
+                        peer_a_seed.as_str(),
+                        MessageType::Text,
+                        MessageStatus::Delivered,
+                        "普通消息",
+                        None,
+                        base_ts + 3,
+                    ),
+                    (
+                        "m_s18_self",
+                        self_seed.as_str(),
+                        MessageType::Text,
+                        MessageStatus::Sent,
+                        "我自己发的@我",
+                        Some(self_mention_extra),
+                        base_ts + 4,
+                    ),
+                    (
+                        "m_s18_recalled",
+                        peer_a_seed.as_str(),
+                        MessageType::Text,
+                        MessageStatus::Recalled,
+                        "已撤回",
+                        Some(mention_me_extra.clone()),
+                        base_ts + 5,
+                    ),
+                    (
+                        "m_s18_sys",
+                        peer_b_seed.as_str(),
+                        MessageType::System,
+                        MessageStatus::Delivered,
+                        "系统通知",
+                        Some(mention_me_extra),
+                        base_ts + 6,
+                    ),
+                ] {
+                    core.storage()
+                        .insert_message(
+                            MessageRecord {
+                                msg_id: id.into(),
+                                conv_id: conv_seed.clone(),
+                                sender_uid: sender.into(),
+                                sender_did: did_seed.clone(),
+                                msg_type: mt,
+                                content: content.into(),
+                                reply_to_id: None,
+                                status,
+                                created_at: ts,
+                                sort_ts: ts,
+                                extra_json: extra,
+                            },
+                            None,
+                        )
+                        .await?;
+                }
+                Ok(())
+            })
+            .expect("seed s18 messages");
+
+        // unread_count = 0 -> None.
+        assert_eq!(check_badge(0), None);
+        // unread_count = 1 -> skips sys/recalled/self, inspects only m_s18_plain -> None.
+        assert_eq!(check_badge(1), None);
+        // unread_count = 2 -> inspects m_s18_plain + m_s18_all -> "all".
+        assert_eq!(check_badge(2).as_deref(), Some("all"));
+        // unread_count = 3 -> inspects m_s18_plain + m_s18_all + m_s18_me -> "me" takes precedence over "all".
+        assert_eq!(check_badge(3).as_deref(), Some("me"));
+
+        // mark_conversation_read clears unread count and badge.
+        engine
+            .mark_conversation_read(conv_id.clone())
+            .expect("mark read");
+        let after_read = engine
+            .list_conversations()
+            .expect("list_conversations")
+            .into_iter()
+            .find(|c| c.conv_id == conv_id)
+            .expect("group conv");
+        assert_eq!(after_read.unread_count, 0);
+        assert_eq!(after_read.unread_mention_type, None);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session19_list_group_read_counts_and_batched_conversation_previews() {
+        let dir = temp_data_dir("rete_ffi_s19_batch");
+        let engine = start_isolated_test_engine(&dir, "S19-Batch").expect("start engine");
+        let core = engine.core_handle().expect("core");
+        let self_uid_hex = id_to_hex(&core.user_id());
+        let peer_a = id_to_hex(&[0x31u8; 32]);
+        let peer_b = id_to_hex(&[0x32u8; 32]);
+        let outsider = id_to_hex(&[0x39u8; 32]);
+        let peer_did = id_to_hex(&[0x41u8; 32]);
+        let gid = "grp_s19_reads".to_string();
+        let grp_conv = format!("grp:{gid}");
+        let dm_conv = format!("dm:{peer_a}");
+        let base_ts = 1_750_000_000_000i64;
+
+        // Empty inputs return immediately without error.
+        assert!(
+            engine
+                .list_group_read_counts(gid.clone(), Vec::new())
+                .expect("empty ids")
+                .is_empty()
+        );
+        assert!(
+            engine
+                .list_group_read_counts("   ".to_string(), vec!["m1".into()])
+                .expect("empty gid")
+                .is_empty()
+        );
+
+        let gid_s = gid.clone();
+        let grp_conv_s = grp_conv.clone();
+        let dm_conv_s = dm_conv.clone();
+        let self_s = self_uid_hex.clone();
+        let pa_s = peer_a.clone();
+        let pb_s = peer_b.clone();
+        let out_s = outsider.clone();
+        let did_s = peer_did.clone();
+        engine
+            .block_on(async move {
+                core.storage()
+                    .upsert_conversation(ConversationRecord {
+                        conv_id: grp_conv_s.clone(),
+                        conv_type: ConversationType::Group,
+                        title: "S19 群聊".into(),
+                        is_pinned: false,
+                        is_muted: false,
+                        unread_count: 0,
+                        last_msg_id: None,
+                        last_msg_at: base_ts,
+                        is_hidden: false,
+                    })
+                    .await?;
+                core.storage()
+                    .upsert_group_with_members(
+                        lm_storage::GroupRecord {
+                            group_id: gid_s.clone(),
+                            conv_id: grp_conv_s.clone(),
+                            owner_uid: self_s.clone(),
+                            member_version: 1,
+                            announcement: String::new(),
+                            announcement_at: 0,
+                            updated_at: base_ts,
+                        },
+                        vec![
+                            lm_storage::GroupMemberRecord {
+                                group_id: gid_s.clone(),
+                                user_id: self_s.clone(),
+                                role: lm_storage::GroupRole::Owner,
+                                joined_at: base_ts,
+                            },
+                            lm_storage::GroupMemberRecord {
+                                group_id: gid_s.clone(),
+                                user_id: pa_s.clone(),
+                                role: lm_storage::GroupRole::Member,
+                                joined_at: base_ts,
+                            },
+                            lm_storage::GroupMemberRecord {
+                                group_id: gid_s.clone(),
+                                user_id: pb_s.clone(),
+                                role: lm_storage::GroupRole::Member,
+                                joined_at: base_ts,
+                            },
+                        ],
+                    )
+                    .await?;
+                core.storage()
+                    .upsert_conversation(ConversationRecord {
+                        conv_id: dm_conv_s.clone(),
+                        conv_type: ConversationType::Dm,
+                        title: "同事 A".into(),
+                        is_pinned: false,
+                        is_muted: false,
+                        unread_count: 0,
+                        last_msg_id: None,
+                        last_msg_at: base_ts + 1,
+                        is_hidden: false,
+                    })
+                    .await?;
+
+                for (id, cid, content, ts) in [
+                    ("m_s19_1", grp_conv_s.as_str(), "群消息一", base_ts + 10),
+                    ("m_s19_2", grp_conv_s.as_str(), "群消息二", base_ts + 20),
+                    ("m_s19_3", grp_conv_s.as_str(), "群消息三", base_ts + 30),
+                    ("m_s19_dm", dm_conv_s.as_str(), "单聊预览文本", base_ts + 40),
+                ] {
+                    core.storage()
+                        .insert_message(
+                            MessageRecord {
+                                msg_id: id.into(),
+                                conv_id: cid.into(),
+                                sender_uid: self_s.clone(),
+                                sender_did: did_s.clone(),
+                                msg_type: MessageType::Text,
+                                content: content.into(),
+                                reply_to_id: None,
+                                status: MessageStatus::Sent,
+                                created_at: ts,
+                                sort_ts: ts,
+                                extra_json: None,
+                            },
+                            None,
+                        )
+                        .await?;
+                }
+
+                // m_s19_1: read by self (excluded), peer_a, peer_b, outsider (excluded) => 2.
+                // m_s19_2: read by peer_a twice (dedup) and outsider (excluded) => 1.
+                // m_s19_3: no reads => omitted.
+                core.storage()
+                    .record_read_receipts(vec!["m_s19_1".into()], self_s, base_ts + 50)
+                    .await?;
+                core.storage()
+                    .record_read_receipts(
+                        vec!["m_s19_1".into(), "m_s19_2".into()],
+                        pa_s.clone(),
+                        base_ts + 51,
+                    )
+                    .await?;
+                core.storage()
+                    .record_read_receipts(vec!["m_s19_2".into()], pa_s, base_ts + 52)
+                    .await?;
+                core.storage()
+                    .record_read_receipts(vec!["m_s19_1".into()], pb_s, base_ts + 53)
+                    .await?;
+                core.storage()
+                    .record_read_receipts(
+                        vec!["m_s19_1".into(), "m_s19_2".into()],
+                        out_s,
+                        base_ts + 54,
+                    )
+                    .await?;
+                Ok(())
+            })
+            .expect("seed s19 data");
+
+        let counts = engine
+            .list_group_read_counts(
+                gid,
+                vec!["m_s19_1".into(), "m_s19_2".into(), "m_s19_3".into()],
+            )
+            .expect("list_group_read_counts");
+        assert_eq!(
+            counts,
+            vec![
+                FfiGroupReadCount {
+                    msg_id: "m_s19_1".into(),
+                    read_count: 2,
+                },
+                FfiGroupReadCount {
+                    msg_id: "m_s19_2".into(),
+                    read_count: 1,
+                },
+            ]
+        );
+
+        let convs = engine.list_conversations().expect("list_conversations");
+        let grp_item = convs
+            .iter()
+            .find(|c| c.conv_id == grp_conv)
+            .expect("group conv");
+        assert_eq!(grp_item.last_msg_preview.as_deref(), Some("群消息三"));
+        let dm_item = convs
+            .iter()
+            .find(|c| c.conv_id == dm_conv)
+            .expect("dm conv");
+        assert_eq!(dm_item.last_msg_preview.as_deref(), Some("单聊预览文本"));
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
