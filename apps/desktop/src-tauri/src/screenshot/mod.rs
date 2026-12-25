@@ -24,6 +24,8 @@ pub mod scrolling_stitch;
 #[cfg(target_os = "windows")]
 pub mod scrolling_win;
 pub mod text_draft;
+#[cfg(target_os = "windows")]
+pub mod text_dwrite;
 pub mod text_gdi;
 
 use std::path::PathBuf;

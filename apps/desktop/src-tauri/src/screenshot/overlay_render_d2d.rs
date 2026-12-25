@@ -25,15 +25,15 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextFormat,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows_sys::Win32::Foundation::HWND;
 
 use super::annotation::{
-    Annotation, AnnotationTool, EraserMode, MosaicMode, PenKind, ShapeKind, ShapeStyle,
-    SizePreset, TEXT_EDIT_MARGIN_X_PX, TEXT_EDIT_PAD_Y_PX, text_annotation_bounds,
-    text_max_width_for_clip,
+    Annotation, AnnotationHandle, AnnotationTool, EraserMode, FONT_SIZE_MIN_DP, MosaicMode,
+    PenKind, ShapeKind, ShapeStyle, SizePreset, TEXT_EDIT_MARGIN_X_PX, TEXT_EDIT_PAD_Y_PX,
+    text_annotation_bounds, text_max_width_for_clip, wrap_text_for_annotation,
 };
 use super::capture_win::DesktopCapture;
 use super::geometry::{
@@ -44,6 +44,11 @@ use super::overlay_win::{
     DraftPixelKind, InlineTextEditor, InteractionMode, OverlayState, SelectionCacheKey,
     inline_visible_text, norm_f32_bits,
 };
+use super::text_dwrite::{
+    create_dwrite_text_layout, draw_text_layout_with_outline_d2d, dwrite_measure_font_line_height,
+    reset_dc_transform, set_dc_scale_around,
+};
+use super::text_gdi::MAX_FONT_SIZE_PX;
 
 const HUD_FONT_FAMILY: &str = "Microsoft YaHei UI";
 
@@ -102,15 +107,32 @@ struct FontDropdownCacheKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct InlineTextCacheKey {
+struct InlineTextLayoutKey {
     visible_text: String,
     font_px: i32,
     bold: bool,
     italic: bool,
-    outline: bool,
-    color: (u8, u8, u8, u8),
-    inner_h: i32,
     width: i32,
+    line_h: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScaledTextLayoutKey {
+    content: String,
+    orig_fpx: i32,
+    bold: bool,
+    italic: bool,
+    orig_max_width: Option<i32>,
+    line_h: i32,
+}
+
+struct GpuScaledTextParams {
+    lx: f32,
+    ly: f32,
+    total_scale: f32,
+    fg: D2D1_COLOR_F,
+    outline: Option<(D2D1_COLOR_F, i32)>,
+    light_shadow: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,7 +159,6 @@ struct LiveAnnGpuKey {
     has_non_pixel_draft: bool,
     draft_rev: u64,
     stitched_scroll_key: Option<(u32, u32)>,
-    transform_hint_active: bool,
 }
 
 struct CachedBitmap<K> {
@@ -161,7 +182,8 @@ pub(super) struct OverlayGpuRenderer {
     toolbar_cache: Option<CachedBitmap<ToolbarCacheKey>>,
     subbar_cache: Option<CachedBitmap<SubBarCacheKey>>,
     font_dropdown_cache: Option<CachedBitmap<FontDropdownCacheKey>>,
-    inline_text_cache: Option<(InlineTextCacheKey, ID2D1Bitmap1)>,
+    inline_text_layout_cache: Option<(InlineTextLayoutKey, IDWriteTextLayout)>,
+    scaled_text_layout_cache: Option<(ScaledTextLayoutKey, IDWriteTextLayout)>,
     text_formats: Vec<((u32, bool), IDWriteTextFormat)>,
     brush: ID2D1SolidColorBrush,
     base_bitmap: ID2D1Bitmap1,
@@ -244,7 +266,8 @@ impl OverlayGpuRenderer {
             toolbar_cache: None,
             subbar_cache: None,
             font_dropdown_cache: None,
-            inline_text_cache: None,
+            inline_text_layout_cache: None,
+            scaled_text_layout_cache: None,
             text_formats: Vec::with_capacity(8),
             brush,
             base_bitmap,
@@ -260,6 +283,15 @@ impl OverlayGpuRenderer {
         self.gpu.backend
     }
 
+    #[cfg(test)]
+    pub(super) fn text_cache_state(&self) -> (bool, bool, bool) {
+        (
+            self.inline_text_layout_cache.is_some(),
+            self.scaled_text_layout_cache.is_some(),
+            self.live_ann_cache.is_some(),
+        )
+    }
+
     #[inline]
     fn resample_interpolation(&self) -> D2D1_INTERPOLATION_MODE {
         match self.gpu.backend {
@@ -268,7 +300,11 @@ impl OverlayGpuRenderer {
         }
     }
 
-    fn text_format(&mut self, font_size_px: f32, centered: bool) -> Result<IDWriteTextFormat, String> {
+    fn text_format(
+        &mut self,
+        font_size_px: f32,
+        centered: bool,
+    ) -> Result<IDWriteTextFormat, String> {
         let size_key = font_size_px.max(6.0).round();
         let key = (size_key.to_bits(), centered);
         if let Some((_, fmt)) = self.text_formats.iter().find(|(k, _)| *k == key) {
@@ -311,15 +347,21 @@ impl OverlayGpuRenderer {
 
     /// Ensures CPU-side dynamic caches needed for the current frame are populated and uploads
     /// only changed micro-textures to GPU memory before `BeginDraw()`.
-    fn sync_dynamic_caches(&mut self, state: &mut OverlayState) -> Result<(), String> {
+    ///
+    /// Returns optional pure-GPU vector text scaling parameters when dragging a `TextCorner` handle.
+    fn sync_dynamic_caches(
+        &mut self,
+        state: &mut OverlayState,
+    ) -> Result<Option<GpuScaledTextParams>, String> {
         let vw = state.capture.virtual_bounds.width();
         let vh = state.capture.virtual_bounds.height();
-        let active_sel = if state.selection.is_some() && !matches!(state.mode, InteractionMode::Hover)
-        {
-            state.selection
-        } else {
-            None
-        };
+        let active_sel =
+            if state.selection.is_some() && !matches!(state.mode, InteractionMode::Hover) {
+                state.selection
+            } else {
+                None
+            };
+        let mut gpu_scaled_text: Option<GpuScaledTextParams> = None;
 
         // 1. Selection-scoped committed annotations / stitched viewport / incremental pixel draft.
         let has_sel_layer = active_sel.is_some()
@@ -384,27 +426,43 @@ impl OverlayGpuRenderer {
                 }
             }
 
-            // 1b. Live excluded annotation (dragging/resizing/text-scaling) or non-pixel active draft.
+            // 1b. Pure-GPU vector scaling during interactive `TextCorner` dragging (zero CPU raster).
+            if let Some((layout_key, wrapped_orig, params)) = extract_gpu_scaled_text_drag(state) {
+                let needs_layout = !self
+                    .scaled_text_layout_cache
+                    .as_ref()
+                    .is_some_and(|(k, _)| *k == layout_key);
+                if needs_layout {
+                    let layout = create_dwrite_text_layout(
+                        &self.gpu.dwrite_factory,
+                        &wrapped_orig,
+                        layout_key.orig_fpx,
+                        layout_key.bold,
+                        layout_key.italic,
+                        None,
+                        None,
+                        Some(layout_key.line_h),
+                    )?;
+                    self.scaled_text_layout_cache = Some((layout_key, layout));
+                }
+                gpu_scaled_text = Some(params);
+            } else {
+                self.scaled_text_layout_cache = None;
+            }
+
+            // 1c. Live excluded annotation (dragging/resizing) or non-pixel active draft.
             let ex_idx = state
                 .live_excluded_index()
                 .filter(|&i| state.inline_text.as_ref().and_then(|ed| ed.editing_index) != Some(i));
             let has_non_pixel_draft = !is_pixel_draft && state.active_draft.is_some();
-            let transform_hint_active = ex_idx.is_some_and(|idx| {
-                state
-                    .history
-                    .items()
-                    .get(idx)
-                    .is_some_and(|a| state.active_text_transform_hint(idx, a).is_some())
-            });
-            if ex_idx.is_some() || has_non_pixel_draft {
+            if (ex_idx.is_some() && gpu_scaled_text.is_none()) || has_non_pixel_draft {
                 let live_key = LiveAnnGpuKey {
                     selection: sel,
                     history_rev: state.history.revision(),
-                    excluded_index: ex_idx,
+                    excluded_index: ex_idx.filter(|_| gpu_scaled_text.is_none()),
                     has_non_pixel_draft,
                     draft_rev: state.draft_rev,
                     stitched_scroll_key: state.stitched_scroll_key(),
-                    transform_hint_active,
                 };
                 let needs_upload = !self
                     .live_ann_cache
@@ -430,47 +488,46 @@ impl OverlayGpuRenderer {
             self.selection_ann_cache = None;
             self.draft_mosaic_cache = None;
             self.live_ann_cache = None;
+            self.scaled_text_layout_cache = None;
         }
 
-        // 2. Inline text body texture cache (zero shift parity with committed `Annotation::Text`).
+        // 2. Inline text body `IDWriteTextLayout` cache (pure GPU vector draw, zero Pixmap upload).
         if let Some(ed) = &state.inline_text {
             let inner_h = ed.inner_viewport_height();
             let scroll_y = ed.vertical_scroll_y();
             let overflows = ed.layout.content_size().1 > inner_h;
             let visible_text = inline_visible_text(ed, scroll_y, inner_h, overflows).into_owned();
             if visible_text.is_empty() {
-                self.inline_text_cache = None;
+                self.inline_text_layout_cache = None;
             } else {
-                let key = InlineTextCacheKey {
+                let key = InlineTextLayoutKey {
                     visible_text,
                     font_px: ed.font_px(),
                     bold: ed.bold,
                     italic: ed.italic,
-                    outline: ed.outline,
-                    color: (ed.color.r, ed.color.g, ed.color.b, ed.color.a),
-                    inner_h,
                     width: ed.width,
+                    line_h: ed.line_h,
                 };
-                let needs_upload = !self
-                    .inline_text_cache
+                let needs_layout = !self
+                    .inline_text_layout_cache
                     .as_ref()
                     .is_some_and(|(k, _)| *k == key);
-                if needs_upload {
-                    if let Some((_dst_local, pixmap)) = state.render_inline_text_body_to_pixmap() {
-                        let bmp = self.gpu.upload_premultiplied_rgba8_to_d2d_bitmap(
-                            &self.surface.d2d_context,
-                            pixmap.data(),
-                            pixmap.width(),
-                            pixmap.height(),
-                        )?;
-                        self.inline_text_cache = Some((key, bmp));
-                    } else {
-                        self.inline_text_cache = None;
-                    }
+                if needs_layout {
+                    let layout = create_dwrite_text_layout(
+                        &self.gpu.dwrite_factory,
+                        &key.visible_text,
+                        key.font_px,
+                        key.bold,
+                        key.italic,
+                        None,
+                        None,
+                        Some(key.line_h),
+                    )?;
+                    self.inline_text_layout_cache = Some((key, layout));
                 }
             }
         } else {
-            self.inline_text_cache = None;
+            self.inline_text_layout_cache = None;
         }
 
         // 3. Toolbar micro-texture cache (translation-invariant across selection moves).
@@ -485,10 +542,7 @@ impl OverlayGpuRenderer {
                 can_redo: state.history.can_redo(),
                 is_stitched_review: state.is_stitched_review(),
             };
-            let needs_upload = !self
-                .toolbar_cache
-                .as_ref()
-                .is_some_and(|c| c.key == key);
+            let needs_upload = !self.toolbar_cache.as_ref().is_some_and(|c| c.key == key);
             if needs_upload {
                 if let Some((pad, pixmap)) = state.render_toolbar_to_pixmap() {
                     let bmp = self.gpu.upload_premultiplied_rgba8_to_d2d_bitmap(
@@ -545,10 +599,7 @@ impl OverlayGpuRenderer {
                 hovered_font_trigger: state.hovered_font_trigger,
                 font_dropdown_open: state.font_dropdown_open,
             };
-            let needs_upload = !self
-                .subbar_cache
-                .as_ref()
-                .is_some_and(|c| c.key == key);
+            let needs_upload = !self.subbar_cache.as_ref().is_some_and(|c| c.key == key);
             if needs_upload {
                 if let Some((pad, pixmap)) = state.render_subbar_to_pixmap() {
                     let bmp = self.gpu.upload_premultiplied_rgba8_to_d2d_bitmap(
@@ -610,7 +661,7 @@ impl OverlayGpuRenderer {
         }
 
         let _ = (vw, vh);
-        Ok(())
+        Ok(gpu_scaled_text)
     }
 
     /// Renders a complete clean frame on the GPU and presents via DXGI Flip-Model.
@@ -619,7 +670,8 @@ impl OverlayGpuRenderer {
         state: &mut OverlayState,
         sync_interval: u32,
     ) -> Result<(), OverlayRenderError> {
-        self.sync_dynamic_caches(state)
+        let gpu_scaled_text = self
+            .sync_dynamic_caches(state)
             .map_err(OverlayRenderError::Other)?;
 
         let ox = state.capture.virtual_bounds.left;
@@ -638,7 +690,10 @@ impl OverlayGpuRenderer {
             _ => state.selection,
         };
         let active_local = active_rect
-            .map(|r| r.offset_by(-ox, -oy).clamp_to(ScreenRect::new(0, 0, vw, vh)))
+            .map(|r| {
+                r.offset_by(-ox, -oy)
+                    .clamp_to(ScreenRect::new(0, 0, vw, vh))
+            })
             .filter(|r| !r.is_empty());
 
         let active_toast_msg = state
@@ -687,12 +742,7 @@ impl OverlayGpuRenderer {
                 dc.Clear(Some(&rgba8_f(18, 24, 38, 1.0)));
             } else {
                 let dst = d2d_rect(0.0, 0.0, vwf, vhf);
-                let src = d2d_rect(
-                    0.0,
-                    0.0,
-                    vwf * self.base_scale_x,
-                    vhf * self.base_scale_y,
-                );
+                let src = d2d_rect(0.0, 0.0, vwf * self.base_scale_x, vhf * self.base_scale_y);
                 let bg_interp = if (self.base_scale_x - 1.0).abs() < 1e-4
                     && (self.base_scale_y - 1.0).abs() < 1e-4
                 {
@@ -788,6 +838,31 @@ impl OverlayGpuRenderer {
                         dc.PopAxisAlignedClip();
                     }
 
+                    if let (Some(st), Some((_, layout))) =
+                        (&gpu_scaled_text, &self.scaled_text_layout_cache)
+                    {
+                        let clip = d2d_rect(
+                            local.left as f32,
+                            local.top as f32,
+                            local.right as f32,
+                            local.bottom as f32,
+                        );
+                        dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                        set_dc_scale_around(&dc, st.lx, st.ly, st.total_scale);
+                        draw_text_layout_with_outline_d2d(
+                            &dc,
+                            &brush,
+                            layout,
+                            st.lx,
+                            st.ly,
+                            st.fg,
+                            st.outline,
+                            st.light_shadow,
+                        );
+                        reset_dc_transform(&dc);
+                        dc.PopAxisAlignedClip();
+                    }
+
                     // Stitched review scrollbar thumb.
                     if let Some(sv) = &state.stitched_view
                         && sv.max_scroll_y > 0.5
@@ -880,7 +955,7 @@ impl OverlayGpuRenderer {
                 }
             }
 
-            // 6. Canvas-native inline text editor (WYSIWYG cached text body + D2D chrome).
+            // 6. Canvas-native inline text editor (pure GPU DirectWrite vector draw + D2D chrome).
             if let Some(ed) = &state.inline_text {
                 draw_inline_text_d2d(
                     &dc,
@@ -888,11 +963,10 @@ impl OverlayGpuRenderer {
                     ed,
                     state.hovered_inline_border
                         || matches!(state.mode, InteractionMode::DraggingInlineText { .. }),
-                    self.inline_text_cache.as_ref().map(|(_, b)| b),
+                    self.inline_text_layout_cache.as_ref().map(|(_, l)| l),
                     ox,
                     oy,
                     s,
-                    interp,
                 );
             }
 
@@ -934,9 +1008,7 @@ impl OverlayGpuRenderer {
                         ToolbarAction::ScrollCapture => is_stitched,
                         _ => false,
                     };
-                    if !is_disabled
-                        && let Some(btn) = tb.buttons.iter().find(|b| b.action == act)
-                    {
+                    if !is_disabled && let Some(btn) = tb.buttons.iter().find(|b| b.action == act) {
                         let tip_rect = state
                             .compute_tooltip_rect(act.tooltip(), btn.rect, tb.scale)
                             .offset_by(-ox, -oy);
@@ -1059,7 +1131,8 @@ impl Drop for OverlayGpuRenderer {
         self.toolbar_cache = None;
         self.subbar_cache = None;
         self.font_dropdown_cache = None;
-        self.inline_text_cache = None;
+        self.inline_text_layout_cache = None;
+        self.scaled_text_layout_cache = None;
         self.text_formats.clear();
     }
 }
@@ -1125,7 +1198,13 @@ unsafe fn draw_pill_with_text_d2d(
         if let Some(bc) = border {
             brush.SetColor(&bc);
             dc.DrawRoundedRectangle(
-                &d2d_rrect(lx + 0.5, ly + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0), radius),
+                &d2d_rrect(
+                    lx + 0.5,
+                    ly + 0.5,
+                    (w - 1.0).max(1.0),
+                    (h - 1.0).max(1.0),
+                    radius,
+                ),
                 brush,
                 (1.0 * scale).max(1.0),
                 None,
@@ -1144,17 +1223,101 @@ unsafe fn draw_pill_with_text_d2d(
     }
 }
 
+fn extract_gpu_scaled_text_drag(
+    state: &OverlayState,
+) -> Option<(ScaledTextLayoutKey, String, GpuScaledTextParams)> {
+    let InteractionMode::DraggingAnnotationHandle {
+        index,
+        handle: AnnotationHandle::TextCorner(_),
+        orig:
+            Annotation::Text {
+                origin: orig_origin,
+                content: orig_content,
+                font_size: orig_fs,
+                bold: orig_bold,
+                italic: orig_italic,
+                color: orig_color,
+                outline: orig_outline,
+            },
+        ..
+    } = &state.mode
+    else {
+        return None;
+    };
+    if state.selected_index != Some(*index)
+        || state.inline_text.as_ref().and_then(|ed| ed.editing_index) == Some(*index)
+        || orig_content.trim().is_empty()
+    {
+        return None;
+    }
+    let Some(Annotation::Text {
+        origin: cur_origin,
+        font_size: cur_fs,
+        ..
+    }) = state.history.items().get(*index)
+    else {
+        return None;
+    };
+    let orig_fpx = orig_fs
+        .round()
+        .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32) as i32;
+    let orig_max_w = text_max_width_for_clip(*orig_origin, state.annotation_clip_rect());
+    let line_h = dwrite_measure_font_line_height(orig_fpx, *orig_bold, *orig_italic);
+    let (wrapped_orig, _, _) =
+        wrap_text_for_annotation(orig_content, orig_fpx, *orig_bold, *orig_italic, orig_max_w);
+    let view_scale = state.stitched_view.as_ref().map_or(1.0, |sv| sv.view_scale);
+    let total_scale = (*cur_fs / orig_fs.max(1.0)).clamp(0.1, 16.0) * view_scale;
+    let (lx, ly) = state.ann_to_local_f32(cur_origin.0, cur_origin.1);
+    let fg = rgba8_f(
+        orig_color.r,
+        orig_color.g,
+        orig_color.b,
+        f32::from(orig_color.a) / 255.0,
+    );
+    let outline = if *orig_outline {
+        let halo_r = if orig_fpx >= 30 { 2 } else { 1 };
+        let halo_color = if orig_color.is_very_light() {
+            rgba8_f(15, 23, 42, 235.0 / 255.0)
+        } else {
+            rgba8_f(255, 255, 255, 240.0 / 255.0)
+        };
+        Some((halo_color, halo_r))
+    } else {
+        None
+    };
+    let light_shadow = !*orig_outline && orig_color.is_very_light();
+
+    Some((
+        ScaledTextLayoutKey {
+            content: orig_content.clone(),
+            orig_fpx,
+            bold: *orig_bold,
+            italic: *orig_italic,
+            orig_max_width: orig_max_w,
+            line_h,
+        },
+        wrapped_orig,
+        GpuScaledTextParams {
+            lx,
+            ly,
+            total_scale,
+            fg,
+            outline,
+            light_shadow,
+        },
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_inline_text_d2d(
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     ed: &InlineTextEditor,
     drag_active: bool,
-    text_bitmap: Option<&ID2D1Bitmap1>,
+    text_layout: Option<&IDWriteTextLayout>,
     ox: i32,
     oy: i32,
     s: f32,
-    interp: D2D1_INTERPOLATION_MODE,
 ) {
     let lx = (ed.origin_x - ox) as f32;
     let ly = (ed.origin_y - oy) as f32;
@@ -1195,17 +1358,29 @@ unsafe fn draw_inline_text_d2d(
             }
         }
 
-        // 2. Cached WYSIWYG text body (matches committed `Annotation::Text` halo & kerning 100%).
-        if let Some(bmp) = text_bitmap {
-            let bmp_px = bmp.GetPixelSize();
-            let pad = if ed.font_px() >= 30 { 4.0 } else { 3.0 };
-            let dst = d2d_rect(
-                tx - pad,
-                ty - pad,
-                tx - pad + bmp_px.width as f32,
-                ty - pad + bmp_px.height as f32,
+        // 2. Pure GPU DirectWrite vector text body (shares `draw_text_layout_with_outline_d2d`
+        //    with offscreen PNG exports — supports color Emoji + live outline with 0 uploads).
+        if let Some(layout) = text_layout {
+            let fpx = ed.font_px();
+            let fg = rgba8_f(
+                ed.color.r,
+                ed.color.g,
+                ed.color.b,
+                f32::from(ed.color.a) / 255.0,
             );
-            dc.DrawBitmap(bmp, Some(&dst), 1.0, interp, None, None);
+            let outline = if ed.outline {
+                let halo_r = if fpx >= 30 { 2 } else { 1 };
+                let halo_color = if ed.color.is_very_light() {
+                    rgba8_f(15, 23, 42, 235.0 / 255.0)
+                } else {
+                    rgba8_f(255, 255, 255, 240.0 / 255.0)
+                };
+                Some((halo_color, halo_r))
+            } else {
+                None
+            };
+            let light_shadow = !ed.outline && ed.color.is_very_light();
+            draw_text_layout_with_outline_d2d(dc, brush, layout, tx, ty, fg, outline, light_shadow);
         }
 
         // 3. Active IME composition underline.
@@ -1482,7 +1657,10 @@ unsafe fn draw_selected_annotation_overlay_d2d(
         }
         unsafe {
             brush.SetColor(&shadow);
-            dc.FillEllipse(&d2d_ellipse(lx, ly + 0.75 * s, r + 0.8 * s, r + 0.8 * s), brush);
+            dc.FillEllipse(
+                &d2d_ellipse(lx, ly + 0.75 * s, r + 0.8 * s, r + 0.8 * s),
+                brush,
+            );
             let el = d2d_ellipse(lx, ly, r, r);
             brush.SetColor(&rgba8_f(255, 255, 255, 1.0));
             dc.FillEllipse(&el, brush);
@@ -1663,9 +1841,15 @@ unsafe fn draw_cursor_tool_preview_d2d(
                 dc.DrawEllipse(&el, brush, (1.25 * s).max(1.0), None);
                 if r >= 12.0 * s {
                     brush.SetColor(&rgba8_f(15, 23, 42, 165.0 / 255.0));
-                    dc.FillEllipse(&d2d_ellipse(cx, cy, (2.1 * s).max(2.0), (2.1 * s).max(2.0)), brush);
+                    dc.FillEllipse(
+                        &d2d_ellipse(cx, cy, (2.1 * s).max(2.0), (2.1 * s).max(2.0)),
+                        brush,
+                    );
                     brush.SetColor(&rgba8_f(255, 255, 255, 235.0 / 255.0));
-                    dc.FillEllipse(&d2d_ellipse(cx, cy, (1.15 * s).max(1.0), (1.15 * s).max(1.0)), brush);
+                    dc.FillEllipse(
+                        &d2d_ellipse(cx, cy, (1.15 * s).max(1.0), (1.15 * s).max(1.0)),
+                        brush,
+                    );
                 }
             }
             AnnotationTool::Eraser
@@ -1793,11 +1977,17 @@ unsafe fn draw_magnifier_d2d(
         brush.SetColor(&rgba8_f(15, 23, 42, 46.0 / 255.0));
         for col in 1..cols {
             let x_line = (gx0 + col as f32 * cell_w).round();
-            dc.FillRectangle(&d2d_rect(x_line, gy0, x_line + 1.0, gy0 + grid_h as f32), brush);
+            dc.FillRectangle(
+                &d2d_rect(x_line, gy0, x_line + 1.0, gy0 + grid_h as f32),
+                brush,
+            );
         }
         for row in 1..rows {
             let y_line = (gy0 + row as f32 * cell_h).round();
-            dc.FillRectangle(&d2d_rect(gx0, y_line, gx0 + grid_w as f32, y_line + 1.0), brush);
+            dc.FillRectangle(
+                &d2d_rect(gx0, y_line, gx0 + grid_w as f32, y_line + 1.0),
+                brush,
+            );
         }
 
         // Center pixel crosshair & crisp white box.

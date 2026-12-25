@@ -70,10 +70,11 @@ use super::icons::{
 use super::icons::{build_ellipse_path, build_rounded_rect_path};
 use super::overlay_render_d2d::{OverlayGpuRenderer, OverlayRenderError};
 use super::text_draft::{ImePreedit, TextDraft, WrappedTextLayout, utf16_index_to_utf8_byte};
+#[cfg(test)]
+use super::text_gdi::draw_edit_text_onto_pixmap_styled;
 use super::text_gdi::{
-    MAX_FONT_SIZE_PX, PaintQuality, TextColor, draw_edit_text_onto_pixmap_styled,
-    draw_text_onto_pixmap, measure_font_line_height_styled, measure_line_char_offsets_styled,
-    measure_text,
+    MAX_FONT_SIZE_PX, PaintQuality, TextColor, draw_text_onto_pixmap,
+    measure_font_line_height_styled, measure_line_char_offsets_styled, measure_text,
 };
 
 const OVERLAY_CLASS_NAME: &str = "LimesNativeScreenshotOverlayV1";
@@ -4010,88 +4011,6 @@ impl OverlayState {
         Some((dst_local, out))
     }
 
-    /// Rasterizes the active `InlineTextEditor` text body (including bold/italic/color/outline
-    /// halo or soft drop shadow for very light text) into a tiny premultiplied `Pixmap` for GPU
-    /// texture caching with exact WYSIWYG parity against committed `Annotation::Text`.
-    pub(super) fn render_inline_text_body_to_pixmap(&self) -> Option<(ScreenRect, Pixmap)> {
-        let ed = self.inline_text.as_ref()?;
-        let inner_h = ed.inner_viewport_height();
-        let scroll_y = ed.vertical_scroll_y();
-        let overflows = ed.layout.content_size().1 > inner_h;
-        let visible_text = inline_visible_text(ed, scroll_y, inner_h, overflows);
-        if visible_text.is_empty() {
-            return None;
-        }
-        let fpx = ed.font_px();
-        let pad = if fpx >= 30 { 4 } else { 3 };
-        let pm_w = (ed.width + pad * 2).max(1) as u32;
-        let pm_h = (inner_h + pad * 2).max(1) as u32;
-        let mut pixmap = Pixmap::new(pm_w, pm_h)?;
-
-        let outline_opt = if ed.outline {
-            let halo_r = if fpx >= 30 { 2 } else { 1 };
-            let halo_color = if ed.color.is_very_light() {
-                TextColor {
-                    r: 15,
-                    g: 23,
-                    b: 42,
-                    a: 235,
-                }
-            } else {
-                TextColor {
-                    r: 255,
-                    g: 255,
-                    b: 255,
-                    a: 240,
-                }
-            };
-            Some((halo_color, halo_r))
-        } else if ed.color.is_very_light() {
-            draw_edit_text_onto_pixmap_styled(
-                &mut pixmap,
-                &visible_text,
-                pad + 1,
-                pad + 1,
-                fpx,
-                ed.bold,
-                ed.italic,
-                TextColor {
-                    r: 15,
-                    g: 23,
-                    b: 42,
-                    a: 185,
-                },
-                None,
-                None,
-            );
-            None
-        } else {
-            None
-        };
-        draw_edit_text_onto_pixmap_styled(
-            &mut pixmap,
-            &visible_text,
-            pad,
-            pad,
-            fpx,
-            ed.bold,
-            ed.italic,
-            ed.color.to_text_color(),
-            outline_opt,
-            None,
-        );
-
-        let ox = self.capture.virtual_bounds.left;
-        let oy = self.capture.virtual_bounds.top;
-        let dst_local = ScreenRect::new(
-            ed.origin_x + TEXT_EDIT_MARGIN_X_PX - ox - pad,
-            ed.origin_y + TEXT_EDIT_PAD_Y_PX - oy - pad,
-            ed.origin_x + TEXT_EDIT_MARGIN_X_PX - ox - pad + pm_w as i32,
-            ed.origin_y + TEXT_EDIT_PAD_Y_PX - oy - pad + pm_h as i32,
-        );
-        Some((dst_local, pixmap))
-    }
-
     /// Places a new auto-incrementing number badge and records a single-click stamp so a
     /// follow-up double-click on an underlying `Text` annotation can roll it back cleanly.
     fn push_number_badge_at_click(
@@ -7938,6 +7857,7 @@ fn run_overlay_state_loop(
     state.gpu_renderer = Some(OverlayGpuRenderer::new(hwnd, &state.capture)?);
     if let Err(err) = state.render_gpu_with_recovery(0) {
         state.release_gpu_resources();
+        super::text_dwrite::release_thread_text_resources();
         return Err(err);
     }
     state.dirty = false;
@@ -7965,6 +7885,7 @@ fn run_overlay_state_loop(
     // Release GPU swap chain & caches explicitly before `_com` drops; `state` Drop also guarantees
     // GWLP_USERDATA cleanup and window destruction on every exit path.
     state.release_gpu_resources();
+    super::text_dwrite::release_thread_text_resources();
     Ok(state.outcome.take().unwrap_or(OverlayOutcome::Cancelled))
 }
 
@@ -10413,5 +10334,189 @@ mod tests {
                 .active_text_transform_hint(0, &state.history.items()[0])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn gpu_overlay_renders_inline_text_and_vector_scaled_text_corner_without_cpu_upload() {
+        let _com = ComApartmentGuard::init();
+        let class_w: Vec<u16> = OVERLAY_CLASS_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(std::ptr::null()) };
+        REGISTER_OVERLAY_CLASS.call_once(|| unsafe {
+            let wc = WNDCLASSW {
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(overlay_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_CROSS),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_w.as_ptr(),
+            };
+            RegisterClassW(&wc);
+        });
+
+        let mut state = Box::new(make_synthetic_overlay(vec![]));
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_w.as_ptr(),
+                class_w.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                800,
+                600,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        state.hwnd = hwnd;
+        let state_ptr = (&mut *state) as *mut OverlayState;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        }
+
+        state.gpu_renderer = Some(OverlayGpuRenderer::new(hwnd, &state.capture).expect("gpu init"));
+        let sel = ScreenRect::new(60, 60, 740, 500);
+        state.selection = Some(sel);
+        state.mode = InteractionMode::Ready;
+        state.active_tool = Some(AnnotationTool::Text);
+        state.recompute_bars();
+
+        // 1. Live inline text editor draws directly via IDWriteTextLayout on GPU (zero Pixmap).
+        let ed = InlineTextEditor::new(
+            None,
+            160,
+            140,
+            "GPU 矢量直绘 😀\n第二行测试",
+            ANNOTATION_PALETTE[0],
+            22.0,
+            22.0,
+            true,
+            true,
+            true,
+            Some(sel),
+            TEXT_MAX_WRAP_WIDTH_PX,
+            1.0,
+        );
+        state.inline_text = Some(ed);
+        state.render_gpu_with_recovery(0).expect("inline gpu frame");
+        assert_eq!(
+            state.gpu_renderer.as_ref().unwrap().text_cache_state(),
+            (true, false, false)
+        );
+
+        // Moving the inline text box reuses the cached IDWriteTextLayout cleanly.
+        if let Some(ed) = state.inline_text.as_mut() {
+            ed.origin_x += 24;
+            ed.origin_y += 18;
+        }
+        state
+            .render_gpu_with_recovery(0)
+            .expect("dragged inline gpu frame");
+        assert_eq!(
+            state.gpu_renderer.as_ref().unwrap().text_cache_state(),
+            (true, false, false)
+        );
+
+        // 2. Commit text and drag a TextCorner handle -> pure GPU vector scaling (live_ann_cache stays None).
+        state.commit_inline_text();
+        assert_eq!(state.history.items().len(), 1);
+        state.select_annotation(0);
+        let orig_text = state.history.items()[0].clone();
+        let before = state.history.snapshot();
+        state.mode = InteractionMode::DraggingAnnotationHandle {
+            index: 0,
+            handle: AnnotationHandle::TextCorner(ResizeHandle::SouthEast),
+            orig: orig_text.clone(),
+            before_snapshot: before,
+        };
+        for target_fs in [30.0_f32, 44.0, 26.0] {
+            if let Annotation::Text {
+                origin,
+                content,
+                color,
+                bold,
+                italic,
+                outline,
+                ..
+            } = orig_text.clone()
+            {
+                let _ = state.history.set_item_unrecorded(
+                    0,
+                    Annotation::Text {
+                        origin,
+                        content,
+                        color,
+                        font_size: target_fs,
+                        bold,
+                        italic,
+                        outline,
+                    },
+                );
+            }
+            state
+                .render_gpu_with_recovery(0)
+                .expect("vector scaled text corner gpu frame");
+            assert_eq!(
+                state.gpu_renderer.as_ref().unwrap().text_cache_state(),
+                (false, true, false)
+            );
+        }
+
+        // Release returns to exact selected layout and clears the transient scaled layout cache.
+        state.handle_left_button_up(400, 260);
+        state
+            .render_gpu_with_recovery(0)
+            .expect("post-release exact gpu frame");
+        assert_eq!(
+            state.gpu_renderer.as_ref().unwrap().text_cache_state(),
+            (false, false, true)
+        );
+
+        // First Escape deselects annotation -> live_ann_cache clears; second Escape exits cleanly.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                VK_ESCAPE as WPARAM,
+                0,
+            );
+        }
+        state
+            .render_gpu_with_recovery(0)
+            .expect("post-deselect gpu frame");
+        assert_eq!(
+            state.gpu_renderer.as_ref().unwrap().text_cache_state(),
+            (false, false, false)
+        );
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                VK_ESCAPE as WPARAM,
+                0,
+            );
+        }
+        assert!(state.gpu_renderer.is_none());
+        assert!(state.hwnd.is_null());
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        unsafe {
+            let _ = PeekMessageW(
+                &mut msg,
+                std::ptr::null_mut(),
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                PM_REMOVE,
+            );
+        }
     }
 }
