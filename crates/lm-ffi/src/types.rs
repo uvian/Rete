@@ -877,6 +877,9 @@ pub enum FfiCoreEvent {
         nic_count: u32,
     },
     ShareCabinetsUpdated,
+    EventsLagged {
+        skipped: u64,
+    },
 }
 
 #[uniffi::export(callback_interface)]

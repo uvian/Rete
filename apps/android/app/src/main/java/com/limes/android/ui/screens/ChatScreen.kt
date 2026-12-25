@@ -72,8 +72,12 @@ import androidx.compose.ui.unit.dp
 import com.limes.android.core.CardParser
 import com.limes.android.core.CollabCard
 import com.limes.android.core.FileUriHelper
+import com.limes.android.core.GroupFileMeta
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
+import com.limes.android.core.mergeConversationTransfers
+import com.limes.android.core.resolveMessageTransferView
+import com.limes.android.core.selectForwardableTransfer
 import com.limes.android.ffi.FfiCoreEvent
 import com.limes.android.ffi.FfiGroupDetail
 import com.limes.android.ffi.FfiGroupReadStatus
@@ -82,6 +86,7 @@ import com.limes.android.ffi.FfiMessageReaction
 import com.limes.android.ffi.FfiMessageStatus
 import com.limes.android.ffi.FfiMessageType
 import com.limes.android.ffi.FfiRouteKind
+import com.limes.android.ffi.FfiTransfer
 import com.limes.android.ffi.FfiTransferState
 import com.limes.android.ui.components.ErrorHumanizer
 import com.limes.android.ui.components.ImageViewerDialog
@@ -128,17 +133,32 @@ fun ChatScreen(
 
     val peersById = remember(uiState.peers) { uiState.peers.associateBy { it.userId } }
     val activePeer = peerUid?.let { peersById[it] }
-    val transfersByMsgId = remember(uiState.transfers) {
-        uiState.transfers.associateBy { it.msgId }
-    }
     val autoLimitBytes = remember(uiState.networkStatus) {
         (uiState.networkStatus?.androidAutoAcceptMaxMb ?: 20uL).toLong().coerceAtLeast(1L) * 1024L * 1024L
     }
 
     var messages by remember(convId) { mutableStateOf<List<FfiMessage>>(emptyList()) }
+    var convTransfers by remember(convId) { mutableStateOf<List<FfiTransfer>>(emptyList()) }
+    var convTransferLocalExists by remember(convId) { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var reactionsByMsgId by remember(convId) { mutableStateOf<Map<String, List<FfiMessageReaction>>>(emptyMap()) }
     var groupReadCountByMsgId by remember(convId) { mutableStateOf<Map<String, Int>>(emptyMap()) }
     var groupDetail by remember(convId) { mutableStateOf<FfiGroupDetail?>(null) }
+
+    val mergedTransfers = remember(convTransfers, uiState.transfers, convId) {
+        mergeConversationTransfers(convTransfers, uiState.transfers, convId)
+    }
+    val transfersByMsgId = remember(mergedTransfers) {
+        mergedTransfers.groupBy { it.msgId }
+    }
+    val transferLocalExistsById = remember(convTransferLocalExists, uiState.transferLocalExists, mergedTransfers) {
+        buildMap {
+            for (tr in mergedTransfers) {
+                val tid = tr.transferId
+                val liveExists = uiState.transferLocalExists[tid]
+                put(tid, liveExists ?: (convTransferLocalExists[tid] == true))
+            }
+        }
+    }
 
     var inputText by remember(convId) { mutableStateOf("") }
     var sendingText by remember(convId) { mutableStateOf(false) }
@@ -266,7 +286,17 @@ fun ChatScreen(
         }
     }
 
+    suspend fun refreshConvTransfers() {
+        val rows = ReteEngineHolder.listTransfersForConversation(convId)
+        val exists = withContext(Dispatchers.IO) {
+            rows.associate { it.transferId to FileUriHelper.localFileExists(it.localPath) }
+        }
+        convTransfers = rows
+        convTransferLocalExists = exists
+    }
+
     suspend fun performReload(markRead: Boolean) {
+        refreshConvTransfers()
         if (isViewingHistory) {
             // Keep jumped calendar window intact while refreshing group meta if needed.
             if (groupId != null) {
@@ -360,18 +390,17 @@ fun ChatScreen(
                 }
                 is FfiCoreEvent.GroupUpdated -> if (ev.groupId == groupId) requestReload(markRead = false)
                 is FfiCoreEvent.GroupAnnouncementUpdated -> if (ev.groupId == groupId) requestReload(markRead = false)
+                is FfiCoreEvent.SyncCompleted,
+                is FfiCoreEvent.EventsLagged,
+                -> requestReload(markRead = false)
                 is FfiCoreEvent.FileOfferPending,
                 is FfiCoreEvent.FileOfferDismissed,
                 is FfiCoreEvent.FileTransferCompleted,
                 is FfiCoreEvent.FileTransferFailed,
+                is FfiCoreEvent.FileTransferRejected,
                 -> {
                     ReteEngineHolder.refreshTransfersAsync()
-                    if (ev is FfiCoreEvent.FileOfferPending ||
-                        ev is FfiCoreEvent.FileOfferDismissed ||
-                        ev is FfiCoreEvent.FileTransferCompleted
-                    ) {
-                        requestReload(markRead = false)
-                    }
+                    requestReload(markRead = false)
                 }
                 else -> Unit
             }
@@ -457,7 +486,11 @@ fun ChatScreen(
             try {
                 action()
             } finally {
-                busyTransferIds = busyTransferIds - transferId
+                try {
+                    refreshConvTransfers()
+                } finally {
+                    busyTransferIds = busyTransferIds - transferId
+                }
             }
         }
     }
@@ -810,12 +843,17 @@ fun ChatScreen(
                         val senderName = if (isMine) "我" else peersById[msg.senderUid]?.let {
                             it.remark.ifBlank { it.displayName }
                         } ?: "同事"
-                        val transfer = transfersByMsgId[msg.msgId]
-                        val transferLocalExists = transfer?.let {
-                            uiState.transferLocalExists[it.transferId] == true
-                        } ?: false
-                        val isTransferPrompted = transfer != null && transfer.transferId in uiState.promptedTransferIds
-                        val isTransferDismissed = transfer != null && transfer.transferId in uiState.dismissedTransferIds
+                        val groupFileMeta = remember(msg.extraJson) {
+                            GroupFileMeta.parse(msg.extraJson)
+                        }
+                        val transferView = resolveMessageTransferView(
+                            transfers = transfersByMsgId[msg.msgId].orEmpty(),
+                            groupFileMeta = groupFileMeta,
+                            isMine = isMine,
+                            localExistsById = transferLocalExistsById,
+                            promptedTransferIds = uiState.promptedTransferIds,
+                            dismissedTransferIds = uiState.dismissedTransferIds,
+                        )
                         val quoted = msg.replyToId?.let { messagesById[it] }
                         val quotedSenderName = quoted?.let { q ->
                             if (q.senderUid == selfUid) "我" else peersById[q.senderUid]?.let {
@@ -824,7 +862,7 @@ fun ChatScreen(
                         }
                         val msgReactions = reactionsByMsgId[msg.msgId].orEmpty()
                         val groupTotal = groupDetail?.memberUserIds?.size?.minus(1)?.coerceAtLeast(0) ?: 0
-                        val isTransferBusy = transfer != null && transfer.transferId in busyTransferIds
+                        val isTransferBusy = transferView != null && transferView.actionTransferId in busyTransferIds
 
                         ChatMessageRow(
                             msg = msg,
@@ -840,10 +878,8 @@ fun ChatScreen(
                             isGroup = isGroup,
                             groupReadCount = groupReadCountByMsgId[msg.msgId] ?: 0,
                             groupTargetCount = groupTotal,
-                            transfer = transfer,
-                            transferLocalExists = transferLocalExists,
-                            isTransferPrompted = isTransferPrompted,
-                            isTransferDismissed = isTransferDismissed,
+                            transferView = transferView,
+                            groupFileMeta = groupFileMeta,
                             autoLimitBytes = autoLimitBytes,
                             isTransferBusy = isTransferBusy,
                             isCardBusy = msg.msgId in pendingCardMsgIds,
@@ -864,6 +900,7 @@ fun ChatScreen(
                                 FileUriHelper.openFileWithSystemApp(context, path)
                                     .onFailure { err ->
                                         ReteEngineHolder.refreshTransfersAsync()
+                                        requestReload(markRead = false)
                                         Toast.makeText(
                                             context,
                                             ErrorHumanizer.humanize(err, "无法打开文件"),
@@ -968,6 +1005,13 @@ fun ChatScreen(
                                     msgId = msg.msgId,
                                     action = { ReteEngineHolder.submitCardJielong(msg.msgId, entryText) },
                                     failFallback = "接龙失败，请重试",
+                                )
+                            },
+                            onCardClosePoll = {
+                                runCardAction(
+                                    msgId = msg.msgId,
+                                    action = { ReteEngineHolder.closePollCard(msg.msgId) },
+                                    failFallback = "截止失败，请重试",
                                 )
                             },
                             onRaffleAction = { mode ->
@@ -1115,16 +1159,20 @@ fun ChatScreen(
                     target.msgType == FfiMessageType.IMAGE ||
                         target.msgType == FfiMessageType.FILE ||
                         target.msgType == FfiMessageType.FOLDER -> {
-                        val tr = transfersByMsgId[target.msgId]
-                        val path = tr?.localPath?.takeIf { tr.state == FfiTransferState.DONE && it.isNotBlank() }
-                        val displayName = tr?.fileName.orEmpty().ifBlank { target.content }
+                        val doneCandidates = transfersByMsgId[target.msgId].orEmpty()
+                            .filter { it.state == FfiTransferState.DONE && it.localPath.isNotBlank() }
+                        val groupMeta = GroupFileMeta.parse(target.extraJson)
                         scope.launch {
-                            val exists = path != null && withContext(Dispatchers.IO) { File(path).isFile }
-                            if (path != null && exists) {
+                            val existsMap = withContext(Dispatchers.IO) {
+                                doneCandidates.associate { it.transferId to File(it.localPath).isFile }
+                            }
+                            val tr = selectForwardableTransfer(doneCandidates, existsMap, groupMeta)
+                            if (tr != null) {
+                                val displayName = tr.fileName.ifBlank { target.content }
                                 val tag = if (target.msgType == FfiMessageType.IMAGE) "[图片]" else "[文件]"
                                 forwardPayload = ForwardPayload(
                                     msg = target,
-                                    localFilePath = path,
+                                    localFilePath = tr.localPath,
                                     displayLabel = "$tag $displayName",
                                 )
                             } else {

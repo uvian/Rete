@@ -23,10 +23,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -38,6 +42,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -80,6 +85,7 @@ const val SELF_CONV_ID = "self"
 fun MessagesTabScreen(
     uiState: ReteUiState,
     onOpenChat: (convId: String, title: String) -> Unit,
+    onConversationDeleted: (convId: String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -89,6 +95,8 @@ fun MessagesTabScreen(
     var isSearching by remember { mutableStateOf(false) }
     var completedQuery by remember { mutableStateOf("") }
     var menuConv by remember { mutableStateOf<FfiConversation?>(null) }
+    var confirmClearConv by remember { mutableStateOf<FfiConversation?>(null) }
+    var confirmDeleteConv by remember { mutableStateOf<FfiConversation?>(null) }
     var actionBusy by remember { mutableStateOf(false) }
     val peersById = remember(uiState.peers) { uiState.peers.associateBy { it.userId } }
 
@@ -391,8 +399,146 @@ fun MessagesTabScreen(
                         }
                     },
                 )
+
+                HorizontalDivider(
+                    color = MaterialTheme.reteColors.subtleDivider,
+                    thickness = 0.5.dp,
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+
+                if (!isSelf) {
+                    ConversationMenuRow(
+                        icon = Icons.Rounded.VisibilityOff,
+                        label = "隐藏会话",
+                        enabled = !actionBusy,
+                        onClick = {
+                            actionBusy = true
+                            scope.launch {
+                                ReteEngineHolder.hideConversation(current.convId)
+                                    .onSuccess {
+                                        Toast.makeText(context, "已隐藏会话", Toast.LENGTH_SHORT).show()
+                                    }
+                                    .onFailure { err ->
+                                        Toast.makeText(
+                                            context,
+                                            ErrorHumanizer.humanize(err, "隐藏失败，请重试"),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                actionBusy = false
+                                menuConv = null
+                            }
+                        },
+                    )
+                }
+
+                ConversationMenuRow(
+                    icon = Icons.Rounded.DeleteSweep,
+                    label = "清空聊天记录",
+                    enabled = !actionBusy,
+                    onClick = {
+                        menuConv = null
+                        confirmClearConv = current
+                    },
+                )
+
+                if (!isSelf) {
+                    ConversationMenuRow(
+                        icon = Icons.Rounded.DeleteOutline,
+                        label = "删除会话",
+                        tint = MaterialTheme.reteColors.statusBusyText,
+                        enabled = !actionBusy,
+                        onClick = {
+                            menuConv = null
+                            confirmDeleteConv = current
+                        },
+                    )
+                }
             }
         }
+    }
+
+    confirmClearConv?.let { target ->
+        val targetTitle = resolveConvTitle(target, peersById)
+        AlertDialog(
+            onDismissRequest = { if (!actionBusy) confirmClearConv = null },
+            title = { Text("清空聊天记录") },
+            text = {
+                Text("确认清空「$targetTitle」中的所有聊天记录？此操作不可撤销，已保存至本机的文件不会被删除。")
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !actionBusy,
+                    onClick = {
+                        actionBusy = true
+                        scope.launch {
+                            ReteEngineHolder.clearConversationMessages(target.convId)
+                                .onSuccess { count ->
+                                    Toast.makeText(context, "已清空 $count 条消息", Toast.LENGTH_SHORT).show()
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        ErrorHumanizer.humanize(err, "清空失败，请重试"),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            actionBusy = false
+                            confirmClearConv = null
+                        }
+                    },
+                ) {
+                    Text("确认清空", color = MaterialTheme.reteColors.statusBusyText)
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !actionBusy, onClick = { confirmClearConv = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    confirmDeleteConv?.let { target ->
+        val targetTitle = resolveConvTitle(target, peersById)
+        AlertDialog(
+            onDismissRequest = { if (!actionBusy) confirmDeleteConv = null },
+            title = { Text("删除会话") },
+            text = {
+                Text("确认删除「$targetTitle」及其中全部聊天记录？此操作不可撤销。")
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !actionBusy,
+                    onClick = {
+                        actionBusy = true
+                        scope.launch {
+                            ReteEngineHolder.deleteConversation(target.convId)
+                                .onSuccess {
+                                    onConversationDeleted(target.convId)
+                                    Toast.makeText(context, "已删除会话", Toast.LENGTH_SHORT).show()
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        ErrorHumanizer.humanize(err, "删除失败，请重试"),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            actionBusy = false
+                            confirmDeleteConv = null
+                        }
+                    },
+                ) {
+                    Text("确认删除", color = MaterialTheme.reteColors.statusBusyText)
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !actionBusy, onClick = { confirmDeleteConv = null }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 }
 
@@ -401,6 +547,7 @@ private fun ConversationMenuRow(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     enabled: Boolean,
+    tint: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.onSurface,
     onClick: () -> Unit,
 ) {
     Row(
@@ -414,13 +561,13 @@ private fun ConversationMenuRow(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurface,
+            tint = tint,
             modifier = Modifier.size(21.dp),
         )
         Text(
             text = label,
             style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurface,
+            color = tint,
         )
     }
 }

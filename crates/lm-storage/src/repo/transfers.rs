@@ -153,6 +153,28 @@ pub fn list_file_transfers_for_conversation(
     collect_rows(stmt, params![conv_id], map_file_transfer)
 }
 
+/// Lists distinct outgoing `local_path` entries that must be protected from cache eviction
+/// regardless of `hidden_in_center`: active/paused sends, completed sends without a verified
+/// remote copy whose `updated_at >= cutoff_ms`, and failed sends whose `updated_at >= cutoff_ms`
+/// (allowing retries within the retention window without pinning stale failures forever).
+pub fn list_protected_outgoing_paths(
+    conn: &Connection,
+    cutoff_ms: i64,
+) -> Result<Vec<String>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT DISTINCT local_path
+         FROM file_transfers
+         WHERE direction = 'send'
+           AND local_path != ''
+           AND (
+               state IN ('pending_manual', 'queued', 'transferring', 'paused')
+               OR (state = 'done' AND has_remote_copy = 0 AND updated_at >= ?1)
+               OR (state = 'failed' AND updated_at >= ?1)
+           )",
+    )?;
+    collect_rows(stmt, params![cutoff_ms], |row| Ok(row.get(0)?))
+}
+
 pub fn list_file_transfers_by_state(
     conn: &Connection,
     states: &[TransferState],

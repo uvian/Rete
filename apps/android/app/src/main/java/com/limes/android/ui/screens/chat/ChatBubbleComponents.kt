@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -66,6 +67,8 @@ import com.limes.android.core.AndroidTransferCardKind
 import com.limes.android.core.CardParser
 import com.limes.android.core.CollabCard
 import com.limes.android.core.FileUriHelper
+import com.limes.android.core.GroupFileMeta
+import com.limes.android.core.ResolvedMessageTransfer
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.classifyAndroidTransferCard
 import com.limes.android.ffi.FfiMessage
@@ -73,7 +76,6 @@ import com.limes.android.ffi.FfiMessageReaction
 import com.limes.android.ffi.FfiMessageStatus
 import com.limes.android.ffi.FfiMessageType
 import com.limes.android.ffi.FfiPeerInfo
-import com.limes.android.ffi.FfiTransfer
 import com.limes.android.ffi.FfiTransferDirection
 import com.limes.android.ffi.FfiTransferState
 import com.limes.android.ui.components.AvatarBadge
@@ -109,10 +111,8 @@ internal fun ChatMessageRow(
     isGroup: Boolean,
     groupReadCount: Int,
     groupTargetCount: Int,
-    transfer: FfiTransfer?,
-    transferLocalExists: Boolean,
-    isTransferPrompted: Boolean,
-    isTransferDismissed: Boolean,
+    transferView: ResolvedMessageTransfer?,
+    groupFileMeta: GroupFileMeta?,
     autoLimitBytes: Long,
     isTransferBusy: Boolean,
     isCardBusy: Boolean,
@@ -133,6 +133,7 @@ internal fun ChatMessageRow(
     onCardAck: () -> Unit,
     onCardVote: (List<String>) -> Unit,
     onCardJielong: (String) -> Unit,
+    onCardClosePoll: () -> Unit,
     onRaffleAction: (mode: String) -> Unit,
     onRaffleHostDraw: (mode: String) -> Unit,
 ) {
@@ -264,15 +265,18 @@ internal fun ChatMessageRow(
                             PollOrJielongCardContent(
                                 msgId = msg.msgId,
                                 card = parsedCard,
+                                isHost = isMine,
                                 selfUid = selfUid,
                                 busy = isCardBusy,
                                 onVote = onCardVote,
                                 onJielong = onCardJielong,
+                                onClosePoll = onCardClosePoll,
                             )
                         }
 
                         parsedCard is CollabCard.Raffle -> {
                             RaffleCardContent(
+                                msgId = msg.msgId,
                                 card = parsedCard,
                                 isHost = isMine,
                                 selfUid = selfUid,
@@ -283,16 +287,16 @@ internal fun ChatMessageRow(
                             )
                         }
 
-                        (msg.msgType == FfiMessageType.IMAGE && transfer != null && transferLocalExists) ||
+                        (msg.msgType == FfiMessageType.IMAGE && transferView != null && transferView.localExists) ||
                             (msg.msgType == FfiMessageType.FILE &&
-                                transfer?.state == FfiTransferState.DONE &&
-                                transferLocalExists &&
-                                FileUriHelper.isImageFilename(transfer.fileName)) -> {
-                            val imgPath = transfer?.localPath?.takeIf { it.isNotBlank() }
+                                transferView?.displayState == FfiTransferState.DONE &&
+                                transferView.localExists &&
+                                FileUriHelper.isImageFilename(transferView.displayFileName)) -> {
+                            val imgPath = transferView?.primary?.localPath?.takeIf { it.isNotBlank() }
                             if (imgPath != null) {
                                 FileImageThumbnail(
                                     filePath = imgPath,
-                                    title = transfer.fileName,
+                                    title = transferView.displayFileName,
                                     onOpen = onOpenImage,
                                 )
                             } else {
@@ -318,10 +322,8 @@ internal fun ChatMessageRow(
                         msg.msgType == FfiMessageType.FILE || msg.msgType == FfiMessageType.FOLDER || msg.msgType == FfiMessageType.IMAGE -> {
                             FileBubbleCard(
                                 fallbackName = msg.content,
-                                transfer = transfer,
-                                localExists = transferLocalExists,
-                                isPrompted = isTransferPrompted,
-                                isDismissed = isTransferDismissed,
+                                transferView = transferView,
+                                groupFileMeta = groupFileMeta,
                                 autoLimitBytes = autoLimitBytes,
                                 busy = isTransferBusy,
                                 onOpen = onOpenFile,
@@ -441,10 +443,8 @@ internal fun ChatMessageRow(
 @Composable
 private fun FileBubbleCard(
     fallbackName: String,
-    transfer: FfiTransfer?,
-    localExists: Boolean,
-    isPrompted: Boolean,
-    isDismissed: Boolean,
+    transferView: ResolvedMessageTransfer?,
+    groupFileMeta: GroupFileMeta?,
     autoLimitBytes: Long,
     busy: Boolean,
     onOpen: (String) -> Unit,
@@ -454,16 +454,23 @@ private fun FileBubbleCard(
     onCancel: (String) -> Unit,
 ) {
     val colors = MaterialTheme.reteColors
-    val fileName = transfer?.fileName ?: fallbackName
-    val total = transfer?.totalSize?.toLong() ?: 0L
-    val transferred = transfer?.transferred?.toLong() ?: 0L
+    val transfer = transferView?.primary
+    val actionTransferId = transferView?.actionTransferId ?: transfer?.transferId
+    val effectiveState = transferView?.displayState
+    val localExists = transferView?.localExists == true
+    val isPrompted = transferView?.isPrompted == true
+    val isDismissed = transferView?.isDismissed == true
+    val fileName = transferView?.displayFileName ?: groupFileMeta?.fileName ?: fallbackName
+    val total = transferView?.displayTotalSize ?: groupFileMeta?.totalSize ?: 0L
+    val transferred = transferView?.displayTransferred ?: 0L
+    val itemCount = transferView?.itemCount ?: groupFileMeta?.entryCount ?: 1
     val progress = if (total > 0L) (transferred.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
     val isSend = transfer?.direction == FfiTransferDirection.SEND
-    val cardKind = if (transfer != null) {
+    val cardKind = if (transfer != null && effectiveState != null) {
         classifyAndroidTransferCard(
             isSend = isSend,
-            isDone = transfer.state == FfiTransferState.DONE,
-            isPendingManual = transfer.state == FfiTransferState.PENDING_MANUAL,
+            isDone = effectiveState == FfiTransferState.DONE,
+            isPendingManual = effectiveState == FfiTransferState.PENDING_MANUAL,
             localPath = transfer.localPath,
             localExists = localExists,
             isPrompted = isPrompted,
@@ -480,7 +487,7 @@ private fun FileBubbleCard(
                 enabled = transfer != null &&
                     localExists &&
                     transfer.localPath.isNotBlank() &&
-                    (isSend || transfer.state == FfiTransferState.DONE),
+                    (isSend || effectiveState == FfiTransferState.DONE),
             ) {
                 transfer?.localPath?.let(onOpen)
             },
@@ -507,8 +514,14 @@ private fun FileBubbleCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val metaSubtitle = when {
+                    itemCount > 1 && total > 0L -> "$itemCount 个文件 · ${formatBytes(total)}"
+                    itemCount > 1 -> "$itemCount 个文件"
+                    total > 0L -> formatBytes(total)
+                    else -> "文件"
+                }
                 Text(
-                    text = if (total > 0L) formatBytes(total) else "文件",
+                    text = metaSubtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -516,7 +529,7 @@ private fun FileBubbleCard(
         }
 
         when {
-            transfer == null -> Unit
+            transfer == null || effectiveState == null -> Unit
 
             cardKind == AndroidTransferCardKind.LOCAL_READY -> {
                 Row(
@@ -545,7 +558,7 @@ private fun FileBubbleCard(
                 )
                 Button(
                     enabled = !busy,
-                    onClick = { onPull(transfer.transferId) },
+                    onClick = { actionTransferId?.let(onPull) },
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     modifier = Modifier.height(34.dp),
                 ) {
@@ -563,7 +576,7 @@ private fun FileBubbleCard(
                 )
                 Button(
                     enabled = !busy,
-                    onClick = { onPull(transfer.transferId) },
+                    onClick = { actionTransferId?.let(onPull) },
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     modifier = Modifier.height(34.dp),
                 ) {
@@ -581,7 +594,7 @@ private fun FileBubbleCard(
                 )
                 Button(
                     enabled = !busy,
-                    onClick = { onPull(transfer.transferId) },
+                    onClick = { actionTransferId?.let(onPull) },
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     modifier = Modifier.height(34.dp),
                 ) {
@@ -591,7 +604,7 @@ private fun FileBubbleCard(
                 }
             }
 
-            transfer.state == FfiTransferState.QUEUED || transfer.state == FfiTransferState.TRANSFERRING -> {
+            effectiveState == FfiTransferState.QUEUED || effectiveState == FfiTransferState.TRANSFERRING -> {
                 LinearProgressIndicator(
                     progress = { progress },
                     modifier = Modifier
@@ -616,7 +629,7 @@ private fun FileBubbleCard(
                     )
                     IconButton(
                         enabled = !busy,
-                        onClick = { onPause(transfer.transferId) },
+                        onClick = { actionTransferId?.let(onPause) },
                         modifier = Modifier.size(36.dp),
                     ) {
                         Icon(
@@ -628,7 +641,7 @@ private fun FileBubbleCard(
                     }
                     IconButton(
                         enabled = !busy,
-                        onClick = { onCancel(transfer.transferId) },
+                        onClick = { actionTransferId?.let(onCancel) },
                         modifier = Modifier.size(36.dp),
                     ) {
                         Icon(
@@ -641,33 +654,33 @@ private fun FileBubbleCard(
                 }
             }
 
-            transfer.state == FfiTransferState.PAUSED || transfer.state == FfiTransferState.FAILED -> {
+            effectiveState == FfiTransferState.PAUSED || effectiveState == FfiTransferState.FAILED -> {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = if (transfer.state == FfiTransferState.PAUSED) "已暂停，可断点续传" else "传输中断",
+                        text = if (effectiveState == FfiTransferState.PAUSED) "已暂停，可断点续传" else "传输中断",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (transfer.state == FfiTransferState.PAUSED) colors.statusAwayText else colors.statusBusyText,
+                        color = if (effectiveState == FfiTransferState.PAUSED) colors.statusAwayText else colors.statusBusyText,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(
                         enabled = !busy,
-                        onClick = { onResume(transfer.transferId) },
+                        onClick = { actionTransferId?.let(onResume) },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     ) {
                         Icon(
-                            imageVector = if (transfer.state == FfiTransferState.PAUSED) Icons.Rounded.PlayArrow else Icons.Rounded.Refresh,
+                            imageVector = if (effectiveState == FfiTransferState.PAUSED) Icons.Rounded.PlayArrow else Icons.Rounded.Refresh,
                             contentDescription = null,
                             modifier = Modifier.size(15.dp),
                         )
                         Spacer(modifier = Modifier.width(3.dp))
                         Text(
-                            text = if (transfer.state == FfiTransferState.PAUSED) "继续" else "重试",
+                            text = if (effectiveState == FfiTransferState.PAUSED) "继续" else "重试",
                             style = MaterialTheme.typography.labelSmall,
                             maxLines = 1,
                         )
@@ -675,7 +688,7 @@ private fun FileBubbleCard(
                 }
             }
 
-            transfer.state == FfiTransferState.DONE -> {
+            effectiveState == FfiTransferState.DONE -> {
                 Text(
                     text = if (isSend) "已发送 · 本地文件已移除" else "已完成",
                     style = MaterialTheme.typography.labelSmall,
@@ -683,7 +696,7 @@ private fun FileBubbleCard(
                 )
             }
 
-            transfer.state == FfiTransferState.CANCELED -> {
+            effectiveState == FfiTransferState.CANCELED -> {
                 Text("已取消", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
 
@@ -877,10 +890,12 @@ private fun AckNoticeCardContent(
 private fun PollOrJielongCardContent(
     msgId: String,
     card: CollabCard.Poll,
+    isHost: Boolean,
     selfUid: String,
     busy: Boolean,
     onVote: (List<String>) -> Unit,
     onJielong: (String) -> Unit,
+    onClosePoll: () -> Unit,
 ) {
     var jielongInput by remember(msgId) { mutableStateOf(card.entriesByUser[selfUid].orEmpty()) }
     var showAllEntries by remember(msgId) { mutableStateOf(false) }
@@ -932,6 +947,21 @@ private fun PollOrJielongCardContent(
                     ) { Text(if (busy) "提交中" else "提交", maxLines = 1) }
                 }
             }
+            if (isHost && !card.closed) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = onClosePoll,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp),
+                    ) {
+                        Text("截止接龙", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                    }
+                }
+            }
         } else {
             val isMulti = card.mode == "multi"
             card.options.forEach { opt ->
@@ -975,11 +1005,28 @@ private fun PollOrJielongCardContent(
                     }
                 }
             }
-            Text(
-                text = "共 ${card.votesByUser.size} 人参与" + if (isMulti) " · 多选" else " · 单选",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "共 ${card.votesByUser.size} 人参与" + if (isMulti) " · 多选" else " · 单选",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isHost && !card.closed) {
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = onClosePoll,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp),
+                    ) {
+                        Text("截止投票", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                    }
+                }
+            }
         }
         if (card.closed) {
             Text("已截止", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -989,6 +1036,7 @@ private fun PollOrJielongCardContent(
 
 @Composable
 private fun RaffleCardContent(
+    msgId: String,
     card: CollabCard.Raffle,
     isHost: Boolean,
     selfUid: String,
@@ -1052,6 +1100,119 @@ private fun RaffleCardContent(
                             text = "$who：$lot",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            } else if (!isBlindBox && card.computedOutcome != null) {
+                val outcome = card.computedOutcome
+                val colors = MaterialTheme.reteColors
+                var showAllOrder by remember(msgId) { mutableStateOf(false) }
+                fun displayUser(uid: String): String =
+                    if (uid == selfUid) "我" else peersById[uid]?.let { it.remark.ifBlank { it.displayName } } ?: uid.take(6)
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    when (card.subMode) {
+                        "order" -> {
+                            val orderList = outcome.shuffledUids.ifEmpty { outcome.winners }
+                            val visible = if (showAllOrder) orderList else orderList.take(12)
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Text(
+                                        text = "随机排序结果",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    visible.forEachIndexed { idx, uid ->
+                                        Text(
+                                            text = "${idx + 1}. ${displayUser(uid)}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                    if (orderList.size > 12) {
+                                        Text(
+                                            text = if (showAllOrder) "收起" else "展开其余 ${orderList.size - 12} 人",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.clickable { showAllOrder = !showAllOrder },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        "group" -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                outcome.groups.forEachIndexed { idx, team ->
+                                    val memberText = team.joinToString("、") { displayUser(it) }
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = "第 ${idx + 1} 组：$memberText",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        else -> {
+                            val winnersText = outcome.winners.joinToString("、") { displayUser(it) }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = "中签结果",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.brandText,
+                                    )
+                                    Text(
+                                        text = winnersText.ifBlank { "无中签记录" },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        val badgeColor = if (outcome.verified) colors.statusOnlineText else colors.statusBusyText
+                        Icon(
+                            imageVector = if (outcome.verified) Icons.Rounded.Verified else Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = badgeColor,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        val seedSuffix = if (outcome.seedShort.isNotBlank()) " · #${outcome.seedShort}" else ""
+                        Text(
+                            text = "${if (outcome.verified) "已验真" else "待核验"}$seedSuffix",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = badgeColor,
                         )
                     }
                 }

@@ -907,6 +907,18 @@ internal open class UniffiVTableCallbackInterfaceCoreEventListener(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -945,14 +957,20 @@ internal interface UniffiLib : Library {
     ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_clear_avatar(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_lm_ffi_fn_method_retemobileengine_clear_conversation_messages(`ptr`: Pointer,`convId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Int
     fun uniffi_lm_ffi_fn_method_retemobileengine_clear_event_listener(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_lm_ffi_fn_method_retemobileengine_clear_transfer_records(`ptr`: Pointer,`scope`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
+    fun uniffi_lm_ffi_fn_method_retemobileengine_close_poll_card(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_confirm_pairing(`ptr`: Pointer,`payload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_create_group(`ptr`: Pointer,`name`: RustBuffer.ByValue,`memberUserIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_delete_conversation(`ptr`: Pointer,`convId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_delete_draft(`ptr`: Pointer,`convId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_delete_message(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -987,6 +1005,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_get_self_profile(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_hide_conversation(`ptr`: Pointer,`convId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_is_running(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_join_signup_raffle(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1005,9 +1025,13 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_list_peers(`ptr`: Pointer,`includeBlocked`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_list_protected_outgoing_paths(`ptr`: Pointer,`retentionDays`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_list_remote_share_cabinets(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_list_transfers(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_list_transfers_for_conversation(`ptr`: Pointer,`convId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_lock_app(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1235,13 +1259,19 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_clear_avatar(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_clear_conversation_messages(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_clear_event_listener(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_clear_transfer_records(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_close_poll_card(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_confirm_pairing(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_create_group(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_delete_conversation(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_delete_draft(
     ): Short
@@ -1277,6 +1307,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_get_self_profile(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_hide_conversation(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_is_running(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_join_signup_raffle(
@@ -1295,9 +1327,13 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_list_peers(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_list_protected_outgoing_paths(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_list_remote_share_cabinets(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_list_transfers(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_list_transfers_for_conversation(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_lock_app(
     ): Short
@@ -1435,16 +1471,25 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_clear_avatar() != 7917.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_clear_conversation_messages() != 26652.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_clear_event_listener() != 25944.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_clear_transfer_records() != 41649.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_close_poll_card() != 52058.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_confirm_pairing() != 27085.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_create_group() != 50990.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_delete_conversation() != 45896.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_delete_draft() != 13866.toShort()) {
@@ -1498,6 +1543,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_get_self_profile() != 26207.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_hide_conversation() != 64494.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_is_running() != 40671.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1525,10 +1573,16 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_list_peers() != 2701.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_list_protected_outgoing_paths() != 59400.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_list_remote_share_cabinets() != 53329.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_list_transfers() != 30290.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_list_transfers_for_conversation() != 50589.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_lock_app() != 65398.toShort()) {
@@ -1594,7 +1648,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_blind_box_raffle_card() != 27937.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_file() != 55563.toShort()) {
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_file() != 36305.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_nudge() != 56898.toShort()) {
@@ -2149,6 +2203,8 @@ public interface ReteMobileEngineInterface {
     
     fun `clearAvatar`()
     
+    fun `clearConversationMessages`(`convId`: kotlin.String): kotlin.UInt
+    
     /**
      * Clears the registered event listener (e.g., when tearing down callbacks).
      */
@@ -2156,9 +2212,13 @@ public interface ReteMobileEngineInterface {
     
     fun `clearTransferRecords`(`scope`: FfiTransferCleanupScope): kotlin.UInt
     
+    fun `closePollCard`(`msgId`: kotlin.String): kotlin.String
+    
     fun `confirmPairing`(`payload`: kotlin.String): FfiPairingResult
     
     fun `createGroup`(`name`: kotlin.String, `memberUserIds`: List<kotlin.String>): FfiGroupDetail
+    
+    fun `deleteConversation`(`convId`: kotlin.String): kotlin.Boolean
     
     fun `deleteDraft`(`convId`: kotlin.String): kotlin.Boolean
     
@@ -2201,6 +2261,8 @@ public interface ReteMobileEngineInterface {
     
     fun `getSelfProfile`(): FfiSelfProfile
     
+    fun `hideConversation`(`convId`: kotlin.String): kotlin.Boolean
+    
     /**
      * Returns whether the core engine is currently running.
      */
@@ -2222,9 +2284,21 @@ public interface ReteMobileEngineInterface {
     
     fun `listPeers`(`includeBlocked`: kotlin.Boolean): List<FfiPeerInfo>
     
+    /**
+     * Lists distinct outgoing `local_path` entries protected from cache eviction (ignoring
+     * `hidden_in_center`) within `retention_days` (clamped to at least 1 day).
+     */
+    fun `listProtectedOutgoingPaths`(`retentionDays`: kotlin.UInt): List<kotlin.String>
+    
     fun `listRemoteShareCabinets`(): List<FfiRemoteShareCabinet>
     
     fun `listTransfers`(): List<FfiTransfer>
+    
+    /**
+     * Lists every file transfer row belonging to `conv_id`, ignoring `hidden_in_center`, so chat
+     * image/file bubbles stay functional after Transfer Center history is cleared.
+     */
+    fun `listTransfersForConversation`(`convId`: kotlin.String): List<FfiTransfer>
     
     fun `lockApp`()
     
@@ -2282,7 +2356,8 @@ public interface ReteMobileEngineInterface {
     
     /**
      * Enqueues a file located at a real filesystem path (copied from Android `ContentResolver`
-     * into app cache dir by Kotlin) to `self` or `dm:<user_id_hex>`.
+     * into app cache dir by Kotlin) to `self`, `dm:<user_id_hex>`, or `grp:<group_id>`.
+     * When `self` has no online peer devices, falls back to local-only self file recording.
      */
     fun `sendFile`(`convId`: kotlin.String, `filePath`: kotlin.String): FfiQueuedTransfer
     
@@ -2540,6 +2615,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    @Throws(FfiException::class)override fun `clearConversationMessages`(`convId`: kotlin.String): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_clear_conversation_messages(
+        it, FfiConverterString.lower(`convId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     /**
      * Clears the registered event listener (e.g., when tearing down callbacks).
      */override fun `clearEventListener`()
@@ -2567,6 +2655,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    @Throws(FfiException::class)override fun `closePollCard`(`msgId`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_close_poll_card(
+        it, FfiConverterString.lower(`msgId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `confirmPairing`(`payload`: kotlin.String): FfiPairingResult {
             return FfiConverterTypeFfiPairingResult.lift(
     callWithPointer {
@@ -2586,6 +2687,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_create_group(
         it, FfiConverterString.lower(`name`),FfiConverterSequenceString.lower(`memberUserIds`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `deleteConversation`(`convId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_delete_conversation(
+        it, FfiConverterString.lower(`convId`),_status)
 }
     }
     )
@@ -2821,6 +2935,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    @Throws(FfiException::class)override fun `hideConversation`(`convId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_hide_conversation(
+        it, FfiConverterString.lower(`convId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     /**
      * Returns whether the core engine is currently running.
      */override fun `isRunning`(): kotlin.Boolean {
@@ -2940,6 +3067,23 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    /**
+     * Lists distinct outgoing `local_path` entries protected from cache eviction (ignoring
+     * `hidden_in_center`) within `retention_days` (clamped to at least 1 day).
+     */
+    @Throws(FfiException::class)override fun `listProtectedOutgoingPaths`(`retentionDays`: kotlin.UInt): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_list_protected_outgoing_paths(
+        it, FfiConverterUInt.lower(`retentionDays`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `listRemoteShareCabinets`(): List<FfiRemoteShareCabinet> {
             return FfiConverterSequenceTypeFfiRemoteShareCabinet.lift(
     callWithPointer {
@@ -2959,6 +3103,23 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_list_transfers(
         it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Lists every file transfer row belonging to `conv_id`, ignoring `hidden_in_center`, so chat
+     * image/file bubbles stay functional after Transfer Center history is cleared.
+     */
+    @Throws(FfiException::class)override fun `listTransfersForConversation`(`convId`: kotlin.String): List<FfiTransfer> {
+            return FfiConverterSequenceTypeFfiTransfer.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_list_transfers_for_conversation(
+        it, FfiConverterString.lower(`convId`),_status)
 }
     }
     )
@@ -3248,7 +3409,8 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
     /**
      * Enqueues a file located at a real filesystem path (copied from Android `ContentResolver`
-     * into app cache dir by Kotlin) to `self` or `dm:<user_id_hex>`.
+     * into app cache dir by Kotlin) to `self`, `dm:<user_id_hex>`, or `grp:<group_id>`.
+     * When `self` has no online peer devices, falls back to local-only self file recording.
      */
     @Throws(FfiException::class)override fun `sendFile`(`convId`: kotlin.String, `filePath`: kotlin.String): FfiQueuedTransfer {
             return FfiConverterTypeFfiQueuedTransfer.lift(
@@ -5494,6 +5656,11 @@ sealed class FfiCoreEvent {
     object ShareCabinetsUpdated : FfiCoreEvent()
     
     
+    data class EventsLagged(
+        val `skipped`: kotlin.ULong) : FfiCoreEvent() {
+        companion object
+    }
+    
 
     
     companion object
@@ -5656,6 +5823,9 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 FfiConverterUInt.read(buf),
                 )
             27 -> FfiCoreEvent.ShareCabinetsUpdated
+            28 -> FfiCoreEvent.EventsLagged(
+                FfiConverterULong.read(buf),
+                )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
     }
@@ -5921,6 +6091,13 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 4UL
             )
         }
+        is FfiCoreEvent.EventsLagged -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterULong.allocationSize(value.`skipped`)
+            )
+        }
     }
 
     override fun write(value: FfiCoreEvent, buf: ByteBuffer) {
@@ -6129,6 +6306,11 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
             }
             is FfiCoreEvent.ShareCabinetsUpdated -> {
                 buf.putInt(27)
+                Unit
+            }
+            is FfiCoreEvent.EventsLagged -> {
+                buf.putInt(28)
+                FfiConverterULong.write(value.`skipped`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }

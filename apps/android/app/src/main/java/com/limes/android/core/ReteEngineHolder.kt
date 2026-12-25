@@ -286,6 +286,14 @@ object ReteEngineHolder {
                     refreshCoordinator.requestSnapshot(immediate = false)
                 }
 
+                is FfiCoreEvent.EventsLagged -> {
+                    Log.w(
+                        TAG,
+                        "Core event stream lagged; skipped=${event.skipped}, scheduling full refresh",
+                    )
+                    refreshCoordinator.requestSnapshot(immediate = false)
+                }
+
                 is FfiCoreEvent.ClipboardTextReceived -> Unit
 
                 is FfiCoreEvent.AppLockChanged -> {
@@ -382,7 +390,7 @@ object ReteEngineHolder {
                     registerNetworkCallback(appContext)
                     pushActiveWifiHint()
                     refreshCoordinator.awaitSnapshotNow()
-                    if (transfersLoadedFromCore.get() && cachePrunedThisStart.compareAndSet(false, true)) {
+                    if (cachePrunedThisStart.compareAndSet(false, true)) {
                         pruneOutgoingCacheSafely(appContext)
                     }
                     _uiState.update {
@@ -507,6 +515,15 @@ object ReteEngineHolder {
             if (query.isBlank()) return@withContext emptyList()
             runCatching { active.searchMessages(query.trim(), null, 80u) }.getOrDefault(emptyList())
         }
+
+    suspend fun listTransfersForConversation(convId: String): List<FfiTransfer> =
+        withContext(Dispatchers.IO) {
+            val active = engine ?: return@withContext emptyList()
+            runCatching { active.listTransfersForConversation(convId) }.getOrDefault(emptyList())
+        }
+
+    suspend fun listProtectedOutgoingPaths(retentionDays: UInt = 7u): Result<List<String>> =
+        ioCall { it.listProtectedOutgoingPaths(retentionDays) }
 
     suspend fun acceptIncomingFile(transferId: String, saveDir: String? = null): Result<Unit> =
         ioCall {
@@ -662,6 +679,29 @@ object ReteEngineHolder {
             ok
         }
 
+    suspend fun hideConversation(convId: String): Result<Boolean> =
+        ioCall {
+            val ok = it.hideConversation(convId)
+            refreshConversations()
+            ok
+        }
+
+    suspend fun clearConversationMessages(convId: String): Result<UInt> =
+        ioCall {
+            val removed = it.clearConversationMessages(convId)
+            refreshConversations()
+            refreshTransfers()
+            removed
+        }
+
+    suspend fun deleteConversation(convId: String): Result<Boolean> =
+        ioCall {
+            val ok = it.deleteConversation(convId)
+            refreshConversations()
+            refreshTransfers()
+            ok
+        }
+
     suspend fun createGroup(name: String, memberUserIds: List<String>): Result<FfiGroupDetail> =
         ioCall {
             val detail = it.createGroup(name, memberUserIds)
@@ -724,6 +764,9 @@ object ReteEngineHolder {
 
     suspend fun submitCardJielong(msgId: String, text: String): Result<String> =
         ioCall { it.submitCardJielong(msgId, text) }
+
+    suspend fun closePollCard(msgId: String): Result<String> =
+        ioCall { it.closePollCard(msgId) }
 
     suspend fun sendAckNotice(
         convId: String,
@@ -1230,11 +1273,17 @@ object ReteEngineHolder {
         }
     }
 
-    private fun pruneOutgoingCacheSafely(appContext: Context) {
-        val protectedPaths = collectProtectedPathsForTransfers(
-            transfers = _uiState.value.transfers,
-            nowMs = System.currentTimeMillis(),
-        )
+    private suspend fun pruneOutgoingCacheSafely(appContext: Context) {
+        val active = engine ?: return
+        val protectedPaths = listProtectedOutgoingPaths(retentionDays = 7u)
+            .getOrElse { err ->
+                Log.w(TAG, "Skipping outgoing cache prune because protected path query failed", err)
+                cachePrunedThisStart.set(false)
+                return
+            }
+            .toSet()
+        // Bail out if engine shut down concurrently during the query.
+        if (engine !== active) return
         val removed = FileUriHelper.pruneOutgoingCache(appContext, protectedPaths)
         if (removed > 0) {
             Log.i(TAG, "Pruned $removed expired/over-quota outgoing cache file(s)")

@@ -434,6 +434,18 @@ fun TransfersTabScreen(uiState: ReteUiState) {
                                     }
                             }
                         },
+                        onReject = {
+                            runGuarded(transfer.transferId) {
+                                ReteEngineHolder.rejectIncomingFile(transfer.transferId)
+                                    .onFailure { err ->
+                                        Toast.makeText(
+                                            context,
+                                            ErrorHumanizer.humanize(err, "忽略失败，请重试"),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                            }
+                        },
                         onCancel = {
                             runGuarded(transfer.transferId) {
                                 ReteEngineHolder.cancelTransfer(transfer.transferId)
@@ -560,6 +572,7 @@ private fun TransferRecordCard(
     onAcceptPull: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
+    onReject: () -> Unit,
     onCancel: () -> Unit,
     onOpen: () -> Unit,
     onDeleteRecord: () -> Unit,
@@ -739,7 +752,7 @@ private fun TransferRecordCard(
                 ) {
                     when {
                         cardKind == AndroidTransferCardKind.ASK_OFFER -> {
-                            TextButton(enabled = !isBusy, onClick = onCancel) {
+                            TextButton(enabled = !isBusy, onClick = onReject) {
                                 Text("忽略", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Spacer(modifier = Modifier.width(4.dp))

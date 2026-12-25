@@ -79,6 +79,217 @@ internal fun buildTransferLocalExistsMap(
     tr.transferId to FileUriHelper.localFileExists(tr.localPath)
 }
 
+internal data class ResolvedMessageTransfer(
+    val primary: FfiTransfer,
+    val actionTransferId: String,
+    val displayFileName: String,
+    val displayTotalSize: Long,
+    val displayTransferred: Long,
+    val displayState: FfiTransferState,
+    val localExists: Boolean,
+    val isPrompted: Boolean,
+    val isDismissed: Boolean,
+    val itemCount: Int,
+)
+
+/**
+ * Merges conversation-scoped transfer rows (unfiltered by `hidden_in_center`) with real-time
+ * progress/state entries from Transfer Center (`liveTransfers`).
+ */
+internal fun mergeConversationTransfers(
+    convTransfers: List<FfiTransfer>,
+    liveTransfers: List<FfiTransfer>,
+    convId: String,
+): List<FfiTransfer> {
+    val liveById = liveTransfers.associateBy { it.transferId }
+    val merged = LinkedHashMap<String, FfiTransfer>(convTransfers.size + liveTransfers.size)
+    for (base in convTransfers) {
+        val live = liveById[base.transferId]
+        merged[base.transferId] = if (live != null) {
+            base.copy(
+                transferred = live.transferred,
+                totalSize = if (live.totalSize > 0uL) live.totalSize else base.totalSize,
+                state = live.state,
+                localPath = live.localPath.ifBlank { base.localPath },
+                hasRemoteCopy = live.hasRemoteCopy || base.hasRemoteCopy,
+                updatedAtMs = maxOf(base.updatedAtMs, live.updatedAtMs),
+            )
+        } else {
+            base
+        }
+    }
+    for (live in liveTransfers) {
+        if (live.convId == convId && live.transferId !in merged) {
+            merged[live.transferId] = live
+        }
+    }
+    return merged.values.toList()
+}
+
+private fun aggregateTransferState(states: List<FfiTransferState>): FfiTransferState = when {
+    states.any { it == FfiTransferState.TRANSFERRING } -> FfiTransferState.TRANSFERRING
+    states.any { it == FfiTransferState.QUEUED } -> FfiTransferState.QUEUED
+    states.any { it == FfiTransferState.PAUSED } -> FfiTransferState.PAUSED
+    states.any { it == FfiTransferState.PENDING_MANUAL } -> FfiTransferState.PENDING_MANUAL
+    states.any { it == FfiTransferState.FAILED } -> FfiTransferState.FAILED
+    states.any { it == FfiTransferState.DONE } -> FfiTransferState.DONE
+    else -> FfiTransferState.CANCELED
+}
+
+/**
+ * Deterministically aggregates one or more `file_transfers` rows belonging to the same message
+ * (e.g. group fanout across multiple recipients or a group folder with multiple files) into a
+ * single chat bubble display view.
+ */
+internal fun resolveMessageTransferView(
+    transfers: List<FfiTransfer>,
+    groupFileMeta: GroupFileMeta?,
+    isMine: Boolean,
+    localExistsById: Map<String, Boolean>,
+    promptedTransferIds: Set<String> = emptySet(),
+    dismissedTransferIds: Set<String> = emptySet(),
+): ResolvedMessageTransfer? {
+    if (transfers.isEmpty()) return null
+
+    val sendRows = transfers.filter { it.direction == FfiTransferDirection.SEND }
+    val recvRows = transfers.filter { it.direction == FfiTransferDirection.RECV }
+    val pool = if (isMine) {
+        if (sendRows.isNotEmpty()) sendRows else transfers
+    } else {
+        if (recvRows.isNotEmpty()) recvRows else transfers
+    }
+
+    val distinctFileKeys = pool.map { "${it.relPath}|${it.fileName}" }.toSet()
+    val isMultiFile = (groupFileMeta?.entryCount ?: 0) > 1 || distinctFileKeys.size > 1
+    val metaTid = groupFileMeta?.transferId
+
+    val primary = if (isMine) {
+        val metaLocal = metaTid?.let { tid ->
+            pool.firstOrNull {
+                it.transferId == tid && it.localPath.isNotBlank() && localExistsById[it.transferId] == true
+            }
+        }
+        metaLocal
+            ?: pool.firstOrNull {
+                it.direction == FfiTransferDirection.SEND &&
+                    it.localPath.isNotBlank() &&
+                    localExistsById[it.transferId] == true
+            }
+            ?: metaTid?.let { tid -> pool.firstOrNull { it.transferId == tid } }
+            ?: pool.firstOrNull { it.direction == FfiTransferDirection.SEND && it.localPath.isNotBlank() }
+            ?: pool.firstOrNull { it.direction == FfiTransferDirection.SEND }
+            ?: pool.first()
+    } else {
+        val metaMatch = if (!isMultiFile && metaTid != null) {
+            pool.firstOrNull { it.transferId == metaTid }
+        } else {
+            null
+        }
+        metaMatch
+            ?: pool.firstOrNull { it.state == FfiTransferState.TRANSFERRING }
+            ?: pool.firstOrNull { it.state == FfiTransferState.QUEUED }
+            ?: pool.firstOrNull { it.state == FfiTransferState.PAUSED }
+            ?: pool.firstOrNull { it.state == FfiTransferState.PENDING_MANUAL }
+            ?: pool.firstOrNull {
+                it.state == FfiTransferState.DONE && localExistsById[it.transferId] == true
+            }
+            ?: pool.firstOrNull { it.state == FfiTransferState.FAILED }
+            ?: pool.firstOrNull { it.state == FfiTransferState.DONE }
+            ?: pool.first()
+    }
+
+    val displayState = if (pool.size == 1) {
+        primary.state
+    } else {
+        aggregateTransferState(pool.map { it.state })
+    }
+
+    val actionTransferId = when (displayState) {
+        FfiTransferState.TRANSFERRING,
+        FfiTransferState.QUEUED,
+        FfiTransferState.PAUSED,
+        FfiTransferState.PENDING_MANUAL,
+        FfiTransferState.FAILED,
+        -> pool.firstOrNull { it.state == displayState }?.transferId ?: primary.transferId
+        else -> primary.transferId
+    }
+
+    val displayTotalSize = if (isMultiFile) {
+        maxOf(
+            pool.sumOf { it.totalSize.toLong().coerceAtLeast(0L) },
+            groupFileMeta?.totalSize ?: 0L,
+        )
+    } else {
+        maxOf(
+            pool.maxOf { it.totalSize.toLong().coerceAtLeast(0L) },
+            groupFileMeta?.totalSize ?: 0L,
+        )
+    }
+
+    val displayTransferred = if (isMultiFile) {
+        pool.sumOf { row ->
+            val rowTotal = row.totalSize.toLong().coerceAtLeast(0L)
+            val rowDone = row.transferred.toLong().coerceAtLeast(0L)
+            if (rowTotal > 0L) rowDone.coerceAtMost(rowTotal) else rowDone
+        }.let { sum -> if (displayTotalSize > 0L) sum.coerceAtMost(displayTotalSize) else sum }
+    } else if (pool.size == 1) {
+        primary.transferred.toLong().coerceAtLeast(0L)
+    } else if (displayState == FfiTransferState.DONE) {
+        displayTotalSize
+    } else {
+        val avg = pool.sumOf { it.transferred.toLong().coerceAtLeast(0L) } / pool.size.toLong()
+        if (displayTotalSize > 0L) avg.coerceAtMost(displayTotalSize) else avg
+    }
+
+    val displayFileName = if (isMultiFile && !groupFileMeta?.fileName.isNullOrBlank()) {
+        groupFileMeta!!.fileName
+    } else {
+        primary.fileName
+    }
+    val itemCount = if (isMultiFile) {
+        maxOf(groupFileMeta?.entryCount ?: 0, distinctFileKeys.size).coerceAtLeast(1)
+    } else {
+        1
+    }
+    val isPrompted = pool.any { it.transferId in promptedTransferIds }
+    val isDismissed = !isPrompted && primary.transferId in dismissedTransferIds
+
+    return ResolvedMessageTransfer(
+        primary = primary,
+        actionTransferId = actionTransferId,
+        displayFileName = displayFileName,
+        displayTotalSize = displayTotalSize,
+        displayTransferred = displayTransferred,
+        displayState = displayState,
+        localExists = localExistsById[primary.transferId] == true,
+        isPrompted = isPrompted,
+        isDismissed = isDismissed,
+        itemCount = itemCount,
+    )
+}
+
+/**
+ * Selects a forwardable transfer from all transfer rows linked to a message: must be `DONE` with a
+ * non-empty `localPath` that exists on disk.
+ */
+internal fun selectForwardableTransfer(
+    transfers: List<FfiTransfer>,
+    localExistsById: Map<String, Boolean>,
+    groupFileMeta: GroupFileMeta? = null,
+): FfiTransfer? {
+    val candidates = transfers.filter { tr ->
+        tr.state == FfiTransferState.DONE &&
+            tr.localPath.isNotBlank() &&
+            localExistsById[tr.transferId] == true
+    }
+    if (candidates.isEmpty()) return null
+    groupFileMeta?.transferId?.let { metaTid ->
+        candidates.firstOrNull { it.transferId == metaTid }?.let { return it }
+    }
+    return candidates.firstOrNull { it.direction == FfiTransferDirection.SEND }
+        ?: candidates.first()
+}
+
 internal fun applyTransferProgressPatch(
     transfers: List<FfiTransfer>,
     transferId: String,

@@ -798,6 +798,39 @@ impl ReteMobileEngine {
         })
     }
 
+    pub fn hide_conversation(&self, conv_id: String) -> Result<bool, FfiError> {
+        if conv_id == SELF_CONV_ID {
+            return Err(FfiError::InvalidArgument {
+                msg: "文件传输助手会话不可隐藏".to_string(),
+            });
+        }
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            Ok(core
+                .storage()
+                .set_conversation_hidden(conv_id, true)
+                .await?)
+        })
+    }
+
+    pub fn clear_conversation_messages(&self, conv_id: String) -> Result<u32, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let removed = core.clear_conversation_messages(conv_id).await?;
+            Ok(sat_u32(removed))
+        })
+    }
+
+    pub fn delete_conversation(&self, conv_id: String) -> Result<bool, FfiError> {
+        if conv_id == SELF_CONV_ID {
+            return Err(FfiError::InvalidArgument {
+                msg: "文件传输助手会话不可删除".to_string(),
+            });
+        }
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.delete_conversation(conv_id).await?) })
+    }
+
     pub fn get_group_detail(&self, group_id: String) -> Result<Option<FfiGroupDetail>, FfiError> {
         let core = self.core_handle()?;
         self.block_on(async move { load_group_detail(&core, &group_id).await })
@@ -1016,6 +1049,15 @@ impl ReteMobileEngine {
         })
     }
 
+    pub fn close_poll_card(&self, msg_id: String) -> Result<String, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            Ok(core
+                .submit_card_action(msg_id, CardActionKind::PollClose)
+                .await?)
+        })
+    }
+
     pub fn send_ack_notice(
         &self,
         conv_id: String,
@@ -1114,7 +1156,10 @@ impl ReteMobileEngine {
 
     pub fn finalize_signup_raffle(&self, msg_id: String) -> Result<String, FfiError> {
         let core = self.core_handle()?;
-        self.block_on(async move { Ok(core.finalize_signup_raffle(msg_id).await?) })
+        self.block_on(async move {
+            let json = core.finalize_signup_raffle(msg_id.clone()).await?;
+            Ok(enrich_raffle_extra_json_for_ffi(&msg_id, json))
+        })
     }
 
     pub fn reveal_blind_box_raffle(&self, msg_id: String) -> Result<String, FfiError> {
@@ -1124,7 +1169,10 @@ impl ReteMobileEngine {
 
     pub fn join_signup_raffle(&self, msg_id: String) -> Result<String, FfiError> {
         let core = self.core_handle()?;
-        self.block_on(async move { Ok(core.join_signup_raffle(msg_id).await?) })
+        self.block_on(async move {
+            let json = core.join_signup_raffle(msg_id.clone()).await?;
+            Ok(enrich_raffle_extra_json_for_ffi(&msg_id, json))
+        })
     }
 
     pub fn draw_blind_box_lot(&self, msg_id: String) -> Result<String, FfiError> {
@@ -1167,7 +1215,7 @@ impl ReteMobileEngine {
             });
             Ok(list
                 .into_iter()
-                .map(|m| sanitize_burn_message_for_ffi(m).into())
+                .map(|m| enrich_message_for_ffi(m).into())
                 .collect())
         })
     }
@@ -1327,7 +1375,7 @@ impl ReteMobileEngine {
                 .await?;
             Ok(hits
                 .into_iter()
-                .map(|h| sanitize_burn_message_for_ffi(h.message).into())
+                .map(|h| enrich_message_for_ffi(h.message).into())
                 .collect())
         })
     }
@@ -1337,17 +1385,31 @@ impl ReteMobileEngine {
     // -----------------------------------------------------------------------
 
     /// Enqueues a file located at a real filesystem path (copied from Android `ContentResolver`
-    /// into app cache dir by Kotlin) to `self` or `dm:<user_id_hex>`.
+    /// into app cache dir by Kotlin) to `self`, `dm:<user_id_hex>`, or `grp:<group_id>`.
+    /// When `self` has no online peer devices, falls back to local-only self file recording.
     pub fn send_file(
         &self,
         conv_id: String,
         file_path: String,
     ) -> Result<FfiQueuedTransfer, FfiError> {
+        enum SendFileTarget {
+            SelfChat,
+            Dm([u8; 32]),
+            Group(String),
+        }
+
         let core = self.core_handle()?;
-        let target_uid = if conv_id == SELF_CONV_ID {
-            core.user_id()
+        let target = if conv_id == SELF_CONV_ID {
+            SendFileTarget::SelfChat
         } else if let Some(uid_hex) = conv_id.strip_prefix("dm:") {
-            parse_hex_id(uid_hex, "dm peer user_id")?
+            SendFileTarget::Dm(parse_hex_id(uid_hex, "dm peer user_id")?)
+        } else if let Some(gid) = conv_id.strip_prefix("grp:") {
+            if gid.trim().is_empty() {
+                return Err(FfiError::InvalidArgument {
+                    msg: "group id must not be empty".to_string(),
+                });
+            }
+            SendFileTarget::Group(gid.to_string())
         } else {
             return Err(FfiError::InvalidArgument {
                 msg: format!("unsupported file target conversation: {conv_id}"),
@@ -1355,7 +1417,21 @@ impl ReteMobileEngine {
         };
         let path = PathBuf::from(file_path.trim());
         self.block_on(async move {
-            let q = core.enqueue_file_send(target_uid, path).await?;
+            let q = match target {
+                SendFileTarget::SelfChat => {
+                    match core.enqueue_file_send(core.user_id(), path.clone()).await {
+                        Ok(info) => info,
+                        Err(lm_core::CoreError::PeerOffline) => {
+                            core.enqueue_local_only_self_file(path).await?
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                SendFileTarget::Dm(target_uid) => core.enqueue_file_send(target_uid, path).await?,
+                SendFileTarget::Group(group_id) => {
+                    core.enqueue_group_file_send(group_id, path).await?
+                }
+            };
             Ok(FfiQueuedTransfer {
                 transfer_id: q.transfer_id,
                 msg_id: q.msg_id,
@@ -1374,6 +1450,43 @@ impl ReteMobileEngine {
                 .into_iter()
                 .map(|(rec, conv_id)| FfiTransfer::from_record(rec, conv_id))
                 .collect())
+        })
+    }
+
+    /// Lists every file transfer row belonging to `conv_id`, ignoring `hidden_in_center`, so chat
+    /// image/file bubbles stay functional after Transfer Center history is cleared.
+    pub fn list_transfers_for_conversation(
+        &self,
+        conv_id: String,
+    ) -> Result<Vec<FfiTransfer>, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let rows = core
+                .storage()
+                .list_file_transfers_for_conversation(conv_id.clone())
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|rec| FfiTransfer::from_record(rec, Some(conv_id.clone())))
+                .collect())
+        })
+    }
+
+    /// Lists distinct outgoing `local_path` entries protected from cache eviction (ignoring
+    /// `hidden_in_center`) within `retention_days` (clamped to at least 1 day).
+    pub fn list_protected_outgoing_paths(
+        &self,
+        retention_days: u32,
+    ) -> Result<Vec<String>, FfiError> {
+        let core = self.core_handle()?;
+        let days = i64::from(retention_days.max(1));
+        let now_ms = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
+        let cutoff_ms = now_ms.saturating_sub(days.saturating_mul(86_400_000));
+        self.block_on(async move {
+            Ok(core
+                .storage()
+                .list_protected_outgoing_paths(cutoff_ms)
+                .await?)
         })
     }
 
@@ -1514,7 +1627,7 @@ impl ReteMobileEngine {
                 .await?;
             Ok(rows
                 .into_iter()
-                .map(|m| sanitize_burn_message_for_ffi(m).into())
+                .map(|m| enrich_message_for_ffi(m).into())
                 .collect())
         })
     }
@@ -1781,6 +1894,10 @@ impl Drop for ReteMobileEngine {
 /// `transfer_id` pushed across JNI to Kotlin.
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
 
+/// Hard upper bound on queued discrete events awaiting delivery to Kotlin to prevent unbounded
+/// memory growth during event storms; overflow is folded into a single `EventsLagged` event.
+const MAX_DISCRETE_EVENTS: usize = 1024;
+
 struct EventPumpState {
     closed: bool,
     discrete: VecDeque<FfiCoreEvent>,
@@ -1810,6 +1927,68 @@ impl EventPump {
         }
     }
 
+    fn record_lagged_locked(st: &mut EventPumpState, skipped: u64) {
+        if skipped == 0 {
+            return;
+        }
+        if let Some(FfiCoreEvent::EventsLagged { skipped: acc }) = st
+            .discrete
+            .iter_mut()
+            .find(|e| matches!(e, FfiCoreEvent::EventsLagged { .. }))
+        {
+            *acc = acc.saturating_add(skipped);
+            return;
+        }
+        let mut total_skipped = skipped;
+        if st.discrete.len() >= MAX_DISCRETE_EVENTS
+            && let Some(idx) = st
+                .discrete
+                .iter()
+                .position(|e| !matches!(e, FfiCoreEvent::EventsLagged { .. }))
+        {
+            let _ = st.discrete.remove(idx);
+            total_skipped = total_skipped.saturating_add(1);
+        }
+        st.discrete.push_back(FfiCoreEvent::EventsLagged {
+            skipped: total_skipped,
+        });
+    }
+
+    fn push_discrete_locked(st: &mut EventPumpState, ev: FfiCoreEvent) {
+        if let FfiCoreEvent::EventsLagged { skipped } = ev {
+            Self::record_lagged_locked(st, skipped);
+            return;
+        }
+        if st.discrete.len() >= MAX_DISCRETE_EVENTS {
+            let has_lagged = st
+                .discrete
+                .iter()
+                .any(|e| matches!(e, FfiCoreEvent::EventsLagged { .. }));
+            let drop_target = if has_lagged { 1u64 } else { 2u64 };
+            let mut dropped = 0u64;
+            while dropped < drop_target {
+                if let Some(idx) = st
+                    .discrete
+                    .iter()
+                    .position(|e| !matches!(e, FfiCoreEvent::EventsLagged { .. }))
+                {
+                    let _ = st.discrete.remove(idx);
+                    dropped = dropped.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if dropped > 0 {
+                Self::record_lagged_locked(st, dropped);
+            }
+        }
+        if st.discrete.len() < MAX_DISCRETE_EVENTS {
+            st.discrete.push_back(ev);
+        } else {
+            Self::record_lagged_locked(st, 1);
+        }
+    }
+
     fn push(&self, ev: FfiCoreEvent) {
         let mut st = match self.state.lock() {
             Ok(g) => g,
@@ -1829,10 +2008,10 @@ impl EventPump {
             FfiCoreEvent::FileTransferCompleted { transfer_id, .. } => {
                 if let Some(last_prog) = st.pending_progress.remove(transfer_id) {
                     st.progress_order.retain(|id| id != transfer_id);
-                    st.discrete.push_back(last_prog);
+                    Self::push_discrete_locked(&mut st, last_prog);
                 }
                 st.last_progress_sent.remove(transfer_id);
-                st.discrete.push_back(ev);
+                Self::push_discrete_locked(&mut st, ev);
             }
             FfiCoreEvent::FileTransferFailed {
                 transfer_id: Some(tid),
@@ -1844,13 +2023,13 @@ impl EventPump {
             } => {
                 if let Some(last_prog) = st.pending_progress.remove(tid) {
                     st.progress_order.retain(|id| id != tid);
-                    st.discrete.push_back(last_prog);
+                    Self::push_discrete_locked(&mut st, last_prog);
                 }
                 st.last_progress_sent.remove(tid);
-                st.discrete.push_back(ev);
+                Self::push_discrete_locked(&mut st, ev);
             }
             _ => {
-                st.discrete.push_back(ev);
+                Self::push_discrete_locked(&mut st, ev);
             }
         }
         self.cv.notify_one();
@@ -1986,6 +2165,7 @@ fn spawn_event_bridge(
                         skipped,
                         "lm-ffi CoreEvent listener lagged; some events were dropped"
                     );
+                    pump.push(FfiCoreEvent::EventsLagged { skipped });
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -2150,7 +2330,7 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             message,
             is_auto_reply,
         } => Some(FfiCoreEvent::MessageReceived {
-            message: sanitize_burn_message_for_ffi(message).into(),
+            message: enrich_message_for_ffi(message).into(),
             is_auto_reply,
         }),
         CoreEvent::MessageStatusUpdated {
@@ -2190,11 +2370,14 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             msg_id,
             conv_id,
             extra_json,
-        } => Some(FfiCoreEvent::CardUpdated {
-            msg_id,
-            conv_id,
-            extra_json,
-        }),
+        } => {
+            let enriched = enrich_raffle_extra_json_for_ffi(&msg_id, extra_json);
+            Some(FfiCoreEvent::CardUpdated {
+                msg_id,
+                conv_id,
+                extra_json: enriched,
+            })
+        }
         CoreEvent::BurnStateUpdated {
             msg_id,
             conv_id,
@@ -2435,6 +2618,45 @@ fn decode_pairing_qr(raw: &str) -> Result<PairingQrPayload, FfiError> {
         direct_addrs: compact.dir,
         bridge_addrs: compact.br,
     })
+}
+
+fn enrich_raffle_extra_json_for_ffi(msg_id: &str, raw: String) -> String {
+    let Some(raffle) = lm_core::RaffleCardExtra::parse(&raw) else {
+        return raw;
+    };
+    if raffle.mode != lm_core::RaffleCardMode::Signup || !raffle.finalized {
+        return raw;
+    }
+    let Some(outcome) = lm_core::compute_signup_outcome(msg_id, &raffle) else {
+        return raw;
+    };
+    let combined_seed_short: String = outcome.combined_seed_hex.chars().take(12).collect();
+    let computed_outcome = serde_json::json!({
+        "winners": outcome.winners,
+        "shuffled_uids": outcome.shuffled_uids,
+        "groups": outcome.groups,
+        "verified": outcome.verified,
+        "combined_seed_short": combined_seed_short,
+    });
+    if let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        map.insert("computed_outcome".to_string(), computed_outcome);
+        if let Ok(enriched) = serde_json::to_string(&serde_json::Value::Object(map)) {
+            return enriched;
+        }
+    }
+    raw
+}
+
+/// Read-only FFI exit enrichment for collaborative card payloads (never written back to SQLite).
+fn enrich_message_extra_for_ffi(msg_id: &str, extra_json: Option<String>) -> Option<String> {
+    extra_json.map(|raw| enrich_raffle_extra_json_for_ffi(msg_id, raw))
+}
+
+fn enrich_message_for_ffi(mut msg: MessageRecord) -> MessageRecord {
+    msg = sanitize_burn_message_for_ffi(msg);
+    msg.extra_json = enrich_message_extra_for_ffi(&msg.msg_id, msg.extra_json);
+    msg
 }
 
 fn sanitize_burn_message_for_ffi(mut msg: MessageRecord) -> MessageRecord {
@@ -3794,6 +4016,428 @@ mod tests {
         assert!(
             !media_path.exists(),
             "FFI delete_message must remove burn_media file"
+        );
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session16_event_pump_caps_discrete_queue_and_folds_lagged() {
+        let pump = EventPump::new(Duration::from_millis(50));
+        let overflow = 50usize;
+        for i in 0..(MAX_DISCRETE_EVENTS + overflow) {
+            pump.push(FfiCoreEvent::GroupUpdated {
+                group_id: format!("g_{i}"),
+            });
+        }
+
+        // Direct EventsLagged folds into the single existing marker without exceeding cap.
+        pump.push(FfiCoreEvent::EventsLagged { skipped: 10 });
+
+        let batch = pump.next_batch().expect("batch");
+        assert_eq!(batch.len(), MAX_DISCRETE_EVENTS);
+        let lagged: Vec<u64> = batch
+            .iter()
+            .filter_map(|e| match e {
+                FfiCoreEvent::EventsLagged { skipped } => Some(*skipped),
+                _ => None,
+            })
+            .collect();
+        // First overflow drops 2 oldest items to insert marker; remaining 49 drop 1 each -> 51 + 10 = 61.
+        assert_eq!(lagged, vec![61]);
+
+        let last_non_lagged = batch.iter().rev().find_map(|e| match e {
+            FfiCoreEvent::GroupUpdated { group_id } => Some(group_id.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            last_non_lagged,
+            Some(format!("g_{}", MAX_DISCRETE_EVENTS + overflow - 1).as_str())
+        );
+
+        // Refill completely without an existing marker and push EventsLagged directly.
+        for i in 0..MAX_DISCRETE_EVENTS {
+            pump.push(FfiCoreEvent::GroupUpdated {
+                group_id: format!("h_{i}"),
+            });
+        }
+        pump.push(FfiCoreEvent::EventsLagged { skipped: 5 });
+        let batch2 = pump.next_batch().expect("batch2");
+        assert_eq!(batch2.len(), MAX_DISCRETE_EVENTS);
+        let lagged2: Vec<u64> = batch2
+            .iter()
+            .filter_map(|e| match e {
+                FfiCoreEvent::EventsLagged { skipped } => Some(*skipped),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lagged2, vec![6]);
+        pump.close();
+    }
+
+    #[test]
+    fn session16_send_file_group_and_offline_self_fallback_and_hidden_decouple() {
+        let dir = temp_data_dir("rete_ffi_s16_send_file");
+        let engine = start_isolated_test_engine(&dir, "S16-Send").expect("start");
+
+        let sample_file = dir.join("sample_s16.txt");
+        std::fs::write(&sample_file, b"hello session 16").expect("write sample");
+        let sample_path = sample_file.to_string_lossy().into_owned();
+
+        // Invalid targets fail cleanly.
+        assert!(matches!(
+            engine.send_file("grp:   ".into(), sample_path.clone()),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            engine.send_file("unknown:123".into(), sample_path.clone()),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+
+        // 1. Offline `self` file send falls back to enqueue_local_only_self_file.
+        let self_queued = engine
+            .send_file(SELF_CONV_ID.to_string(), sample_path.clone())
+            .expect("self offline file fallback");
+        assert_eq!(self_queued.file_name, "sample_s16.txt");
+
+        // Wait briefly for background BLAKE3 hashing / Send/Done finalization.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let rows = engine
+                .list_transfers_for_conversation(SELF_CONV_ID.to_string())
+                .expect("self transfers");
+            if rows.iter().any(|r| {
+                r.transfer_id == self_queued.transfer_id && r.state == FfiTransferState::Done
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "local-only self file did not finalize to Done"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // 2. Group file send works with `grp:<group_id>` even when no members are online.
+        let col_a = id_to_hex(&[0x44u8; 32]);
+        let group = engine
+            .create_group("S16文件群".into(), vec![col_a])
+            .expect("create group");
+        let grp_queued = engine
+            .send_file(group.conv_id.clone(), sample_path.clone())
+            .expect("group file send");
+        assert_eq!(grp_queued.file_name, "sample_s16.txt");
+
+        // 3. Clearing Transfer Center hides ended rows from `list_transfers()` only;
+        //    conversation transfers and 7-day protected outgoing paths keep them.
+        assert!(
+            engine
+                .clear_transfer_records(FfiTransferCleanupScope::AllEnded)
+                .expect("clear all ended")
+                >= 2
+        );
+        assert!(engine.list_transfers().expect("list_transfers").is_empty());
+
+        let grp_conv_transfers = engine
+            .list_transfers_for_conversation(group.conv_id.clone())
+            .expect("conv transfers");
+        assert_eq!(grp_conv_transfers.len(), 1);
+        assert_eq!(
+            grp_conv_transfers[0].conv_id.as_deref(),
+            Some(group.conv_id.as_str())
+        );
+        assert_eq!(grp_conv_transfers[0].transfer_id, grp_queued.transfer_id);
+
+        let protected = engine
+            .list_protected_outgoing_paths(7)
+            .expect("protected outgoing paths");
+        assert!(
+            protected.iter().any(|p| p == &sample_path),
+            "unclaimed 7-day send cache must stay protected after clearing Transfer Center"
+        );
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session16_conversation_governance_and_close_poll_card() {
+        let dir = temp_data_dir("rete_ffi_s16_gov");
+        let engine = start_isolated_test_engine(&dir, "S16-Gov").expect("start");
+
+        // `self` cannot be hidden or deleted.
+        assert!(matches!(
+            engine.hide_conversation(SELF_CONV_ID.to_string()),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            engine.delete_conversation(SELF_CONV_ID.to_string()),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+
+        // Seed a DM conversation with 1 message.
+        let peer_hex = id_to_hex(&[0x77u8; 32]);
+        let dm_conv = format!("dm:{peer_hex}");
+        let core = engine.core_handle().expect("core");
+        let dm_seed = dm_conv.clone();
+        let peer_seed = peer_hex.clone();
+        engine
+            .block_on(async move {
+                core.storage()
+                    .upsert_conversation(ConversationRecord {
+                        conv_id: dm_seed.clone(),
+                        conv_type: ConversationType::Dm,
+                        title: "GovPeer".into(),
+                        is_pinned: false,
+                        is_muted: false,
+                        unread_count: 1,
+                        last_msg_id: None,
+                        last_msg_at: 1_000,
+                        is_hidden: false,
+                    })
+                    .await?;
+                core.storage()
+                    .insert_message(
+                        MessageRecord {
+                            msg_id: "m_gov_1".into(),
+                            conv_id: dm_seed,
+                            sender_uid: peer_seed,
+                            sender_did: id_to_hex(&[0x78u8; 32]),
+                            msg_type: MessageType::Text,
+                            content: "hello gov".into(),
+                            reply_to_id: None,
+                            status: MessageStatus::Delivered,
+                            created_at: 1_000,
+                            sort_ts: 1_000,
+                            extra_json: None,
+                        },
+                        None,
+                    )
+                    .await?;
+                Ok(())
+            })
+            .expect("seed dm");
+
+        assert!(engine.hide_conversation(dm_conv.clone()).expect("hide dm"));
+        assert!(
+            !engine
+                .list_conversations()
+                .expect("convs after hide")
+                .iter()
+                .any(|c| c.conv_id == dm_conv)
+        );
+        assert_eq!(
+            engine
+                .clear_conversation_messages(dm_conv.clone())
+                .expect("clear dm"),
+            1
+        );
+        assert!(
+            engine
+                .get_messages(dm_conv.clone(), 20, None)
+                .expect("empty after clear")
+                .is_empty()
+        );
+        assert!(
+            engine
+                .delete_conversation(dm_conv.clone())
+                .expect("delete dm")
+        );
+        assert!(
+            !engine
+                .list_conversations()
+                .expect("convs after delete")
+                .iter()
+                .any(|c| c.conv_id == dm_conv)
+        );
+
+        // Close poll card.
+        let poll = engine
+            .send_poll_card(
+                SELF_CONV_ID.to_string(),
+                FfiPollMode::Single,
+                "会议时间".into(),
+                "".into(),
+                vec!["周二".into(), "周三".into()],
+                None,
+            )
+            .expect("send poll");
+        let closed_json = engine
+            .close_poll_card(poll.msg_id.clone())
+            .expect("close poll");
+        assert!(closed_json.contains("\"closed\":true"));
+        let stored_poll = engine
+            .get_messages(SELF_CONV_ID.to_string(), 20, None)
+            .expect("msgs")
+            .into_iter()
+            .find(|m| m.msg_id == poll.msg_id)
+            .expect("poll msg");
+        assert!(
+            stored_poll
+                .extra_json
+                .as_deref()
+                .unwrap_or("")
+                .contains("\"closed\":true")
+        );
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session16_enrich_message_extra_for_ffi_adds_signup_computed_outcome() {
+        assert_eq!(enrich_message_extra_for_ffi("m1", None), None);
+        let non_raffle = r#"{"kind":"poll","title":"t"}"#.to_string();
+        assert_eq!(
+            enrich_message_extra_for_ffi("m1", Some(non_raffle.clone())),
+            Some(non_raffle)
+        );
+
+        let uid_a = id_to_hex(&[0x01u8; 32]);
+        let uid_b = id_to_hex(&[0x02u8; 32]);
+        let uid_c = id_to_hex(&[0x03u8; 32]);
+        let mut participants = std::collections::BTreeMap::new();
+        participants.insert(
+            uid_a.clone(),
+            lm_core::RaffleSignupParticipant {
+                nonce_hex: id_to_hex(&[0x11u8; 32]),
+                joined_at: 100,
+            },
+        );
+        participants.insert(
+            uid_b.clone(),
+            lm_core::RaffleSignupParticipant {
+                nonce_hex: id_to_hex(&[0x22u8; 32]),
+                joined_at: 101,
+            },
+        );
+        participants.insert(
+            uid_c.clone(),
+            lm_core::RaffleSignupParticipant {
+                nonce_hex: id_to_hex(&[0x33u8; 32]),
+                joined_at: 102,
+            },
+        );
+
+        for sub_mode in [
+            lm_core::RaffleSubMode::Draw,
+            lm_core::RaffleSubMode::Order,
+            lm_core::RaffleSubMode::Group,
+        ] {
+            let raffle = lm_core::RaffleCardExtra {
+                kind: "raffle".to_string(),
+                mode: lm_core::RaffleCardMode::Signup,
+                title: "测试抽签".to_string(),
+                description: String::new(),
+                sub_mode: Some(sub_mode),
+                draw_count: 1,
+                group_count: 2,
+                max_participants: None,
+                participants: participants.clone(),
+                finalized_participants: vec![uid_a.clone(), uid_b.clone(), uid_c.clone()],
+                reveal_mode: None,
+                pool: Vec::new(),
+                seed_commit: String::new(),
+                host_seed_local: None,
+                revealed_seed: None,
+                draws: std::collections::BTreeMap::new(),
+                finalized: true,
+                finalized_at: 200,
+            };
+            let raw = serde_json::to_string(&raffle).expect("serialize raffle");
+            let expected = lm_core::compute_signup_outcome("msg_s16_raffle", &raffle)
+                .expect("expected outcome");
+
+            let enriched =
+                enrich_message_extra_for_ffi("msg_s16_raffle", Some(raw)).expect("enriched extra");
+            let val: serde_json::Value = serde_json::from_str(&enriched).expect("parse enriched");
+            let co = val
+                .get("computed_outcome")
+                .expect("computed_outcome must exist");
+            assert_eq!(co.get("verified").and_then(|v| v.as_bool()), Some(true));
+            let expected_short: String = expected.combined_seed_hex.chars().take(12).collect();
+            assert_eq!(
+                co.get("combined_seed_short").and_then(|v| v.as_str()),
+                Some(expected_short.as_str())
+            );
+            assert_eq!(
+                co.get("winners"),
+                Some(&serde_json::to_value(&expected.winners).expect("winners"))
+            );
+            assert_eq!(
+                co.get("shuffled_uids"),
+                Some(&serde_json::to_value(&expected.shuffled_uids).expect("shuffled"))
+            );
+            assert_eq!(
+                co.get("groups"),
+                Some(&serde_json::to_value(&expected.groups).expect("groups"))
+            );
+
+            // CardUpdated event mapping must also carry computed_outcome.
+            let raw_ev = serde_json::to_string(&raffle).expect("serialize raffle ev");
+            let ev = map_core_event(CoreEvent::CardUpdated {
+                msg_id: "msg_s16_raffle".into(),
+                conv_id: "grp:g1".into(),
+                extra_json: raw_ev,
+            });
+            assert!(matches!(
+                ev,
+                Some(FfiCoreEvent::CardUpdated { extra_json, .. })
+                    if extra_json.contains("\"computed_outcome\"")
+            ));
+        }
+
+        // Verify SQLite never stores computed_outcome after finalize_signup_raffle while FFI returns it.
+        let dir = temp_data_dir("rete_ffi_s16_raffle_db");
+        let engine = start_isolated_test_engine(&dir, "S16-Raffle").expect("start");
+        let signup = engine
+            .send_signup_raffle_card(
+                SELF_CONV_ID.to_string(),
+                "DB只读富化测试".into(),
+                "".into(),
+                FfiRaffleSubMode::Draw,
+                1,
+                2,
+                None,
+                None,
+            )
+            .expect("send signup");
+        engine
+            .join_signup_raffle(signup.msg_id.clone())
+            .expect("join signup");
+        let finalized_json = engine
+            .finalize_signup_raffle(signup.msg_id.clone())
+            .expect("finalize signup");
+        assert!(finalized_json.contains("\"computed_outcome\""));
+
+        let fetched = engine
+            .get_messages(SELF_CONV_ID.to_string(), 20, None)
+            .expect("get_messages")
+            .into_iter()
+            .find(|m| m.msg_id == signup.msg_id)
+            .expect("raffle msg");
+        assert!(
+            fetched
+                .extra_json
+                .as_deref()
+                .unwrap_or("")
+                .contains("\"computed_outcome\"")
+        );
+
+        let core = engine.core_handle().expect("core");
+        let mid = signup.msg_id;
+        let db_row = engine
+            .block_on(async move { Ok(core.storage().get_message(mid).await?) })
+            .expect("db get_message")
+            .expect("row exists");
+        assert!(
+            !db_row
+                .extra_json
+                .as_deref()
+                .unwrap_or("")
+                .contains("\"computed_outcome\""),
+            "computed_outcome must remain strictly read-only at FFI exit and never persist to SQLite"
         );
 
         engine.shutdown();

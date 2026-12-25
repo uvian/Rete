@@ -4539,3 +4539,236 @@ async fn session12_backup_export_scrubs_burn_and_merge_converges_monotonically()
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn session16_list_protected_outgoing_paths_respects_hidden_state_and_cutoff() {
+    let tmp = TestDir::new("s16-protected-outgoing");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    let conv_id = "dm:u_s16".to_string();
+    storage
+        .upsert_conversation(ConversationRecord {
+            conv_id: conv_id.clone(),
+            conv_type: ConversationType::Dm,
+            title: "S16".to_string(),
+            is_pinned: false,
+            is_muted: false,
+            unread_count: 0,
+            last_msg_id: None,
+            last_msg_at: 0,
+            is_hidden: false,
+        })
+        .await
+        .unwrap();
+    storage
+        .insert_message(
+            MessageRecord {
+                msg_id: "m_s16".to_string(),
+                conv_id: conv_id.clone(),
+                sender_uid: "u_me".to_string(),
+                sender_did: "d_me".to_string(),
+                msg_type: MessageType::File,
+                content: "file.bin".to_string(),
+                reply_to_id: None,
+                status: MessageStatus::Sent,
+                created_at: 1_000,
+                sort_ts: 1_000,
+                extra_json: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let now_ms = 1_700_000_000_000i64;
+    let seven_days_ms = 7 * 86_400_000i64;
+    let cutoff_ms = now_ms - seven_days_ms;
+
+    let rows = vec![
+        // Protected: hidden_in_center = 1, done, unclaimed, within 7 days.
+        (
+            "t_hidden_unclaimed_fresh",
+            TransferDirection::Send,
+            TransferState::Done,
+            "/cache/hidden_unclaimed_fresh.bin",
+            false,
+            cutoff_ms + 1,
+        ),
+        // Duplicate path to verify DISTINCT.
+        (
+            "t_hidden_unclaimed_dup",
+            TransferDirection::Send,
+            TransferState::Done,
+            "/cache/hidden_unclaimed_fresh.bin",
+            false,
+            cutoff_ms + 50,
+        ),
+        // NOT protected: unclaimed, older than 7 days.
+        (
+            "t_unclaimed_expired",
+            TransferDirection::Send,
+            TransferState::Done,
+            "/cache/unclaimed_expired.bin",
+            false,
+            cutoff_ms - 1,
+        ),
+        // NOT protected: claimed (has_remote_copy = 1), even if fresh.
+        (
+            "t_claimed_fresh",
+            TransferDirection::Send,
+            TransferState::Done,
+            "/cache/claimed_fresh.bin",
+            true,
+            now_ms,
+        ),
+        // Protected: active/pending/paused sends regardless of cutoff or has_remote_copy.
+        (
+            "t_pending",
+            TransferDirection::Send,
+            TransferState::PendingManual,
+            "/cache/pending.bin",
+            true,
+            0,
+        ),
+        (
+            "t_queued",
+            TransferDirection::Send,
+            TransferState::Queued,
+            "/cache/queued.bin",
+            true,
+            0,
+        ),
+        (
+            "t_transferring",
+            TransferDirection::Send,
+            TransferState::Transferring,
+            "/cache/transferring.bin",
+            true,
+            0,
+        ),
+        (
+            "t_paused",
+            TransferDirection::Send,
+            TransferState::Paused,
+            "/cache/paused.bin",
+            true,
+            0,
+        ),
+        // Protected: failed send within 7 days (supports retry without pinning stale files).
+        (
+            "t_failed_fresh",
+            TransferDirection::Send,
+            TransferState::Failed,
+            "/cache/failed_fresh.bin",
+            false,
+            cutoff_ms + 1,
+        ),
+        // NOT protected: failed send older than 7 days.
+        (
+            "t_failed_expired",
+            TransferDirection::Send,
+            TransferState::Failed,
+            "/cache/failed_expired.bin",
+            false,
+            cutoff_ms - 1,
+        ),
+        // NOT protected: canceled send.
+        (
+            "t_canceled",
+            TransferDirection::Send,
+            TransferState::Canceled,
+            "/cache/canceled.bin",
+            false,
+            now_ms,
+        ),
+        // NOT protected: empty local_path.
+        (
+            "t_empty_path",
+            TransferDirection::Send,
+            TransferState::Queued,
+            "",
+            false,
+            now_ms,
+        ),
+        // NOT protected: incoming recv transfers.
+        (
+            "t_recv_active",
+            TransferDirection::Recv,
+            TransferState::Transferring,
+            "/recv/active.bin",
+            false,
+            now_ms,
+        ),
+        (
+            "t_recv_done",
+            TransferDirection::Recv,
+            TransferState::Done,
+            "/recv/done.bin",
+            false,
+            now_ms,
+        ),
+    ];
+
+    for (tid, direction, state, local_path, has_remote_copy, updated_at) in rows {
+        storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: tid.to_string(),
+                msg_id: "m_s16".to_string(),
+                direction,
+                peer_did: "d_peer".to_string(),
+                file_name: "file.bin".to_string(),
+                rel_path: String::new(),
+                total_size: 128,
+                chunk_size: 64,
+                blake3_hash: None,
+                local_path: local_path.to_string(),
+                chunk_bitmap: Vec::new(),
+                transferred: if state == TransferState::Done { 128 } else { 0 },
+                state,
+                updated_at,
+                has_remote_copy,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Soft-hide all ended rows from Transfer Center (simulating "Clear Transfer History").
+    let hidden_count = storage
+        .clear_ended_file_transfers(vec![
+            TransferState::Done,
+            TransferState::Failed,
+            TransferState::Canceled,
+        ])
+        .await
+        .unwrap();
+    assert!(hidden_count >= 5);
+
+    // Conversation-scoped query still returns the soft-hidden row for chat bubbles.
+    let conv_rows = storage
+        .list_file_transfers_for_conversation(conv_id)
+        .await
+        .unwrap();
+    assert!(
+        conv_rows
+            .iter()
+            .any(|r| r.transfer_id == "t_hidden_unclaimed_fresh")
+    );
+
+    // Protected paths query ignores hidden_in_center and deduplicates.
+    let mut protected = storage
+        .list_protected_outgoing_paths(cutoff_ms)
+        .await
+        .unwrap();
+    protected.sort();
+    assert_eq!(
+        protected,
+        vec![
+            "/cache/failed_fresh.bin",
+            "/cache/hidden_unclaimed_fresh.bin",
+            "/cache/paused.bin",
+            "/cache/pending.bin",
+            "/cache/queued.bin",
+            "/cache/transferring.bin",
+        ]
+    );
+}

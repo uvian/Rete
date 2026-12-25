@@ -1,6 +1,269 @@
 package com.limes.android.core
 
-import org.json.JSONObject
+/**
+ * Lightweight RFC-8259 JSON parser implemented in pure Kotlin so [CardParser] and [GroupFileMeta]
+ * run identically on Android runtime and pure JVM unit tests without `org.json` stub failures or
+ * external dependencies.
+ */
+private class CardJsonParser(private val src: String) {
+    private var pos = 0
+
+    fun parseRoot(): Any? {
+        skipWhitespace()
+        val value = parseValue(depth = 0)
+        skipWhitespace()
+        if (pos != src.length) {
+            throw IllegalArgumentException("Trailing JSON content at offset $pos")
+        }
+        return value
+    }
+
+    private fun parseValue(depth: Int): Any? {
+        if (depth > MAX_DEPTH) {
+            throw IllegalArgumentException("JSON nesting exceeds max depth")
+        }
+        skipWhitespace()
+        if (pos >= src.length) {
+            throw IllegalArgumentException("Unexpected end of JSON")
+        }
+        return when (src[pos]) {
+            '{' -> parseObject(depth + 1)
+            '[' -> parseArray(depth + 1)
+            '"' -> parseString()
+            't' -> parseLiteral("true", true)
+            'f' -> parseLiteral("false", false)
+            'n' -> parseLiteral("null", null)
+            '-', in '0'..'9' -> parseNumber()
+            else -> throw IllegalArgumentException("Unexpected char '${src[pos]}' at offset $pos")
+        }
+    }
+
+    private fun parseObject(depth: Int): Map<String, Any?> {
+        pos++ // '{'
+        val map = LinkedHashMap<String, Any?>()
+        skipWhitespace()
+        if (pos < src.length && src[pos] == '}') {
+            pos++
+            return map
+        }
+        while (true) {
+            skipWhitespace()
+            if (pos >= src.length || src[pos] != '"') {
+                throw IllegalArgumentException("Expected object key string at offset $pos")
+            }
+            val key = parseString()
+            skipWhitespace()
+            if (pos >= src.length || src[pos] != ':') {
+                throw IllegalArgumentException("Expected ':' after key at offset $pos")
+            }
+            pos++
+            map[key] = parseValue(depth)
+            skipWhitespace()
+            if (pos >= src.length) {
+                throw IllegalArgumentException("Unterminated JSON object")
+            }
+            when (src[pos]) {
+                ',' -> pos++
+                '}' -> {
+                    pos++
+                    return map
+                }
+                else -> throw IllegalArgumentException("Expected ',' or '}' at offset $pos")
+            }
+        }
+    }
+
+    private fun parseArray(depth: Int): List<Any?> {
+        pos++ // '['
+        val list = ArrayList<Any?>()
+        skipWhitespace()
+        if (pos < src.length && src[pos] == ']') {
+            pos++
+            return list
+        }
+        while (true) {
+            list.add(parseValue(depth))
+            skipWhitespace()
+            if (pos >= src.length) {
+                throw IllegalArgumentException("Unterminated JSON array")
+            }
+            when (src[pos]) {
+                ',' -> pos++
+                ']' -> {
+                    pos++
+                    return list
+                }
+                else -> throw IllegalArgumentException("Expected ',' or ']' at offset $pos")
+            }
+        }
+    }
+
+    private fun parseString(): String {
+        pos++ // opening '"'
+        val sb = StringBuilder()
+        while (pos < src.length) {
+            val ch = src[pos++]
+            when (ch) {
+                '"' -> return sb.toString()
+                '\\' -> {
+                    if (pos >= src.length) {
+                        throw IllegalArgumentException("Unterminated escape sequence")
+                    }
+                    when (val esc = src[pos++]) {
+                        '"', '\\', '/' -> sb.append(esc)
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'u' -> {
+                            if (pos + 4 > src.length) {
+                                throw IllegalArgumentException("Incomplete unicode escape")
+                            }
+                            val hex = src.substring(pos, pos + 4)
+                            val code = hex.toIntOrNull(16)
+                                ?: throw IllegalArgumentException("Invalid unicode escape '\\u$hex'")
+                            sb.append(code.toChar())
+                            pos += 4
+                        }
+                        else -> throw IllegalArgumentException("Invalid escape '\\$esc'")
+                    }
+                }
+                else -> {
+                    if (ch.code < 0x20) {
+                        throw IllegalArgumentException("Unescaped control character in JSON string")
+                    }
+                    sb.append(ch)
+                }
+            }
+        }
+        throw IllegalArgumentException("Unterminated JSON string")
+    }
+
+    private fun parseLiteral(expected: String, result: Any?): Any? {
+        if (src.startsWith(expected, startIndex = pos)) {
+            pos += expected.length
+            return result
+        }
+        throw IllegalArgumentException("Expected '$expected' at offset $pos")
+    }
+
+    private fun parseNumber(): Number {
+        val start = pos
+        if (src[pos] == '-') pos++
+        if (pos >= src.length) throw IllegalArgumentException("Invalid JSON number at offset $start")
+        if (src[pos] == '0') {
+            pos++
+        } else if (src[pos] in '1'..'9') {
+            while (pos < src.length && src[pos] in '0'..'9') pos++
+        } else {
+            throw IllegalArgumentException("Invalid JSON number at offset $start")
+        }
+        var isFloat = false
+        if (pos < src.length && src[pos] == '.') {
+            isFloat = true
+            pos++
+            if (pos >= src.length || src[pos] !in '0'..'9') {
+                throw IllegalArgumentException("Invalid fraction at offset $pos")
+            }
+            while (pos < src.length && src[pos] in '0'..'9') pos++
+        }
+        if (pos < src.length && (src[pos] == 'e' || src[pos] == 'E')) {
+            isFloat = true
+            pos++
+            if (pos < src.length && (src[pos] == '+' || src[pos] == '-')) pos++
+            if (pos >= src.length || src[pos] !in '0'..'9') {
+                throw IllegalArgumentException("Invalid exponent at offset $pos")
+            }
+            while (pos < src.length && src[pos] in '0'..'9') pos++
+        }
+        val token = src.substring(start, pos)
+        return if (isFloat) token.toDouble() else token.toLongOrNull() ?: token.toDouble()
+    }
+
+    private fun skipWhitespace() {
+        while (pos < src.length) {
+            when (src[pos]) {
+                ' ', '\t', '\r', '\n' -> pos++
+                else -> return
+            }
+        }
+    }
+
+    private companion object {
+        const val MAX_DEPTH = 64
+    }
+}
+
+private fun parseJsonObjectOrNull(raw: String?): Map<String, Any?>? {
+    if (raw.isNullOrBlank()) return null
+    return runCatching {
+        @Suppress("UNCHECKED_CAST")
+        CardJsonParser(raw).parseRoot() as? Map<String, Any?>
+    }.getOrNull()
+}
+
+@Suppress("UNCHECKED_CAST")
+private fun Map<String, Any?>.optMap(key: String): Map<String, Any?>? = this[key] as? Map<String, Any?>
+
+@Suppress("UNCHECKED_CAST")
+private fun Map<String, Any?>.optList(key: String): List<Any?>? = this[key] as? List<Any?>
+
+private fun Map<String, Any?>.optCleanString(key: String): String {
+    val raw = this[key] as? String ?: return ""
+    return if (raw == "null") "" else raw.trim()
+}
+
+private fun Map<String, Any?>.optBoolean(key: String, default: Boolean): Boolean =
+    (this[key] as? Boolean) ?: default
+
+private fun Map<String, Any?>.optLong(key: String, default: Long): Long =
+    (this[key] as? Number)?.toLong() ?: default
+
+private fun Map<String, Any?>.optInt(key: String, default: Int): Int =
+    (this[key] as? Number)?.toInt() ?: default
+
+private fun List<Any?>.toNonBlankStrings(): List<String> = buildList {
+    for (item in this@toNonBlankStrings) {
+        val s = (item as? String)?.trim()
+        if (!s.isNullOrEmpty() && s != "null") add(s)
+    }
+}
+
+/** Lightweight metadata parsed from `extra_json["limes_group_file"]` for single-bubble aggregation. */
+data class GroupFileMeta(
+    val transferId: String,
+    val fileName: String,
+    val totalSize: Long,
+    val entryCount: Int,
+) {
+    companion object {
+        fun parse(extraJson: String?): GroupFileMeta? {
+            val root = parseJsonObjectOrNull(extraJson) ?: return null
+            val nested = root.optMap("limes_group_file") ?: return null
+            val transferId = nested.optCleanString("transfer_id")
+            val fileName = nested.optCleanString("file_name")
+            if (transferId.isEmpty() || fileName.isEmpty()) return null
+            val totalSize = nested.optLong("total_size", 0L).coerceAtLeast(0L)
+            val entryCount = nested.optList("entries")?.size ?: 0
+            return GroupFileMeta(
+                transferId = transferId,
+                fileName = fileName,
+                totalSize = totalSize,
+                entryCount = entryCount,
+            )
+        }
+    }
+}
+
+/** Pre-computed deterministic signup raffle outcome enriched read-only by `lm-ffi`. */
+data class RaffleComputedOutcome(
+    val winners: List<String>,
+    val shuffledUids: List<String>,
+    val groups: List<List<String>>,
+    val verified: Boolean,
+    val seedShort: String,
+)
 
 sealed interface CollabCard {
     data class AckNotice(
@@ -48,6 +311,7 @@ sealed interface CollabCard {
         val poolSize: Int,
         val myLotText: String?,
         val finalized: Boolean,
+        val computedOutcome: RaffleComputedOutcome? = null,
     ) : CollabCard
 
     data class Sticker(
@@ -58,179 +322,139 @@ sealed interface CollabCard {
 
 object CardParser {
     fun parse(extraJson: String?, selfUserId: String): CollabCard? {
-        if (extraJson.isNullOrBlank()) return null
-        return runCatching {
-            val obj = JSONObject(extraJson)
-            when (obj.optString("kind")) {
-                "ack_notice" -> {
-                    val acksObj = obj.optJSONObject("acks")
-                    val acks = buildMap {
-                        if (acksObj != null) {
-                            val keys = acksObj.keys()
-                            while (keys.hasNext()) {
-                                val uid = keys.next()
-                                val entry = acksObj.optJSONObject(uid)
-                                put(uid, entry?.optLong("acked_at", 0L) ?: 0L)
-                            }
-                        }
+        val obj = parseJsonObjectOrNull(extraJson) ?: return null
+        return when (obj.optCleanString("kind")) {
+            "ack_notice" -> {
+                val acksObj = obj.optMap("acks")
+                val acks = buildMap {
+                    acksObj?.forEach { (uid, rawEntry) ->
+                        @Suppress("UNCHECKED_CAST")
+                        val entry = rawEntry as? Map<String, Any?>
+                        put(uid, entry?.optLong("acked_at", 0L) ?: 0L)
                     }
-                    CollabCard.AckNotice(
-                        title = obj.optCleanString("title").ifBlank { "确认通知" },
-                        requireAck = obj.optBoolean("require_ack", true),
-                        ackedUserIds = acks,
-                    )
                 }
-
-                "poll" -> {
-                    val optsArr = obj.optJSONArray("options")
-                    val options = buildList {
-                        if (optsArr != null) {
-                            for (i in 0 until optsArr.length()) {
-                                val o = optsArr.optJSONObject(i) ?: continue
-                                val id = o.optCleanString("id")
-                                val label = o.optCleanString("label")
-                                if (id.isNotBlank() && label.isNotBlank()) {
-                                    add(CollabCard.PollOption(id = id, label = label))
-                                }
-                            }
-                        }
-                    }
-                    val votesObj = obj.optJSONObject("votes")
-                    val votes = buildMap<String, List<String>> {
-                        if (votesObj != null) {
-                            val keys = votesObj.keys()
-                            while (keys.hasNext()) {
-                                val uid = keys.next()
-                                val voteObj = votesObj.optJSONObject(uid) ?: continue
-                                val idsArr = voteObj.optJSONArray("option_ids") ?: continue
-                                val ids = buildList {
-                                    for (j in 0 until idsArr.length()) {
-                                        val s = idsArr.optString(j)
-                                        if (s.isNotBlank()) add(s)
-                                    }
-                                }
-                                put(uid, ids)
-                            }
-                        }
-                    }
-                    val entriesObj = obj.optJSONObject("entries")
-                    val entries = buildMap<String, String> {
-                        if (entriesObj != null) {
-                            val keys = entriesObj.keys()
-                            while (keys.hasNext()) {
-                                val uid = keys.next()
-                                val eObj = entriesObj.optJSONObject(uid) ?: continue
-                                val text = eObj.optCleanString("text")
-                                if (text.isNotBlank()) put(uid, text)
-                            }
-                        }
-                    }
-                    CollabCard.Poll(
-                        mode = obj.optCleanString("mode").ifBlank { "single" },
-                        title = obj.optCleanString("title").ifBlank { "投票接龙" },
-                        description = obj.optCleanString("description"),
-                        options = options,
-                        closed = obj.optBoolean("closed", false),
-                        votesByUser = votes,
-                        entriesByUser = entries,
-                    )
-                }
-
-                "raffle" -> {
-                    val mode = obj.optCleanString("mode").ifBlank { "signup" }
-                    val partsObj = obj.optJSONObject("participants")
-                    val joined = buildSet<String> {
-                        if (partsObj != null) {
-                            val keys = partsObj.keys()
-                            while (keys.hasNext()) add(keys.next())
-                        }
-                    }
-                    val drawsObj = obj.optJSONObject("draws")
-                    val drawn = buildSet<String> {
-                        if (drawsObj != null) {
-                            val keys = drawsObj.keys()
-                            while (keys.hasNext()) add(keys.next())
-                        }
-                    }
-                    val drawsMap = buildMap<String, CollabCard.RaffleDrawEntry> {
-                        if (drawsObj != null) {
-                            val keys = drawsObj.keys()
-                            while (keys.hasNext()) {
-                                val uid = keys.next()
-                                val entry = drawsObj.optJSONObject(uid) ?: continue
-                                val lot = entry.optString("lot_text")
-                                    .takeIf { it.isNotBlank() && it != "null" }
-                                put(
-                                    uid,
-                                    CollabCard.RaffleDrawEntry(
-                                        slotIndex = entry.optInt("slot_index", 0),
-                                        lotText = lot,
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                    val myLot = drawsMap[selfUserId]?.lotText
-                    val poolArr = obj.optJSONArray("pool")
-                    val finalizedArr = obj.optJSONArray("finalized_participants")
-                    val finalizedParticipants = buildList<String> {
-                        if (finalizedArr != null) {
-                            for (i in 0 until finalizedArr.length()) {
-                                val uid = finalizedArr.optString(i)
-                                if (uid.isNotBlank() && uid != "null") add(uid)
-                            }
-                        }
-                    }
-                    val revealedSeed = obj.optString("revealed_seed")
-                        .takeIf { it.isNotBlank() && it != "null" }
-                    val hasHostSeedLocal = obj.optString("host_seed_local")
-                        .takeIf { it.isNotBlank() && it != "null" } != null
-                    val maxParts = if (obj.has("max_participants") && !obj.isNull("max_participants")) {
-                        obj.optInt("max_participants", 0).takeIf { it > 0 }
-                    } else {
-                        null
-                    }
-                    val isFinalized = obj.optBoolean("finalized", false) ||
-                        finalizedParticipants.isNotEmpty() ||
-                        revealedSeed != null
-                    CollabCard.Raffle(
-                        mode = mode,
-                        title = obj.optCleanString("title").ifBlank { "抽签" },
-                        description = obj.optCleanString("description"),
-                        subMode = obj.optCleanString("sub_mode").ifBlank { "draw" },
-                        drawCount = obj.optInt("draw_count", 1).coerceAtLeast(1),
-                        groupCount = obj.optInt("group_count", 2).coerceAtLeast(2),
-                        maxParticipants = maxParts,
-                        revealMode = obj.optCleanString("reveal_mode").ifBlank { "after_all_drawn" },
-                        hasHostSeedLocal = hasHostSeedLocal,
-                        revealedSeed = revealedSeed,
-                        finalizedParticipants = finalizedParticipants,
-                        participantCount = if (mode == "blind_box") drawn.size else joined.size,
-                        joinedUserIds = joined,
-                        drawnUserIds = drawn,
-                        drawsByUser = drawsMap,
-                        poolSize = poolArr?.length() ?: 0,
-                        myLotText = myLot,
-                        finalized = isFinalized,
-                    )
-                }
-
-                "sticker" -> {
-                    val hash = obj.optCleanString("hash").takeIf { it.isNotBlank() } ?: return null
-                    CollabCard.Sticker(
-                        hash = hash,
-                        mime = obj.optCleanString("mime").ifBlank { "image/png" },
-                    )
-                }
-
-                else -> null
+                CollabCard.AckNotice(
+                    title = obj.optCleanString("title").ifBlank { "确认通知" },
+                    requireAck = obj.optBoolean("require_ack", true),
+                    ackedUserIds = acks,
+                )
             }
-        }.getOrNull()
-    }
 
-    private fun JSONObject.optCleanString(key: String): String {
-        if (!has(key) || isNull(key)) return ""
-        val value = optString(key, "")
-        return if (value == "null") "" else value.trim()
+            "poll" -> {
+                val options = buildList {
+                    obj.optList("options")?.forEach { rawOpt ->
+                        @Suppress("UNCHECKED_CAST")
+                        val o = rawOpt as? Map<String, Any?> ?: return@forEach
+                        val id = o.optCleanString("id")
+                        val label = o.optCleanString("label")
+                        if (id.isNotBlank() && label.isNotBlank()) {
+                            add(CollabCard.PollOption(id = id, label = label))
+                        }
+                    }
+                }
+                val votes = buildMap<String, List<String>> {
+                    obj.optMap("votes")?.forEach { (uid, rawVote) ->
+                        @Suppress("UNCHECKED_CAST")
+                        val voteObj = rawVote as? Map<String, Any?> ?: return@forEach
+                        val ids = voteObj.optList("option_ids")?.toNonBlankStrings() ?: return@forEach
+                        put(uid, ids)
+                    }
+                }
+                val entries = buildMap<String, String> {
+                    obj.optMap("entries")?.forEach { (uid, rawEntry) ->
+                        @Suppress("UNCHECKED_CAST")
+                        val eObj = rawEntry as? Map<String, Any?> ?: return@forEach
+                        val text = eObj.optCleanString("text")
+                        if (text.isNotBlank()) put(uid, text)
+                    }
+                }
+                CollabCard.Poll(
+                    mode = obj.optCleanString("mode").ifBlank { "single" },
+                    title = obj.optCleanString("title").ifBlank { "投票接龙" },
+                    description = obj.optCleanString("description"),
+                    options = options,
+                    closed = obj.optBoolean("closed", false),
+                    votesByUser = votes,
+                    entriesByUser = entries,
+                )
+            }
+
+            "raffle" -> {
+                val mode = obj.optCleanString("mode").ifBlank { "signup" }
+                val joined = obj.optMap("participants")?.keys?.toSet() ?: emptySet()
+                val drawsObj = obj.optMap("draws")
+                val drawn = drawsObj?.keys?.toSet() ?: emptySet()
+                val drawsMap = buildMap<String, CollabCard.RaffleDrawEntry> {
+                    drawsObj?.forEach { (uid, rawEntry) ->
+                        @Suppress("UNCHECKED_CAST")
+                        val entry = rawEntry as? Map<String, Any?> ?: return@forEach
+                        val lot = entry.optCleanString("lot_text").takeIf { it.isNotBlank() }
+                        put(
+                            uid,
+                            CollabCard.RaffleDrawEntry(
+                                slotIndex = entry.optInt("slot_index", 0),
+                                lotText = lot,
+                            ),
+                        )
+                    }
+                }
+                val myLot = drawsMap[selfUserId]?.lotText
+                val poolSize = obj.optList("pool")?.size ?: 0
+                val finalizedParticipants = obj.optList("finalized_participants")?.toNonBlankStrings().orEmpty()
+                val revealedSeed = obj.optCleanString("revealed_seed").takeIf { it.isNotBlank() }
+                val hasHostSeedLocal = obj.optCleanString("host_seed_local").isNotBlank()
+                val maxParts = obj.optInt("max_participants", 0).takeIf { it > 0 }
+                val isFinalized = obj.optBoolean("finalized", false) ||
+                    finalizedParticipants.isNotEmpty() ||
+                    revealedSeed != null
+                val computedOutcome = obj.optMap("computed_outcome")?.let { co ->
+                    val groups = buildList<List<String>> {
+                        co.optList("groups")?.forEach { rawTeam ->
+                            @Suppress("UNCHECKED_CAST")
+                            val team = rawTeam as? List<Any?> ?: return@forEach
+                            add(team.toNonBlankStrings())
+                        }
+                    }
+                    RaffleComputedOutcome(
+                        winners = co.optList("winners")?.toNonBlankStrings().orEmpty(),
+                        shuffledUids = co.optList("shuffled_uids")?.toNonBlankStrings().orEmpty(),
+                        groups = groups,
+                        verified = co.optBoolean("verified", false),
+                        seedShort = co.optCleanString("combined_seed_short"),
+                    )
+                }
+                CollabCard.Raffle(
+                    mode = mode,
+                    title = obj.optCleanString("title").ifBlank { "抽签" },
+                    description = obj.optCleanString("description"),
+                    subMode = obj.optCleanString("sub_mode").ifBlank { "draw" },
+                    drawCount = obj.optInt("draw_count", 1).coerceAtLeast(1),
+                    groupCount = obj.optInt("group_count", 2).coerceAtLeast(2),
+                    maxParticipants = maxParts,
+                    revealMode = obj.optCleanString("reveal_mode").ifBlank { "after_all_drawn" },
+                    hasHostSeedLocal = hasHostSeedLocal,
+                    revealedSeed = revealedSeed,
+                    finalizedParticipants = finalizedParticipants,
+                    participantCount = if (mode == "blind_box") drawn.size else joined.size,
+                    joinedUserIds = joined,
+                    drawnUserIds = drawn,
+                    drawsByUser = drawsMap,
+                    poolSize = poolSize,
+                    myLotText = myLot,
+                    finalized = isFinalized,
+                    computedOutcome = computedOutcome,
+                )
+            }
+
+            "sticker" -> {
+                val hash = obj.optCleanString("hash").takeIf { it.isNotBlank() } ?: return null
+                CollabCard.Sticker(
+                    hash = hash,
+                    mime = obj.optCleanString("mime").ifBlank { "image/png" },
+                )
+            }
+
+            else -> null
+        }
     }
 }

@@ -1021,6 +1021,15 @@ impl Storage {
             .await
     }
 
+    pub async fn list_protected_outgoing_paths(
+        &self,
+        cutoff_ms: i64,
+    ) -> Result<Vec<String>, StorageError> {
+        self.db
+            .with_reader_async(move |conn| repo::list_protected_outgoing_paths(conn, cutoff_ms))
+            .await
+    }
+
     pub async fn list_file_transfers_by_state(
         &self,
         states: Vec<TransferState>,

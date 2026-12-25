@@ -409,6 +409,18 @@ private fun ReteAppRoot(
                             }
                         },
                         onOpenChat = ::openChat,
+                        onConversationDeleted = { deletedConvId ->
+                            val current = navController.currentBackStackEntry
+                            if (current?.destination?.route == ROUTE_CHAT) {
+                                val rawId = current.arguments?.getString("convId").orEmpty()
+                                val activeConvId = runCatching {
+                                    URLDecoder.decode(rawId, StandardCharsets.UTF_8.name())
+                                }.getOrDefault(rawId)
+                                if (activeConvId == deletedConvId) {
+                                    navController.popBackStack()
+                                }
+                            }
+                        },
                         onOpenSharedCabinets = { navController.navigate(ROUTE_SHARED_CABINETS) },
                         onOpenQrScanner = { navController.navigate(ROUTE_QR_SCANNER) },
                         openPastePairingSignal = openPastePairingSignal,
@@ -548,6 +560,7 @@ private fun ReteTabsHost(
     seenPendingTransferIds: Set<String>,
     onMarkPendingTransfersSeen: (Set<String>) -> Unit,
     onOpenChat: (convId: String, title: String) -> Unit,
+    onConversationDeleted: (convId: String) -> Unit,
     onOpenSharedCabinets: () -> Unit,
     onOpenQrScanner: () -> Unit,
     openPastePairingSignal: Int,
@@ -674,7 +687,11 @@ private fun ReteTabsHost(
                 .padding(innerPadding),
         ) {
             composable(ReteTab.Messages.route) {
-                MessagesTabScreen(uiState = uiState, onOpenChat = onOpenChat)
+                MessagesTabScreen(
+                    uiState = uiState,
+                    onOpenChat = onOpenChat,
+                    onConversationDeleted = onConversationDeleted,
+                )
             }
             composable(ReteTab.Contacts.route) {
                 ContactsTabScreen(
