@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Json, Response};
@@ -43,6 +44,11 @@ pub const DEFAULT_WEB_SHARE_TTL_SECS: u64 = 15 * 60;
 pub const DEFAULT_WEB_SHARE_MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
 /// Default disk free space reserve (512 MiB).
 pub const DEFAULT_WEB_SHARE_DISK_RESERVE_MB: u64 = 512;
+/// Maximum UTF-8 byte length of a single shared web text item (64 KiB).
+pub const MAX_WEB_SHARE_TEXT_BYTES: usize = 64 * 1024;
+/// Maximum number of shared text items retained in memory per session.
+pub const MAX_WEB_SHARE_TEXT_ITEMS: usize = 50;
+const WEB_SHARE_TEXT_BODY_LIMIT: usize = 96 * 1024;
 const WEB_SHARE_SUBDIR_NAME: &str = "扫码互传";
 const MAX_FILES_PER_UPLOAD: usize = 100;
 const MAX_NON_FILE_FIELD_BYTES: u64 = 64 * 1024;
@@ -65,6 +71,9 @@ pub enum WebShareError {
 
     #[error("file `{0}` does not exist or is not a regular file")]
     InvalidSharedFile(String),
+
+    #[error("{0}")]
+    InvalidText(String),
 }
 
 /// A selectable physical LAN IPv4 address exposed to the UI for QR generation.
@@ -136,6 +145,24 @@ pub struct ReceivedWebFile {
     pub received_at_ms: i64,
 }
 
+/// Direction of an ephemeral shared text item in a temporary web share session.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WebShareTextDirection {
+    DesktopToPhone,
+    PhoneToDesktop,
+}
+
+/// Pure-memory bidirectional text item exchanged during a temporary web share session.
+/// Never persisted to disk; automatically cleared when the session stops or expires.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharedWebText {
+    pub text_id: String,
+    pub content: String,
+    pub direction: WebShareTextDirection,
+    pub created_at_ms: i64,
+}
+
 /// Public snapshot of the temporary web share session returned to desktop IPC / callers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebShareStatus {
@@ -150,6 +177,7 @@ pub struct WebShareStatus {
     pub max_upload_bytes: u64,
     pub shared_files: Vec<SharedDownloadFile>,
     pub received_files: Vec<ReceivedWebFile>,
+    pub shared_texts: Vec<SharedWebText>,
 }
 
 struct ActiveSession {
@@ -166,6 +194,7 @@ struct ActiveSession {
     tz_offset_minutes: i32,
     shared_files: RwLock<Vec<SharedDownloadFile>>,
     received_files: RwLock<Vec<ReceivedWebFile>>,
+    shared_texts: RwLock<Vec<SharedWebText>>,
     commit_lock: Mutex<()>,
     closed: AtomicBool,
     shutdown_notify: Notify,
@@ -204,6 +233,22 @@ impl ActiveSession {
         format!("http://{ip}:{}/s/{}", self.port, self.token)
     }
 
+    fn push_shared_text(&self, content: String, direction: WebShareTextDirection) -> SharedWebText {
+        let item = SharedWebText {
+            text_id: ulid::Ulid::new().to_string(),
+            content,
+            direction,
+            created_at_ms: now_unix_ms(),
+        };
+        if let Ok(mut guard) = self.shared_texts.write() {
+            guard.insert(0, item.clone());
+            if guard.len() > MAX_WEB_SHARE_TEXT_ITEMS {
+                guard.truncate(MAX_WEB_SHARE_TEXT_ITEMS);
+            }
+        }
+        item
+    }
+
     fn to_status(&self) -> WebShareStatus {
         let now = now_unix_ms();
         let remaining_ms = self.expires_at_ms.saturating_sub(now).max(0) as u64;
@@ -216,6 +261,11 @@ impl ActiveSession {
             .unwrap_or_default();
         let received_files = self
             .received_files
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let shared_texts = self
+            .shared_texts
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
@@ -232,6 +282,7 @@ impl ActiveSession {
             max_upload_bytes: self.max_upload_bytes,
             shared_files,
             received_files,
+            shared_texts,
         }
     }
 }
@@ -292,6 +343,7 @@ impl WebShareManager {
             tz_offset_minutes: cfg.tz_offset_minutes,
             shared_files: RwLock::new(Vec::new()),
             received_files: RwLock::new(Vec::new()),
+            shared_texts: RwLock::new(Vec::new()),
             commit_lock: Mutex::new(()),
             closed: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
@@ -391,6 +443,7 @@ impl WebShareManager {
             max_upload_bytes: DEFAULT_WEB_SHARE_MAX_UPLOAD_BYTES,
             shared_files: Vec::new(),
             received_files: Vec::new(),
+            shared_texts: Vec::new(),
         }
     }
 
@@ -457,6 +510,31 @@ impl WebShareManager {
         Ok(session.to_status())
     }
 
+    /// Adds a pure-memory text item from desktop to phone.
+    pub fn add_shared_text(&self, content: String) -> Result<WebShareStatus, WebShareError> {
+        let session = self.active_session()?;
+        if content.trim().is_empty() {
+            return Err(WebShareError::InvalidText("文字内容不能为空".to_string()));
+        }
+        if content.len() > MAX_WEB_SHARE_TEXT_BYTES {
+            return Err(WebShareError::InvalidText(format!(
+                "文字内容超过单条上限（{} KB）",
+                MAX_WEB_SHARE_TEXT_BYTES / 1024
+            )));
+        }
+        let _ = session.push_shared_text(content, WebShareTextDirection::DesktopToPhone);
+        Ok(session.to_status())
+    }
+
+    /// Removes a pure-memory shared text item by `text_id`.
+    pub fn remove_shared_text(&self, text_id: &str) -> Result<WebShareStatus, WebShareError> {
+        let session = self.active_session()?;
+        if let Ok(mut guard) = session.shared_texts.write() {
+            guard.retain(|t| t.text_id != text_id);
+        }
+        Ok(session.to_status())
+    }
+
     fn active_session(&self) -> Result<Arc<ActiveSession>, WebShareError> {
         let current = self.session.read().ok().and_then(|g| g.clone());
         match current {
@@ -482,6 +560,10 @@ fn build_router(session: Arc<ActiveSession>) -> Router {
         .route("/s/{token}", get(serve_mobile_page))
         .route("/s/{token}/", get(serve_mobile_page))
         .route("/s/{token}/api/state", get(api_state))
+        .route(
+            "/s/{token}/api/texts",
+            post(api_add_text).layer(DefaultBodyLimit::max(WEB_SHARE_TEXT_BODY_LIMIT)),
+        )
         .route(
             "/s/{token}/api/upload",
             post(api_upload).layer(DefaultBodyLimit::disable()),
@@ -550,6 +632,7 @@ struct MobileStateResponse {
     max_upload_bytes: u64,
     shared_files: Vec<SharedDownloadFile>,
     received_files: Vec<ReceivedWebFile>,
+    shared_texts: Vec<SharedWebText>,
 }
 
 async fn api_state(
@@ -567,11 +650,88 @@ async fn api_state(
         max_upload_bytes: session.max_upload_bytes,
         shared_files: status.shared_files,
         received_files: status.received_files,
+        shared_texts: status.shared_texts,
     };
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     (headers, Json(payload)).into_response()
+}
+
+#[derive(Deserialize)]
+struct AddTextRequest {
+    content: String,
+}
+
+#[derive(Serialize)]
+struct AddTextResponse {
+    item: SharedWebText,
+}
+
+async fn api_add_text(
+    State(session): State<Arc<ActiveSession>>,
+    AxumPath(token): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if let Err(resp) = validate_access(&session, &token) {
+        return resp;
+    }
+
+    let raw = match body {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let (status, msg) = if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "文字内容超过单条上限（{} KB）",
+                        MAX_WEB_SHARE_TEXT_BYTES / 1024
+                    ),
+                )
+            } else {
+                (StatusCode::BAD_REQUEST, "请求内容格式异常".to_string())
+            };
+            return (status, [(header::CACHE_CONTROL, "no-store")], msg).into_response();
+        }
+    };
+
+    let req: AddTextRequest = match serde_json::from_slice(&raw) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(header::CACHE_CONTROL, "no-store")],
+                "请求数据格式无效",
+            )
+                .into_response();
+        }
+    };
+
+    if req.content.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            "文字内容不能为空",
+        )
+            .into_response();
+    }
+
+    if req.content.len() > MAX_WEB_SHARE_TEXT_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            [(header::CACHE_CONTROL, "no-store")],
+            format!(
+                "文字内容超过单条上限（{} KB）",
+                MAX_WEB_SHARE_TEXT_BYTES / 1024
+            ),
+        )
+            .into_response();
+    }
+
+    let item = session.push_shared_text(req.content, WebShareTextDirection::PhoneToDesktop);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (StatusCode::OK, headers, Json(AddTextResponse { item })).into_response()
 }
 
 async fn api_download_file(
@@ -1057,40 +1217,61 @@ const MOBILE_WEB_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Rete 扫码传文件</title>
+<title>Rete 扫码互传</title>
 <style>
-:root{color-scheme:light dark;--bg:#f6f7f9;--card:#ffffff;--border:#e5e7eb;--text:#111827;--muted:#6b7280;--brand:#d94826;--brand-hover:#bb3e21;--brand-fg:#ffffff;--brand-text:#bd4226;--brand-soft:rgba(217,72,38,.09);--ok:#16a34a;--err:#dc2626}
-@media(prefers-color-scheme:dark){:root{--bg:#121316;--card:#1b1d22;--border:#2b2f38;--text:#f3f4f6;--muted:#9ca3af;--brand:#df6549;--brand-hover:#e27257;--brand-fg:#1f2329;--brand-text:#e07359;--brand-soft:rgba(223,101,73,.16)}}
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#ffffff;--subtle:#f9fafb;--border:#e5e7eb;--text:#111827;--muted:#6b7280;--brand:#d94826;--brand-hover:#bb3e21;--brand-fg:#ffffff;--brand-text:#bd4226;--brand-soft:rgba(217,72,38,.09);--ok:#16a34a;--ok-soft:rgba(22,163,74,.10);--err:#dc2626}
+@media(prefers-color-scheme:dark){:root{--bg:#121316;--card:#1b1d22;--subtle:#16181d;--border:#2b2f38;--text:#f3f4f6;--muted:#9ca3af;--brand:#df6549;--brand-hover:#e27257;--brand-fg:#1f2329;--brand-text:#e07359;--brand-soft:rgba(223,101,73,.16);--ok:#4ade80;--ok-soft:rgba(74,222,128,.14)}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.5;padding:16px 16px calc(24px + env(safe-area-inset-bottom))}
-.wrap{max-width:540px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
-.hdr{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 2px}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.45;padding:12px 14px calc(20px + env(safe-area-inset-bottom))}
+.wrap{max-width:540px;margin:0 auto;display:flex;flex-direction:column;gap:10px}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:2px 2px}
 .brand{display:flex;flex-direction:column;min-width:0}
-.brand h1{margin:0;font-size:18px;font-weight:600;letter-spacing:-.01em}
-.brand p{margin:2px 0 0;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pill{flex-shrink:0;font-size:12px;font-weight:500;padding:5px 10px;border-radius:999px;background:var(--brand-soft);color:var(--brand-text);font-variant-numeric:tabular-nums}
-.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:12px}
+.brand h1{margin:0;font-size:17px;font-weight:600;letter-spacing:-.01em}
+.brand p{margin:1px 0 0;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pill{flex-shrink:0;font-size:12px;font-weight:500;padding:4px 10px;border-radius:999px;background:var(--brand-soft);color:var(--brand-text);font-variant-numeric:tabular-nums}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
 .card-h{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.card-h h2{margin:0;font-size:15px;font-weight:600}
-.card-h span{font-size:12px;color:var(--muted)}
-.pick-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:46px;border:0;border-radius:10px;background:var(--brand);color:var(--brand-fg);font-size:15px;font-weight:500;cursor:pointer;padding:10px 16px}
-.pick-btn:active{background:var(--brand-hover)}
+.card-h h2{margin:0;font-size:14px;font-weight:600}
+.card-h span{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.txt-input{width:100%;min-height:62px;max-height:160px;resize:vertical;border:1px solid var(--border);border-radius:10px;background:var(--subtle);color:var(--text);padding:8px 10px;font-family:inherit;font-size:16px;line-height:1.45;outline:none}
+.txt-input:focus{border-color:var(--brand)}
+.txt-input:disabled{opacity:.55}
+.txt-bar{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.send-btn{flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;min-height:36px;padding:0 16px;border:0;border-radius:9px;background:var(--brand);color:var(--brand-fg);font-size:14px;font-weight:500;cursor:pointer}
+.send-btn:active{background:var(--brand-hover)}
+.send-btn:disabled{opacity:.55}
+.pick-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:42px;border:1px solid var(--brand);border-radius:10px;background:var(--brand-soft);color:var(--brand-text);font-size:14px;font-weight:600;cursor:pointer;padding:8px 14px}
+.pick-btn:active{opacity:.85}
 .pick-btn:disabled{opacity:.55}
-.prog{display:none;flex-direction:column;gap:6px}
+.prog{display:none;flex-direction:column;gap:5px}
 .prog.show{display:flex}
 .bar-bg{height:6px;border-radius:999px;background:var(--border);overflow:hidden}
 .bar-fg{height:100%;width:0;background:var(--brand);transition:width .12s linear}
-.msg{font-size:13px;color:var(--muted);min-height:18px}
+.msg{font-size:12px;color:var(--muted);min-height:16px;line-height:1.4}
 .msg.ok{color:var(--ok)}
 .msg.err{color:var(--err)}
 .list{display:flex;flex-direction:column;gap:8px}
-.item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--border);border-radius:10px}
+.list:empty{display:none}
+.item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border:1px solid var(--border);border-radius:10px;background:var(--subtle)}
+.txt-item{display:flex;flex-direction:column;gap:6px;padding:9px 11px;border:1px solid var(--border);border-radius:10px;background:var(--subtle)}
+.txt-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.txt-meta{display:flex;align-items:center;gap:6px;min-width:0}
+.dir-tag{font-size:11px;font-weight:500;padding:2px 7px;border-radius:999px;white-space:nowrap}
+.dir-d2p{background:var(--brand-soft);color:var(--brand-text)}
+.dir-p2d{background:var(--ok-soft);color:var(--ok)}
+.txt-time{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.txt-acts{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.act-btn{text-decoration:none;display:inline-flex;align-items:center;justify-content:center;min-height:28px;padding:0 10px;border:1px solid var(--border);border-radius:7px;background:var(--card);color:var(--text);font-size:12px;font-weight:500;cursor:pointer}
+.act-btn:active{opacity:.8}
+.act-btn.copied{border-color:var(--ok);color:var(--ok)}
+.act-btn.link-btn{border-color:transparent;background:var(--brand-soft);color:var(--brand-text)}
+.txt-body{font-size:14px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-height:168px;overflow-y:auto;-webkit-user-select:text;user-select:text}
 .meta{min-width:0;flex:1}
 .name{font-size:14px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sub{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
-.dl-btn{flex-shrink:0;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;min-height:34px;padding:0 12px;border-radius:8px;background:var(--brand-soft);color:var(--brand-text);font-size:13px;font-weight:500}
-.empty{text-align:center;font-size:13px;color:var(--muted);padding:14px 8px}
-.banner{display:none;padding:12px 14px;border-radius:12px;border:1px solid var(--err);color:var(--err);font-size:13px;background:var(--card)}
+.dl-btn{flex-shrink:0;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:0 12px;border-radius:8px;background:var(--brand-soft);color:var(--brand-text);font-size:13px;font-weight:500}
+.empty-inline{font-size:12px;color:var(--muted);padding:2px 0;text-align:left}
+.banner{display:none;padding:10px 12px;border-radius:10px;border:1px solid var(--err);color:var(--err);font-size:13px;background:var(--card)}
 .banner.show{display:block}
 </style>
 </head>
@@ -1098,13 +1279,28 @@ body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,B
 <div class="wrap">
   <header class="hdr">
     <div class="brand">
-      <h1>Rete 扫码传文件</h1>
+      <h1>Rete 扫码互传</h1>
       <p>已连接到 __HOST_NAME__</p>
     </div>
     <div id="ttl" class="pill">--:--</div>
   </header>
 
-  <div id="expired" class="banner">当前临时连接已结束或过期，请在电脑端重新开启扫码传文件。</div>
+  <div id="expired" class="banner">当前临时连接已结束或过期，请在电脑端重新开启扫码互传。</div>
+
+  <section class="card">
+    <div class="card-h">
+      <h2>文字互传</h2>
+      <span id="textCount">仅内存暂存</span>
+    </div>
+    <textarea id="textInput" class="txt-input" rows="2" placeholder="输入或粘贴文字发送到电脑..." autocomplete="off"></textarea>
+    <div class="txt-bar">
+      <div id="textStatus" class="msg">关闭会话后自动清空，不落盘</div>
+      <button id="sendTextBtn" class="send-btn" type="button">发送文字</button>
+    </div>
+    <div id="textList" class="list">
+      <div class="empty-inline">暂无文字记录，电脑或手机发送后将即时显示</div>
+    </div>
+  </section>
 
   <section class="card">
     <div class="card-h">
@@ -1127,16 +1323,22 @@ body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,B
       <span id="sharedCount">0 个文件</span>
     </div>
     <div id="sharedList" class="list">
-      <div class="empty">电脑端暂未添加待下载文件</div>
+      <div class="empty-inline">电脑端暂未添加待下载文件</div>
     </div>
   </section>
 </div>
 <script>
 (function(){
   const TOKEN="__TOKEN__";
+  const MAX_TEXT_BYTES=65536;
   const base="/s/"+encodeURIComponent(TOKEN);
   const ttlEl=document.getElementById("ttl");
   const limitEl=document.getElementById("limitHint");
+  const textInput=document.getElementById("textInput");
+  const sendTextBtn=document.getElementById("sendTextBtn");
+  const textStatus=document.getElementById("textStatus");
+  const textCount=document.getElementById("textCount");
+  const textList=document.getElementById("textList");
   const pickBtn=document.getElementById("pickBtn");
   const fileInput=document.getElementById("fileInput");
   const progWrap=document.getElementById("progWrap");
@@ -1150,6 +1352,12 @@ body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,B
   let remaining=0;
   let maxBytes=0;
   let closed=false;
+  let sendingText=false;
+  let failCount=0;
+  let lastTextSig="";
+  let lastSharedSig="";
+  let lastUploadedSig="";
+  const textMap=new Map();
 
   function fmtBytes(n){
     if(n<1024)return n+" B";
@@ -1161,38 +1369,195 @@ body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,B
     const m=Math.floor(s/60),r=s%60;
     return String(m).padStart(2,"0")+":"+String(r).padStart(2,"0");
   }
+  function fmtTime(ms){
+    const d=new Date(ms||0);
+    return String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0")+":"+String(d.getSeconds()).padStart(2,"0");
+  }
+  function utf8Len(s){
+    if(typeof TextEncoder==="function")return new TextEncoder().encode(s).length;
+    return unescape(encodeURIComponent(s)).length;
+  }
   function esc(s){
     return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  }
+  function extractSingleHttpUrl(raw){
+    const trimmed=String(raw||"").trim();
+    if(!trimmed||/\s/.test(trimmed))return null;
+    try{
+      const u=new URL(trimmed);
+      if(u.protocol==="http:"||u.protocol==="https:")return u.href;
+    }catch(_){}
+    return null;
+  }
+  async function copyTextSafe(text,btnEl){
+    let ok=false;
+    if(navigator.clipboard&&typeof navigator.clipboard.writeText==="function"){
+      try{
+        await navigator.clipboard.writeText(text);
+        ok=true;
+      }catch(_){}
+    }
+    if(!ok){
+      const ta=document.createElement("textarea");
+      ta.value=text;
+      ta.readOnly=true;
+      ta.contentEditable="true";
+      ta.style.position="fixed";
+      ta.style.top="-9999px";
+      ta.style.left="-9999px";
+      ta.style.opacity="0";
+      ta.style.fontSize="16px";
+      document.body.appendChild(ta);
+      try{
+        const range=document.createRange();
+        range.selectNodeContents(ta);
+        const sel=window.getSelection();
+        if(sel){sel.removeAllRanges();sel.addRange(range);}
+        ta.focus({preventScroll:true});
+        ta.setSelectionRange(0,999999);
+        ok=document.execCommand("copy");
+      }catch(_){
+        ok=false;
+      }finally{
+        document.body.removeChild(ta);
+      }
+    }
+    if(ok){
+      if(btnEl){
+        btnEl.textContent="已复制";
+        btnEl.classList.add("copied");
+        setTimeout(()=>{
+          btnEl.textContent="复制";
+          btnEl.classList.remove("copied");
+        },1600);
+      }
+      textStatus.className="msg ok";
+      textStatus.textContent="已复制到剪贴板";
+    }else{
+      textStatus.className="msg err";
+      textStatus.textContent="当前浏览器限制自动复制，请长按文字选择复制";
+    }
   }
   function markClosed(){
     closed=true;
     expiredEl.classList.add("show");
     pickBtn.disabled=true;
+    textInput.disabled=true;
+    sendTextBtn.disabled=true;
     ttlEl.textContent="已结束";
+  }
+  function renderTexts(items){
+    textCount.textContent=items.length?items.length+" 条":"仅内存暂存";
+    const sig=items.map(t=>t.text_id).join(",");
+    if(sig===lastTextSig)return;
+    lastTextSig=sig;
+    textMap.clear();
+    if(!items.length){
+      textList.innerHTML='<div class="empty-inline">暂无文字记录，电脑或手机发送后将即时显示</div>';
+      return;
+    }
+    textList.innerHTML=items.map(t=>{
+      textMap.set(t.text_id,t.content);
+      const fromDesk=t.direction==="desktop_to_phone";
+      const dirCls=fromDesk?"dir-d2p":"dir-p2d";
+      const dirLbl=fromDesk?"电脑发来":"手机发出";
+      const url=extractSingleHttpUrl(t.content);
+      const openHtml=url?'<a class="act-btn link-btn" href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">打开</a>':"";
+      return '<div class="txt-item"><div class="txt-head"><div class="txt-meta"><span class="dir-tag '+dirCls+'">'+dirLbl+'</span><span class="txt-time">'+fmtTime(t.created_at_ms)+'</span></div><div class="txt-acts">'+openHtml+'<button class="act-btn copy-btn" type="button" data-tid="'+esc(t.text_id)+'">复制</button></div></div><div class="txt-body">'+esc(t.content)+'</div></div>';
+    }).join("");
   }
   async function refresh(){
     if(closed)return;
     try{
       const r=await fetch(base+"/api/state",{cache:"no-store"});
       if(!r.ok){markClosed();return;}
+      failCount=0;
       const d=await r.json();
       remaining=d.remaining_secs||0;
       maxBytes=d.max_upload_bytes||0;
       ttlEl.textContent="剩余 "+fmtTtl(remaining);
       limitEl.textContent="单文件上限 "+fmtBytes(maxBytes);
+      renderTexts(d.shared_texts||[]);
       const files=d.shared_files||[];
       sharedCount.textContent=files.length+" 个文件";
-      if(!files.length){
-        sharedList.innerHTML='<div class="empty">电脑端暂未添加待下载文件</div>';
-      }else{
-        sharedList.innerHTML=files.map(f=>'<div class="item"><div class="meta"><div class="name">'+esc(f.file_name)+'</div><div class="sub">'+fmtBytes(f.size_bytes)+'</div></div><a class="dl-btn" href="'+base+'/api/files/'+encodeURIComponent(f.file_id)+'">下载</a></div>').join("");
+      const sharedSig=files.map(f=>f.file_id).join(",");
+      if(sharedSig!==lastSharedSig){
+        lastSharedSig=sharedSig;
+        if(!files.length){
+          sharedList.innerHTML='<div class="empty-inline">电脑端暂未添加待下载文件</div>';
+        }else{
+          sharedList.innerHTML=files.map(f=>'<div class="item"><div class="meta"><div class="name">'+esc(f.file_name)+'</div><div class="sub">'+fmtBytes(f.size_bytes)+'</div></div><a class="dl-btn" href="'+base+'/api/files/'+encodeURIComponent(f.file_id)+'">下载</a></div>').join("");
+        }
       }
-      const recvd=d.received_files||[];
-      uploadedList.innerHTML=recvd.slice(0,8).map(f=>'<div class="item"><div class="meta"><div class="name">'+esc(f.file_name)+'</div><div class="sub">已保存到电脑 · '+fmtBytes(f.size_bytes)+'</div></div></div>').join("");
+      const recvd=(d.received_files||[]).slice(0,8);
+      const upSig=recvd.map(f=>f.file_id).join(",");
+      if(upSig!==lastUploadedSig){
+        lastUploadedSig=upSig;
+        uploadedList.innerHTML=recvd.map(f=>'<div class="item"><div class="meta"><div class="name">'+esc(f.file_name)+'</div><div class="sub">已保存到电脑 · '+fmtBytes(f.size_bytes)+'</div></div></div>').join("");
+      }
     }catch(_){
-      markClosed();
+      failCount++;
+      if(failCount>=2){markClosed();}
+      else{setTimeout(()=>{if(!closed)refresh();},600);}
     }
   }
+  async function sendText(){
+    if(closed||sendingText)return;
+    const raw=textInput.value;
+    if(!raw.trim()){
+      textStatus.className="msg err";
+      textStatus.textContent="请输入要发送的文字";
+      return;
+    }
+    if(utf8Len(raw)>MAX_TEXT_BYTES){
+      textStatus.className="msg err";
+      textStatus.textContent="文字内容超过单条上限（64 KB）";
+      return;
+    }
+    sendingText=true;
+    sendTextBtn.disabled=true;
+    textStatus.className="msg";
+    textStatus.textContent="正在发送...";
+    try{
+      const r=await fetch(base+"/api/texts",{
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({content:raw}),
+        cache:"no-store"
+      });
+      if(r.ok){
+        textInput.value="";
+        textStatus.className="msg ok";
+        textStatus.textContent="已发送到电脑";
+        await refresh();
+      }else{
+        const errText=await r.text();
+        textStatus.className="msg err";
+        textStatus.textContent=errText||"发送失败，请重试";
+        if(r.status===403||r.status===410)markClosed();
+      }
+    }catch(_){
+      textStatus.className="msg err";
+      textStatus.textContent="网络连接中断，请确认与电脑在同一局域网";
+    }finally{
+      sendingText=false;
+      if(!closed)sendTextBtn.disabled=false;
+    }
+  }
+  sendTextBtn.addEventListener("click",sendText);
+  textInput.addEventListener("keydown",e=>{
+    if((e.ctrlKey||e.metaKey)&&e.key==="Enter"){
+      e.preventDefault();
+      sendText();
+    }
+  });
+  textList.addEventListener("click",e=>{
+    const btn=e.target&&e.target.closest?e.target.closest(".copy-btn"):null;
+    if(!btn)return;
+    const tid=btn.getAttribute("data-tid");
+    if(!tid||!textMap.has(tid))return;
+    copyTextSafe(textMap.get(tid),btn);
+  });
   pickBtn.addEventListener("click",()=>{if(!closed)fileInput.click();});
   fileInput.addEventListener("change",()=>{
     const files=Array.from(fileInput.files||[]);
@@ -1243,6 +1608,10 @@ body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,B
     };
     xhr.send(fd);
   });
+  document.addEventListener("visibilitychange",()=>{
+    if(document.visibilityState==="visible")refresh();
+  });
+  window.addEventListener("pageshow",()=>{refresh();});
   setInterval(()=>{
     if(closed)return;
     if(remaining>0){remaining--;ttlEl.textContent="剩余 "+fmtTtl(remaining);}
@@ -1476,7 +1845,10 @@ mod tests {
         )
         .await;
         assert_eq!(st_html, 200);
-        assert!(String::from_utf8_lossy(&html_body).contains("扫码传文件"));
+        let html_str = String::from_utf8_lossy(&html_body);
+        assert!(html_str.contains("扫码互传"));
+        assert!(html_str.contains("visibilitychange"));
+        assert!(html_str.contains("extractSingleHttpUrl"));
 
         // 3) Desktop -> Phone download.
         let updated = mgr
@@ -1619,6 +1991,7 @@ mod tests {
             tz_offset_minutes: 480,
             shared_files: RwLock::new(Vec::new()),
             received_files: RwLock::new(Vec::new()),
+            shared_texts: RwLock::new(Vec::new()),
             commit_lock: Mutex::new(()),
             closed: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
@@ -1813,6 +2186,255 @@ mod tests {
         assert_eq!(count_part_files(&recv_dir), 0);
 
         let _ = mgr.stop();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    fn build_text_post_request(token: &str, json_body: &str) -> Vec<u8> {
+        let mut req = format!(
+            "POST /s/{token}/api/texts HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            json_body.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(json_body.as_bytes());
+        req
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web_share_bidirectional_text_security_limits_and_ephemeral_cleanup() {
+        let _guard = WEB_SHARE_TEST_LOCK.lock().await;
+        let tmp_root =
+            std::env::temp_dir().join(format!("limes-webshare-text-{}", ulid::Ulid::new()));
+        let recv_dir = tmp_root.join("RecvFiles");
+        std::fs::create_dir_all(&recv_dir).expect("mkdir recv");
+
+        let mgr = Arc::new(WebShareManager::new());
+        // Not running returns empty texts and rejects text mutations.
+        assert!(mgr.status().shared_texts.is_empty());
+        assert!(matches!(
+            mgr.add_shared_text("hello".to_string()),
+            Err(WebShareError::NotRunning)
+        ));
+
+        let mut cfg = WebShareStartConfig::new(
+            "TEXT-HOST".to_string(),
+            recv_dir.clone(),
+            vec![WebShareLanIp {
+                nic_name: "Ethernet".to_string(),
+                ip: "127.0.0.1".to_string(),
+                subnet: "127.0.0.0/8".to_string(),
+            }],
+        );
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.disk_free_reserve_mb = 1;
+
+        let status = mgr.start(cfg).await.expect("start web share");
+        let port = status.port.expect("port");
+        let token = status
+            .url
+            .as_deref()
+            .and_then(|u| u.rsplit("/s/").next())
+            .expect("token")
+            .to_string();
+
+        // 1) HTML check: 扫码互传 + visibilitychange + extractSingleHttpUrl.
+        let (st_html, _, html_body) = raw_http_request(
+            port,
+            format!("GET /s/{token} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(st_html, 200);
+        let html_str = String::from_utf8_lossy(&html_body);
+        assert!(html_str.contains("扫码互传"));
+        assert!(html_str.contains("visibilitychange"));
+        assert!(html_str.contains("extractSingleHttpUrl"));
+
+        // 2) Desktop -> Phone validation & add_shared_text / remove_shared_text.
+        assert!(matches!(
+            mgr.add_shared_text("   \n\t ".to_string()),
+            Err(WebShareError::InvalidText(_))
+        ));
+        assert!(matches!(
+            mgr.add_shared_text("a".repeat(MAX_WEB_SHARE_TEXT_BYTES + 1)),
+            Err(WebShareError::InvalidText(_))
+        ));
+
+        let st_after_desk = mgr
+            .add_shared_text("https://internal.example.local/report".to_string())
+            .expect("desktop add text");
+        assert_eq!(st_after_desk.shared_texts.len(), 1);
+        assert_eq!(
+            st_after_desk.shared_texts[0].direction,
+            WebShareTextDirection::DesktopToPhone
+        );
+        let desk_text_id = st_after_desk.shared_texts[0].text_id.clone();
+
+        // 3) Invalid token on POST /api/texts -> 403 + Cache-Control: no-store.
+        let bad_req = build_text_post_request(
+            "00000000000000000000000000000000",
+            r#"{"content":"from bad token"}"#,
+        );
+        let (st_bad, bad_head, _) = raw_http_request(port, &bad_req).await;
+        assert_eq!(st_bad, 403);
+        assert!(bad_head.to_lowercase().contains("cache-control: no-store"));
+
+        // 4) Empty / whitespace text on POST /api/texts -> 400 + no-store.
+        let blank_req = build_text_post_request(&token, r#"{"content":"   \r\n\t  "}"#);
+        let (st_blank, blank_head, _) = raw_http_request(port, &blank_req).await;
+        assert_eq!(st_blank, 400);
+        assert!(
+            blank_head
+                .to_lowercase()
+                .contains("cache-control: no-store")
+        );
+
+        // 5) Over 64 KiB text (both 65 KiB JSON and >96 KiB body limit) -> 413 + no-store.
+        let over_64k_json = serde_json::json!({
+            "content": "x".repeat(MAX_WEB_SHARE_TEXT_BYTES + 1)
+        })
+        .to_string();
+        let (st_over64, over64_head, _) =
+            raw_http_request(port, &build_text_post_request(&token, &over_64k_json)).await;
+        assert_eq!(st_over64, 413);
+        assert!(
+            over64_head
+                .to_lowercase()
+                .contains("cache-control: no-store")
+        );
+
+        let over_body_json = serde_json::json!({
+            "content": "y".repeat(100 * 1024)
+        })
+        .to_string();
+        let (st_over_body, over_body_head, _) =
+            raw_http_request(port, &build_text_post_request(&token, &over_body_json)).await;
+        assert_eq!(st_over_body, 413);
+        assert!(
+            over_body_head
+                .to_lowercase()
+                .contains("cache-control: no-store")
+        );
+
+        // 6) Valid Phone -> Desktop POST /api/texts returns 200 + { "item": SharedWebText }.
+        let phone_json = serde_json::json!({
+            "content": "手机发来的会议纪要\n第二行"
+        })
+        .to_string();
+        let (st_phone, phone_head, phone_body) =
+            raw_http_request(port, &build_text_post_request(&token, &phone_json)).await;
+        assert_eq!(st_phone, 200);
+        assert!(
+            phone_head
+                .to_lowercase()
+                .contains("cache-control: no-store")
+        );
+        let parsed_post: serde_json::Value =
+            serde_json::from_slice(&phone_body).expect("parse post text json");
+        assert_eq!(parsed_post["item"]["direction"], "phone_to_desktop");
+        assert_eq!(parsed_post["item"]["content"], "手机发来的会议纪要\n第二行");
+
+        // 7) GET /api/state returns both directions (newest first).
+        let (st_state, state_head, state_body) = raw_http_request(
+            port,
+            format!(
+                "GET /s/{token}/api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(st_state, 200);
+        assert!(
+            state_head
+                .to_lowercase()
+                .contains("cache-control: no-store")
+        );
+        let state_json: serde_json::Value =
+            serde_json::from_slice(&state_body).expect("parse state json");
+        let texts = state_json["shared_texts"]
+            .as_array()
+            .expect("shared_texts array");
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[0]["direction"], "phone_to_desktop");
+        assert_eq!(texts[1]["direction"], "desktop_to_phone");
+        assert_eq!(texts[1]["text_id"], desk_text_id);
+
+        // 8) remove_shared_text removes target item.
+        let after_rm = mgr.remove_shared_text(&desk_text_id).expect("remove text");
+        assert_eq!(after_rm.shared_texts.len(), 1);
+        assert_eq!(
+            after_rm.shared_texts[0].direction,
+            WebShareTextDirection::PhoneToDesktop
+        );
+
+        // 9) Eviction beyond MAX_WEB_SHARE_TEXT_ITEMS (50) keeps newest 50 and drops oldest.
+        for i in 1..=MAX_WEB_SHARE_TEXT_ITEMS {
+            mgr.add_shared_text(format!("msg-{i:03}"))
+                .expect("add text for eviction");
+        }
+        let st_capped = mgr.status();
+        assert_eq!(st_capped.shared_texts.len(), MAX_WEB_SHARE_TEXT_ITEMS);
+        assert_eq!(st_capped.shared_texts[0].content, "msg-050");
+        assert_eq!(
+            st_capped.shared_texts[MAX_WEB_SHARE_TEXT_ITEMS - 1].content,
+            "msg-001"
+        );
+
+        // 10) Stop clears all texts from memory and writes nothing to disk.
+        assert!(mgr.stop());
+        assert!(mgr.status().shared_texts.is_empty());
+        let entries_on_disk = std::fs::read_dir(&recv_dir).expect("read recv_dir").count();
+        assert_eq!(
+            entries_on_disk, 0,
+            "shared texts must never be written to disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expired_session_post_texts_returns_410_gone() {
+        let _guard = WEB_SHARE_TEST_LOCK.lock().await;
+        let tmp_root =
+            std::env::temp_dir().join(format!("limes-webshare-text410-{}", ulid::Ulid::new()));
+        let recv_dir = tmp_root.join("RecvFiles");
+        std::fs::create_dir_all(&recv_dir).expect("mkdir");
+
+        let token = generate_token_128bit();
+        let (tx, _rx) = oneshot::channel();
+        let session = Arc::new(ActiveSession {
+            token: token.clone(),
+            host_name: "TEST".to_string(),
+            recv_dir,
+            port: 0,
+            available_ips: Vec::new(),
+            selected_ip: RwLock::new("127.0.0.1".to_string()),
+            expires_at_ms: now_unix_ms() - 10_000,
+            ttl_secs: 900,
+            max_upload_bytes: 1024 * 1024,
+            disk_free_reserve_mb: 1,
+            tz_offset_minutes: 480,
+            shared_files: RwLock::new(Vec::new()),
+            received_files: RwLock::new(Vec::new()),
+            shared_texts: RwLock::new(Vec::new()),
+            commit_lock: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            shutdown_notify: Notify::new(),
+            shutdown_tx: RwLock::new(Some(tx)),
+        });
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let router = build_router(session);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let req = build_text_post_request(&token, r#"{"content":"expired send"}"#);
+        let (status, head, _) = raw_http_request(port, &req).await;
+        assert_eq!(status, 410);
+        assert!(head.to_lowercase().contains("cache-control: no-store"));
+
+        server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

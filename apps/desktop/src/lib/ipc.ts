@@ -545,6 +545,10 @@ export const limesApi = {
     return invoke<void>("copy_plain_text", { text });
   },
 
+  readClipboardPlainText(): Promise<string | null> {
+    return invoke<string | null>("read_clipboard_plain_text");
+  },
+
   readClipboardFilePaths(): Promise<string[]> {
     return invoke<string[]>("read_clipboard_file_paths");
   },
@@ -769,6 +773,14 @@ export const limesApi = {
 
   webShareRemoveFile(fileId: string): Promise<WebShareStatusDto> {
     return invoke<WebShareStatusDto>("web_share_remove_file", { fileId });
+  },
+
+  webShareAddText(content: string): Promise<WebShareStatusDto> {
+    return invoke<WebShareStatusDto>("web_share_add_text", { content });
+  },
+
+  webShareRemoveText(textId: string): Promise<WebShareStatusDto> {
+    return invoke<WebShareStatusDto>("web_share_remove_text", { textId });
   },
 
   // --- Session 7B: Native Win32 Screenshot, Pin-to-Screen & Dual-Format Copy ---

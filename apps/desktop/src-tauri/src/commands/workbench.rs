@@ -13,8 +13,10 @@ use tracing::debug;
 use super::{err_str, files::read_avatar_by_hash, now_unix_ms, send_single_path_to_conv};
 use crate::clipboard::{
     read_clipboard_file_paths as native_read_clipboard_file_paths,
-    read_clipboard_image_png as native_read_clipboard_image_png, save_clipboard_image_bytes_to_dir,
-    write_png_to_system_clipboard_with_seq, write_text_to_system_clipboard_with_seq,
+    read_clipboard_image_png as native_read_clipboard_image_png,
+    read_clipboard_plain_text as native_read_clipboard_plain_text,
+    save_clipboard_image_bytes_to_dir, write_png_to_system_clipboard_with_seq,
+    write_text_to_system_clipboard_with_seq,
 };
 use crate::dto::{ClipboardEntryDto, ClipboardMonitorStatusDto, CustomStickerDto, QuickPhraseDto};
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
@@ -496,6 +498,18 @@ pub async fn copy_plain_text(
 ) -> Result<(), String> {
     let self_seq = Arc::clone(&state.clipboard_self_seq);
     tokio::task::spawn_blocking(move || write_text_to_system_clipboard_with_seq(&self_seq, &text))
+        .await
+        .map_err(err_str)?
+}
+
+#[tauri::command]
+pub async fn read_clipboard_plain_text(
+    state: State<'_, DesktopAppState>,
+) -> Result<Option<String>, String> {
+    if state.core.app_lock_status().locked {
+        return Err("应用已锁定".to_string());
+    }
+    tokio::task::spawn_blocking(native_read_clipboard_plain_text)
         .await
         .map_err(err_str)?
 }

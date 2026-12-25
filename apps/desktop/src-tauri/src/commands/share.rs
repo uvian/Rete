@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use lm_core::web_share::{
     DEFAULT_WEB_SHARE_MAX_UPLOAD_BYTES, DEFAULT_WEB_SHARE_TTL_SECS, ReceivedWebFile,
-    SharedDownloadFile, WebShareLanIp, WebShareStartConfig, WebShareStatus, lan_ips_from_nics,
+    SharedDownloadFile, SharedWebText, WebShareLanIp, WebShareStartConfig, WebShareStatus,
+    lan_ips_from_nics,
 };
 use lm_core::{
     LocalShareCabinetSnapshot, PasscodeUpdate, RemoteShareCabinetInfo, ShareBatchPullItemResult,
@@ -407,6 +408,7 @@ pub struct WebShareStatusDto {
     pub recv_dir: String,
     pub shared_files: Vec<SharedDownloadFile>,
     pub received_files: Vec<ReceivedWebFile>,
+    pub shared_texts: Vec<SharedWebText>,
 }
 
 fn enrich_web_share_status(
@@ -434,6 +436,7 @@ fn enrich_web_share_status(
         recv_dir,
         shared_files: status.shared_files,
         received_files: status.received_files,
+        shared_texts: status.shared_texts,
     }
 }
 
@@ -495,7 +498,7 @@ pub async fn start_web_share(
         .web_share
         .start(start_cfg)
         .await
-        .map_err(|e| format!("启动扫码传文件失败：{e}"))?;
+        .map_err(|e| format!("启动扫码互传失败：{e}"))?;
 
     info!(
         port = ?status.port,
@@ -569,6 +572,46 @@ pub async fn web_share_remove_file(
         .web_share
         .remove_shared_file(&file_id)
         .map_err(|e| format!("移除分享文件失败：{e}"))?;
+    let nic_snap = state.core.nic_snapshot();
+    let recv_dir = resolve_effective_recv_dir(&state)
+        .to_string_lossy()
+        .into_owned();
+    Ok(enrich_web_share_status(
+        status,
+        lan_ips_from_nics(&nic_snap.nics),
+        recv_dir,
+    ))
+}
+
+#[tauri::command]
+pub async fn web_share_add_text(
+    state: State<'_, DesktopAppState>,
+    content: String,
+) -> Result<WebShareStatusDto, String> {
+    let status = state
+        .web_share
+        .add_shared_text(content)
+        .map_err(|e| format!("发送文字失败：{e}"))?;
+    let nic_snap = state.core.nic_snapshot();
+    let recv_dir = resolve_effective_recv_dir(&state)
+        .to_string_lossy()
+        .into_owned();
+    Ok(enrich_web_share_status(
+        status,
+        lan_ips_from_nics(&nic_snap.nics),
+        recv_dir,
+    ))
+}
+
+#[tauri::command]
+pub async fn web_share_remove_text(
+    state: State<'_, DesktopAppState>,
+    text_id: String,
+) -> Result<WebShareStatusDto, String> {
+    let status = state
+        .web_share
+        .remove_shared_text(&text_id)
+        .map_err(|e| format!("删除文字失败：{e}"))?;
     let nic_snap = state.core.nic_snapshot();
     let recv_dir = resolve_effective_recv_dir(&state)
         .to_string_lossy()

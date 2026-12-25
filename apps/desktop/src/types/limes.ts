@@ -1221,6 +1221,15 @@ export interface ReceivedWebFileDto {
   received_at_ms: number;
 }
 
+export type WebShareTextDirection = "desktop_to_phone" | "phone_to_desktop";
+
+export interface SharedWebTextDto {
+  text_id: string;
+  content: string;
+  direction: WebShareTextDirection;
+  created_at_ms: number;
+}
+
 export interface WebShareStatusDto {
   active: boolean;
   url: string | null;
@@ -1235,6 +1244,7 @@ export interface WebShareStatusDto {
   recv_dir: string;
   shared_files: SharedDownloadFileDto[];
   received_files: ReceivedWebFileDto[];
+  shared_texts: SharedWebTextDto[];
 }
 
 // ---------------------------------------------------------------------------

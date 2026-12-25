@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
+  ClipboardPaste,
   Clock,
   Copy,
   ExternalLink,
   FileUp,
   FolderSearch,
   Laptop,
+  MessageSquareText,
   Network,
   Plus,
   Power,
   QrCode,
   RefreshCw,
+  Send,
   Smartphone,
   Trash2,
   UploadCloud,
@@ -25,7 +28,11 @@ import {
 } from "../../hooks/useClipboardPasteFiles";
 import { formatBytes } from "../../lib/format";
 import { isTauriRuntime, limesApi } from "../../lib/ipc";
-import type { NetworkStatusDto, WebShareStatusDto } from "../../types/limes";
+import type {
+  NetworkStatusDto,
+  SharedWebTextDto,
+  WebShareStatusDto,
+} from "../../types/limes";
 
 interface WebSharePanelProps {
   networkStatus: NetworkStatusDto;
@@ -34,6 +41,8 @@ interface WebSharePanelProps {
 
 const TTL_OPTIONS = [10, 15, 30, 60];
 const LIMIT_MB_OPTIONS = [100, 512, 1024];
+const MAX_WEB_SHARE_TEXT_BYTES = 64 * 1024;
+const MAX_WEB_SHARE_TEXT_ITEMS = 50;
 
 interface PendingShareFile {
   path: string;
@@ -51,6 +60,15 @@ function formatCountdown(secs: number): string {
   const m = Math.floor(safe / 60);
   const s = safe % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function formatClockTime(ms: number): string {
+  const d = new Date(ms || 0);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
 }
 
 export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
@@ -71,6 +89,54 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
   const [pendingFiles, setPendingFiles] = useState<PendingShareFile[]>([]);
   const pendingFilesRef = useRef<PendingShareFile[]>([]);
   pendingFilesRef.current = pendingFiles;
+  const [textDraft, setTextDraft] = useState("");
+  const [sendingText, setSendingText] = useState(false);
+  const [sendingClipboardText, setSendingClipboardText] = useState(false);
+  const [removingTextIds, setRemovingTextIds] = useState<Set<string>>(() => new Set());
+  const [copiedTextId, setCopiedTextId] = useState<string | null>(null);
+  const copyTextTimerRef = useRef<number | null>(null);
+  const seenPhoneTextIdsRef = useRef<Set<string>>(new Set());
+  const phoneTextSessionKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTextTimerRef.current !== null) {
+        window.clearTimeout(copyTextTimerRef.current);
+      }
+    };
+  }, []);
+
+  const syncPhoneTextNotifications = useCallback(
+    (next: WebShareStatusDto) => {
+      if (!next.active) {
+        seenPhoneTextIdsRef.current.clear();
+        phoneTextSessionKeyRef.current = null;
+        return;
+      }
+      const sessionKey = `${next.port ?? ""}:${next.expires_at_ms ?? ""}`;
+      const phoneTextIds = next.shared_texts
+        .filter((item) => item.direction === "phone_to_desktop")
+        .map((item) => item.text_id);
+
+      if (phoneTextSessionKeyRef.current !== sessionKey) {
+        phoneTextSessionKeyRef.current = sessionKey;
+        seenPhoneTextIdsRef.current = new Set(phoneTextIds);
+        return;
+      }
+
+      let hasNewPhoneText = false;
+      for (const id of phoneTextIds) {
+        if (!seenPhoneTextIdsRef.current.has(id)) {
+          seenPhoneTextIdsRef.current.add(id);
+          hasNewPhoneText = true;
+        }
+      }
+      if (hasNewPhoneText) {
+        onNotify("收到手机发来的新文字");
+      }
+    },
+    [onNotify],
+  );
 
   useEffect(() => {
     selectedIpRef.current = selectedIp;
@@ -100,6 +166,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
             recv_dir: "D:\\LimesData\\RecvFiles",
             shared_files: [],
             received_files: [],
+            shared_texts: [],
           },
         );
         if (!selectedIpRef.current && previewIps[0]) {
@@ -109,6 +176,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
       }
 
       const next = await limesApi.getWebShareStatus();
+      syncPhoneTextNotifications(next);
       setStatus(next);
       setLocalCountdown(next.remaining_secs);
       if (next.selected_ip) {
@@ -117,11 +185,11 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
         setSelectedIp(next.available_ips[0].ip);
       }
     } catch (err) {
-      onNotify(`获取扫码传文件状态失败：${String(err)}`, "error");
+      onNotify(`获取扫码互传状态失败：${String(err)}`, "error");
     } finally {
       if (manual) setRefreshing(false);
     }
-  }, [networkStatus.nics, onNotify]);
+  }, [networkStatus.nics, onNotify, syncPhoneTextNotifications]);
 
   useEffect(() => {
     void loadStatus();
@@ -156,7 +224,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
         const ip =
           selectedIp || networkStatus.nics[0]?.ip || "192.168.10.12";
         const mockUrl = `http://${ip}:54128/s/7f3b9a1e4c028d6a91b2e4c70a5d3f18`;
-        setStatus({
+        const mockStatus: WebShareStatusDto = {
           active: true,
           url: mockUrl,
           qr_svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 29 29" shape-rendering="crispEdges"><rect width="29" height="29" fill="#FFFFFF"/><path d="M3,3h7v7h-7zM4,4v5h5v-5zM5,5h3v3h-3zM19,3h7v7h-7zM20,4v5h5v-5zM21,5h3v3h-3zM3,19h7v7h-7zM4,20v5h5v-5zM5,21h3v3h-3zM13,5h2v2h-2zM13,11h3v3h-3zM17,13h3v2h-3zM13,17h4v4h-4zM20,18h4v3h-4zM19,23h6v3h-6z" fill="#111827"/></svg>`,
@@ -174,8 +242,11 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
           recv_dir: "D:\\LimesData\\RecvFiles",
           shared_files: [],
           received_files: [],
-        });
-        onNotify("扫码传文件已开启");
+          shared_texts: [],
+        };
+        syncPhoneTextNotifications(mockStatus);
+        setStatus(mockStatus);
+        onNotify("扫码互传已开启");
         return;
       }
 
@@ -184,6 +255,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
         maxUploadMb,
         preferredIp: selectedIp || null,
       });
+      syncPhoneTextNotifications(next);
       setStatus(next);
       setLocalCountdown(next.remaining_secs);
       if (next.selected_ip) setSelectedIp(next.selected_ip);
@@ -206,21 +278,21 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
         if (skippedNames.length > 0 && addedPaths.length > 0) {
           const preview = skippedNames.slice(0, 3).join("、");
           onNotify(
-            `扫码传文件服务已开启，已加入 ${addedPaths.length} 个文件；已跳过 ${skippedNames.length} 个已删除或无法读取的文件（${preview}${skippedNames.length > 3 ? " 等" : ""}）`,
+            `扫码互传服务已开启，已加入 ${addedPaths.length} 个文件；已跳过 ${skippedNames.length} 个已删除或无法读取的文件（${preview}${skippedNames.length > 3 ? " 等" : ""}）`,
             "error",
           );
         } else if (skippedNames.length > 0) {
           onNotify(
-            `扫码传文件服务已开启，但待分享队列中的 ${skippedNames.length} 个文件均已删除或无法读取，请重新添加`,
+            `扫码互传服务已开启，但待分享队列中的 ${skippedNames.length} 个文件均已删除或无法读取，请重新添加`,
             "error",
           );
         } else {
           onNotify(
-            `扫码传文件服务已开启，已自动加入 ${addedPaths.length} 个待分享文件`,
+            `扫码互传服务已开启，已自动加入 ${addedPaths.length} 个待分享文件`,
           );
         }
       } else {
-        onNotify("扫码传文件服务已开启，手机扫码即可互传");
+        onNotify("扫码互传服务已开启，手机扫码即可互传文件与文字");
       }
     } catch (err) {
       onNotify(String(err), "error");
@@ -233,8 +305,8 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
     setBusy(true);
     try {
       if (!isTauriRuntime()) {
-        setStatus((prev) =>
-          prev
+        setStatus((prev) => {
+          const next = prev
             ? {
                 ...prev,
                 active: false,
@@ -242,15 +314,23 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
                 qr_svg: null,
                 port: null,
                 remaining_secs: 0,
+                shared_files: [],
+                received_files: [],
+                shared_texts: [],
               }
-            : prev,
-        );
-        onNotify("扫码传文件已停止");
+            : prev;
+          if (next) syncPhoneTextNotifications(next);
+          return next;
+        });
+        setTextDraft("");
+        onNotify("扫码互传已停止");
         return;
       }
       const next = await limesApi.stopWebShare();
+      syncPhoneTextNotifications(next);
       setStatus(next);
-      onNotify("扫码传文件服务已关闭");
+      setTextDraft("");
+      onNotify("扫码互传服务已关闭");
     } catch (err) {
       onNotify(`停止失败：${String(err)}`, "error");
     } finally {
@@ -492,6 +572,142 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
     }
   };
 
+  const sendTextContent = useCallback(
+    async (raw: string, opts?: { clearDraft?: boolean; fromClipboard?: boolean }) => {
+      if (!raw.trim()) {
+        onNotify("请输入要发送的文字", "error");
+        return false;
+      }
+      if (utf8ByteLength(raw) > MAX_WEB_SHARE_TEXT_BYTES) {
+        onNotify("文字内容超过单条上限（64 KB）", "error");
+        return false;
+      }
+      if (!isTauriRuntime()) {
+        const mockItem: SharedWebTextDto = {
+          text_id: `mock-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          content: raw,
+          direction: "desktop_to_phone",
+          created_at_ms: Date.now(),
+        };
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                shared_texts: [mockItem, ...prev.shared_texts].slice(
+                  0,
+                  MAX_WEB_SHARE_TEXT_ITEMS,
+                ),
+              }
+            : prev,
+        );
+        if (opts?.clearDraft) setTextDraft("");
+        onNotify(
+          opts?.fromClipboard ? "已发送剪贴板文字到手机" : "文字已发送到手机",
+        );
+        return true;
+      }
+
+      const next = await limesApi.webShareAddText(raw);
+      syncPhoneTextNotifications(next);
+      setStatus(next);
+      if (opts?.clearDraft) setTextDraft("");
+      onNotify(
+        opts?.fromClipboard ? "已发送剪贴板文字到手机" : "文字已发送到手机",
+      );
+      return true;
+    },
+    [onNotify, syncPhoneTextNotifications],
+  );
+
+  const handleSendText = async () => {
+    if (sendingText || sendingClipboardText || !status?.active) return;
+    setSendingText(true);
+    try {
+      await sendTextContent(textDraft, { clearDraft: true });
+    } catch (err) {
+      onNotify(String(err), "error");
+    } finally {
+      setSendingText(false);
+    }
+  };
+
+  const handleSendClipboardText = async () => {
+    if (sendingText || sendingClipboardText || !status?.active) return;
+    setSendingClipboardText(true);
+    try {
+      let clipText: string | null = null;
+      if (isTauriRuntime()) {
+        clipText = await limesApi.readClipboardPlainText();
+      } else if (navigator.clipboard?.readText) {
+        try {
+          clipText = await navigator.clipboard.readText();
+        } catch {
+          clipText = null;
+        }
+      }
+      if (!clipText || !clipText.trim()) {
+        onNotify("当前剪贴板没有可发送的文字");
+        return;
+      }
+      await sendTextContent(clipText, { fromClipboard: true });
+    } catch (err) {
+      onNotify(String(err), "error");
+    } finally {
+      setSendingClipboardText(false);
+    }
+  };
+
+  const handleCopySharedText = async (item: SharedWebTextDto) => {
+    try {
+      if (isTauriRuntime()) {
+        await limesApi.copyPlainText(item.content);
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(item.content);
+      }
+      setCopiedTextId(item.text_id);
+      if (copyTextTimerRef.current !== null) {
+        window.clearTimeout(copyTextTimerRef.current);
+      }
+      copyTextTimerRef.current = window.setTimeout(() => {
+        setCopiedTextId(null);
+      }, 1600);
+      onNotify("已复制文字内容");
+    } catch (err) {
+      onNotify(`复制失败：${String(err)}`, "error");
+    }
+  };
+
+  const handleRemoveSharedText = async (textId: string) => {
+    if (removingTextIds.has(textId)) return;
+    if (!isTauriRuntime()) {
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              shared_texts: prev.shared_texts.filter(
+                (t) => t.text_id !== textId,
+              ),
+            }
+          : prev,
+      );
+      return;
+    }
+    setRemovingTextIds((prev) => new Set(prev).add(textId));
+    try {
+      const next = await limesApi.webShareRemoveText(textId);
+      syncPhoneTextNotifications(next);
+      setStatus(next);
+    } catch (err) {
+      onNotify(String(err), "error");
+    } finally {
+      setRemovingTextIds((prev) => {
+        const next = new Set(prev);
+        next.delete(textId);
+        return next;
+      });
+    }
+  };
+
   const availableIps = status?.available_ips ?? [];
   const isActive = Boolean(status?.active);
   const totalPendingBytes = pendingFiles.reduce(
@@ -514,7 +730,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
           <p className="mt-1 text-xs text-[var(--lm-text-secondary)]">
             {isActive
               ? "支持单个或多个文件，添加后手机扫码立即可下"
-              : "开启扫码传文件后将自动加入手机下载列表"}
+              : "开启扫码互传后将自动加入手机下载列表"}
           </p>
         </div>
       ) : null}
@@ -523,7 +739,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
         <div className="min-w-0">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <h2 className="min-w-0 truncate text-base font-semibold text-[var(--lm-text-primary)]">
-              扫码传文件
+              扫码互传
             </h2>
             {isActive ? (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
@@ -537,7 +753,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
             )}
           </div>
           <p className="mt-1 text-xs text-[var(--lm-text-muted)]">
-            手机免装应用，扫码打开局域网临时网页即可与电脑双向传文件，到期自动关闭
+            手机免装应用，扫码打开局域网临时网页即可与电脑双向传文件与文字，到期自动关闭
           </p>
         </div>
 
@@ -575,7 +791,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
               className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
             >
               <QrCode size={15} strokeWidth={1.75} />
-              开启扫码传文件
+              开启扫码互传
             </button>
           )}
         </div>
@@ -736,7 +952,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
           ) : null}
 
           <div className="rounded-lg bg-[var(--lm-surface)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--lm-text-muted)]">
-            开启后会生成一次性局域网二维码，手机与电脑处于同一局域网即可直接上传照片、文档到接收目录，或下载电脑端添加的文件；关闭后链接立即失效。
+            开启后会生成一次性局域网二维码，手机与电脑处于同一局域网即可双向互传文字、上传照片或文档到接收目录，或下载电脑端添加的文件；关闭后链接与临时文字立即清空失效。
             <span className="mt-1 block text-[11px] text-[var(--lm-text-secondary)]">
               支持拖拽文件至此，或按 Ctrl+V 粘贴文件 / 截图（未开启时将暂存至待分享队列）
             </span>
@@ -821,8 +1037,152 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
             </div>
           </section>
 
-          {/* Right: Bidirectional File Lists */}
+          {/* Right: Bidirectional Text & File Lists */}
           <div className="flex min-w-0 flex-col gap-4 lg:col-span-7">
+            {/* Bidirectional Text Share */}
+            <section className="flex min-w-0 flex-col gap-3 rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <MessageSquareText
+                    size={16}
+                    strokeWidth={1.75}
+                    className="shrink-0 text-[var(--lm-brand-text)]"
+                  />
+                  <h3 className="truncate text-[13px] font-semibold text-[var(--lm-text-primary)]">
+                    文字互传
+                  </h3>
+                </div>
+                <span className="shrink-0 text-[11px] text-[var(--lm-text-muted)] tabular-nums">
+                  {status?.shared_texts.length
+                    ? `${status.shared_texts.length} 条 · 关闭自动清空`
+                    : "仅内存暂存 · 关闭自动清空"}
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                <textarea
+                  value={textDraft}
+                  onChange={(e) => setTextDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSendText();
+                    }
+                  }}
+                  rows={2}
+                  placeholder="输入或粘贴文字发送给手机（Ctrl+Enter 发送）"
+                  className="w-full resize-none rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 py-2 text-xs leading-relaxed text-[var(--lm-text-primary)] placeholder:text-[var(--lm-text-muted)] focus:border-[var(--lm-brand)] focus:outline-none"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-[var(--lm-text-muted)] tabular-nums">
+                    单条上限 64 KB · 最多保留 50 条
+                  </span>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={sendingText || sendingClipboardText}
+                      onClick={() => void handleSendClipboardText()}
+                      title="直接读取系统剪贴板文字并发送到手机"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 text-xs font-medium text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)] disabled:opacity-50"
+                    >
+                      <ClipboardPaste size={14} strokeWidth={1.75} />
+                      {sendingClipboardText ? "读取中..." : "发剪贴板"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        sendingText ||
+                        sendingClipboardText ||
+                        !textDraft.trim()
+                      }
+                      onClick={() => void handleSendText()}
+                      title="发送文字到手机 (Ctrl+Enter)"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--lm-brand)] px-3.5 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
+                    >
+                      <Send size={13} strokeWidth={1.75} />
+                      {sendingText ? "发送中..." : "发送"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {status?.shared_texts.length ? (
+                <div className="max-h-72 space-y-2 overflow-y-auto pr-0.5">
+                  {status.shared_texts.map((item) => {
+                    const isPhoneToDesktop =
+                      item.direction === "phone_to_desktop";
+                    const isCopied = copiedTextId === item.text_id;
+                    return (
+                      <div
+                        key={item.text_id}
+                        className="space-y-2 rounded-lg border border-[var(--lm-border-subtle)] bg-[var(--lm-surface)] p-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span
+                              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                                isPhoneToDesktop
+                                  ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                                  : "bg-[var(--lm-brand-soft)] text-[var(--lm-brand-text)]"
+                              }`}
+                            >
+                              {isPhoneToDesktop ? "手机 → 电脑" : "电脑 → 手机"}
+                            </span>
+                            <span className="text-[11px] text-[var(--lm-text-muted)] tabular-nums">
+                              {formatClockTime(item.created_at_ms)}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopySharedText(item)}
+                              title="复制该条文字"
+                              className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
+                                isCopied
+                                  ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                                  : "text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                              }`}
+                            >
+                              {isCopied ? (
+                                <>
+                                  <Check size={12} strokeWidth={1.75} />
+                                  已复制
+                                </>
+                              ) : (
+                                <>
+                                  <Copy size={12} strokeWidth={1.75} />
+                                  复制
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={removingTextIds.has(item.text_id)}
+                              onClick={() =>
+                                void handleRemoveSharedText(item.text_id)
+                              }
+                              title="删除该条文字"
+                              aria-label="删除该条文字"
+                              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-muted)] transition hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-45"
+                            >
+                              <Trash2 size={13} strokeWidth={1.75} />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--lm-text-primary)] select-text">
+                          {item.content}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="rounded-lg bg-[var(--lm-surface)] px-3 py-3 text-center text-xs text-[var(--lm-text-muted)]">
+                  发送或手机传来的文字将显示在此处，会话结束后自动销毁不落盘
+                </div>
+              )}
+            </section>
+
             {/* Desktop -> Phone */}
             <section className="flex min-w-0 flex-col gap-3 rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] p-4">
               <div className="space-y-1">
@@ -841,7 +1201,7 @@ export function WebSharePanel({ networkStatus, onNotify }: WebSharePanelProps) {
                     type="button"
                     disabled={addingFiles}
                     onClick={() => void handleAddFiles()}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[var(--lm-brand)] px-3 text-xs font-medium text-[var(--lm-brand-fg)] transition hover:bg-[var(--lm-brand-hover)] disabled:opacity-50"
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-[var(--lm-brand)]/30 bg-[var(--lm-brand-soft)] px-3 text-xs font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-brand)]/18 disabled:opacity-50"
                   >
                     <Plus size={14} strokeWidth={1.75} />
                     {addingFiles ? "添加中..." : "添加文件"}

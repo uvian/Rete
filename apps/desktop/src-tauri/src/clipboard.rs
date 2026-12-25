@@ -326,6 +326,39 @@ mod win_impl {
         None
     }
 
+    /// Reads plain UTF-16 text (`CF_UNICODETEXT`) directly from the Windows clipboard.
+    /// Returns `Ok(None)` when the clipboard holds no text or only whitespace.
+    pub fn read_plain_text() -> Result<Option<String>, String> {
+        let _guard = open_clipboard_retry()?;
+        // SAFETY: Clipboard is open on this thread.
+        if unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT)) } == 0 {
+            return Ok(None);
+        }
+        // SAFETY: Clipboard is open and `CF_UNICODETEXT` is available.
+        let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT)) };
+        if handle.is_null() {
+            return Ok(None);
+        }
+        let ptr = unsafe { GlobalLock(handle) };
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        let size = unsafe { GlobalSize(handle) };
+        let u16_len = (size / 2).min(MAX_CLIPBOARD_TEXT_BYTES);
+        // SAFETY: `ptr` is locked for at least `u16_len * 2` bytes.
+        let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, u16_len) };
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let text = String::from_utf16_lossy(&slice[..end]);
+        unsafe {
+            GlobalUnlock(handle);
+        }
+        if text.trim().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(text))
+        }
+    }
+
     /// Reads local file/folder paths from Windows clipboard `CF_HDROP`.
     /// Returns `Ok(vec![])` when the clipboard does not hold a file drop list.
     pub fn read_file_paths() -> Result<Vec<String>, String> {
@@ -496,6 +529,9 @@ mod win_impl {
     pub fn read_current_clipboard(_ignore_sensitive: bool) -> Option<CapturedClipboard> {
         None
     }
+    pub fn read_plain_text() -> Result<Option<String>, String> {
+        Ok(None)
+    }
     pub fn read_file_paths() -> Result<Vec<String>, String> {
         Ok(Vec::new())
     }
@@ -553,6 +589,12 @@ pub fn filter_clipboard_file_paths(raw_paths: Vec<String>, max_count: usize) -> 
         }
     }
     out
+}
+
+/// Reads plain text (`CF_UNICODETEXT`) directly from the OS clipboard.
+/// Returns `Ok(None)` when the clipboard does not contain non-blank text.
+pub fn read_clipboard_plain_text() -> Result<Option<String>, String> {
+    win_impl::read_plain_text()
 }
 
 /// Reads local file/folder paths from Windows clipboard `CF_HDROP`.

@@ -312,6 +312,7 @@ pub fn run() {
             commands::workbench::clear_clipboard_history,
             commands::workbench::copy_clipboard_entry,
             commands::workbench::copy_plain_text,
+            commands::workbench::read_clipboard_plain_text,
             commands::workbench::read_clipboard_file_paths,
             commands::workbench::save_clipboard_image_temp,
             commands::workbench::send_clipboard_image_to_conversation,
@@ -345,6 +346,8 @@ pub fn run() {
             commands::share::web_share_select_ip,
             commands::share::web_share_add_files,
             commands::share::web_share_remove_file,
+            commands::share::web_share_add_text,
+            commands::share::web_share_remove_text,
             // Session 7B commands (Native Win32 Screenshot, Pin-to-Screen, Dual-Format Copy & OCR Handoff)
             commands::screenshot::start_screenshot,
             commands::screenshot::pin_image_to_screen,

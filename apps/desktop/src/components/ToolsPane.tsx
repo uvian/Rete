@@ -195,7 +195,7 @@ export function ToolsPane({
       badge: quickPhrases.length,
     },
     { id: "raffle", label: "抓阄抽签", icon: Dices },
-    { id: "webshare", label: "扫码传文件", icon: QrCode },
+    { id: "webshare", label: "扫码互传", icon: QrCode },
     {
       id: "clock",
       label: "局域网校时",
@@ -272,8 +272,8 @@ export function ToolsPane({
         />
         <ToolCard
           icon={QrCode}
-          title="扫码传文件"
-          desc="开启临时局域网网页，手机扫码免装应用即可与电脑双向传文件。"
+          title="扫码互传"
+          desc="开启临时局域网网页，手机扫码免装应用即可与电脑双向传文件与文字。"
           meta="按需启停 · 自动过期"
           onClick={() => onChangeSection("webshare")}
         />

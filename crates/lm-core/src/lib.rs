@@ -62,6 +62,7 @@ pub use state::{
     is_image_file_name,
 };
 pub use update::{UpdateDownloadPhase, UpdateStatusSnapshot, VerifiedLocalRelease};
+pub use web_share::{SharedWebText, WebShareTextDirection};
 
 /// Returns the wire protocol version compiled into `lm-core`.
 pub fn protocol_version() -> u16 {
