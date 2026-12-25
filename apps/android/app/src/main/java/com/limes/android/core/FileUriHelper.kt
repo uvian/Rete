@@ -11,6 +11,7 @@ import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.StatFs
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
@@ -55,6 +56,26 @@ internal enum class AndroidTransferCardKind {
     LOCAL_READY,
     REDOWNLOAD,
     OTHER,
+}
+
+internal const val DEFAULT_CACHE_FREE_RESERVE_BYTES = 64L * 1024L * 1024L // 64 MiB
+
+/**
+ * Pure overflow-safe precheck deciding whether [availableBytes] has room to copy [fileSizeBytes]
+ * while keeping at least [reserveBytes] free on disk.
+ */
+internal fun hasEnoughCacheSpace(
+    fileSizeBytes: Long?,
+    availableBytes: Long,
+    reserveBytes: Long = DEFAULT_CACHE_FREE_RESERVE_BYTES,
+): Boolean {
+    val safeReserve = reserveBytes.coerceAtLeast(0L)
+    if (availableBytes < 0L) return false
+    if (fileSizeBytes != null && fileSizeBytes > 0L) {
+        if (fileSizeBytes > Long.MAX_VALUE - safeReserve) return false
+        return availableBytes >= fileSizeBytes + safeReserve
+    }
+    return availableBytes >= safeReserve
 }
 
 internal fun classifyAndroidTransferCard(
@@ -129,6 +150,23 @@ object FileUriHelper {
         val mime = runCatching { resolver.getType(uri) }.getOrNull()
         val safeName = sanitizeFilename(rawName, mime)
         val targetDir = File(context.cacheDir, OUTGOING_CACHE_DIR).apply { mkdirs() }
+        val fileSizeBytes = queryFileSizeBytes(context, uri)
+        val availableBytes = runCatching { StatFs(targetDir.absolutePath).availableBytes }.getOrNull()
+        if (availableBytes != null && !hasEnoughCacheSpace(fileSizeBytes, availableBytes)) {
+            val msg = if (fileSizeBytes != null &&
+                fileSizeBytes > 0L &&
+                fileSizeBytes <= Long.MAX_VALUE - DEFAULT_CACHE_FREE_RESERVE_BYTES
+            ) {
+                val neededMb = (fileSizeBytes + DEFAULT_CACHE_FREE_RESERVE_BYTES) / (1024L * 1024L)
+                val availMb = (availableBytes.coerceAtLeast(0L)) / (1024L * 1024L)
+                "本地存储空间不足（需至少 ${neededMb} MB 可用空间，当前仅剩 ${availMb} MB）"
+            } else {
+                val reserveMb = DEFAULT_CACHE_FREE_RESERVE_BYTES / (1024L * 1024L)
+                val availMb = (availableBytes.coerceAtLeast(0L)) / (1024L * 1024L)
+                "本地存储空间不足（需至少预留 ${reserveMb} MB 可用空间，当前仅剩 ${availMb} MB）"
+            }
+            error(msg)
+        }
         val uniqueFile = uniqueChildFile(targetDir, safeName)
 
         try {
@@ -580,6 +618,26 @@ object FileUriHelper {
                     }
                 }
         }.getOrNull()
+    }
+
+    private fun queryFileSizeBytes(context: Context, uri: Uri): Long? {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            return runCatching {
+                uri.path?.let { File(it).takeIf(File::isFile)?.length() }
+            }.getOrNull()?.takeIf { it >= 0L }
+        }
+        if (uri.scheme != "content") return null
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (idx >= 0 && !cursor.isNull(idx)) cursor.getLong(idx) else null
+                    } else {
+                        null
+                    }
+                }
+        }.getOrNull()?.takeIf { it >= 0L }
     }
 
     private fun sanitizeFilename(raw: String, mime: String?): String {

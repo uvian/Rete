@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -26,13 +27,21 @@ import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderShared
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PeopleOutline
+import androidx.compose.material.icons.rounded.PersonRemove
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SearchOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -41,6 +50,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -50,9 +60,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -66,8 +78,10 @@ import com.limes.android.ui.components.AvatarBadge
 import com.limes.android.ui.components.DeviceTypeBadge
 import com.limes.android.ui.components.EmptyStateView
 import com.limes.android.ui.components.ErrorHumanizer
+import com.limes.android.ui.components.ImageViewerDialog
 import com.limes.android.ui.components.RouteChip
 import com.limes.android.ui.components.SectionCard
+import com.limes.android.ui.components.filterColleaguesByQuery
 import com.limes.android.ui.components.presenceLabel
 import com.limes.android.ui.screens.contacts.BroadcastBottomSheet
 import com.limes.android.ui.screens.contacts.CreateGroupBottomSheet
@@ -76,7 +90,10 @@ import com.limes.android.ui.screens.contacts.NudgeSendDialog
 import com.limes.android.ui.screens.contacts.RemarkEditDialog
 import com.limes.android.ui.screens.contacts.TeamPasscodeDialog
 import com.limes.android.ui.theme.reteColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 const val DEFAULT_PEER_PORT = 47682
 
@@ -144,14 +161,18 @@ fun ContactsTabScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    var searchQuery by rememberSaveable { mutableStateOf("") }
     var selectedPeer by remember { mutableStateOf<FfiPeerInfo?>(null) }
+    var avatarPreview by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showManualConnect by remember { mutableStateOf(false) }
     var showTeamPasscode by remember { mutableStateOf(false) }
     var showBroadcastSheet by remember { mutableStateOf(false) }
     var showCreateGroupSheet by remember { mutableStateOf(false) }
     var showRemarkDialogFor by remember { mutableStateOf<FfiPeerInfo?>(null) }
     var showNudgeDialogFor by remember { mutableStateOf<FfiPeerInfo?>(null) }
+    var showRemoveConfirmFor by remember { mutableStateOf<FfiPeerInfo?>(null) }
     var blockBusyUid by remember { mutableStateOf<String?>(null) }
+    var removingContact by remember { mutableStateOf(false) }
 
     val colleagues = remember(uiState.peers) {
         uiState.peers
@@ -162,9 +183,12 @@ fun ContactsTabScreen(
                     .thenBy { (it.remark.ifBlank { it.displayName }).lowercase() },
             )
     }
-    val onlinePeers = remember(colleagues) { colleagues.filter { it.isOnline && !it.isBlocked } }
-    val offlinePeers = remember(colleagues) { colleagues.filter { !it.isOnline && !it.isBlocked } }
-    val blockedPeers = remember(colleagues) { colleagues.filter { it.isBlocked } }
+    val filteredColleagues = remember(colleagues, searchQuery) {
+        filterColleaguesByQuery(colleagues, searchQuery)
+    }
+    val onlinePeers = remember(filteredColleagues) { filteredColleagues.filter { it.isOnline && !it.isBlocked } }
+    val offlinePeers = remember(filteredColleagues) { filteredColleagues.filter { !it.isOnline && !it.isBlocked } }
+    val blockedPeers = remember(filteredColleagues) { filteredColleagues.filter { it.isBlocked } }
 
     val routesByUid = remember(uiState.peerRoutes) {
         uiState.peerRoutes.groupBy { it.userId }
@@ -224,6 +248,47 @@ fun ContactsTabScreen(
                         modifier = Modifier.weight(1f),
                     )
                 }
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = {
+                        Text(
+                            text = "搜索姓名、备注或部门",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "清除搜索",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
         HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
@@ -233,6 +298,12 @@ fun ContactsTabScreen(
                 icon = Icons.Rounded.PeopleOutline,
                 title = "暂未发现其他同事",
                 subtitle = "请确认手机与办公电脑处于同一局域网，或点击上方「手动连接」输入 IP:端口。",
+            )
+        } else if (filteredColleagues.isEmpty()) {
+            EmptyStateView(
+                icon = Icons.Rounded.SearchOff,
+                title = "未找到匹配同事",
+                subtitle = "没有符合「${searchQuery.trim()}」的同事，请更换关键词重试。",
             )
         } else {
             LazyColumn(
@@ -320,6 +391,26 @@ fun ContactsTabScreen(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    val avatarHash = peer.avatarHash?.trim()?.takeIf { it.isNotEmpty() }
+                    val avatarMod = if (avatarHash != null) {
+                        Modifier
+                            .clip(CircleShape)
+                            .clickable {
+                                scope.launch {
+                                    val resolved = ReteEngineHolder.resolveCasFilePath(avatarHash)
+                                    val exists = resolved != null && withContext(Dispatchers.IO) {
+                                        File(resolved).isFile
+                                    }
+                                    if (resolved != null && exists) {
+                                        avatarPreview = resolved to "$displayName 的头像"
+                                    } else {
+                                        Toast.makeText(context, "头像原图暂不可用", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                    } else {
+                        Modifier
+                    }
                     AvatarBadge(
                         name = displayName,
                         seed = peer.userId,
@@ -329,6 +420,7 @@ fun ContactsTabScreen(
                         isOnline = peer.isOnline,
                         presence = peer.presence,
                         badgeBorderColor = MaterialTheme.colorScheme.surface,
+                        modifier = avatarMod,
                     )
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(
@@ -341,6 +433,15 @@ fun ContactsTabScreen(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (peer.remark.isNotBlank() && peer.remark != peer.displayName) {
+                            Text(
+                                text = "昵称：${peer.displayName}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         Text(
                             text = listOfNotNull(
                                 presenceLabel(peer.isOnline, peer.presence),
@@ -509,8 +610,129 @@ fun ContactsTabScreen(
                         )
                     }
                 }
+
+                OutlinedButton(
+                    enabled = !isBlockBusy && !removingContact,
+                    onClick = {
+                        selectedPeer = null
+                        showRemoveConfirmFor = peer
+                    },
+                    border = BorderStroke(0.5.dp, busyTextColor.copy(alpha = 0.55f)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PersonRemove,
+                        contentDescription = null,
+                        tint = busyTextColor,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "移除联系人",
+                        color = busyTextColor,
+                        maxLines = 1,
+                    )
+                }
             }
         }
+    }
+
+    avatarPreview?.let { (path, title) ->
+        ImageViewerDialog(
+            filePath = path,
+            title = title,
+            onDismiss = { avatarPreview = null },
+        )
+    }
+
+    showRemoveConfirmFor?.let { peer ->
+        val displayName = peer.remark.ifBlank { peer.displayName }
+        var purgeHistory by remember(peer.userId) { mutableStateOf(false) }
+        val errorColor = MaterialTheme.colorScheme.error
+
+        AlertDialog(
+            onDismissRequest = { if (!removingContact) showRemoveConfirmFor = null },
+            title = { Text("移除联系人") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "确定要将「$displayName」从通讯录中移除吗？移除后可重新通过局域网发现或手动连接。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = !removingContact) { purgeHistory = !purgeHistory }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = purgeHistory,
+                            onCheckedChange = { purgeHistory = it },
+                            enabled = !removingContact,
+                        )
+                        Text(
+                            text = "同时清空本地聊天记录",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !removingContact,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = errorColor,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                    onClick = {
+                        removingContact = true
+                        scope.launch {
+                            ReteEngineHolder.removeContact(peer.userId, purgeHistory)
+                                .onSuccess {
+                                    showRemoveConfirmFor = null
+                                    Toast.makeText(
+                                        context,
+                                        if (purgeHistory) "已移除联系人并清空记录" else "已移除联系人",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        ErrorHumanizer.humanize(err, "移除联系人失败，请重试"),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            removingContact = false
+                        }
+                    },
+                ) {
+                    if (removingContact) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(15.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onError,
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("移除中…")
+                    } else {
+                        Text("移除")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !removingContact,
+                    onClick = { showRemoveConfirmFor = null },
+                ) {
+                    Text("取消")
+                }
+            },
+        )
     }
 
     if (showManualConnect) {

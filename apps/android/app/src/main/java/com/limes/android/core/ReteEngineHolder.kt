@@ -36,6 +36,7 @@ import com.limes.android.ffi.FfiPeerRoute
 import com.limes.android.ffi.FfiPollMode
 import com.limes.android.ffi.FfiPresenceStatus
 import com.limes.android.ffi.FfiRaffleSubMode
+import com.limes.android.ffi.FfiReadReceipt
 import com.limes.android.ffi.FfiRemoteShareCabinet
 import com.limes.android.ffi.FfiRevealBurnResult
 import com.limes.android.ffi.FfiSelfProfile
@@ -1013,6 +1014,16 @@ object ReteEngineHolder {
             it.setPeerBlocked(userId, blocked)
             refreshSnapshot()
         }
+
+    suspend fun removeContact(userId: String, purgeHistory: Boolean): Result<Boolean> =
+        ioCall {
+            val ok = it.removeContact(userId, purgeHistory)
+            refreshSnapshot()
+            ok
+        }
+
+    suspend fun loadMessageReadReceipts(msgId: String): Result<List<FfiReadReceipt>> =
+        ioCall { it.getMessageReadReceipts(msgId) }
 
     suspend fun updateProfile(
         displayName: String?,

@@ -77,6 +77,7 @@ import com.limes.android.ffi.FfiMediaKindFilter
 import com.limes.android.ffi.FfiTransferState
 import com.limes.android.ui.components.EmptyStateView
 import com.limes.android.ui.components.ErrorHumanizer
+import com.limes.android.ui.components.GalleryImageItem
 import com.limes.android.ui.components.SafeBitmapLoader
 import com.limes.android.ui.components.SectionCard
 import com.limes.android.ui.components.formatBytes
@@ -96,7 +97,7 @@ import java.time.LocalDate
 internal fun ConversationMediaCalendarSheet(
     convId: String,
     onDismiss: () -> Unit,
-    onOpenImage: (path: String, title: String) -> Unit,
+    onOpenImage: (images: List<GalleryImageItem>, initialIndex: Int) -> Unit,
     onJumpToDate: (year: Int, month: Int, day: Int) -> Unit,
 ) {
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = media, 1 = calendar
@@ -154,7 +155,7 @@ internal fun ConversationMediaCalendarSheet(
 @Composable
 private fun MediaWallTabContent(
     convId: String,
-    onOpenImage: (path: String, title: String) -> Unit,
+    onOpenImage: (images: List<GalleryImageItem>, initialIndex: Int) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -231,7 +232,33 @@ private fun MediaWallTabContent(
                         MediaImageGridTile(
                             item = item,
                             busy = isBusy,
-                            onOpen = { path -> onOpenImage(path, tr.fileName) },
+                            onOpen = { path ->
+                                scope.launch {
+                                    val (gallery, targetIdx) = withContext(Dispatchers.IO) {
+                                        val valid = items.mapNotNull { entry ->
+                                            val entryTr = entry.transfer
+                                            if (entryTr.state == FfiTransferState.DONE &&
+                                                entryTr.localPath.isNotBlank() &&
+                                                File(entryTr.localPath).isFile
+                                            ) {
+                                                GalleryImageItem(
+                                                    filePath = entryTr.localPath,
+                                                    title = entryTr.fileName,
+                                                )
+                                            } else {
+                                                null
+                                            }
+                                        }.distinctBy { it.filePath }
+                                        val idx = valid.indexOfFirst { it.filePath == path }
+                                        if (idx >= 0) {
+                                            valid to idx
+                                        } else {
+                                            listOf(GalleryImageItem(filePath = path, title = tr.fileName)) to 0
+                                        }
+                                    }
+                                    onOpenImage(gallery, targetIdx)
+                                }
+                            },
                             onPull = {
                                 if (isBusy) return@MediaImageGridTile
                                 busyTransferIds = busyTransferIds + tr.transferId

@@ -1,5 +1,9 @@
 package com.limes.android.core
 
+import com.limes.android.ffi.FfiMessage
+import com.limes.android.ffi.FfiMessageStatus
+import com.limes.android.ffi.FfiMessageType
+
 /**
  * Lightweight RFC-8259 JSON parser implemented in pure Kotlin so [CardParser] and [GroupFileMeta]
  * run identically on Android runtime and pure JVM unit tests without `org.json` stub failures or
@@ -826,4 +830,60 @@ object MentionHelper {
         }
         return ranges
     }
+}
+
+private const val REPLY_PREVIEW_MAX_LEN = 60
+
+/**
+ * Formats a compact single-line preview for reply quote strips and in-bubble quote blocks.
+ * Pure Kotlin helper shared by [com.limes.android.ui.screens.chat.ChatComposerBar],
+ * [com.limes.android.ui.screens.chat.ChatMessageRow], and JVM unit tests.
+ */
+fun formatReplyPreview(
+    msg: FfiMessage,
+    nowMs: Long = System.currentTimeMillis(),
+): String {
+    if (msg.status == FfiMessageStatus.RECALLED) {
+        return "消息已撤回"
+    }
+    val burnMeta = BurnMeta.parse(msg.extraJson)
+    if (burnMeta != null || BurnMeta.hasBurnMarker(msg.extraJson)) {
+        return when {
+            burnMeta != null && burnMeta.isEffectivelyBurnedAt(nowMs) -> BurnMeta.DESTROYED_PLACEHOLDER
+            msg.msgType == FfiMessageType.IMAGE || burnMeta?.isImage == true -> BurnMeta.IMAGE_PLACEHOLDER
+            else -> BurnMeta.TEXT_PLACEHOLDER
+        }
+    }
+    when (val card = CardParser.parse(msg.extraJson, selfUserId = "")) {
+        is CollabCard.AckNotice -> return "[收到通知] ${flattenReplyText(card.title)}"
+        is CollabCard.Poll -> {
+            val tag = if (card.mode == "jielong") "[接龙]" else "[投票]"
+            return "$tag ${flattenReplyText(card.title)}"
+        }
+        is CollabCard.Raffle -> return "[抓阄] ${flattenReplyText(card.title)}"
+        is CollabCard.Sticker -> return "[表情]"
+        null -> Unit
+    }
+    return when (msg.msgType) {
+        FfiMessageType.IMAGE -> "[图片]"
+        FfiMessageType.FILE -> {
+            val fileName = GroupFileMeta.parse(msg.extraJson)?.fileName?.ifBlank { null }
+                ?: msg.content.trim()
+            if (fileName.isNotEmpty()) "[文件] ${flattenReplyText(fileName)}" else "[文件]"
+        }
+        FfiMessageType.FOLDER -> {
+            val folderName = GroupFileMeta.parse(msg.extraJson)?.fileName?.ifBlank { null }
+                ?: msg.content.trim()
+            if (folderName.isNotEmpty()) "[文件夹] ${flattenReplyText(folderName)}" else "[文件夹]"
+        }
+        FfiMessageType.TEXT,
+        FfiMessageType.SYSTEM,
+        -> flattenReplyText(msg.content)
+    }
+}
+
+private fun flattenReplyText(raw: String, maxLen: Int = REPLY_PREVIEW_MAX_LEN): String {
+    val flat = raw.replace(Regex("\\s+"), " ").trim()
+    if (flat.length <= maxLen) return flat
+    return flat.take(maxLen) + "…"
 }

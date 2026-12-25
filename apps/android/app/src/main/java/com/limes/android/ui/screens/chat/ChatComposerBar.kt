@@ -48,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.limes.android.core.BurnMeta
 import com.limes.android.core.MentionCandidate
+import com.limes.android.core.formatReplyPreview
 import com.limes.android.ffi.FfiMessage
 import com.limes.android.ui.components.AvatarBadge
 import com.limes.android.ui.theme.reteColors
@@ -271,8 +272,9 @@ internal fun ChatComposerBar(
                         .padding(horizontal = 14.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    val senderPrefix = replySenderName?.takeIf { it.isNotBlank() }?.let { "$it：" }.orEmpty()
                     Text(
-                        text = "引用 ${replySenderName.orEmpty()}：${replyTarget.content.take(40)}",
+                        text = "引用 $senderPrefix${formatReplyPreview(replyTarget)}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,

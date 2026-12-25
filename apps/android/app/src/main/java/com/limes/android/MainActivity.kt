@@ -485,6 +485,7 @@ private fun ReteAppRoot(
                         anchorMsgId = anchorMsgId,
                         anchorTsMs = anchorTsMs,
                         onBack = { navController.popBackStack() },
+                        onOpenChat = { targetConvId, targetTitle -> openChat(targetConvId, targetTitle) },
                         onBurnSecureActiveChanged = { active -> burnSecureActive = active },
                     )
                 }

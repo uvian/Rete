@@ -13,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,19 +21,32 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AlternateEmail
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -48,10 +62,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.limes.android.core.BurnMeta
@@ -77,11 +93,19 @@ import com.limes.android.ffi.FfiMessageStatus
 import com.limes.android.ffi.FfiMessageType
 import com.limes.android.ffi.FfiTransfer
 import com.limes.android.ffi.FfiTransferState
+import com.limes.android.ui.components.AvatarBadge
 import com.limes.android.ui.components.BurnImageViewerDialog
+import com.limes.android.ui.components.DeviceTypeBadge
 import com.limes.android.ui.components.ErrorHumanizer
+import com.limes.android.ui.components.GalleryImageItem
 import com.limes.android.ui.components.ImageViewerDialog
+import com.limes.android.ui.components.RouteChip
+import com.limes.android.ui.components.SectionCard
+import com.limes.android.ui.components.formatClockTime
 import com.limes.android.ui.components.formatDateDivider
+import com.limes.android.ui.components.formatShortTime
 import com.limes.android.ui.components.isSameCalendarDay
+import com.limes.android.ui.components.presenceLabel
 import com.limes.android.ui.screens.chat.AckNoticeCreateSheet
 import com.limes.android.ui.screens.chat.ChatAttachmentSheet
 import com.limes.android.ui.screens.chat.ChatComposerBar
@@ -121,6 +145,49 @@ private class BurnImageViewerState(
     val isMine: Boolean,
 )
 
+/**
+ * Pure helper collecting viewable local gallery images in chronological order for horizontal
+ * paging in [ImageViewerDialog]. Strictly excludes burn-after-reading messages, recalled messages,
+ * and files missing locally.
+ */
+internal fun collectChatGalleryImages(
+    messages: List<FfiMessage>,
+    transfersByMsgId: Map<String, List<FfiTransfer>>,
+    localExistsById: Map<String, Boolean>,
+): List<GalleryImageItem> {
+    val sorted = messages.sortedBy { it.createdAtMs }
+    val result = ArrayList<GalleryImageItem>()
+    val seenPaths = HashSet<String>()
+    for (msg in sorted) {
+        if (msg.status == FfiMessageStatus.RECALLED) continue
+        if (BurnMeta.parse(msg.extraJson) != null || BurnMeta.hasBurnMarker(msg.extraJson)) continue
+        val isImageMsg = msg.msgType == FfiMessageType.IMAGE
+        val isImageFileMsg = msg.msgType == FfiMessageType.FILE
+        if (!isImageMsg && !isImageFileMsg) continue
+        val rows = transfersByMsgId[msg.msgId].orEmpty()
+        val candidate = rows.firstOrNull { tr ->
+            tr.localPath.isNotBlank() &&
+                localExistsById[tr.transferId] == true &&
+                (
+                    isImageMsg ||
+                        (
+                            tr.state == FfiTransferState.DONE &&
+                                FileUriHelper.isImageFilename(tr.fileName.ifBlank { msg.content })
+                            )
+                    )
+        } ?: continue
+        if (seenPaths.add(candidate.localPath)) {
+            result.add(
+                GalleryImageItem(
+                    filePath = candidate.localPath,
+                    title = candidate.fileName.ifBlank { msg.content.ifBlank { "图片" } },
+                ),
+            )
+        }
+    }
+    return result
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
@@ -128,6 +195,7 @@ fun ChatScreen(
     initialTitle: String,
     uiState: ReteUiState,
     onBack: () -> Unit,
+    onOpenChat: (convId: String, title: String) -> Unit = { _, _ -> },
     onBurnSecureActiveChanged: (Boolean) -> Unit = {},
     anchorMsgId: String? = null,
     anchorTsMs: Long = -1L,
@@ -222,7 +290,8 @@ fun ChatScreen(
     var showNudgeDialog by remember(convId) { mutableStateOf(false) }
     var showGroupInfoSheet by remember(convId) { mutableStateOf(false) }
     var showMediaCalendarSheet by remember(convId) { mutableStateOf(false) }
-    var viewerImage by remember(convId) { mutableStateOf<Pair<String, String>?>(null) }
+    var viewerGallery by remember(convId) { mutableStateOf<Pair<List<GalleryImageItem>, Int>?>(null) }
+    var profileSheetPeerUid by remember(convId) { mutableStateOf<String?>(null) }
     var groupReadSheet by remember(convId) { mutableStateOf<FfiGroupReadStatus?>(null) }
     var announcementExpanded by remember(convId) { mutableStateOf(false) }
     var historyBrowseLabel by remember(convId) { mutableStateOf<String?>(null) }
@@ -336,6 +405,9 @@ fun ChatScreen(
     val messagesById = remember(messages) { messages.associateBy { it.msgId } }
     val messageIndexById = remember(messages) {
         messages.withIndex().associate { (i, m) -> m.msgId to i }
+    }
+    val chatGalleryImages = remember(messages, transfersByMsgId, transferLocalExistsById) {
+        collectChatGalleryImages(messages, transfersByMsgId, transferLocalExistsById)
     }
     val isViewingHistory = historyBrowseLabel != null
 
@@ -1435,7 +1507,14 @@ fun ChatScreen(
                                 }
                             },
                             onLongPress = { actionTarget = msg },
-                            onOpenImage = { path, title -> viewerImage = path to title },
+                            onOpenImage = { path, title ->
+                                val idx = chatGalleryImages.indexOfFirst { it.filePath == path }
+                                viewerGallery = if (idx >= 0) {
+                                    chatGalleryImages to idx
+                                } else {
+                                    listOf(GalleryImageItem(filePath = path, title = title)) to 0
+                                }
+                            },
                             onOpenFile = { path ->
                                 FileUriHelper.openFileWithSystemApp(context, path)
                                     .onFailure { err ->
@@ -1585,6 +1664,11 @@ fun ChatScreen(
                             onRevealBurnText = { revealBurnText(msg) },
                             onOpenBurnImage = { openBurnImage(msg) },
                             onBurnNow = { runBurnNow(msg.msgId) },
+                            onClickAvatar = if (!isMine) {
+                                { profileSheetPeerUid = msg.senderUid }
+                            } else {
+                                null
+                            },
                             onLongPressAvatar = if (isGroup && !isMine) {
                                 {
                                     val cursor = if (composerValue.selection.collapsed) {
@@ -1605,6 +1689,37 @@ fun ChatScreen(
                                     mentionAll = inserted.mentionAll
                                     insertedMentionNames = insertedMentionNames + (msg.senderUid to senderName)
                                     setNormalInput(inserted.text, inserted.cursorIndex)
+                                }
+                            } else {
+                                null
+                            },
+                            onTapReadReceipt = if (!isGroup && !isSelfChat && isMine && msg.status == FfiMessageStatus.READ) {
+                                {
+                                    scope.launch {
+                                        ReteEngineHolder.loadMessageReadReceipts(msg.msgId)
+                                            .onSuccess { receipts ->
+                                                val peerReceipt = receipts.firstOrNull { it.userId != selfUid }
+                                                    ?: receipts.firstOrNull()
+                                                val readAtMs = peerReceipt?.readAtMs ?: 0L
+                                                val tip = if (readAtMs > 0L) {
+                                                    if (isSameCalendarDay(readAtMs, System.currentTimeMillis())) {
+                                                        "对方已读 · ${formatClockTime(readAtMs)}"
+                                                    } else {
+                                                        "对方已读 · ${formatShortTime(readAtMs)} ${formatClockTime(readAtMs)}"
+                                                    }
+                                                } else {
+                                                    "对方已读（暂无具体时间）"
+                                                }
+                                                Toast.makeText(context, tip, Toast.LENGTH_LONG).show()
+                                            }
+                                            .onFailure { err ->
+                                                Toast.makeText(
+                                                    context,
+                                                    ErrorHumanizer.humanize(err, "读取已读时间失败"),
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            }
+                                    }
                                 }
                             } else {
                                 null
@@ -1898,12 +2013,255 @@ fun ChatScreen(
         )
     }
 
-    viewerImage?.let { (path, title) ->
+    viewerGallery?.let { (images, initialIndex) ->
         ImageViewerDialog(
-            filePath = path,
-            title = title,
-            onDismiss = { viewerImage = null },
+            images = images,
+            initialIndex = initialIndex,
+            onDismiss = { viewerGallery = null },
         )
+    }
+
+    profileSheetPeerUid?.let { targetUid ->
+        val peer = peersById[targetUid]
+        if (peer == null) {
+            LaunchedEffect(targetUid) {
+                profileSheetPeerUid = null
+                Toast.makeText(context, "未找到该同事信息", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            val displayName = peer.remark.ifBlank { peer.displayName }
+            val peerRoutes = uiState.peerRoutes.filter { it.userId == peer.userId }
+            val avatarHash = peer.avatarHash?.trim()?.takeIf { it.isNotEmpty() }
+
+            ModalBottomSheet(
+                onDismissRequest = { profileSheetPeerUid = null },
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                containerColor = MaterialTheme.colorScheme.surface,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val avatarMod = if (avatarHash != null) {
+                            Modifier
+                                .clip(CircleShape)
+                                .clickable {
+                                    scope.launch {
+                                        val resolved = ReteEngineHolder.resolveCasFilePath(avatarHash)
+                                        val exists = resolved != null && withContext(Dispatchers.IO) {
+                                            File(resolved).isFile
+                                        }
+                                        if (resolved != null && exists) {
+                                            viewerGallery = listOf(
+                                                GalleryImageItem(
+                                                    filePath = resolved,
+                                                    title = "$displayName 的头像",
+                                                ),
+                                            ) to 0
+                                        } else {
+                                            Toast.makeText(context, "头像原图暂不可用", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                        } else {
+                            Modifier
+                        }
+                        AvatarBadge(
+                            name = displayName,
+                            seed = peer.userId,
+                            size = 64.dp,
+                            avatarHash = peer.avatarHash,
+                            showPresenceDot = true,
+                            isOnline = peer.isOnline,
+                            presence = peer.presence,
+                            badgeBorderColor = MaterialTheme.colorScheme.surface,
+                            modifier = avatarMod,
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = displayName,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (peer.isOnline) {
+                                    RouteChip(routeKind = peer.routeKind, label = peer.routeLabel)
+                                }
+                            }
+                            if (peer.remark.isNotBlank() && peer.remark != peer.displayName) {
+                                Text(
+                                    text = "昵称：${peer.displayName}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text(
+                                text = listOfNotNull(
+                                    presenceLabel(peer.isOnline, peer.presence),
+                                    peer.department.takeIf { it.isNotBlank() },
+                                ).joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (peer.statusText.isNotBlank()) {
+                                Text(
+                                    text = peer.statusText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    if (peer.offlineNotice.isNotBlank() && !peer.isOnline) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.reteColors.bannerBg,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "离线留言：${peer.offlineNotice}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.reteColors.bannerFg,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    }
+
+                    if (peerRoutes.isNotEmpty()) {
+                        SectionCard {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text("在线设备", style = MaterialTheme.typography.titleSmall)
+                                peerRoutes.forEach { rt ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            DeviceTypeBadge(rt.deviceType)
+                                            Text(
+                                                text = rt.deviceName,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                        }
+                                        RouteChip(routeKind = rt.routeKind, label = rt.routeLabel)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (isGroup) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    profileSheetPeerUid = null
+                                    onOpenChat("dm:${peer.userId}", displayName)
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ChatBubbleOutline,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("发私信", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    profileSheetPeerUid = null
+                                    val cursor = if (composerValue.selection.collapsed) {
+                                        composerValue.selection.start
+                                    } else {
+                                        composerValue.selection.end
+                                    }
+                                    val inserted = MentionHelper.insertAvatarMention(
+                                        text = composerValue.text,
+                                        cursorIndex = cursor,
+                                        userId = peer.userId,
+                                        displayName = displayName,
+                                        currentMentionedUids = mentionedUids,
+                                        currentMentionAll = mentionAll,
+                                    )
+                                    userEditedDraft = true
+                                    mentionedUids = inserted.mentionedUids
+                                    mentionAll = inserted.mentionAll
+                                    insertedMentionNames = insertedMentionNames + (peer.userId to displayName)
+                                    setNormalInput(inserted.text, inserted.cursorIndex)
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AlternateEmail,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("@TA", maxLines = 1)
+                            }
+                        }
+                    } else if (peer.isOnline && !peer.isBlocked) {
+                        OutlinedButton(
+                            onClick = {
+                                profileSheetPeerUid = null
+                                showNudgeDialog = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.NotificationsActive,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("震动呼唤", maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     burnViewerState?.let { state ->
@@ -1950,8 +2308,10 @@ fun ChatScreen(
         ConversationMediaCalendarSheet(
             convId = convId,
             onDismiss = { showMediaCalendarSheet = false },
-            onOpenImage = { path, title ->
-                viewerImage = path to title
+            onOpenImage = { images, initialIndex ->
+                if (images.isNotEmpty()) {
+                    viewerGallery = images to initialIndex.coerceIn(0, images.lastIndex)
+                }
             },
             onJumpToDate = { year, month, day ->
                 showMediaCalendarSheet = false
