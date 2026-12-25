@@ -256,6 +256,97 @@ data class GroupFileMeta(
     }
 }
 
+/**
+ * Pure Kotlin metadata parsed from `extra_json["limes_burn"]` for single-chat burn-after-reading
+ * messages (text & image). Runs identically on Android runtime and pure JVM unit tests.
+ */
+data class BurnMeta(
+    val ttlSecs: Int,
+    val revealedAtMs: Long?,
+    val expiresAtMs: Long?,
+    val burned: Boolean,
+    val mediaMime: String?,
+    val mediaSize: Long?,
+) {
+    val isImage: Boolean
+        get() = !mediaMime.isNullOrBlank()
+
+    fun isEffectivelyBurnedAt(nowMs: Long): Boolean =
+        burned || (expiresAtMs != null && nowMs >= expiresAtMs)
+
+    fun remainingSecondsAt(nowMs: Long): Int {
+        if (isEffectivelyBurnedAt(nowMs)) return 0
+        val exp = expiresAtMs ?: return ttlSecs
+        val remainingMs = (exp - nowMs).coerceAtLeast(0L)
+        if (remainingMs == 0L) return 0
+        return ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(0)
+    }
+
+    companion object {
+        const val EXTRA_KEY = "limes_burn"
+        const val TTL_MIN_SECS = 5
+        const val TTL_MAX_SECS = 3600
+        const val DEFAULT_TTL_SECONDS = 30
+        val TTL_OPTIONS_SECONDS = listOf(10, 30, 60, 300)
+
+        const val TEXT_PLACEHOLDER = "[阅后即焚消息]"
+        const val IMAGE_PLACEHOLDER = "[阅后即焚图片]"
+        const val DESTROYED_PLACEHOLDER = "[阅后即焚消息已销毁]"
+        const val RECALL_WINDOW_MS = 120_000L
+
+        fun hasBurnMarker(extraJson: String?): Boolean =
+            !extraJson.isNullOrBlank() && extraJson.contains("\"$EXTRA_KEY\"")
+
+        fun parse(extraJson: String?): BurnMeta? {
+            if (extraJson.isNullOrBlank() || !extraJson.contains(EXTRA_KEY)) return null
+            val root = parseJsonObjectOrNull(extraJson) ?: return null
+            val nested = root.optMap(EXTRA_KEY) ?: return null
+            val ttlSecs = nested.optInt("ttl_secs", 0)
+            if (ttlSecs !in TTL_MIN_SECS..TTL_MAX_SECS) return null
+            val revealedAtMs = (nested["revealed_at_ms"] as? Number)?.toLong()
+            val expiresAtMs = (nested["expires_at_ms"] as? Number)?.toLong()
+            val burned = nested.optBoolean("burned", false)
+            val mediaMime = nested.optCleanString("media_mime").takeIf { it.isNotBlank() }
+            val mediaSize = (nested["media_size"] as? Number)?.toLong()?.takeIf { it >= 0L }
+            return BurnMeta(
+                ttlSecs = ttlSecs,
+                revealedAtMs = revealedAtMs,
+                expiresAtMs = expiresAtMs,
+                burned = burned,
+                mediaMime = mediaMime,
+                mediaSize = mediaSize,
+            )
+        }
+
+        fun formatTtlLabel(ttlSecs: Int): String = when {
+            ttlSecs >= 60 && ttlSecs % 60 == 0 -> "${ttlSecs / 60}分钟"
+            else -> "${ttlSecs}秒"
+        }
+
+        fun canRecallAt(createdAtMs: Long, nowMs: Long): Boolean {
+            if (createdAtMs <= 0L || nowMs < createdAtMs) return false
+            return (nowMs - createdAtMs) <= RECALL_WINDOW_MS
+        }
+
+        /**
+         * True when a burn message currently exposes sensitive content on screen and therefore
+         * requires `FLAG_SECURE` (either already revealed & unburned, or sender's own unburned
+         * burn message which displays its plaintext preview before recipient reveal).
+         */
+        fun hasVisibleBurnSecret(
+            extraJson: String?,
+            senderUid: String,
+            selfUid: String,
+            nowMs: Long,
+        ): Boolean {
+            val meta = parse(extraJson) ?: return false
+            if (meta.isEffectivelyBurnedAt(nowMs)) return false
+            val isMine = selfUid.isNotEmpty() && senderUid.equals(selfUid, ignoreCase = true)
+            return meta.revealedAtMs != null || isMine
+        }
+    }
+}
+
 /** Pre-computed deterministic signup raffle outcome enriched read-only by `lm-ffi`. */
 data class RaffleComputedOutcome(
     val winners: List<String>,

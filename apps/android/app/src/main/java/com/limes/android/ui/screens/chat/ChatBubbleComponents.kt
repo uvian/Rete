@@ -27,17 +27,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material.icons.rounded.Whatshot
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -64,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.limes.android.core.AndroidTransferCardKind
+import com.limes.android.core.BurnMeta
 import com.limes.android.core.CardParser
 import com.limes.android.core.CollabCard
 import com.limes.android.core.FileUriHelper
@@ -89,6 +95,7 @@ import kotlinx.coroutines.withContext
 internal fun messageContentType(msg: FfiMessage): String = when {
     msg.status == FfiMessageStatus.RECALLED -> "recalled"
     msg.msgType == FfiMessageType.SYSTEM -> "system"
+    BurnMeta.hasBurnMarker(msg.extraJson) -> "burn"
     msg.msgType == FfiMessageType.IMAGE -> "image"
     msg.msgType == FfiMessageType.FILE || msg.msgType == FfiMessageType.FOLDER -> "file"
     !msg.extraJson.isNullOrBlank() -> "card"
@@ -136,11 +143,18 @@ internal fun ChatMessageRow(
     onCardClosePoll: () -> Unit,
     onRaffleAction: (mode: String) -> Unit,
     onRaffleHostDraw: (mode: String) -> Unit,
+    burnNowMs: Long = System.currentTimeMillis(),
+    isBurnBusy: Boolean = false,
+    onRevealBurnText: () -> Unit = {},
+    onOpenBurnImage: () -> Unit = {},
+    onBurnNow: () -> Unit = {},
 ) {
     val colors = MaterialTheme.reteColors
     val isRecalled = msg.status == FfiMessageStatus.RECALLED
+    val burnMeta = remember(msg.extraJson) { BurnMeta.parse(msg.extraJson) }
+    val isBurnMessage = burnMeta != null || BurnMeta.hasBurnMarker(msg.extraJson)
     val parsedCard = remember(msg.extraJson, selfUid) {
-        CardParser.parse(msg.extraJson, selfUid)
+        if (isBurnMessage) null else CardParser.parse(msg.extraJson, selfUid)
     }
 
     if (isRecalled) {
@@ -221,8 +235,15 @@ internal fun ChatMessageRow(
                             modifier = Modifier.clickable(onClick = onTapQuote),
                         ) {
                             val quoteText = if (quotedMessage != null) {
+                                val quotedBurn = BurnMeta.parse(quotedMessage.extraJson)
                                 val preview = when {
                                     quotedMessage.status == FfiMessageStatus.RECALLED -> "消息已撤回"
+                                    quotedBurn != null -> when {
+                                        quotedBurn.isEffectivelyBurnedAt(burnNowMs) -> BurnMeta.DESTROYED_PLACEHOLDER
+                                        quotedMessage.msgType == FfiMessageType.IMAGE || quotedBurn.isImage -> BurnMeta.IMAGE_PLACEHOLDER
+                                        else -> BurnMeta.TEXT_PLACEHOLDER
+                                    }
+                                    BurnMeta.hasBurnMarker(quotedMessage.extraJson) -> BurnMeta.TEXT_PLACEHOLDER
                                     quotedMessage.msgType == FfiMessageType.IMAGE -> "[图片]"
                                     quotedMessage.msgType == FfiMessageType.FILE -> "[文件] ${quotedMessage.content}"
                                     else -> quotedMessage.content
@@ -243,6 +264,40 @@ internal fun ChatMessageRow(
                     }
 
                     when {
+                        burnMeta != null -> {
+                            BurnBubbleContent(
+                                msg = msg,
+                                burnMeta = burnMeta,
+                                isMine = isMine,
+                                nowMs = burnNowMs,
+                                busy = isBurnBusy,
+                                bubbleFg = bubbleFg,
+                                onRevealText = onRevealBurnText,
+                                onOpenImage = onOpenBurnImage,
+                                onBurnNow = onBurnNow,
+                            )
+                        }
+
+                        isBurnMessage -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Whatshot,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "已销毁（阅后即焚）",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontStyle = FontStyle.Italic,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+
                         parsedCard is CollabCard.Sticker -> {
                             CasImageThumbnail(
                                 hashHex = parsedCard.hash,
@@ -346,8 +401,8 @@ internal fun ChatMessageRow(
                 }
             }
 
-            // Emoji reactions row
-            if (reactions.isNotEmpty()) {
+            // Emoji reactions row (disabled on burn-after-reading messages)
+            if (!isBurnMessage && reactions.isNotEmpty()) {
                 val grouped = reactions.groupBy { it.emoji }
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -403,7 +458,7 @@ internal fun ChatMessageRow(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                modifier = Modifier.clickable(onClick = onTapFailedRetry),
+                                modifier = Modifier.clickable(enabled = !isBurnMessage, onClick = onTapFailedRetry),
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.ErrorOutline,
@@ -435,6 +490,217 @@ internal fun ChatMessageRow(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BurnBubbleContent(
+    msg: FfiMessage,
+    burnMeta: BurnMeta,
+    isMine: Boolean,
+    nowMs: Long,
+    busy: Boolean,
+    bubbleFg: androidx.compose.ui.graphics.Color,
+    onRevealText: () -> Unit,
+    onOpenImage: () -> Unit,
+    onBurnNow: () -> Unit,
+) {
+    val colors = MaterialTheme.reteColors
+    val isBurned = burnMeta.isEffectivelyBurnedAt(nowMs)
+    val isRevealed = burnMeta.revealedAtMs != null
+    val isImage = msg.msgType == FfiMessageType.IMAGE || burnMeta.isImage
+    val ttlLabel = BurnMeta.formatTtlLabel(burnMeta.ttlSecs)
+    val remainingSecs = burnMeta.remainingSecondsAt(nowMs)
+
+    if (isBurned) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Whatshot,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "已销毁（阅后即焚）",
+                style = MaterialTheme.typography.bodyMedium,
+                fontStyle = FontStyle.Italic,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        return
+    }
+
+    if (!isMine && !isRevealed) {
+        val actionLabel = if (isImage) "阅后即焚图片" else "阅后即焚文字"
+        Row(
+            modifier = Modifier
+                .widthIn(min = 196.dp, max = 250.dp)
+                .clickable(enabled = !busy) {
+                    if (isImage) onOpenImage() else onRevealText()
+                },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (busy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (isImage) Icons.Rounded.Lock else Icons.Rounded.LocalFireDepartment,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = actionLabel,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = bubbleFg,
+                )
+                Text(
+                    text = "点击查看（${ttlLabel}后销毁）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        return
+    }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.widthIn(min = 196.dp),
+    ) {
+        if (isImage) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !busy, onClick = onOpenImage),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (busy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Image,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = if (!isRevealed && isMine) "点击查看已发图片" else "阅后即焚图片",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = bubbleFg,
+                    )
+                    Text(
+                        text = if (!isRevealed && isMine) {
+                            "等待对方查看 · 阅后${ttlLabel}销毁"
+                        } else {
+                            "点击全屏预览（禁止保存/分享）"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        } else {
+            Text(
+                text = msg.content,
+                style = MaterialTheme.typography.bodyLarge,
+                color = bubbleFg,
+                softWrap = true,
+            )
+        }
+
+        HorizontalDivider(
+            color = colors.subtleDivider,
+            thickness = 0.5.dp,
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            val urgent = isRevealed && remainingSecs <= 5
+            val badgeTint = if (urgent) {
+                colors.statusBusyText
+            } else if (isRevealed) {
+                colors.brandText
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            Icon(
+                imageVector = Icons.Rounded.LocalFireDepartment,
+                contentDescription = null,
+                tint = badgeTint,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = if (isRevealed) {
+                    "剩余 $remainingSecs 秒"
+                } else {
+                    "等待查看 · ${ttlLabel}销毁"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = badgeTint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (isRevealed) {
+                TextButton(
+                    enabled = !busy,
+                    onClick = onBurnNow,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    modifier = Modifier.height(24.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteForever,
+                        contentDescription = null,
+                        tint = colors.statusBusyText,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Text(
+                        text = "销毁",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.statusBusyText,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }

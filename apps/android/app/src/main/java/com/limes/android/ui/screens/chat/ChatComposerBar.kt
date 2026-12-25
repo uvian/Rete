@@ -1,7 +1,9 @@
 package com.limes.android.ui.screens.chat
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,11 +16,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -31,8 +35,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.limes.android.core.BurnMeta
 import com.limes.android.ffi.FfiMessage
 import com.limes.android.ui.theme.reteColors
 
@@ -46,7 +52,14 @@ internal fun ChatComposerBar(
     onClearReply: () -> Unit,
     onOpenAttachments: () -> Unit,
     onSend: () -> Unit,
+    burnSupported: Boolean = false,
+    burnModeEnabled: Boolean = false,
+    burnTtlSecs: Int = BurnMeta.DEFAULT_TTL_SECONDS,
+    onToggleBurnMode: () -> Unit = {},
+    onSelectBurnTtl: (Int) -> Unit = {},
 ) {
+    val activeBurn = burnSupported && burnModeEnabled
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 1.dp,
@@ -56,7 +69,80 @@ internal fun ChatComposerBar(
     ) {
         Column {
             HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
-            if (replyTarget != null) {
+
+            if (activeBurn) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f))
+                        .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.LocalFireDepartment,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "阅后即焚",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.reteColors.brandText,
+                        maxLines = 1,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BurnMeta.TTL_OPTIONS_SECONDS.forEach { ttl ->
+                            val selected = burnTtlSecs == ttl
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.surface
+                                },
+                                border = if (selected) {
+                                    null
+                                } else {
+                                    BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+                                },
+                                modifier = Modifier.clickable { onSelectBurnTtl(ttl) },
+                            ) {
+                                Text(
+                                    text = BurnMeta.formatTtlLabel(ttl),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                    IconButton(
+                        onClick = onToggleBurnMode,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "退出阅后即焚",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.reteColors.subtleDivider, thickness = 0.5.dp)
+            } else if (replyTarget != null) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -77,35 +163,61 @@ internal fun ChatComposerBar(
                     }
                 }
             }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                IconButton(onClick = onOpenAttachments) {
+                IconButton(
+                    onClick = onOpenAttachments,
+                    modifier = Modifier.size(40.dp),
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.AddCircleOutline,
-                        contentDescription = "发送图片或文件",
+                        contentDescription = if (activeBurn) "发送阅后即焚图片" else "发送图片或文件",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+                if (burnSupported) {
+                    IconButton(
+                        onClick = onToggleBurnMode,
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.LocalFireDepartment,
+                            contentDescription = if (activeBurn) "关闭阅后即焚模式" else "开启阅后即焚模式",
+                            tint = if (activeBurn) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
                 }
                 OutlinedTextField(
                     value = text,
                     onValueChange = onTextChange,
                     placeholder = {
                         Text(
-                            text = "输入消息…",
+                            text = if (activeBurn) "输入阅后即焚消息…" else "输入消息…",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     },
                     maxLines = 4,
                     shape = RoundedCornerShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                        unfocusedBorderColor = if (activeBurn) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant
+                        },
                         focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                         unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                     ),
@@ -129,7 +241,7 @@ internal fun ChatComposerBar(
                         } else {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.Send,
-                                contentDescription = "发送",
+                                contentDescription = if (activeBurn) "发送阅后即焚消息" else "发送",
                                 tint = if (canSend) {
                                     MaterialTheme.colorScheme.onPrimary
                                 } else {
@@ -144,3 +256,4 @@ internal fun ChatComposerBar(
         }
     }
 }
+

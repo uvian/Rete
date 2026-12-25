@@ -13,6 +13,7 @@ import com.limes.android.ffi.FfiAppLockResetResult
 import com.limes.android.ffi.FfiAppLockStatus
 import com.limes.android.ffi.FfiBlindBoxRevealMode
 import com.limes.android.ffi.FfiBroadcastReport
+import com.limes.android.ffi.FfiBurnImageData
 import com.limes.android.ffi.FfiConversation
 import com.limes.android.ffi.FfiCoreEvent
 import com.limes.android.ffi.FfiDeviceAutoReceiveRule
@@ -36,6 +37,7 @@ import com.limes.android.ffi.FfiPollMode
 import com.limes.android.ffi.FfiPresenceStatus
 import com.limes.android.ffi.FfiRaffleSubMode
 import com.limes.android.ffi.FfiRemoteShareCabinet
+import com.limes.android.ffi.FfiRevealBurnResult
 import com.limes.android.ffi.FfiSelfProfile
 import com.limes.android.ffi.FfiSendResult
 import com.limes.android.ffi.FfiShareListResponse
@@ -212,7 +214,10 @@ object ReteEngineHolder {
                 is FfiCoreEvent.MessageStatusUpdated,
                 is FfiCoreEvent.ReadReceiptReceived,
                 is FfiCoreEvent.CardUpdated,
+                is FfiCoreEvent.BurnStateUpdated,
                 -> refreshCoordinator.requestConversations(immediate = false)
+
+                is FfiCoreEvent.MessageBurned -> refreshCoordinator.requestConversations(immediate = true)
 
                 is FfiCoreEvent.FileOfferPending,
                 is FfiCoreEvent.FileOfferDismissed,
@@ -375,6 +380,7 @@ object ReteEngineHolder {
                 }
                 cachePrunedThisStart.set(false)
                 transfersLoadedFromCore.set(false)
+                runCatching { FileUriHelper.clearBurnStagingCache(appContext) }
                 _uiState.update { it.copy(phase = EnginePhase.Starting, errorMessage = null) }
                 try {
                     val dataDir = File(appContext.filesDir, "rete_data").apply { mkdirs() }
@@ -472,6 +478,44 @@ object ReteEngineHolder {
             refreshCoordinator.awaitConversationsNow()
             res
         }
+
+    suspend fun sendBurnTextMessage(
+        targetUserId: String,
+        text: String,
+        ttlSecs: UInt,
+        replyToId: String? = null,
+    ): Result<FfiSendResult> = ioCall {
+        val res = it.sendBurnTextMessage(targetUserId, text, ttlSecs, replyToId)
+        refreshCoordinator.awaitConversationsNow()
+        res
+    }
+
+    suspend fun sendBurnImageMessage(
+        targetUserId: String,
+        filePath: String,
+        ttlSecs: UInt,
+        replyToId: String? = null,
+    ): Result<FfiSendResult> = ioCall {
+        val res = it.sendBurnImageMessage(targetUserId, filePath, ttlSecs, replyToId)
+        refreshCoordinator.awaitConversationsNow()
+        res
+    }
+
+    suspend fun revealBurnMessage(msgId: String): Result<FfiRevealBurnResult> = ioCall {
+        val result = it.revealBurnMessage(msgId)
+        refreshCoordinator.awaitConversationsNow()
+        result
+    }
+
+    suspend fun burnMessageNow(msgId: String): Result<Boolean> = ioCall {
+        val burned = it.burnMessageNow(msgId)
+        refreshCoordinator.awaitConversationsNow()
+        burned
+    }
+
+    suspend fun readBurnImage(msgId: String): Result<FfiBurnImageData> = ioCall {
+        it.readBurnImage(msgId)
+    }
 
     suspend fun sendFile(convId: String, filePath: String): Result<Unit> =
         ioCall {

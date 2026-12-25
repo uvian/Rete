@@ -2829,7 +2829,7 @@ mod review1_tests {
     #[tokio::test]
     async fn session12_sync_self_account_gates_burn_messages_by_capability() {
         use crate::burn::BurnExtra;
-        use lm_proto::{CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP, SyncRequest};
+        use lm_proto::{CAP_BURN_MESSAGE, CAP_DEFAULT_ANDROID, CAP_DEFAULT_DESKTOP, SyncRequest};
 
         let dir_host = TestDir::new("s12-sync-burn-host");
         let (state, host) = make_state(&dir_host.0, "Host");
@@ -2901,7 +2901,11 @@ mod review1_tests {
 
         let mut incapable_peer = peer_info(&host);
         incapable_peer.peer_device_id = [0x91; 32];
-        incapable_peer.capability_flags = CAP_DEFAULT_ANDROID;
+        incapable_peer.capability_flags = CAP_DEFAULT_ANDROID & !CAP_BURN_MESSAGE;
+
+        let mut android_capable_peer = peer_info(&host);
+        android_capable_peer.peer_device_id = [0x93; 32];
+        android_capable_peer.capability_flags = CAP_DEFAULT_ANDROID;
 
         let mut capable_peer = peer_info(&host);
         capable_peer.peer_device_id = [0x92; 32];
@@ -2913,15 +2917,26 @@ mod review1_tests {
             limit: 50,
         };
 
-        let batch_android = handle_incoming_sync_request(&state, &incapable_peer, req.clone())
+        let batch_incapable = handle_incoming_sync_request(&state, &incapable_peer, req.clone())
             .await
-            .expect("android sync batch");
-        assert_eq!(batch_android.messages.len(), 1);
-        assert_eq!(batch_android.messages[0].msg_id, "m_sync_normal");
+            .expect("incapable sync batch");
+        assert_eq!(batch_incapable.messages.len(), 1);
+        assert_eq!(batch_incapable.messages[0].msg_id, "m_sync_normal");
         assert!(
-            batch_android.recalls.is_empty(),
+            batch_incapable.recalls.is_empty(),
             "recall for skipped burn message must not be pushed to incapable peer"
         );
+
+        let batch_android =
+            handle_incoming_sync_request(&state, &android_capable_peer, req.clone())
+                .await
+                .expect("android capable sync batch");
+        assert_eq!(
+            batch_android.messages.len(),
+            3,
+            "Android with CAP_BURN_MESSAGE must receive synced burn messages"
+        );
+        assert_eq!(batch_android.recalls.len(), 1);
 
         let batch_desktop = handle_incoming_sync_request(&state, &capable_peer, req)
             .await

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.HowToVote
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.TaskAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -59,6 +60,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.limes.android.core.BurnMeta
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.ffi.FfiBlindBoxRevealMode
 import com.limes.android.ffi.FfiGroupReadStatus
@@ -80,6 +82,7 @@ private val QUICK_REACTIONS = listOf("👍", "❤️", "👌", "🎉", "😄")
 internal fun MessageActionSheet(
     target: FfiMessage,
     selfUid: String,
+    nowMs: Long = System.currentTimeMillis(),
     onDismiss: () -> Unit,
     onToggleReaction: (String) -> Unit,
     onRetryEdit: () -> Unit,
@@ -87,11 +90,14 @@ internal fun MessageActionSheet(
     onForward: () -> Unit,
     onCopy: () -> Unit,
     onRecall: () -> Unit,
+    onBurnNow: () -> Unit = {},
     onRequestDelete: () -> Unit,
 ) {
     val isMine = target.senderUid == selfUid
     val isRecalled = target.status == FfiMessageStatus.RECALLED
     val isFailed = target.status == FfiMessageStatus.FAILED
+    val burnMeta = remember(target.extraJson) { BurnMeta.parse(target.extraJson) }
+    val isBurnMessage = burnMeta != null || BurnMeta.hasBurnMarker(target.extraJson)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -106,7 +112,19 @@ internal fun MessageActionSheet(
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (!isRecalled) {
+            if (!isRecalled && isBurnMessage) {
+                if (burnMeta != null && !burnMeta.isEffectivelyBurnedAt(nowMs)) {
+                    SheetActionRow(
+                        icon = Icons.Rounded.LocalFireDepartment,
+                        label = "立即销毁",
+                        isDestructive = true,
+                        onClick = onBurnNow,
+                    )
+                }
+                if (isMine && !isFailed && BurnMeta.canRecallAt(target.createdAtMs, nowMs)) {
+                    SheetActionRow(Icons.AutoMirrored.Rounded.Undo, "撤回消息", onClick = onRecall)
+                }
+            } else if (!isRecalled) {
                 // Quick emoji reactions bar
                 Row(
                     modifier = Modifier
@@ -142,7 +160,12 @@ internal fun MessageActionSheet(
                     SheetActionRow(Icons.AutoMirrored.Rounded.Undo, "撤回消息", onClick = onRecall)
                 }
             }
-            SheetActionRow(Icons.Rounded.DeleteOutline, "删除", isDestructive = true, onClick = onRequestDelete)
+            SheetActionRow(
+                icon = Icons.Rounded.DeleteOutline,
+                label = if (isBurnMessage) "删除本地记录" else "删除",
+                isDestructive = true,
+                onClick = onRequestDelete,
+            )
         }
     }
 }
@@ -170,6 +193,7 @@ internal fun DeleteMessageConfirmDialog(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChatAttachmentSheet(
+    burnModeOnly: Boolean = false,
     onDismiss: () -> Unit,
     onPickPhoto: () -> Unit,
     onPickFile: () -> Unit,
@@ -188,46 +212,77 @@ internal fun ChatAttachmentSheet(
                 .padding(horizontal = 24.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                AttachmentOption(
-                    icon = Icons.Rounded.Image,
-                    label = "相册选图",
-                    modifier = Modifier.weight(1f),
-                    onClick = onPickPhoto,
-                )
-                AttachmentOption(
-                    icon = Icons.AutoMirrored.Rounded.InsertDriveFile,
-                    label = "选择文件",
-                    modifier = Modifier.weight(1f),
-                    onClick = onPickFile,
-                )
-                AttachmentOption(
-                    icon = Icons.Rounded.TaskAlt,
-                    label = "收到通知",
-                    modifier = Modifier.weight(1f),
-                    onClick = onOpenAckNotice,
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                AttachmentOption(
-                    icon = Icons.Rounded.HowToVote,
-                    label = "投票 / 接龙",
-                    modifier = Modifier.weight(1f),
-                    onClick = onOpenPoll,
-                )
-                AttachmentOption(
-                    icon = Icons.Rounded.Casino,
-                    label = "互动抓阄",
-                    modifier = Modifier.weight(1f),
-                    onClick = onOpenRaffle,
-                )
-                Spacer(modifier = Modifier.weight(1f))
+            if (burnModeOnly) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "阅后即焚模式",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "当前模式仅支持发送阅后即焚图片，查看后自动销毁且不保存至相册或公共缓存。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AttachmentOption(
+                            icon = Icons.Rounded.LocalFireDepartment,
+                            label = "阅后即焚图片",
+                            modifier = Modifier.weight(1f),
+                            onClick = onPickPhoto,
+                        )
+                        Spacer(modifier = Modifier.weight(2f))
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AttachmentOption(
+                        icon = Icons.Rounded.Image,
+                        label = "相册选图",
+                        modifier = Modifier.weight(1f),
+                        onClick = onPickPhoto,
+                    )
+                    AttachmentOption(
+                        icon = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                        label = "选择文件",
+                        modifier = Modifier.weight(1f),
+                        onClick = onPickFile,
+                    )
+                    AttachmentOption(
+                        icon = Icons.Rounded.TaskAlt,
+                        label = "收到通知",
+                        modifier = Modifier.weight(1f),
+                        onClick = onOpenAckNotice,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AttachmentOption(
+                        icon = Icons.Rounded.HowToVote,
+                        label = "投票 / 接龙",
+                        modifier = Modifier.weight(1f),
+                        onClick = onOpenPoll,
+                    )
+                    AttachmentOption(
+                        icon = Icons.Rounded.Casino,
+                        label = "互动抓阄",
+                        modifier = Modifier.weight(1f),
+                        onClick = onOpenRaffle,
+                    )
+                    Spacer(modifier = Modifier.weight(1f))
+                }
             }
             Spacer(modifier = Modifier.height(4.dp))
         }

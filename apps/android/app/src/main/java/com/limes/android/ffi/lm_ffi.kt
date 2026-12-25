@@ -919,6 +919,16 @@ internal open class UniffiVTableCallbackInterfaceCoreEventListener(
 
 
 
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -953,6 +963,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_browse_remote_share(`ptr`: Pointer,`peerDeviceId`: RustBuffer.ByValue,`shareId`: RustBuffer.ByValue,`relPath`: RustBuffer.ByValue,`passcode`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_burn_message_now(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_cancel_transfer(`ptr`: Pointer,`transferId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_clear_avatar(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1051,6 +1063,8 @@ internal interface UniffiLib : Library {
     ): Int
     fun uniffi_lm_ffi_fn_method_retemobileengine_query_conversation_media(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`kindFilter`: RustBuffer.ByValue,`limit`: Int,`offset`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_read_burn_image(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_recall_message(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_reject_incoming_file(`ptr`: Pointer,`transferId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1065,6 +1079,8 @@ internal interface UniffiLib : Library {
     ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_reveal_blind_box_raffle(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_reveal_burn_message(`ptr`: Pointer,`msgId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_revoke_device(`ptr`: Pointer,`deviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_lm_ffi_fn_method_retemobileengine_save_draft(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,`replyToId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1074,6 +1090,10 @@ internal interface UniffiLib : Library {
     fun uniffi_lm_ffi_fn_method_retemobileengine_send_ack_notice(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`body`: RustBuffer.ByValue,`replyToId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_send_blind_box_raffle_card(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`description`: RustBuffer.ByValue,`pool`: RustBuffer.ByValue,`revealMode`: RustBuffer.ByValue,`replyToId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_send_burn_image_message(`ptr`: Pointer,`targetUserId`: RustBuffer.ByValue,`filePath`: RustBuffer.ByValue,`ttlSecs`: Int,`replyToId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_send_burn_text_message(`ptr`: Pointer,`targetUserId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`ttlSecs`: Int,`replyToId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_send_file(`ptr`: Pointer,`convId`: RustBuffer.ByValue,`filePath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1255,6 +1275,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_browse_remote_share(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_burn_message_now(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_cancel_transfer(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_clear_avatar(
@@ -1353,6 +1375,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_query_conversation_media(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_read_burn_image(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_recall_message(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_reject_incoming_file(
@@ -1367,6 +1391,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_reveal_blind_box_raffle(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_reveal_burn_message(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_revoke_device(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_save_draft(
@@ -1376,6 +1402,10 @@ internal interface UniffiLib : Library {
     fun uniffi_lm_ffi_checksum_method_retemobileengine_send_ack_notice(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_send_blind_box_raffle_card(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_send_burn_image_message(
+    ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_send_burn_text_message(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_send_file(
     ): Short
@@ -1463,6 +1493,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_browse_remote_share() != 35233.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_burn_message_now() != 27639.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_cancel_transfer() != 59176.toShort()) {
@@ -1612,6 +1645,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_query_conversation_media() != 28604.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_read_burn_image() != 33328.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_recall_message() != 61313.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1633,6 +1669,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_reveal_blind_box_raffle() != 62357.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_reveal_burn_message() != 53702.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_revoke_device() != 17192.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1646,6 +1685,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_blind_box_raffle_card() != 27937.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_burn_image_message() != 45831.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_burn_text_message() != 51348.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_send_file() != 36305.toShort()) {
@@ -2199,6 +2244,11 @@ public interface ReteMobileEngineInterface {
     
     fun `browseRemoteShare`(`peerDeviceId`: kotlin.String, `shareId`: kotlin.String, `relPath`: kotlin.String, `passcode`: kotlin.String?): FfiShareListResponse
     
+    /**
+     * Immediately destroys a burn-after-reading message (local wipe + `burn_media/` deletion).
+     */
+    fun `burnMessageNow`(`msgId`: kotlin.String): kotlin.Boolean
+    
     fun `cancelTransfer`(`transferId`: kotlin.String): kotlin.Boolean
     
     fun `clearAvatar`()
@@ -2327,6 +2377,11 @@ public interface ReteMobileEngineInterface {
     
     fun `queryConversationMedia`(`convId`: kotlin.String, `kindFilter`: FfiMediaKindFilter, `limit`: kotlin.UInt, `offset`: kotlin.UInt): List<FfiMediaItem>
     
+    /**
+     * Reads raw burn image bytes into memory without writing any shared cache or `FileProvider` path.
+     */
+    fun `readBurnImage`(`msgId`: kotlin.String): FfiBurnImageData
+    
     fun `recallMessage`(`msgId`: kotlin.String): kotlin.Boolean
     
     fun `rejectIncomingFile`(`transferId`: kotlin.String)
@@ -2344,6 +2399,12 @@ public interface ReteMobileEngineInterface {
     
     fun `revealBlindBoxRaffle`(`msgId`: kotlin.String): kotlin.String
     
+    /**
+     * Reveals a received burn-after-reading message and atomically returns its sanitized
+     * `content` and `extra_json` (preventing placeholder flicker and supporting history browse).
+     */
+    fun `revealBurnMessage`(`msgId`: kotlin.String): FfiRevealBurnResult
+    
     fun `revokeDevice`(`deviceId`: kotlin.String): kotlin.Boolean
     
     fun `saveDraft`(`convId`: kotlin.String, `content`: kotlin.String, `replyToId`: kotlin.String?)
@@ -2353,6 +2414,16 @@ public interface ReteMobileEngineInterface {
     fun `sendAckNotice`(`convId`: kotlin.String, `title`: kotlin.String, `body`: kotlin.String, `replyToId`: kotlin.String?): FfiSendResult
     
     fun `sendBlindBoxRaffleCard`(`convId`: kotlin.String, `title`: kotlin.String, `description`: kotlin.String, `pool`: List<kotlin.String>, `revealMode`: FfiBlindBoxRevealMode, `replyToId`: kotlin.String?): FfiSendResult
+    
+    /**
+     * Sends a burn-after-reading image message from a pre-compressed staging file (`<= 2.5 MiB`).
+     */
+    fun `sendBurnImageMessage`(`targetUserId`: kotlin.String, `filePath`: kotlin.String, `ttlSecs`: kotlin.UInt, `replyToId`: kotlin.String?): FfiSendResult
+    
+    /**
+     * Sends a burn-after-reading text message strictly to a non-self DM peer.
+     */
+    fun `sendBurnTextMessage`(`targetUserId`: kotlin.String, `text`: kotlin.String, `ttlSecs`: kotlin.UInt, `replyToId`: kotlin.String?): FfiSendResult
     
     /**
      * Enqueues a file located at a real filesystem path (copied from Android `ContentResolver`
@@ -2583,6 +2654,22 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_browse_remote_share(
         it, FfiConverterString.lower(`peerDeviceId`),FfiConverterString.lower(`shareId`),FfiConverterString.lower(`relPath`),FfiConverterOptionalString.lower(`passcode`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Immediately destroys a burn-after-reading message (local wipe + `burn_media/` deletion).
+     */
+    @Throws(FfiException::class)override fun `burnMessageNow`(`msgId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_burn_message_now(
+        it, FfiConverterString.lower(`msgId`),_status)
 }
     }
     )
@@ -3250,6 +3337,22 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    /**
+     * Reads raw burn image bytes into memory without writing any shared cache or `FileProvider` path.
+     */
+    @Throws(FfiException::class)override fun `readBurnImage`(`msgId`: kotlin.String): FfiBurnImageData {
+            return FfiConverterTypeFfiBurnImageData.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_read_burn_image(
+        it, FfiConverterString.lower(`msgId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `recallMessage`(`msgId`: kotlin.String): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     callWithPointer {
@@ -3343,6 +3446,23 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    /**
+     * Reveals a received burn-after-reading message and atomically returns its sanitized
+     * `content` and `extra_json` (preventing placeholder flicker and supporting history browse).
+     */
+    @Throws(FfiException::class)override fun `revealBurnMessage`(`msgId`: kotlin.String): FfiRevealBurnResult {
+            return FfiConverterTypeFfiRevealBurnResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_reveal_burn_message(
+        it, FfiConverterString.lower(`msgId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `revokeDevice`(`deviceId`: kotlin.String): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     callWithPointer {
@@ -3400,6 +3520,38 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_send_blind_box_raffle_card(
         it, FfiConverterString.lower(`convId`),FfiConverterString.lower(`title`),FfiConverterString.lower(`description`),FfiConverterSequenceString.lower(`pool`),FfiConverterTypeFfiBlindBoxRevealMode.lower(`revealMode`),FfiConverterOptionalString.lower(`replyToId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Sends a burn-after-reading image message from a pre-compressed staging file (`<= 2.5 MiB`).
+     */
+    @Throws(FfiException::class)override fun `sendBurnImageMessage`(`targetUserId`: kotlin.String, `filePath`: kotlin.String, `ttlSecs`: kotlin.UInt, `replyToId`: kotlin.String?): FfiSendResult {
+            return FfiConverterTypeFfiSendResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_send_burn_image_message(
+        it, FfiConverterString.lower(`targetUserId`),FfiConverterString.lower(`filePath`),FfiConverterUInt.lower(`ttlSecs`),FfiConverterOptionalString.lower(`replyToId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Sends a burn-after-reading text message strictly to a non-self DM peer.
+     */
+    @Throws(FfiException::class)override fun `sendBurnTextMessage`(`targetUserId`: kotlin.String, `text`: kotlin.String, `ttlSecs`: kotlin.UInt, `replyToId`: kotlin.String?): FfiSendResult {
+            return FfiConverterTypeFfiSendResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_send_burn_text_message(
+        it, FfiConverterString.lower(`targetUserId`),FfiConverterString.lower(`text`),FfiConverterUInt.lower(`ttlSecs`),FfiConverterOptionalString.lower(`replyToId`),_status)
 }
     }
     )
@@ -3890,6 +4042,38 @@ public object FfiConverterTypeFfiBroadcastReport: FfiConverterRustBuffer<FfiBroa
 
     override fun write(value: FfiBroadcastReport, buf: ByteBuffer) {
             FfiConverterSequenceTypeFfiBroadcastRecipientOutcome.write(value.`outcomes`, buf)
+    }
+}
+
+
+
+data class FfiBurnImageData (
+    var `mime`: kotlin.String, 
+    var `bytes`: kotlin.ByteArray
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBurnImageData: FfiConverterRustBuffer<FfiBurnImageData> {
+    override fun read(buf: ByteBuffer): FfiBurnImageData {
+        return FfiBurnImageData(
+            FfiConverterString.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiBurnImageData) = (
+            FfiConverterString.allocationSize(value.`mime`) +
+            FfiConverterByteArray.allocationSize(value.`bytes`)
+    )
+
+    override fun write(value: FfiBurnImageData, buf: ByteBuffer) {
+            FfiConverterString.write(value.`mime`, buf)
+            FfiConverterByteArray.write(value.`bytes`, buf)
     }
 }
 
@@ -4939,6 +5123,38 @@ public object FfiConverterTypeFfiRemoteShareCabinet: FfiConverterRustBuffer<FfiR
 
 
 
+data class FfiRevealBurnResult (
+    var `content`: kotlin.String, 
+    var `extraJson`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRevealBurnResult: FfiConverterRustBuffer<FfiRevealBurnResult> {
+    override fun read(buf: ByteBuffer): FfiRevealBurnResult {
+        return FfiRevealBurnResult(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRevealBurnResult) = (
+            FfiConverterString.allocationSize(value.`content`) +
+            FfiConverterString.allocationSize(value.`extraJson`)
+    )
+
+    override fun write(value: FfiRevealBurnResult, buf: ByteBuffer) {
+            FfiConverterString.write(value.`content`, buf)
+            FfiConverterString.write(value.`extraJson`, buf)
+    }
+}
+
+
+
 data class FfiSelfProfile (
     var `userId`: kotlin.String, 
     var `deviceId`: kotlin.String, 
@@ -5522,6 +5738,20 @@ sealed class FfiCoreEvent {
         companion object
     }
     
+    data class BurnStateUpdated(
+        val `msgId`: kotlin.String, 
+        val `convId`: kotlin.String, 
+        val `extraJson`: kotlin.String) : FfiCoreEvent() {
+        companion object
+    }
+    
+    data class MessageBurned(
+        val `msgId`: kotlin.String, 
+        val `convId`: kotlin.String, 
+        val `extraJson`: kotlin.String) : FfiCoreEvent() {
+        companion object
+    }
+    
     data class GroupUpdated(
         val `groupId`: kotlin.String) : FfiCoreEvent() {
         companion object
@@ -5725,20 +5955,30 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            10 -> FfiCoreEvent.GroupUpdated(
+            10 -> FfiCoreEvent.BurnStateUpdated(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            11 -> FfiCoreEvent.GroupAnnouncementUpdated(
+            11 -> FfiCoreEvent.MessageBurned(
+                FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            12 -> FfiCoreEvent.ReadReceiptReceived(
+            12 -> FfiCoreEvent.GroupUpdated(
+                FfiConverterString.read(buf),
+                )
+            13 -> FfiCoreEvent.GroupAnnouncementUpdated(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            14 -> FfiCoreEvent.ReadReceiptReceived(
                 FfiConverterString.read(buf),
                 FfiConverterSequenceString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterLong.read(buf),
                 )
-            13 -> FfiCoreEvent.NudgeReceived(
+            15 -> FfiCoreEvent.NudgeReceived(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
@@ -5747,7 +5987,7 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 FfiConverterBoolean.read(buf),
                 FfiConverterULong.read(buf),
                 )
-            14 -> FfiCoreEvent.FileOfferPending(
+            16 -> FfiCoreEvent.FileOfferPending(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterOptionalString.read(buf),
@@ -5758,21 +5998,21 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 FfiConverterString.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
-            15 -> FfiCoreEvent.FileOfferDismissed(
+            17 -> FfiCoreEvent.FileOfferDismissed(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            16 -> FfiCoreEvent.MultiDeviceFilePolicyUpdated(
+            18 -> FfiCoreEvent.MultiDeviceFilePolicyUpdated(
                 FfiConverterTypeFfiMultiDeviceFilePolicy.read(buf),
                 )
-            17 -> FfiCoreEvent.FileTransferProgress(
+            19 -> FfiCoreEvent.FileTransferProgress(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterULong.read(buf),
                 FfiConverterULong.read(buf),
                 FfiConverterULong.read(buf),
                 )
-            18 -> FfiCoreEvent.FileTransferCompleted(
+            20 -> FfiCoreEvent.FileTransferCompleted(
                 FfiConverterString.read(buf),
                 FfiConverterTypeFfiTransferDirection.read(buf),
                 FfiConverterString.read(buf),
@@ -5780,50 +6020,50 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 FfiConverterString.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
-            19 -> FfiCoreEvent.FileTransferFailed(
+            21 -> FfiCoreEvent.FileTransferFailed(
                 FfiConverterOptionalString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            20 -> FfiCoreEvent.FileTransferRejected(
+            22 -> FfiCoreEvent.FileTransferRejected(
                 FfiConverterOptionalString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            21 -> FfiCoreEvent.DevicePaired(
+            23 -> FfiCoreEvent.DevicePaired(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterTypeFfiDeviceType.read(buf),
                 )
-            22 -> FfiCoreEvent.DeviceRevoked(
+            24 -> FfiCoreEvent.DeviceRevoked(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            23 -> FfiCoreEvent.SyncCompleted(
+            25 -> FfiCoreEvent.SyncCompleted(
                 FfiConverterString.read(buf),
                 FfiConverterUInt.read(buf),
                 FfiConverterUInt.read(buf),
                 FfiConverterUInt.read(buf),
                 )
-            24 -> FfiCoreEvent.ClipboardTextReceived(
+            26 -> FfiCoreEvent.ClipboardTextReceived(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterULong.read(buf),
                 )
-            25 -> FfiCoreEvent.AppLockChanged(
+            27 -> FfiCoreEvent.AppLockChanged(
                 FfiConverterBoolean.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
-            26 -> FfiCoreEvent.NetworkHealed(
+            28 -> FfiCoreEvent.NetworkHealed(
                 FfiConverterBoolean.read(buf),
                 FfiConverterUInt.read(buf),
                 )
-            27 -> FfiCoreEvent.ShareCabinetsUpdated
-            28 -> FfiCoreEvent.EventsLagged(
+            29 -> FfiCoreEvent.ShareCabinetsUpdated
+            30 -> FfiCoreEvent.EventsLagged(
                 FfiConverterULong.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -5912,6 +6152,24 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
             )
         }
         is FfiCoreEvent.CardUpdated -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`msgId`)
+                + FfiConverterString.allocationSize(value.`convId`)
+                + FfiConverterString.allocationSize(value.`extraJson`)
+            )
+        }
+        is FfiCoreEvent.BurnStateUpdated -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`msgId`)
+                + FfiConverterString.allocationSize(value.`convId`)
+                + FfiConverterString.allocationSize(value.`extraJson`)
+            )
+        }
+        is FfiCoreEvent.MessageBurned -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
                 4UL
@@ -6173,19 +6431,33 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 FfiConverterString.write(value.`extraJson`, buf)
                 Unit
             }
-            is FfiCoreEvent.GroupUpdated -> {
+            is FfiCoreEvent.BurnStateUpdated -> {
                 buf.putInt(10)
+                FfiConverterString.write(value.`msgId`, buf)
+                FfiConverterString.write(value.`convId`, buf)
+                FfiConverterString.write(value.`extraJson`, buf)
+                Unit
+            }
+            is FfiCoreEvent.MessageBurned -> {
+                buf.putInt(11)
+                FfiConverterString.write(value.`msgId`, buf)
+                FfiConverterString.write(value.`convId`, buf)
+                FfiConverterString.write(value.`extraJson`, buf)
+                Unit
+            }
+            is FfiCoreEvent.GroupUpdated -> {
+                buf.putInt(12)
                 FfiConverterString.write(value.`groupId`, buf)
                 Unit
             }
             is FfiCoreEvent.GroupAnnouncementUpdated -> {
-                buf.putInt(11)
+                buf.putInt(13)
                 FfiConverterString.write(value.`groupId`, buf)
                 FfiConverterString.write(value.`announcement`, buf)
                 Unit
             }
             is FfiCoreEvent.ReadReceiptReceived -> {
-                buf.putInt(12)
+                buf.putInt(14)
                 FfiConverterString.write(value.`convId`, buf)
                 FfiConverterSequenceString.write(value.`msgIds`, buf)
                 FfiConverterString.write(value.`readerUid`, buf)
@@ -6193,7 +6465,7 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 Unit
             }
             is FfiCoreEvent.NudgeReceived -> {
-                buf.putInt(13)
+                buf.putInt(15)
                 FfiConverterString.write(value.`nudgeId`, buf)
                 FfiConverterString.write(value.`convId`, buf)
                 FfiConverterString.write(value.`senderUid`, buf)
@@ -6204,7 +6476,7 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 Unit
             }
             is FfiCoreEvent.FileOfferPending -> {
-                buf.putInt(14)
+                buf.putInt(16)
                 FfiConverterString.write(value.`transferId`, buf)
                 FfiConverterString.write(value.`msgId`, buf)
                 FfiConverterOptionalString.write(value.`peerUserId`, buf)
@@ -6217,18 +6489,18 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 Unit
             }
             is FfiCoreEvent.FileOfferDismissed -> {
-                buf.putInt(15)
+                buf.putInt(17)
                 FfiConverterString.write(value.`transferId`, buf)
                 FfiConverterString.write(value.`claimedByDeviceId`, buf)
                 Unit
             }
             is FfiCoreEvent.MultiDeviceFilePolicyUpdated -> {
-                buf.putInt(16)
+                buf.putInt(18)
                 FfiConverterTypeFfiMultiDeviceFilePolicy.write(value.`policy`, buf)
                 Unit
             }
             is FfiCoreEvent.FileTransferProgress -> {
-                buf.putInt(17)
+                buf.putInt(19)
                 FfiConverterString.write(value.`transferId`, buf)
                 FfiConverterString.write(value.`fileName`, buf)
                 FfiConverterULong.write(value.`transferredBytes`, buf)
@@ -6237,7 +6509,7 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 Unit
             }
             is FfiCoreEvent.FileTransferCompleted -> {
-                buf.putInt(18)
+                buf.putInt(20)
                 FfiConverterString.write(value.`transferId`, buf)
                 FfiConverterTypeFfiTransferDirection.write(value.`direction`, buf)
                 FfiConverterString.write(value.`fileName`, buf)
@@ -6247,14 +6519,14 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 Unit
             }
             is FfiCoreEvent.FileTransferFailed -> {
-                buf.putInt(19)
+                buf.putInt(21)
                 FfiConverterOptionalString.write(value.`transferId`, buf)
                 FfiConverterString.write(value.`peerDeviceId`, buf)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
             is FfiCoreEvent.FileTransferRejected -> {
-                buf.putInt(20)
+                buf.putInt(22)
                 FfiConverterOptionalString.write(value.`transferId`, buf)
                 FfiConverterString.write(value.`peerDeviceId`, buf)
                 FfiConverterString.write(value.`fileName`, buf)
@@ -6263,7 +6535,7 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 Unit
             }
             is FfiCoreEvent.DevicePaired -> {
-                buf.putInt(21)
+                buf.putInt(23)
                 FfiConverterString.write(value.`userId`, buf)
                 FfiConverterString.write(value.`deviceId`, buf)
                 FfiConverterString.write(value.`deviceName`, buf)
@@ -6271,13 +6543,13 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 Unit
             }
             is FfiCoreEvent.DeviceRevoked -> {
-                buf.putInt(22)
+                buf.putInt(24)
                 FfiConverterString.write(value.`userId`, buf)
                 FfiConverterString.write(value.`deviceId`, buf)
                 Unit
             }
             is FfiCoreEvent.SyncCompleted -> {
-                buf.putInt(23)
+                buf.putInt(25)
                 FfiConverterString.write(value.`peerDeviceId`, buf)
                 FfiConverterUInt.write(value.`messagesInserted`, buf)
                 FfiConverterUInt.write(value.`receiptsRecorded`, buf)
@@ -6285,7 +6557,7 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 Unit
             }
             is FfiCoreEvent.ClipboardTextReceived -> {
-                buf.putInt(24)
+                buf.putInt(26)
                 FfiConverterString.write(value.`senderUid`, buf)
                 FfiConverterString.write(value.`senderDid`, buf)
                 FfiConverterString.write(value.`text`, buf)
@@ -6293,23 +6565,23 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 Unit
             }
             is FfiCoreEvent.AppLockChanged -> {
-                buf.putInt(25)
+                buf.putInt(27)
                 FfiConverterBoolean.write(value.`enabled`, buf)
                 FfiConverterBoolean.write(value.`locked`, buf)
                 Unit
             }
             is FfiCoreEvent.NetworkHealed -> {
-                buf.putInt(26)
+                buf.putInt(28)
                 FfiConverterBoolean.write(value.`isBridge`, buf)
                 FfiConverterUInt.write(value.`nicCount`, buf)
                 Unit
             }
             is FfiCoreEvent.ShareCabinetsUpdated -> {
-                buf.putInt(27)
+                buf.putInt(29)
                 Unit
             }
             is FfiCoreEvent.EventsLagged -> {
-                buf.putInt(28)
+                buf.putInt(30)
                 FfiConverterULong.write(value.`skipped`, buf)
                 Unit
             }

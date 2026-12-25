@@ -57,6 +57,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,6 +70,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.limes.android.core.BurnMeta
 import com.limes.android.core.CardParser
 import com.limes.android.core.CollabCard
 import com.limes.android.core.FileUriHelper
@@ -88,6 +90,7 @@ import com.limes.android.ffi.FfiMessageType
 import com.limes.android.ffi.FfiRouteKind
 import com.limes.android.ffi.FfiTransfer
 import com.limes.android.ffi.FfiTransferState
+import com.limes.android.ui.components.BurnImageViewerDialog
 import com.limes.android.ui.components.ErrorHumanizer
 import com.limes.android.ui.components.ImageViewerDialog
 import com.limes.android.ui.components.RouteChip
@@ -106,11 +109,19 @@ import com.limes.android.ui.screens.chat.RaffleCreateSheet
 import com.limes.android.ui.screens.chat.messageContentType
 import com.limes.android.ui.theme.reteColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+private class BurnImageViewerState(
+    val msgId: String,
+    val bytes: ByteArray,
+    val burnMeta: BurnMeta,
+    val isMine: Boolean,
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -119,6 +130,7 @@ fun ChatScreen(
     initialTitle: String,
     uiState: ReteUiState,
     onBack: () -> Unit,
+    onBurnSecureActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -129,6 +141,7 @@ fun ChatScreen(
     val isGroup = convId.startsWith("grp:")
     val groupId = if (isGroup) convId.removePrefix("grp:") else null
     val peerUid = if (convId.startsWith("dm:")) convId.removePrefix("dm:") else null
+    val burnSupported = !isSelfChat && !isGroup && peerUid != null
     val selfUid = uiState.profile?.userId.orEmpty()
 
     val peersById = remember(uiState.peers) { uiState.peers.associateBy { it.userId } }
@@ -162,6 +175,13 @@ fun ChatScreen(
 
     var inputText by remember(convId) { mutableStateOf("") }
     var sendingText by remember(convId) { mutableStateOf(false) }
+    var burnModeEnabled by remember(convId) { mutableStateOf(false) }
+    var burnTtlSecs by remember(convId) { mutableIntStateOf(BurnMeta.DEFAULT_TTL_SECONDS) }
+    var burnInputText by remember(convId) { mutableStateOf("") }
+    var burnNowMs by remember(convId) { mutableLongStateOf(System.currentTimeMillis()) }
+    var triggeredAutoBurnIds by remember(convId) { mutableStateOf<Set<String>>(emptySet()) }
+    var busyBurnMsgIds by remember(convId) { mutableStateOf<Set<String>>(emptySet()) }
+    var burnViewerState by remember(convId) { mutableStateOf<BurnImageViewerState?>(null) }
     var replyTarget by remember(convId) { mutableStateOf<FfiMessage?>(null) }
     var pendingReplyId by remember(convId) { mutableStateOf<String?>(null) }
     var draftHydrated by remember(convId) { mutableStateOf(false) }
@@ -195,6 +215,39 @@ fun ChatScreen(
     }
     val isViewingHistory = historyBrowseLabel != null
 
+    fun closeBurnViewerAndWipe() {
+        val current = burnViewerState
+        if (current != null) {
+            current.bytes.fill(0)
+            burnViewerState = null
+        }
+    }
+
+    val hasVisibleBurnSecret = remember(messages, burnNowMs, selfUid) {
+        messages.any { m ->
+            BurnMeta.hasVisibleBurnSecret(
+                extraJson = m.extraJson,
+                senderUid = m.senderUid,
+                selfUid = selfUid,
+                nowMs = burnNowMs,
+            )
+        }
+    }
+    val burnSecureActive = burnSupported && (
+        burnModeEnabled || hasVisibleBurnSecret || burnViewerState != null
+    )
+    LaunchedEffect(burnSecureActive) {
+        onBurnSecureActiveChanged(burnSecureActive)
+    }
+
+    val latestBurnViewer by rememberUpdatedState(burnViewerState)
+    DisposableEffect(convId) {
+        onDispose {
+            onBurnSecureActiveChanged(false)
+            latestBurnViewer?.bytes?.fill(0)
+        }
+    }
+
     // Restore saved draft (text + reply target) when entering conversation.
     LaunchedEffect(convId) {
         val loaded = ReteEngineHolder.loadDraft(convId) ?: uiState.draftsByConv[convId]
@@ -223,10 +276,11 @@ fun ChatScreen(
         }
     }
 
-    // Debounced auto-save (~300ms) while editing draft or changing reply target.
+    // Debounced auto-save (~300ms) while editing normal draft or changing reply target.
+    // Burn-after-reading drafts (`burnInputText`) stay strictly in memory and are NEVER saved.
     val effectiveReplyId = replyTarget?.msgId ?: pendingReplyId
-    LaunchedEffect(convId, inputText, effectiveReplyId, draftHydrated, userEditedDraft, sendingText) {
-        if (!draftHydrated || !userEditedDraft || sendingText) return@LaunchedEffect
+    LaunchedEffect(convId, inputText, effectiveReplyId, draftHydrated, userEditedDraft, sendingText, burnModeEnabled) {
+        if (!draftHydrated || !userEditedDraft || sendingText || burnModeEnabled) return@LaunchedEffect
         delay(300L)
         ReteEngineHolder.saveDraft(convId, inputText, effectiveReplyId)
     }
@@ -309,6 +363,7 @@ fun ChatScreen(
         }
         val loaded = ReteEngineHolder.loadMessages(convId, 200u)
         messages = loaded
+        burnNowMs = System.currentTimeMillis()
         hydrateReactionsAndReads(loaded)
         if (markRead) {
             ReteEngineHolder.markConversationRead(convId)
@@ -386,6 +441,41 @@ fun ChatScreen(
                     messages = messages.map { m ->
                         if (m.msgId == ev.msgId) m.copy(extraJson = ev.extraJson) else m
                     }
+                    requestReload(markRead = false)
+                }
+                is FfiCoreEvent.BurnStateUpdated -> if (ev.convId == convId) {
+                    val freshBurn = BurnMeta.parse(ev.extraJson)
+                    messages = messages.map { m ->
+                        if (m.msgId == ev.msgId) m.copy(extraJson = ev.extraJson) else m
+                    }
+                    burnViewerState?.let { currentViewer ->
+                        if (currentViewer.msgId == ev.msgId && freshBurn != null) {
+                            burnViewerState = BurnImageViewerState(
+                                msgId = currentViewer.msgId,
+                                bytes = currentViewer.bytes,
+                                burnMeta = freshBurn,
+                                isMine = currentViewer.isMine,
+                            )
+                        }
+                    }
+                    burnNowMs = System.currentTimeMillis()
+                    requestReload(markRead = false)
+                }
+                is FfiCoreEvent.MessageBurned -> if (ev.convId == convId) {
+                    messages = messages.map { m ->
+                        if (m.msgId == ev.msgId) {
+                            m.copy(
+                                content = BurnMeta.DESTROYED_PLACEHOLDER,
+                                extraJson = ev.extraJson,
+                            )
+                        } else {
+                            m
+                        }
+                    }
+                    if (burnViewerState?.msgId == ev.msgId) {
+                        closeBurnViewerAndWipe()
+                    }
+                    burnNowMs = System.currentTimeMillis()
                     requestReload(markRead = false)
                 }
                 is FfiCoreEvent.GroupUpdated -> if (ev.groupId == groupId) requestReload(markRead = false)
@@ -495,7 +585,216 @@ fun ChatScreen(
         }
     }
 
+    fun runBurnNow(msgId: String, closeViewer: Boolean = false) {
+        if (msgId in busyBurnMsgIds) return
+        busyBurnMsgIds = busyBurnMsgIds + msgId
+        triggeredAutoBurnIds = triggeredAutoBurnIds + msgId
+        if (closeViewer || burnViewerState?.msgId == msgId) {
+            closeBurnViewerAndWipe()
+        }
+        scope.launch {
+            try {
+                ReteEngineHolder.burnMessageNow(msgId)
+                    .onSuccess { requestReload(markRead = false) }
+                    .onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            ErrorHumanizer.humanize(err, "销毁失败，请重试"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+            } finally {
+                busyBurnMsgIds = busyBurnMsgIds - msgId
+            }
+        }
+    }
+
+    // 1-second live countdown ticker while revealed unburned burn messages or viewer are active.
+    val needsBurnTicker = remember(messages, burnViewerState) {
+        messages.any { m ->
+            val b = BurnMeta.parse(m.extraJson)
+            b != null && !b.burned && b.revealedAtMs != null
+        } || (burnViewerState?.burnMeta?.let { !it.burned && it.revealedAtMs != null } == true)
+    }
+    LaunchedEffect(needsBurnTicker) {
+        if (!needsBurnTicker) return@LaunchedEffect
+        while (true) {
+            val now = System.currentTimeMillis()
+            burnNowMs = now
+            val viewer = burnViewerState
+            if (viewer != null && viewer.burnMeta.isEffectivelyBurnedAt(now)) {
+                val expiredId = viewer.msgId
+                closeBurnViewerAndWipe()
+                if (expiredId !in triggeredAutoBurnIds) {
+                    runBurnNow(expiredId, closeViewer = true)
+                }
+            }
+            val expiredIds = messages.mapNotNull { m ->
+                val b = BurnMeta.parse(m.extraJson) ?: return@mapNotNull null
+                if (b.revealedAtMs != null && !b.burned && b.isEffectivelyBurnedAt(now) && m.msgId !in triggeredAutoBurnIds) {
+                    m.msgId
+                } else {
+                    null
+                }
+            }
+            expiredIds.forEach { expiredId ->
+                runBurnNow(expiredId, closeViewer = false)
+            }
+            delay(1_000L)
+        }
+    }
+
+    fun revealBurnText(msg: FfiMessage) {
+        if (msg.msgId in busyBurnMsgIds) return
+        busyBurnMsgIds = busyBurnMsgIds + msg.msgId
+        scope.launch {
+            try {
+                ReteEngineHolder.revealBurnMessage(msg.msgId)
+                    .onSuccess { res ->
+                        messages = messages.map { m ->
+                            if (m.msgId == msg.msgId) {
+                                m.copy(content = res.content, extraJson = res.extraJson)
+                            } else {
+                                m
+                            }
+                        }
+                        burnNowMs = System.currentTimeMillis()
+                        requestReload(markRead = false)
+                    }
+                    .onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            ErrorHumanizer.humanize(err, "查看阅后即焚消息失败"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+            } finally {
+                busyBurnMsgIds = busyBurnMsgIds - msg.msgId
+            }
+        }
+    }
+
+    fun openBurnImage(msg: FfiMessage) {
+        if (msg.msgId in busyBurnMsgIds) return
+        val isMine = msg.senderUid == selfUid
+        val currentMeta = BurnMeta.parse(msg.extraJson) ?: return
+        val now = System.currentTimeMillis()
+        if (currentMeta.isEffectivelyBurnedAt(now)) {
+            Toast.makeText(context, "该阅后即焚图片已销毁", Toast.LENGTH_SHORT).show()
+            runBurnNow(msg.msgId, closeViewer = true)
+            return
+        }
+        busyBurnMsgIds = busyBurnMsgIds + msg.msgId
+        scope.launch {
+            try {
+                var effectiveMeta = currentMeta
+                if (!isMine && currentMeta.revealedAtMs == null) {
+                    val revealRes = ReteEngineHolder.revealBurnMessage(msg.msgId)
+                    val revealed = revealRes.getOrElse { err ->
+                        Toast.makeText(
+                            context,
+                            ErrorHumanizer.humanize(err, "查看阅后即焚图片失败"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        return@launch
+                    }
+                    messages = messages.map { m ->
+                        if (m.msgId == msg.msgId) {
+                            m.copy(content = revealed.content, extraJson = revealed.extraJson)
+                        } else {
+                            m
+                        }
+                    }
+                    val parsed = BurnMeta.parse(revealed.extraJson)
+                    if (parsed == null || parsed.isEffectivelyBurnedAt(System.currentTimeMillis())) {
+                        Toast.makeText(context, "该阅后即焚图片已销毁", Toast.LENGTH_SHORT).show()
+                        requestReload(markRead = false)
+                        return@launch
+                    }
+                    effectiveMeta = parsed
+                }
+                val imgRes = ReteEngineHolder.readBurnImage(msg.msgId)
+                imgRes.onSuccess { imgData ->
+                    val latestMsg = messages.firstOrNull { it.msgId == msg.msgId }
+                    val latestMeta = BurnMeta.parse(latestMsg?.extraJson) ?: effectiveMeta
+                    if (latestMeta.isEffectivelyBurnedAt(System.currentTimeMillis())) {
+                        imgData.bytes.fill(0)
+                        Toast.makeText(context, "该阅后即焚图片已销毁", Toast.LENGTH_SHORT).show()
+                    } else {
+                        closeBurnViewerAndWipe()
+                        burnNowMs = System.currentTimeMillis()
+                        burnViewerState = BurnImageViewerState(
+                            msgId = msg.msgId,
+                            bytes = imgData.bytes,
+                            burnMeta = latestMeta,
+                            isMine = isMine,
+                        )
+                    }
+                    requestReload(markRead = false)
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        ErrorHumanizer.humanize(err, "加载阅后即焚图片失败"),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    requestReload(markRead = false)
+                }
+            } finally {
+                busyBurnMsgIds = busyBurnMsgIds - msg.msgId
+            }
+        }
+    }
+
     // Android Photo Picker & SAF document picker -> safe copy to cache -> sendFile
+    fun handlePickedBurnImageUri(uri: android.net.Uri) {
+        val targetUid = peerUid ?: return
+        if (pickingFile) return
+        pickingFile = true
+        val ttl = burnTtlSecs.toUInt()
+        scope.launch {
+            var stagingFile: File? = null
+            try {
+                val prepRes = withContext(Dispatchers.IO) {
+                    FileUriHelper.prepareBurnImageTempFile(context, uri)
+                }
+                val file = prepRes.getOrElse { err ->
+                    Toast.makeText(
+                        context,
+                        ErrorHumanizer.humanize(err, "处理阅后即焚图片失败"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@launch
+                }
+                stagingFile = file
+                ReteEngineHolder.sendBurnImageMessage(targetUid, file.absolutePath, ttl, null)
+                    .onSuccess { res ->
+                        if (isViewingHistory) {
+                            returnToLatestMessages()
+                        } else {
+                            requestReload(markRead = false)
+                        }
+                        if (res.queuedOffline) {
+                            Toast.makeText(context, "对方离线，阅后即焚图片已暂存待送达", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "已发送阅后即焚图片", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    .onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            ErrorHumanizer.humanize(err, "发送阅后即焚图片失败，请重试"),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+            } finally {
+                stagingFile?.let { f ->
+                    withContext(NonCancellable + Dispatchers.IO) { runCatching { f.delete() } }
+                }
+                pickingFile = false
+            }
+        }
+    }
+
     fun handlePickedUri(uri: android.net.Uri) {
         if (pickingFile) return
         pickingFile = true
@@ -531,7 +830,15 @@ fun ChatScreen(
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
-    ) { uri -> uri?.let(::handlePickedUri) }
+    ) { uri ->
+        uri?.let {
+            if (burnSupported && burnModeEnabled) {
+                handlePickedBurnImageUri(it)
+            } else {
+                handlePickedUri(it)
+            }
+        }
+    }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -724,14 +1031,19 @@ fun ChatScreen(
             }
         },
         bottomBar = {
+            val activeBurnComposer = burnSupported && burnModeEnabled
             ChatComposerBar(
-                text = inputText,
+                text = if (activeBurnComposer) burnInputText else inputText,
                 sending = sendingText,
-                onTextChange = {
-                    userEditedDraft = true
-                    inputText = it
+                onTextChange = { updated ->
+                    if (activeBurnComposer) {
+                        burnInputText = updated
+                    } else {
+                        userEditedDraft = true
+                        inputText = updated
+                    }
                 },
-                replyTarget = replyTarget,
+                replyTarget = if (activeBurnComposer) null else replyTarget,
                 replySenderName = replyTarget?.let { r ->
                     if (r.senderUid == selfUid) "我" else peersById[r.senderUid]?.let { it.remark.ifBlank { it.displayName } } ?: "同事"
                 },
@@ -741,7 +1053,52 @@ fun ChatScreen(
                     pendingReplyId = null
                 },
                 onOpenAttachments = { if (!pickingFile) showAttachmentSheet = true },
+                burnSupported = burnSupported,
+                burnModeEnabled = burnModeEnabled,
+                burnTtlSecs = burnTtlSecs,
+                onToggleBurnMode = {
+                    val next = !burnModeEnabled
+                    burnModeEnabled = next
+                    if (next) {
+                        replyTarget = null
+                        pendingReplyId = null
+                    }
+                },
+                onSelectBurnTtl = { ttl -> burnTtlSecs = ttl },
                 onSend = {
+                    if (activeBurnComposer) {
+                        val targetUid = peerUid ?: return@ChatComposerBar
+                        val trimmed = burnInputText.trim()
+                        if (trimmed.isEmpty() || sendingText) return@ChatComposerBar
+                        val draftBackup = burnInputText
+                        val ttl = burnTtlSecs.toUInt()
+                        burnInputText = ""
+                        sendingText = true
+                        scope.launch {
+                            ReteEngineHolder.sendBurnTextMessage(targetUid, trimmed, ttl, null)
+                                .onSuccess { res ->
+                                    if (isViewingHistory) {
+                                        returnToLatestMessages()
+                                    } else {
+                                        requestReload(markRead = false)
+                                    }
+                                    if (res.queuedOffline) {
+                                        Toast.makeText(context, "对方离线，阅后即焚消息已暂存待送达", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                                .onFailure { err ->
+                                    if (burnInputText.isEmpty()) burnInputText = draftBackup
+                                    Toast.makeText(
+                                        context,
+                                        ErrorHumanizer.humanize(err, "发送阅后即焚消息失败，内容已保留"),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                            sendingText = false
+                        }
+                        return@ChatComposerBar
+                    }
+
                     val trimmed = inputText.trim()
                     if (trimmed.isEmpty() || sendingText) return@ChatComposerBar
                     val draftBackup = inputText
@@ -888,7 +1245,10 @@ fun ChatScreen(
                             reactions = msgReactions,
                             onTapQuote = { msg.replyToId?.let(::jumpToMessage) },
                             onTapFailedRetry = {
-                                if (msg.msgType == FfiMessageType.TEXT && msg.content.isNotBlank()) {
+                                if (!BurnMeta.hasBurnMarker(msg.extraJson) &&
+                                    msg.msgType == FfiMessageType.TEXT &&
+                                    msg.content.isNotBlank()
+                                ) {
                                     userEditedDraft = true
                                     inputText = msg.content
                                     Toast.makeText(context, "已填入输入框，可重新发送", Toast.LENGTH_SHORT).show()
@@ -1040,6 +1400,11 @@ fun ChatScreen(
                                     failFallback = "开奖失败，请重试",
                                 )
                             },
+                            burnNowMs = burnNowMs,
+                            isBurnBusy = msg.msgId in busyBurnMsgIds,
+                            onRevealBurnText = { revealBurnText(msg) },
+                            onOpenBurnImage = { openBurnImage(msg) },
+                            onBurnNow = { runBurnNow(msg.msgId) },
                         )
                     }
                 }
@@ -1108,9 +1473,13 @@ fun ChatScreen(
 
     // Message Long-Press Action Sheet
     actionTarget?.let { target ->
+        val actionNowMs = remember(target.msgId, burnNowMs) {
+            maxOf(burnNowMs, System.currentTimeMillis())
+        }
         MessageActionSheet(
             target = target,
             selfUid = selfUid,
+            nowMs = actionNowMs,
             onDismiss = { actionTarget = null },
             onToggleReaction = { emoji ->
                 actionTarget = null
@@ -1127,18 +1496,26 @@ fun ChatScreen(
                 }
             },
             onRetryEdit = {
-                userEditedDraft = true
-                inputText = target.content
+                if (!BurnMeta.hasBurnMarker(target.extraJson)) {
+                    userEditedDraft = true
+                    inputText = target.content
+                }
                 actionTarget = null
             },
             onReply = {
-                userEditedDraft = true
-                replyTarget = target
-                pendingReplyId = null
+                if (!BurnMeta.hasBurnMarker(target.extraJson)) {
+                    userEditedDraft = true
+                    replyTarget = target
+                    pendingReplyId = null
+                }
                 actionTarget = null
             },
             onForward = {
                 actionTarget = null
+                if (BurnMeta.hasBurnMarker(target.extraJson)) {
+                    Toast.makeText(context, "阅后即焚消息不可转发", Toast.LENGTH_SHORT).show()
+                    return@MessageActionSheet
+                }
                 val parsed = CardParser.parse(target.extraJson, selfUid)
                 when {
                     parsed is CollabCard.Sticker -> {
@@ -1193,10 +1570,14 @@ fun ChatScreen(
                 }
             },
             onCopy = {
+                actionTarget = null
+                if (BurnMeta.hasBurnMarker(target.extraJson)) {
+                    Toast.makeText(context, "阅后即焚消息不可复制", Toast.LENGTH_SHORT).show()
+                    return@MessageActionSheet
+                }
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("Rete", target.content))
                 Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
-                actionTarget = null
             },
             onRecall = {
                 actionTarget = null
@@ -1211,6 +1592,10 @@ fun ChatScreen(
                             ).show()
                         }
                 }
+            },
+            onBurnNow = {
+                actionTarget = null
+                runBurnNow(target.msgId)
             },
             onRequestDelete = {
                 actionTarget = null
@@ -1243,6 +1628,7 @@ fun ChatScreen(
     // Attachment & collaboration card picker sheet (4/8dp balanced grid)
     if (showAttachmentSheet) {
         ChatAttachmentSheet(
+            burnModeOnly = burnSupported && burnModeEnabled,
             onDismiss = { showAttachmentSheet = false },
             onPickPhoto = {
                 showAttachmentSheet = false
@@ -1346,6 +1732,19 @@ fun ChatScreen(
             filePath = path,
             title = title,
             onDismiss = { viewerImage = null },
+        )
+    }
+
+    burnViewerState?.let { state ->
+        BurnImageViewerDialog(
+            msgId = state.msgId,
+            imageBytes = state.bytes,
+            burnMeta = state.burnMeta,
+            isMine = state.isMine,
+            nowMs = burnNowMs,
+            burning = state.msgId in busyBurnMsgIds,
+            onBurnNow = { runBurnNow(state.msgId, closeViewer = true) },
+            onDismiss = { closeBurnViewerAndWipe() },
         )
     }
 

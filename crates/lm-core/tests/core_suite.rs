@@ -9304,17 +9304,40 @@ async fn session12_burn_capability_gating_blocks_android_and_outbox() {
     wait_for_user_online(&alice, bob.user_id(), Duration::from_secs(10)).await;
     wait_for_user_online(&bob, alice.user_id(), Duration::from_secs(10)).await;
 
-    assert!(!lm_proto::has_capability(
+    // Since Session 17, default Android clients advertise CAP_BURN_MESSAGE.
+    assert!(lm_proto::has_capability(
         lm_proto::CAP_DEFAULT_ANDROID,
         lm_proto::CAP_BURN_MESSAGE
     ));
 
-    // 1. Direct send of burn text to online Android peer (no CAP_BURN_MESSAGE) must fail immediately
+    // Simulate a legacy client without CAP_BURN_MESSAGE to verify capability gating still blocks
+    // direct sends, burn_media writes, and outbox flushes.
+    let bob_net = bob.net().unwrap();
+    bob_net.update_local_profile(|p| p.capability_flags &= !lm_proto::CAP_BURN_MESSAGE);
+    bob_net.update_discovery_profile(|p| p.capability_flags &= !lm_proto::CAP_BURN_MESSAGE);
+    bob.notify_network_change();
+    let cap_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let saw_legacy = alice.net().unwrap().peers().iter().any(|p| {
+            p.device_id == bob.device_id()
+                && !lm_proto::has_capability(p.capability_flags, lm_proto::CAP_BURN_MESSAGE)
+        });
+        if saw_legacy {
+            break;
+        }
+        assert!(
+            Instant::now() < cap_deadline,
+            "timed out waiting for Alice to observe Bob without CAP_BURN_MESSAGE"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    // 1. Direct send of burn text to online peer without CAP_BURN_MESSAGE must fail immediately
     //    without writing DB, burn_media, or delivery_outbox.
     let err_txt = alice
         .send_burn_text_to_user(bob.user_id(), "blocked secret".into(), 15, None)
         .await
-        .expect_err("burn text to Android without CAP_BURN_MESSAGE must fail");
+        .expect_err("burn text to peer without CAP_BURN_MESSAGE must fail");
     assert!(
         err_txt.to_string().contains("暂不支持阅后即焚"),
         "unexpected error: {err_txt}"

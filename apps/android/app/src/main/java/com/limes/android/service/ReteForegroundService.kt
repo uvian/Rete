@@ -25,6 +25,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.limes.android.MainActivity
 import com.limes.android.R
+import com.limes.android.core.BurnMeta
 import com.limes.android.core.EnginePhase
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
@@ -100,12 +101,11 @@ class ReteForegroundService : Service() {
                                 } else {
                                     val convTitle = resolveConversationTitle(convId)
                                     val senderName = resolveSenderName(ev.message.senderUid, convId)
-                                    val preview = when (ev.message.msgType) {
-                                        FfiMessageType.IMAGE -> "[图片]"
-                                        FfiMessageType.FILE -> "[文件] ${ev.message.content.ifBlank { "附件" }}"
-                                        FfiMessageType.FOLDER -> "[文件夹] ${ev.message.content.ifBlank { "文件夹" }}"
-                                        else -> ev.message.content.ifBlank { "[媒体/文件消息]" }
-                                    }
+                                    val preview = resolveNotificationPreview(
+                                        msgType = ev.message.msgType,
+                                        content = ev.message.content,
+                                        extraJson = ev.message.extraJson,
+                                    )
                                     postMessageNotification(
                                         title = senderName,
                                         content = preview,
@@ -566,6 +566,35 @@ class ReteForegroundService : Service() {
             appLockEnabled: Boolean,
             isDeviceLocked: Boolean,
         ): Boolean = isAppLocked || (appLockEnabled && isDeviceLocked)
+
+        internal fun resolveNotificationPreview(
+            msgType: FfiMessageType,
+            content: String,
+            extraJson: String?,
+            nowMs: Long = System.currentTimeMillis(),
+        ): String {
+            val burnMeta = BurnMeta.parse(extraJson)
+            if (burnMeta != null) {
+                return when {
+                    burnMeta.isEffectivelyBurnedAt(nowMs) -> BurnMeta.DESTROYED_PLACEHOLDER
+                    msgType == FfiMessageType.IMAGE -> BurnMeta.IMAGE_PLACEHOLDER
+                    else -> BurnMeta.TEXT_PLACEHOLDER
+                }
+            }
+            if (BurnMeta.hasBurnMarker(extraJson)) {
+                return if (msgType == FfiMessageType.IMAGE) {
+                    BurnMeta.IMAGE_PLACEHOLDER
+                } else {
+                    BurnMeta.TEXT_PLACEHOLDER
+                }
+            }
+            return when (msgType) {
+                FfiMessageType.IMAGE -> "[图片]"
+                FfiMessageType.FILE -> "[文件] ${content.ifBlank { "附件" }}"
+                FfiMessageType.FOLDER -> "[文件夹] ${content.ifBlank { "文件夹" }}"
+                else -> content.ifBlank { "[媒体/文件消息]" }
+            }
+        }
 
         internal fun stableRequestCodeForConv(convId: String): Int =
             ((convId.hashCode() and 0x7FFFFFFF) % 990_000_000) + 10_000

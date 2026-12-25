@@ -16,7 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lm_core::{
     BURN_DESTROYED_PLACEHOLDER, BURN_TEXT_PLACEHOLDER, BurnExtra, CoreConfig, CoreEvent, LimesCore,
-    SELF_CONV_ID, burn_preview_text, hex_to_id, humanize_share_error, id_to_hex,
+    MAX_BURN_IMAGE_WIRE_BYTES, SELF_CONV_ID, burn_preview_text, hex_to_id, humanize_share_error,
+    id_to_hex, resolve_safe_burn_media_path,
 };
 use lm_net::RawIpv4Interface;
 use lm_proto::{CardActionKind, ClipboardPayload, NudgeAckStatus, PROTO_VERSION, PairingQrPayload};
@@ -1204,6 +1205,7 @@ impl ReteMobileEngine {
         let core = self.core_handle()?;
         let capped = (limit as usize).clamp(1, 500);
         self.block_on(async move {
+            let self_uid_hex = id_to_hex(&core.user_id());
             let mut list = core
                 .storage()
                 .list_messages(conv_id, before_seq, capped)
@@ -1215,7 +1217,7 @@ impl ReteMobileEngine {
             });
             Ok(list
                 .into_iter()
-                .map(|m| enrich_message_for_ffi(m).into())
+                .map(|m| enrich_message_for_ffi(m, &self_uid_hex).into())
                 .collect())
         })
     }
@@ -1243,6 +1245,163 @@ impl ReteMobileEngine {
                 });
             };
             Ok(map_send_report(report))
+        })
+    }
+
+    /// Sends a burn-after-reading text message strictly to a non-self DM peer.
+    pub fn send_burn_text_message(
+        &self,
+        target_user_id: String,
+        text: String,
+        ttl_secs: u32,
+        reply_to_id: Option<String>,
+    ) -> Result<FfiSendResult, FfiError> {
+        let uid = parse_hex_id(&target_user_id, "target_user_id")?;
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let report = core
+                .send_burn_text_to_user(uid, text, ttl_secs, reply_to_id)
+                .await?;
+            Ok(map_send_report(report))
+        })
+    }
+
+    /// Sends a burn-after-reading image message from a pre-compressed staging file (`<= 2.5 MiB`).
+    pub fn send_burn_image_message(
+        &self,
+        target_user_id: String,
+        file_path: String,
+        ttl_secs: u32,
+        reply_to_id: Option<String>,
+    ) -> Result<FfiSendResult, FfiError> {
+        let uid = parse_hex_id(&target_user_id, "target_user_id")?;
+        let src = PathBuf::from(file_path.trim());
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let meta = tokio::fs::metadata(&src)
+                .await
+                .map_err(|_| FfiError::InvalidArgument {
+                    msg: "未找到指定的图片文件".to_string(),
+                })?;
+            if !meta.is_file() {
+                return Err(FfiError::InvalidArgument {
+                    msg: "阅后即焚仅支持发送单张图片文件".to_string(),
+                });
+            }
+            if meta.len() == 0 {
+                return Err(FfiError::InvalidArgument {
+                    msg: "图片文件内容为空".to_string(),
+                });
+            }
+            if meta.len() as usize > MAX_BURN_IMAGE_WIRE_BYTES {
+                return Err(FfiError::InvalidArgument {
+                    msg: "阅后即焚图片压缩后仍超过传输上限（2.5 MB），请选择更小的图片".to_string(),
+                });
+            }
+            let report = core
+                .send_burn_image_to_user(uid, src, ttl_secs, reply_to_id)
+                .await?;
+            Ok(map_send_report(report))
+        })
+    }
+
+    /// Reveals a received burn-after-reading message and atomically returns its sanitized
+    /// `content` and `extra_json` (preventing placeholder flicker and supporting history browse).
+    pub fn reveal_burn_message(&self, msg_id: String) -> Result<FfiRevealBurnResult, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let extra_json = core.reveal_burn_message(msg_id.clone()).await?;
+            let self_uid_hex = id_to_hex(&core.user_id());
+            if let Some(msg) = core.storage().get_message(msg_id).await? {
+                let sanitized = sanitize_burn_message_for_ffi(msg, &self_uid_hex);
+                let safe_extra = sanitized
+                    .extra_json
+                    .unwrap_or_else(|| sanitize_burn_extra_json_for_ffi(&extra_json, false));
+                Ok(FfiRevealBurnResult {
+                    content: sanitized.content,
+                    extra_json: safe_extra,
+                })
+            } else {
+                Ok(FfiRevealBurnResult {
+                    content: BURN_DESTROYED_PLACEHOLDER.to_string(),
+                    extra_json: sanitize_burn_extra_json_for_ffi(&extra_json, true),
+                })
+            }
+        })
+    }
+
+    /// Immediately destroys a burn-after-reading message (local wipe + `burn_media/` deletion).
+    pub fn burn_message_now(&self, msg_id: String) -> Result<bool, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move { Ok(core.burn_message_now(msg_id).await?) })
+    }
+
+    /// Reads raw burn image bytes into memory without writing any shared cache or `FileProvider` path.
+    pub fn read_burn_image(&self, msg_id: String) -> Result<FfiBurnImageData, FfiError> {
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let msg = core
+                .storage()
+                .get_message(msg_id.clone())
+                .await?
+                .ok_or_else(|| FfiError::InvalidArgument {
+                    msg: "未找到该阅后即焚图片".to_string(),
+                })?;
+            let burn = msg
+                .extra_json
+                .as_deref()
+                .and_then(BurnExtra::parse)
+                .ok_or_else(|| FfiError::InvalidArgument {
+                    msg: "目标消息不是阅后即焚图片".to_string(),
+                })?;
+            if burn.burned {
+                return Err(FfiError::InvalidArgument {
+                    msg: "该阅后即焚图片已销毁".to_string(),
+                });
+            }
+            let now_ms = now_unix_ms() as i64;
+            if burn.is_expired_at(now_ms) {
+                let _ = core.burn_message_now(msg_id).await;
+                return Err(FfiError::InvalidArgument {
+                    msg: "该阅后即焚图片已销毁".to_string(),
+                });
+            }
+            let self_uid_hex = id_to_hex(&core.user_id());
+            if !msg.sender_uid.eq_ignore_ascii_case(&self_uid_hex) && burn.revealed_at_ms.is_none()
+            {
+                return Err(FfiError::InvalidArgument {
+                    msg: "请先点击查看后再加载阅后即焚图片".to_string(),
+                });
+            }
+            let media_file =
+                burn.media_file
+                    .as_deref()
+                    .ok_or_else(|| FfiError::InvalidArgument {
+                        msg: "阅后即焚图片文件已不存在".to_string(),
+                    })?;
+            let burn_dir = core.storage().layout().burn_media_dir();
+            let path = resolve_safe_burn_media_path(&burn_dir, media_file).ok_or_else(|| {
+                FfiError::InvalidArgument {
+                    msg: "无效的阅后即焚图片路径".to_string(),
+                }
+            })?;
+            if !path.is_file() {
+                return Err(FfiError::InvalidArgument {
+                    msg: "阅后即焚图片已被销毁或删除".to_string(),
+                });
+            }
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(|e| FfiError::Storage {
+                    msg: format!("读取阅后即焚图片失败: {e}"),
+                })?;
+            let mime = burn
+                .media_mime
+                .as_deref()
+                .filter(|m| m.starts_with("image/"))
+                .unwrap_or("image/png")
+                .to_string();
+            Ok(FfiBurnImageData { mime, bytes })
         })
     }
 
@@ -1369,13 +1528,14 @@ impl ReteMobileEngine {
         let core = self.core_handle()?;
         let capped = (limit as usize).clamp(1, 200);
         self.block_on(async move {
+            let self_uid_hex = id_to_hex(&core.user_id());
             let hits = core
                 .storage()
                 .search_messages(query, conv_id, capped, 0)
                 .await?;
             Ok(hits
                 .into_iter()
-                .map(|h| enrich_message_for_ffi(h.message).into())
+                .map(|h| enrich_message_for_ffi(h.message, &self_uid_hex).into())
                 .collect())
         })
     }
@@ -1621,13 +1781,14 @@ impl ReteMobileEngine {
         let before_capped = (before_limit as usize).clamp(0, 200);
         let after_capped = (after_limit as usize).clamp(0, 200);
         self.block_on(async move {
+            let self_uid_hex = id_to_hex(&core.user_id());
             let rows = core
                 .storage()
                 .list_messages_around(conv_id, anchor_ts_ms, before_capped, after_capped)
                 .await?;
             Ok(rows
                 .into_iter()
-                .map(|m| enrich_message_for_ffi(m).into())
+                .map(|m| enrich_message_for_ffi(m, &self_uid_hex).into())
                 .collect())
         })
     }
@@ -2151,11 +2312,12 @@ fn spawn_event_bridge(
     pump: Arc<EventPump>,
 ) -> JoinHandle<()> {
     let mut rx = core.subscribe();
+    let self_uid_hex = id_to_hex(&core.user_id());
     runtime.spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
-                    let Some(ffi_ev) = map_core_event(ev) else {
+                    let Some(ffi_ev) = map_core_event(ev, &self_uid_hex) else {
                         continue;
                     };
                     pump.push(ffi_ev);
@@ -2244,7 +2406,7 @@ fn map_broadcast_report(report: lm_core::BroadcastReport) -> FfiBroadcastReport 
     FfiBroadcastReport { outcomes }
 }
 
-fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
+fn map_core_event(ev: CoreEvent, self_uid_hex: &str) -> Option<FfiCoreEvent> {
     match ev {
         CoreEvent::PeerDiscovered {
             user_id,
@@ -2330,7 +2492,7 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             message,
             is_auto_reply,
         } => Some(FfiCoreEvent::MessageReceived {
-            message: enrich_message_for_ffi(message).into(),
+            message: enrich_message_for_ffi(message, self_uid_hex).into(),
             is_auto_reply,
         }),
         CoreEvent::MessageStatusUpdated {
@@ -2382,7 +2544,7 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             msg_id,
             conv_id,
             extra_json,
-        } => Some(FfiCoreEvent::CardUpdated {
+        } => Some(FfiCoreEvent::BurnStateUpdated {
             msg_id,
             conv_id,
             extra_json: sanitize_burn_extra_json_for_ffi(&extra_json, false),
@@ -2391,7 +2553,7 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             msg_id,
             conv_id,
             extra_json,
-        } => Some(FfiCoreEvent::CardUpdated {
+        } => Some(FfiCoreEvent::MessageBurned {
             msg_id,
             conv_id,
             extra_json: sanitize_burn_extra_json_for_ffi(&extra_json, true),
@@ -2653,35 +2815,37 @@ fn enrich_message_extra_for_ffi(msg_id: &str, extra_json: Option<String>) -> Opt
     extra_json.map(|raw| enrich_raffle_extra_json_for_ffi(msg_id, raw))
 }
 
-fn enrich_message_for_ffi(mut msg: MessageRecord) -> MessageRecord {
-    msg = sanitize_burn_message_for_ffi(msg);
+fn enrich_message_for_ffi(mut msg: MessageRecord, self_uid_hex: &str) -> MessageRecord {
+    msg = sanitize_burn_message_for_ffi(msg, self_uid_hex);
     msg.extra_json = enrich_message_extra_for_ffi(&msg.msg_id, msg.extra_json);
     msg
 }
 
-fn sanitize_burn_message_for_ffi(mut msg: MessageRecord) -> MessageRecord {
-    if let Some(burn) = msg.extra_json.as_deref().and_then(BurnExtra::parse) {
+fn sanitize_burn_message_for_ffi(mut msg: MessageRecord, self_uid_hex: &str) -> MessageRecord {
+    if let Some(mut burn) = msg.extra_json.as_deref().and_then(BurnExtra::parse) {
         let now_ms = now_unix_ms() as i64;
         let is_expired = burn.is_expired_at(now_ms);
         let is_burned = burn.burned || is_expired;
         let is_unrevealed = burn.revealed_at_ms.is_none();
-        if is_burned || is_unrevealed {
-            let label = if is_burned {
-                BURN_DESTROYED_PLACEHOLDER
-            } else {
-                burn_preview_text(&msg).unwrap_or(BURN_TEXT_PLACEHOLDER)
-            };
-            msg.content = label.to_string();
-            let mut sanitized = burn;
-            if is_burned {
-                sanitized.burned = true;
-                sanitized.media_file = None;
-                sanitized.media_mime = None;
-                sanitized.media_size = None;
-            } else {
-                sanitized.media_file = None;
+        let is_sender = msg.sender_uid.eq_ignore_ascii_case(self_uid_hex);
+        if is_burned {
+            msg.content = BURN_DESTROYED_PLACEHOLDER.to_string();
+            burn.burned = true;
+            burn.media_file = None;
+            burn.media_mime = None;
+            burn.media_size = None;
+            msg.extra_json = burn.to_extra_json().ok();
+        } else if is_unrevealed {
+            if !is_sender {
+                let label = burn_preview_text(&msg).unwrap_or(BURN_TEXT_PLACEHOLDER);
+                msg.content = label.to_string();
             }
-            msg.extra_json = sanitized.to_extra_json().ok();
+            burn.media_file = None;
+            msg.extra_json = burn.to_extra_json().ok();
+        } else {
+            // Even after reveal, never expose internal `burn_media/` filenames over FFI.
+            burn.media_file = None;
+            msg.extra_json = burn.to_extra_json().ok();
         }
     }
     msg
@@ -2695,7 +2859,7 @@ fn sanitize_burn_extra_json_for_ffi(extra_json: &str, force_burned: bool) -> Str
             burn.media_file = None;
             burn.media_mime = None;
             burn.media_size = None;
-        } else if burn.revealed_at_ms.is_none() {
+        } else {
             burn.media_file = None;
         }
         if let Ok(json) = burn.to_extra_json() {
@@ -3962,48 +4126,58 @@ mod tests {
         let exp_msg = msgs.iter().find(|m| m.msg_id == "m_ffi_burn_exp").unwrap();
         assert_eq!(exp_msg.content, BURN_DESTROYED_PLACEHOLDER);
 
-        // 3. map_core_event masks MessageReceived, BurnStateUpdated, and MessageBurned.
-        let ev_recv = map_core_event(CoreEvent::MessageReceived {
-            message: MessageRecord {
-                msg_id: "m_ev_burn".into(),
-                conv_id: conv_id.clone(),
-                sender_uid: peer_hex,
-                sender_did: "cd".repeat(32),
-                msg_type: MessageType::Text,
-                content: "LEAK_ME_NOT".into(),
-                reply_to_id: None,
-                status: MessageStatus::Delivered,
-                created_at: now_ms,
-                sort_ts: now_ms,
-                extra_json: Some(unrevealed_txt_extra),
+        // 3. map_core_event masks MessageReceived and maps BurnStateUpdated / MessageBurned.
+        let self_uid_hex = id_to_hex(&engine.core_handle().expect("core").user_id());
+        let ev_recv = map_core_event(
+            CoreEvent::MessageReceived {
+                message: MessageRecord {
+                    msg_id: "m_ev_burn".into(),
+                    conv_id: conv_id.clone(),
+                    sender_uid: peer_hex,
+                    sender_did: "cd".repeat(32),
+                    msg_type: MessageType::Text,
+                    content: "LEAK_ME_NOT".into(),
+                    reply_to_id: None,
+                    status: MessageStatus::Delivered,
+                    created_at: now_ms,
+                    sort_ts: now_ms,
+                    extra_json: Some(unrevealed_txt_extra),
+                },
+                is_auto_reply: false,
             },
-            is_auto_reply: false,
-        });
+            &self_uid_hex,
+        );
         assert!(matches!(
             ev_recv,
             Some(FfiCoreEvent::MessageReceived { message, .. })
                 if message.content == BURN_TEXT_PLACEHOLDER
         ));
 
-        let ev_state = map_core_event(CoreEvent::BurnStateUpdated {
-            conv_id: conv_id.clone(),
-            msg_id: "m_ffi_burn_img".into(),
-            extra_json: unrevealed_img_extra.clone(),
-        });
+        let ev_state = map_core_event(
+            CoreEvent::BurnStateUpdated {
+                conv_id: conv_id.clone(),
+                msg_id: "m_ffi_burn_img".into(),
+                extra_json: unrevealed_img_extra.clone(),
+            },
+            &self_uid_hex,
+        );
         assert!(matches!(
             ev_state,
-            Some(FfiCoreEvent::CardUpdated { extra_json, .. })
+            Some(FfiCoreEvent::BurnStateUpdated { extra_json, .. })
                 if !extra_json.contains("media_file")
         ));
 
-        let ev_burned = map_core_event(CoreEvent::MessageBurned {
-            conv_id,
-            msg_id: "m_ffi_burn_img".into(),
-            extra_json: unrevealed_img_extra,
-        });
+        let ev_burned = map_core_event(
+            CoreEvent::MessageBurned {
+                conv_id,
+                msg_id: "m_ffi_burn_img".into(),
+                extra_json: unrevealed_img_extra,
+            },
+            &self_uid_hex,
+        );
         assert!(matches!(
             ev_burned,
-            Some(FfiCoreEvent::CardUpdated { extra_json, .. })
+            Some(FfiCoreEvent::MessageBurned { extra_json, .. })
                 if extra_json.contains("\"burned\":true") && !extra_json.contains("media_file")
         ));
 
@@ -4376,11 +4550,14 @@ mod tests {
 
             // CardUpdated event mapping must also carry computed_outcome.
             let raw_ev = serde_json::to_string(&raffle).expect("serialize raffle ev");
-            let ev = map_core_event(CoreEvent::CardUpdated {
-                msg_id: "msg_s16_raffle".into(),
-                conv_id: "grp:g1".into(),
-                extra_json: raw_ev,
-            });
+            let ev = map_core_event(
+                CoreEvent::CardUpdated {
+                    msg_id: "msg_s16_raffle".into(),
+                    conv_id: "grp:g1".into(),
+                    extra_json: raw_ev,
+                },
+                &uid_a,
+            );
             assert!(matches!(
                 ev,
                 Some(FfiCoreEvent::CardUpdated { extra_json, .. })
@@ -4439,6 +4616,313 @@ mod tests {
                 .contains("\"computed_outcome\""),
             "computed_outcome must remain strictly read-only at FFI exit and never persist to SQLite"
         );
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session17_burn_ffi_apis_sanitization_and_capability_bit() {
+        assert!(lm_proto::has_capability(
+            lm_proto::CAP_DEFAULT_ANDROID,
+            lm_proto::CAP_BURN_MESSAGE
+        ));
+
+        let dir = temp_data_dir("rete_ffi_s17_burn");
+        let engine = start_isolated_test_engine(&dir, "S17-Burn-FFI").expect("start");
+        let core = engine.core_handle().expect("core");
+        let self_uid_hex = id_to_hex(&core.user_id());
+        let self_did_hex = id_to_hex(&core.device_id());
+        let peer_hex = "55".repeat(32);
+        let conv_id = format!("dm:{peer_hex}");
+        let burn_dir = core.storage().layout().burn_media_dir();
+        std::fs::create_dir_all(&burn_dir).expect("create burn_media");
+
+        let png_1x1: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        // 1. send_burn_text_message & send_burn_image_message reject invalid targets / oversize files.
+        let oversize = dir.join("too_big.png");
+        std::fs::write(&oversize, vec![0u8; MAX_BURN_IMAGE_WIRE_BYTES + 1])
+            .expect("write oversize");
+        assert!(matches!(
+            engine.send_burn_image_message(
+                peer_hex.clone(),
+                oversize.to_string_lossy().into_owned(),
+                30,
+                None,
+            ),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            engine.send_burn_image_message(
+                peer_hex.clone(),
+                dir.to_string_lossy().into_owned(),
+                30,
+                None,
+            ),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        assert!(
+            engine
+                .send_burn_text_message(self_uid_hex.clone(), "hi".into(), 30, None)
+                .is_err()
+        );
+
+        // Offline peer queues burn text & image in outbox cleanly (queued_offline = true).
+        let small_png = dir.join("small.png");
+        std::fs::write(&small_png, &png_1x1).expect("write small png");
+        let queued_txt = engine
+            .send_burn_text_message(peer_hex.clone(), "secret".into(), 30, None)
+            .expect("offline burn text queues");
+        assert!(queued_txt.queued_offline);
+        let queued_img = engine
+            .send_burn_image_message(
+                peer_hex.clone(),
+                small_png.to_string_lossy().into_owned(),
+                30,
+                None,
+            )
+            .expect("offline burn image queues");
+        assert!(queued_img.queued_offline);
+        let sent_queued_bytes = engine
+            .read_burn_image(queued_img.msg_id.clone())
+            .expect("sender can read newly queued burn image");
+        assert_eq!(sent_queued_bytes.mime, "image/png");
+        assert_eq!(sent_queued_bytes.bytes, png_1x1);
+        assert!(
+            engine
+                .burn_message_now(queued_img.msg_id)
+                .expect("burn queued img")
+        );
+        assert!(
+            engine
+                .burn_message_now(queued_txt.msg_id)
+                .expect("burn queued txt")
+        );
+
+        // 2. Seed sender/receiver unrevealed, expired, and burned records.
+        let now_ms = now_unix_ms() as i64;
+        std::fs::write(burn_dir.join("m_sent_img.png"), &png_1x1).expect("write sent img");
+        std::fs::write(burn_dir.join("m_recv_img.png"), &png_1x1).expect("write recv img");
+        std::fs::write(burn_dir.join("m_exp_img.png"), &png_1x1).expect("write exp img");
+
+        let sent_txt_extra = BurnExtra::new_unrevealed(30).to_extra_json().unwrap();
+        let sent_img_extra = BurnExtra::new_unrevealed_image(
+            30,
+            "m_sent_img.png".into(),
+            "image/png".into(),
+            png_1x1.len() as u64,
+        )
+        .to_extra_json()
+        .unwrap();
+        let recv_txt_extra = BurnExtra::new_unrevealed(30).to_extra_json().unwrap();
+        let recv_img_extra = BurnExtra::new_unrevealed_image(
+            30,
+            "m_recv_img.png".into(),
+            "image/png".into(),
+            png_1x1.len() as u64,
+        )
+        .to_extra_json()
+        .unwrap();
+        let exp_img_extra = BurnExtra {
+            ttl_secs: 10,
+            revealed_at_ms: Some(now_ms - 15_000),
+            expires_at_ms: Some(now_ms - 5_000),
+            burned: false,
+            media_file: Some("m_exp_img.png".into()),
+            media_mime: Some("image/png".into()),
+            media_size: Some(png_1x1.len() as u64),
+        }
+        .to_extra_json()
+        .unwrap();
+        let burned_extra = BurnExtra {
+            ttl_secs: 30,
+            revealed_at_ms: Some(now_ms - 40_000),
+            expires_at_ms: Some(now_ms - 10_000),
+            burned: true,
+            media_file: None,
+            media_mime: None,
+            media_size: None,
+        }
+        .to_extra_json()
+        .unwrap();
+
+        let conv_seed = conv_id.clone();
+        let self_uid_seed = self_uid_hex.clone();
+        let self_did_seed = self_did_hex.clone();
+        let peer_seed = peer_hex.clone();
+        engine
+            .block_on(async move {
+                core.storage()
+                    .upsert_conversation(ConversationRecord {
+                        conv_id: conv_seed.clone(),
+                        conv_type: ConversationType::Dm,
+                        title: "BurnS17".into(),
+                        is_pinned: false,
+                        is_muted: false,
+                        unread_count: 0,
+                        last_msg_id: None,
+                        last_msg_at: now_ms,
+                        is_hidden: false,
+                    })
+                    .await?;
+                for (id, sender, mt, content, extra, ts) in [
+                    (
+                        "m_sent_txt",
+                        self_uid_seed.as_str(),
+                        MessageType::Text,
+                        "SENDER_CAN_SEE_OWN",
+                        sent_txt_extra,
+                        now_ms - 6,
+                    ),
+                    (
+                        "m_sent_img",
+                        self_uid_seed.as_str(),
+                        MessageType::Image,
+                        lm_core::BURN_IMAGE_PLACEHOLDER,
+                        sent_img_extra,
+                        now_ms - 5,
+                    ),
+                    (
+                        "m_recv_txt",
+                        peer_seed.as_str(),
+                        MessageType::Text,
+                        "RECEIVER_SECRET_TEXT",
+                        recv_txt_extra,
+                        now_ms - 4,
+                    ),
+                    (
+                        "m_recv_img",
+                        peer_seed.as_str(),
+                        MessageType::Image,
+                        lm_core::BURN_IMAGE_PLACEHOLDER,
+                        recv_img_extra,
+                        now_ms - 3,
+                    ),
+                    (
+                        "m_exp_img",
+                        peer_seed.as_str(),
+                        MessageType::Image,
+                        lm_core::BURN_IMAGE_PLACEHOLDER,
+                        exp_img_extra,
+                        now_ms - 2,
+                    ),
+                    (
+                        "m_burned_sent",
+                        self_uid_seed.as_str(),
+                        MessageType::Text,
+                        "STALE_SENDER_TEXT",
+                        burned_extra,
+                        now_ms - 1,
+                    ),
+                ] {
+                    core.storage()
+                        .insert_message(
+                            MessageRecord {
+                                msg_id: id.into(),
+                                conv_id: conv_seed.clone(),
+                                sender_uid: sender.into(),
+                                sender_did: self_did_seed.clone(),
+                                msg_type: mt,
+                                content: content.into(),
+                                reply_to_id: None,
+                                status: MessageStatus::Delivered,
+                                created_at: ts,
+                                sort_ts: ts,
+                                extra_json: Some(extra),
+                            },
+                            None,
+                        )
+                        .await?;
+                }
+                Ok(())
+            })
+            .expect("seed s17 burn messages");
+
+        // 3. Sender keeps own unrevealed text content (minus media_file), receiver is masked, burned is masked for both.
+        let msgs = engine
+            .get_messages(conv_id.clone(), 20, None)
+            .expect("get_messages");
+        let sent_txt = msgs.iter().find(|m| m.msg_id == "m_sent_txt").unwrap();
+        assert_eq!(sent_txt.content, "SENDER_CAN_SEE_OWN");
+        let sent_img = msgs.iter().find(|m| m.msg_id == "m_sent_img").unwrap();
+        assert!(
+            !sent_img
+                .extra_json
+                .as_deref()
+                .unwrap_or("")
+                .contains("media_file")
+        );
+        let recv_txt = msgs.iter().find(|m| m.msg_id == "m_recv_txt").unwrap();
+        assert_eq!(recv_txt.content, BURN_TEXT_PLACEHOLDER);
+        let burned_sent = msgs.iter().find(|m| m.msg_id == "m_burned_sent").unwrap();
+        assert_eq!(burned_sent.content, BURN_DESTROYED_PLACEHOLDER);
+
+        // 4. Sender CAN preview own unrevealed burn image bytes in memory.
+        let sent_data = engine
+            .read_burn_image("m_sent_img".into())
+            .expect("sender can preview own burn image");
+        assert_eq!(sent_data.mime, "image/png");
+        assert_eq!(sent_data.bytes, png_1x1);
+
+        // 5. Receiver CANNOT read unrevealed burn image.
+        assert!(engine.read_burn_image("m_recv_img".into()).is_err());
+
+        // 6. Receiver reveals burn text & image -> atomic sanitized content + extra_json without media_file.
+        let rev_txt = engine
+            .reveal_burn_message("m_recv_txt".into())
+            .expect("reveal text");
+        assert_eq!(rev_txt.content, "RECEIVER_SECRET_TEXT");
+        assert!(rev_txt.extra_json.contains("\"revealed_at_ms\":"));
+        let rev_img = engine
+            .reveal_burn_message("m_recv_img".into())
+            .expect("reveal image");
+        assert!(!rev_img.extra_json.contains("media_file"));
+
+        let msgs_after_rev = engine
+            .get_messages(conv_id, 20, None)
+            .expect("get_messages after reveal");
+        let recv_txt_after = msgs_after_rev
+            .iter()
+            .find(|m| m.msg_id == "m_recv_txt")
+            .unwrap();
+        assert_eq!(recv_txt_after.content, "RECEIVER_SECRET_TEXT");
+        let recv_img_after = msgs_after_rev
+            .iter()
+            .find(|m| m.msg_id == "m_recv_img")
+            .unwrap();
+        assert!(
+            !recv_img_after
+                .extra_json
+                .as_deref()
+                .unwrap_or("")
+                .contains("media_file")
+        );
+
+        let recv_data = engine
+            .read_burn_image("m_recv_img".into())
+            .expect("receiver can read revealed burn image");
+        assert_eq!(recv_data.mime, "image/png");
+        assert_eq!(recv_data.bytes, png_1x1);
+
+        // 7. Expired image triggers automatic burn_message_now and rejects read + deletes file.
+        assert!(engine.read_burn_image("m_exp_img".into()).is_err());
+        assert!(!burn_dir.join("m_exp_img.png").exists());
+
+        // 8. burn_message_now destroys message and subsequent read fails.
+        assert!(
+            engine
+                .burn_message_now("m_recv_img".into())
+                .expect("burn now")
+        );
+        assert!(engine.read_burn_image("m_recv_img".into()).is_err());
+        assert!(!burn_dir.join("m_recv_img.png").exists());
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

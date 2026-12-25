@@ -186,7 +186,7 @@ class MainActivity : FragmentActivity() {
                     onConsumeChatNav = { pendingChatNav.value = null },
                     pendingClipboardCopyIdFlow = pendingClipboardCopyId,
                     onConsumeClipboardCopy = { pendingClipboardCopyId.value = null },
-                    onAppLockEnabledChanged = ::applySecureFlag,
+                    onSecureFlagChanged = ::applySecureFlag,
                 )
             }
         }
@@ -220,6 +220,13 @@ class MainActivity : FragmentActivity() {
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
+    }
+
+    companion object {
+        internal fun shouldEnableWindowSecureFlag(
+            appLockEnabled: Boolean,
+            burnSecureActive: Boolean,
+        ): Boolean = appLockEnabled || burnSecureActive
     }
 
     private fun consumeIncomingIntent(incoming: Intent?) {
@@ -300,7 +307,7 @@ private fun ReteAppRoot(
     onConsumeChatNav: () -> Unit,
     pendingClipboardCopyIdFlow: MutableStateFlow<Long?>,
     onConsumeClipboardCopy: () -> Unit,
-    onAppLockEnabledChanged: (Boolean) -> Unit,
+    onSecureFlagChanged: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val navController = rememberNavController()
@@ -315,6 +322,7 @@ private fun ReteAppRoot(
     var seenPendingTransferIds by remember { mutableStateOf(emptySet<String>()) }
     var rotatedRecoveryCode by remember { mutableStateOf<String?>(null) }
     var rotatedRecoveryAck by remember { mutableStateOf(false) }
+    var burnSecureActive by remember { mutableStateOf(false) }
     // Do not compose chat/contact UI on cold start until App Lock has been unlocked at least once.
     var hasUnlockedThisSession by remember { mutableStateOf(!uiState.isAppLocked) }
 
@@ -324,8 +332,13 @@ private fun ReteAppRoot(
         }
     }
 
-    LaunchedEffect(uiState.appLockEnabled) {
-        onAppLockEnabledChanged(uiState.appLockEnabled)
+    LaunchedEffect(uiState.appLockEnabled, burnSecureActive) {
+        onSecureFlagChanged(
+            MainActivity.shouldEnableWindowSecureFlag(
+                appLockEnabled = uiState.appLockEnabled,
+                burnSecureActive = burnSecureActive,
+            ),
+        )
     }
 
     LaunchedEffect(Unit) {
@@ -450,6 +463,7 @@ private fun ReteAppRoot(
                         initialTitle = title,
                         uiState = uiState,
                         onBack = { navController.popBackStack() },
+                        onBurnSecureActiveChanged = { active -> burnSecureActive = active },
                     )
                 }
                 composable(ROUTE_SHARED_CABINETS) {

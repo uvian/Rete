@@ -304,6 +304,18 @@ pub struct FfiGroupReadStatus {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiBurnImageData {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiRevealBurnResult {
+    pub content: String,
+    pub extra_json: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiMessage {
     pub msg_id: String,
     pub conv_id: String,
@@ -775,6 +787,16 @@ pub enum FfiCoreEvent {
         updated_at_ms: i64,
     },
     CardUpdated {
+        msg_id: String,
+        conv_id: String,
+        extra_json: String,
+    },
+    BurnStateUpdated {
+        msg_id: String,
+        conv_id: String,
+        extra_json: String,
+    },
+    MessageBurned {
         msg_id: String,
         conv_id: String,
         extra_json: String,

@@ -1325,7 +1325,7 @@ fn burn_reveal_sync_roundtrip_validation_and_capability_bit() {
 
     assert_eq!(CAP_BURN_MESSAGE, 1 << 15);
     assert!(has_capability(CAP_DEFAULT_DESKTOP, CAP_BURN_MESSAGE));
-    assert!(!has_capability(CAP_DEFAULT_ANDROID, CAP_BURN_MESSAGE));
+    assert!(has_capability(CAP_DEFAULT_ANDROID, CAP_BURN_MESSAGE));
 
     let sync = BurnRevealSync {
         msg_id: "01JBURNMSG0000000000000001".to_string(),

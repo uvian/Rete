@@ -185,7 +185,6 @@ pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
     | CAP_MULTI_DEVICE_FILE_POLICY
     | CAP_BURN_MESSAGE;
 /// Default capability set for Android clients.
-/// Note: `CAP_BURN_MESSAGE` is intentionally omitted until Android burn-after-reading UI lands.
 pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
     | CAP_CLIPBOARD
     | CAP_NUDGE
@@ -196,7 +195,8 @@ pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
     | CAP_SHARE_CABINET
     | CAP_ON_DEMAND_FILE_PULL
     | CAP_MULTI_DEVICE_FILE_PULL
-    | CAP_MULTI_DEVICE_FILE_POLICY;
+    | CAP_MULTI_DEVICE_FILE_POLICY
+    | CAP_BURN_MESSAGE;
 
 /// Checks whether all bits in `flag` are set in `capability_flags`.
 pub const fn has_capability(capability_flags: u32, flag: u32) -> bool {

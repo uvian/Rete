@@ -3,6 +3,11 @@ package com.limes.android.core
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -10,10 +15,15 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import androidx.exifinterface.media.ExifInterface
+import com.limes.android.ui.components.SafeBitmapLoader
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.max
 
 internal data class CachedFileEntry(
     val path: String,
@@ -75,6 +85,9 @@ internal fun classifyAndroidTransferCard(
 
 object FileUriHelper {
     private const val OUTGOING_CACHE_DIR = "outgoing_picks"
+    private const val BURN_STAGING_DIR = "burn_staging"
+    const val MAX_BURN_IMAGE_INPUT_BYTES = 8L * 1024L * 1024L // 8 MiB
+    const val MAX_BURN_IMAGE_WIRE_BYTES = 2_621_440L // 2.5 MiB
     const val DEFAULT_OUTGOING_MAX_AGE_MS = 24L * 60L * 60L * 1000L // 24 hours once remote copy exists
     const val DEFAULT_OUTGOING_UNCLAIMED_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1000L // 7 days safety cap
     const val DEFAULT_OUTGOING_MIN_GRACE_MS = 60L * 60L * 1000L // 1 hour
@@ -139,6 +152,185 @@ object FileUriHelper {
         }
 
         uniqueFile
+    }
+
+    /**
+     * Reads a picked burn-after-reading image strictly within [MAX_BURN_IMAGE_INPUT_BYTES] (8 MiB),
+     * applies EXIF orientation rotation, flattens alpha onto white, re-encodes to JPEG (stripping
+     * all EXIF privacy metadata), and iteratively scales/compresses until `<= maxBytes` (2.5 MiB).
+     * Writes to a short-lived private staging file under `cacheDir/burn_staging/` (never
+     * `outgoing_picks/`). Callers MUST delete the returned file inside a `finally` block.
+     */
+    fun prepareBurnImageTempFile(
+        context: Context,
+        uri: Uri,
+        maxBytes: Long = MAX_BURN_IMAGE_WIRE_BYTES,
+    ): Result<File> = runCatching {
+        validateIncomingUri(context, uri)
+        val rawBytes = readUriBytesBounded(context, uri, MAX_BURN_IMAGE_INPUT_BYTES)
+        require(rawBytes.isNotEmpty()) { "图片内容为空" }
+
+        val orientation = runCatching {
+            ExifInterface(ByteArrayInputStream(rawBytes)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val transform = SafeBitmapLoader.exifOrientationToTransform(orientation)
+
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+        val rawW = boundsOpts.outWidth
+        val rawH = boundsOpts.outHeight
+        require(rawW > 0 && rawH > 0) { "无法解析所选图片，请选择 PNG/JPG/WebP/GIF/BMP 格式" }
+
+        val sample = SafeBitmapLoader.calculateInSampleSize(rawW, rawH, SafeBitmapLoader.VIEWER_MAX_DIM_PX)
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+            ?: error("无法解码所选图片")
+
+        var working = applyBurnOrientationAndCap(decoded, transform, SafeBitmapLoader.VIEWER_MAX_DIM_PX)
+        try {
+            if (working.hasAlpha()) {
+                val flattened = Bitmap.createBitmap(working.width, working.height, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(flattened)
+                canvas.drawColor(Color.WHITE)
+                canvas.drawBitmap(working, 0f, 0f, null)
+                if (working !== flattened) working.recycle()
+                working = flattened
+            }
+
+            val encodedBytes = compressBitmapToJpegWithinLimit(working, maxBytes)
+            val stagingDir = File(context.cacheDir, BURN_STAGING_DIR).apply { mkdirs() }
+            val stagingFile = File(stagingDir, "burn_${UUID.randomUUID()}.jpg")
+            try {
+                FileOutputStream(stagingFile).use { output ->
+                    output.write(encodedBytes)
+                    output.flush()
+                }
+            } catch (t: Throwable) {
+                runCatching { if (stagingFile.exists()) stagingFile.delete() }
+                throw t
+            }
+            stagingFile
+        } finally {
+            if (!working.isRecycled) {
+                working.recycle()
+            }
+        }
+    }
+
+    /** Removes any orphaned staging files left in `cacheDir/burn_staging/` after a crash/kill. */
+    fun clearBurnStagingCache(context: Context): Int {
+        val dir = File(context.cacheDir, BURN_STAGING_DIR)
+        if (!dir.exists() || !dir.isDirectory) return 0
+        var removed = 0
+        dir.listFiles()?.forEach { child ->
+            if (child.isFile && runCatching { child.delete() }.getOrDefault(false)) {
+                removed++
+            }
+        }
+        return removed
+    }
+
+    private fun validateIncomingUri(context: Context, uri: Uri) {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val privateDirs = listOfNotNull(
+                context.filesDir?.canonicalPath,
+                context.cacheDir?.canonicalPath,
+                context.applicationInfo?.dataDir,
+            )
+            val resolvedPath = uri.path?.let { p ->
+                runCatching { File(p).canonicalPath }.getOrNull() ?: p
+            }
+            require(ShareIntentSanitizer.isSafeExternalFilePath(resolvedPath, privateDirs)) {
+                "拒绝访问应用私有或受保护路径"
+            }
+        } else {
+            require(uri.scheme.equals("content", ignoreCase = true) && !uri.authority.isNullOrBlank()) {
+                "不支持的文件来源"
+            }
+        }
+    }
+
+    private fun readUriBytesBounded(context: Context, uri: Uri, maxBytes: Long): ByteArray {
+        val stream = context.contentResolver.openInputStream(uri) ?: error("无法读取所选图片")
+        return stream.use { input ->
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(32 * 1024)
+            var total = 0L
+            while (true) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw InterruptedException("图片读取已取消")
+                }
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                require(total <= maxBytes) { "阅后即焚图片不能超过 8 MB" }
+                out.write(buffer, 0, read)
+            }
+            out.toByteArray()
+        }
+    }
+
+    private fun applyBurnOrientationAndCap(
+        source: Bitmap,
+        transform: com.limes.android.ui.components.ExifTransformSpec,
+        maxDimPx: Int,
+    ): Bitmap {
+        val srcMax = max(source.width, source.height)
+        val needsScale = srcMax > maxDimPx
+        if (transform.isIdentity && !needsScale) return source
+        val matrix = Matrix()
+        if (transform.flipHorizontal) matrix.postScale(-1f, 1f)
+        if (transform.flipVertical) matrix.postScale(1f, -1f)
+        if (transform.rotationDegrees != 0f) matrix.postRotate(transform.rotationDegrees)
+        if (needsScale) {
+            val factor = maxDimPx.toFloat() / srcMax.toFloat()
+            matrix.postScale(factor, factor)
+        }
+        val transformed = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+        if (transformed !== source) {
+            source.recycle()
+        }
+        return transformed
+    }
+
+    private fun compressBitmapToJpegWithinLimit(initial: Bitmap, maxBytes: Long): ByteArray {
+        var current = initial
+        var ownedScaled: Bitmap? = null
+        try {
+            val qualitySchedule = intArrayOf(90, 82, 70, 58, 46)
+            for (round in 0 until 5) {
+                for (q in qualitySchedule) {
+                    val out = ByteArrayOutputStream()
+                    check(current.compress(Bitmap.CompressFormat.JPEG, q, out)) { "压缩阅后即焚图片失败" }
+                    val bytes = out.toByteArray()
+                    if (bytes.isNotEmpty() && bytes.size.toLong() <= maxBytes) {
+                        return bytes
+                    }
+                }
+                val nextW = ((current.width * 3) / 4).coerceAtLeast(1)
+                val nextH = ((current.height * 3) / 4).coerceAtLeast(1)
+                if (nextW == current.width && nextH == current.height) break
+                val scaled = Bitmap.createScaledBitmap(current, nextW, nextH, true)
+                if (scaled !== current) {
+                    if (ownedScaled != null && !ownedScaled.isRecycled) {
+                        ownedScaled.recycle()
+                    }
+                    ownedScaled = scaled
+                    current = scaled
+                }
+            }
+            error("阅后即焚图片压缩后仍超过传输上限（2.5 MB），请选择更小的图片")
+        } finally {
+            if (ownedScaled != null && ownedScaled !== initial && !ownedScaled.isRecycled) {
+                ownedScaled.recycle()
+            }
+        }
     }
 
     /**
