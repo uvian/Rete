@@ -15,6 +15,8 @@ pub mod geometry;
 pub mod gpu_d2d;
 pub mod icons;
 #[cfg(target_os = "windows")]
+pub mod overlay_render_d2d;
+#[cfg(target_os = "windows")]
 pub mod overlay_win;
 #[cfg(target_os = "windows")]
 pub mod pin_win;

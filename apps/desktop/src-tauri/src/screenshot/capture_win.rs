@@ -36,7 +36,9 @@ pub struct DesktopCapture {
     pub virtual_bounds: ScreenRect,
     /// Full-resolution virtual desktop captured as premultiplied RGBA (`tiny_skia::Pixmap`).
     pub base_pixmap: Pixmap,
-    /// Pre-darkened copy (`54%` brightness) for O(1) backdrop blitting during interactive redraws.
+    /// Pre-darkened copy (`54%` brightness) used strictly by pure-memory unit-test software rendering.
+    /// Production GPU overlay carves out `active_rect` directly with 4 Direct2D dim rectangles (0 MB extra).
+    #[cfg(test)]
     pub dimmed_pixmap: Pixmap,
     pub monitors: Vec<MonitorInfo>,
     /// Visible non-cloaked top-level window bounds in Z-order (front-to-back), shadow-free via DWM.
@@ -81,6 +83,7 @@ pub fn capture_virtual_desktop() -> Result<DesktopCapture, String> {
 
     let mut base_pixmap =
         Pixmap::new(vw as u32, vh as u32).ok_or_else(|| "分配虚拟桌面画布内存失败".to_string())?;
+    #[cfg(test)]
     let mut dimmed_pixmap =
         Pixmap::new(vw as u32, vh as u32).ok_or_else(|| "分配遮罩画布内存失败".to_string())?;
 
@@ -144,26 +147,42 @@ pub fn capture_virtual_desktop() -> Result<DesktopCapture, String> {
         if ok != 0 {
             let src = std::slice::from_raw_parts(bits as *const u8, pixel_bytes);
             let dst_base = base_pixmap.data_mut();
-            let dst_dim = dimmed_pixmap.data_mut();
-            // Single-pass fused conversion: BGRA -> premultiplied RGBA8 (base) + 54% dimmed backdrop.
-            for ((s, db), dd) in src
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_base.as_chunks_mut::<4>().0.iter_mut())
-                .zip(dst_dim.as_chunks_mut::<4>().0.iter_mut())
+            #[cfg(test)]
             {
-                let r = s[2];
-                let g = s[1];
-                let b = s[0];
-                db[0] = r;
-                db[1] = g;
-                db[2] = b;
-                db[3] = 255;
-                dd[0] = ((u16::from(r) * 138) >> 8) as u8;
-                dd[1] = ((u16::from(g) * 138) >> 8) as u8;
-                dd[2] = ((u16::from(b) * 138) >> 8) as u8;
-                dd[3] = 255;
+                let dst_dim = dimmed_pixmap.data_mut();
+                for ((s, db), dd) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_base.as_chunks_mut::<4>().0.iter_mut())
+                    .zip(dst_dim.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    let r = s[2];
+                    let g = s[1];
+                    let b = s[0];
+                    db[0] = r;
+                    db[1] = g;
+                    db[2] = b;
+                    db[3] = 255;
+                    dd[0] = ((u16::from(r) * 138) >> 8) as u8;
+                    dd[1] = ((u16::from(g) * 138) >> 8) as u8;
+                    dd[2] = ((u16::from(b) * 138) >> 8) as u8;
+                    dd[3] = 255;
+                }
+            }
+            #[cfg(not(test))]
+            {
+                for (s, db) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_base.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    db[0] = s[2];
+                    db[1] = s[1];
+                    db[2] = s[0];
+                    db[3] = 255;
+                }
             }
         }
 
@@ -182,6 +201,7 @@ pub fn capture_virtual_desktop() -> Result<DesktopCapture, String> {
     Ok(DesktopCapture {
         virtual_bounds,
         base_pixmap,
+        #[cfg(test)]
         dimmed_pixmap,
         monitors,
         window_rects,
@@ -315,46 +335,6 @@ pub fn copy_pixmap_rgba_to_bgra(pixmap: &Pixmap, dst_bgra: &mut [u8]) {
         d[1] = s[1];
         d[2] = s[0];
         d[3] = s[3];
-    }
-}
-
-/// Copies a sub-rectangle (in pixmap-local pixel coordinates) of a premultiplied-RGBA
-/// `tiny_skia::Pixmap` into the matching region of an identically sized 32bpp BGRA DIB buffer.
-pub fn copy_pixmap_rgba_to_bgra_rect(pixmap: &Pixmap, dst_bgra: &mut [u8], rect: ScreenRect) {
-    let pw = pixmap.width() as i32;
-    let ph = pixmap.height() as i32;
-    let clipped = rect.clamp_to(ScreenRect::new(0, 0, pw, ph));
-    if clipped.is_empty() {
-        return;
-    }
-    let src = pixmap.data();
-    let Some(expected) = (pw as usize)
-        .checked_mul(ph as usize)
-        .and_then(|n| n.checked_mul(4))
-    else {
-        return;
-    };
-    if src.len() < expected || dst_bgra.len() < expected {
-        return;
-    }
-    let stride = (pw as usize) * 4;
-    let x0 = (clipped.left as usize) * 4;
-    let x1 = (clipped.right as usize) * 4;
-    for y in clipped.top..clipped.bottom {
-        let row_off = (y as usize) * stride;
-        let s_row = &src[row_off + x0..row_off + x1];
-        let d_row = &mut dst_bgra[row_off + x0..row_off + x1];
-        for (s, d) in s_row
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(d_row.as_chunks_mut::<4>().0.iter_mut())
-        {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
-        }
     }
 }
 

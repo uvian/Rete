@@ -1,7 +1,7 @@
-//! Pure Win32 (`windows-sys`) + `tiny-skia` interactive screenshot overlay window.
+//! Pure Win32 (`windows-sys`) + Direct2D 1.1 / DXGI Flip-Model interactive screenshot overlay window.
 //!
 //! Runs on its own dedicated OS thread with Per-Monitor V2 DPI awareness — zero WebView2,
-//! zero `winit`/`tao` event loop conflict, flicker-free double-buffered rendering across
+//! zero `winit`/`tao` event loop conflict, GPU-composited tear-free rendering across
 //! mixed-DPI / mixed-refresh multi-monitor desktops.
 
 #![cfg(target_os = "windows")]
@@ -12,11 +12,7 @@ use std::time::{Duration, Instant};
 
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, GetDC, HBITMAP, HDC, InvalidateRect,
-    PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
-};
+use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::Ime::{
     CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_CURSORPOS,
@@ -30,17 +26,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCaretBlinkTime, GetCursorPos, GetMessageW, GetWindowLongPtrW, GWLP_USERDATA, HCURSOR,
-    HWND_NOTOPMOST,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+    GetCaretBlinkTime, GetCursorPos, GetMessageW, GetWindowLongPtrW, HCURSOR, HWND_NOTOPMOST,
     HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-    SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_IME_CHAR, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use super::annotation::{
@@ -56,20 +51,24 @@ use super::annotation::{
     text_annotation_bounds, text_max_width_for_clip,
 };
 use super::capture_win::{
-    DesktopCapture, copy_pixmap_rgba_to_bgra_rect, enable_per_monitor_v2_for_thread,
-    show_native_save_png_dialog,
+    DesktopCapture, enable_per_monitor_v2_for_thread, show_native_save_png_dialog,
 };
 use super::clipboard_img::{encode_rgba_to_png, read_text_from_clipboard, write_text_to_clipboard};
 use super::geometry::{
     MonitorInfo, ResizeHandle, ScreenRect, SubBarItem, SubBarKind, SubBarLayout, ToolbarAction,
-    ToolbarLayout, compute_magnifier_rect, find_monitor_at, hit_test_resize_handle, pick_snap_rect,
+    ToolbarLayout, find_monitor_at, hit_test_resize_handle, pick_snap_rect,
     resize_rect_with_handle,
 };
+#[cfg(test)]
+use super::geometry::compute_magnifier_rect;
+use super::gpu_d2d::ComApartmentGuard;
 use super::icons::{
-    SubBarIcon, build_ellipse_path, build_rounded_rect_path, draw_floating_shadow,
-    draw_subbar_icon, draw_subbar_pill_with_pointer, draw_toolbar_icon, fill_rounded_rect,
-    stroke_rounded_rect,
+    SubBarIcon, draw_floating_shadow, draw_subbar_icon, draw_subbar_pill_with_pointer,
+    draw_toolbar_icon, fill_rounded_rect, stroke_rounded_rect,
 };
+#[cfg(test)]
+use super::icons::{build_ellipse_path, build_rounded_rect_path};
+use super::overlay_render_d2d::{OverlayGpuRenderer, OverlayRenderError};
 use super::text_draft::{ImePreedit, TextDraft, WrappedTextLayout, utf16_index_to_utf8_byte};
 use super::text_gdi::{
     MAX_FONT_SIZE_PX, PaintQuality, TextColor, draw_edit_text_onto_pixmap_styled,
@@ -226,7 +225,7 @@ fn compute_inline_text_bounds(
 
 /// Cache key for the selection-scoped committed annotation offscreen surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SelectionCacheKey {
+pub(super) struct SelectionCacheKey {
     selection: ScreenRect,
     history_rev: u64,
     excluded_index: Option<usize>,
@@ -256,11 +255,11 @@ impl SelectionCacheKey {
     }
 }
 
-struct CommittedSelectionCache {
-    key: SelectionCacheKey,
-    pixmap: Pixmap,
-    local_rect: ScreenRect,
-    rebuild_count: u64,
+pub(super) struct CommittedSelectionCache {
+    pub(super) key: SelectionCacheKey,
+    pub(super) pixmap: Pixmap,
+    pub(super) local_rect: ScreenRect,
+    pub(super) rebuild_count: u64,
 }
 
 impl CommittedSelectionCache {
@@ -270,20 +269,20 @@ impl CommittedSelectionCache {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DraftPixelKind {
+pub(super) enum DraftPixelKind {
     Mosaic { mode: MosaicMode, block_size: u32 },
     Eraser,
 }
 
-struct DraftMosaicCache {
-    key: SelectionCacheKey,
-    kind: DraftPixelKind,
-    brush_radius: f32,
-    origin_x: i32,
-    origin_y: i32,
+pub(super) struct DraftMosaicCache {
+    pub(super) key: SelectionCacheKey,
+    pub(super) kind: DraftPixelKind,
+    pub(super) brush_radius: f32,
+    pub(super) origin_x: i32,
+    pub(super) origin_y: i32,
     stitched_source: Option<Pixmap>,
-    draft_pixmap: Pixmap,
-    processed_points: usize,
+    pub(super) draft_pixmap: Pixmap,
+    pub(super) processed_points: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +292,7 @@ enum DoubleClickAction {
     CopyPrimary,
 }
 
+#[cfg(test)]
 fn blit_pixmap_rect(
     src: &Pixmap,
     src_x0: i32,
@@ -325,7 +325,59 @@ fn blit_pixmap_rect(
     }
 }
 
-fn norm_f32_bits(v: f32) -> u32 {
+#[cfg(test)]
+fn alpha_blit_pixmap_rect(
+    src: &Pixmap,
+    src_x0: i32,
+    src_y0: i32,
+    dst: &mut Pixmap,
+    clip_local: ScreenRect,
+) {
+    let src_bounds = ScreenRect::new(
+        src_x0,
+        src_y0,
+        src_x0.saturating_add(src.width() as i32),
+        src_y0.saturating_add(src.height() as i32),
+    );
+    let dst_bounds = ScreenRect::new(0, 0, dst.width() as i32, dst.height() as i32);
+    let r = clip_local.intersect(src_bounds).intersect(dst_bounds);
+    if r.is_empty() {
+        return;
+    }
+    let sw = src.width() as usize;
+    let dw = dst.width() as usize;
+    let sdata = src.data();
+    let ddata = dst.data_mut();
+    for y in r.top..r.bottom {
+        let sy = (y - src_y0) as usize;
+        for x in r.left..r.right {
+            let sx = (x - src_x0) as usize;
+            let si = (sy * sw + sx) * 4;
+            let sa = u32::from(sdata[si + 3]);
+            if sa == 0 {
+                continue;
+            }
+            let di = (y as usize * dw + x as usize) * 4;
+            if sa == 255 {
+                ddata[di..di + 4].copy_from_slice(&sdata[si..si + 4]);
+            } else {
+                let inv_a = 255 - sa;
+                ddata[di] = (u32::from(sdata[si]) + (u32::from(ddata[di]) * inv_a + 127) / 255)
+                    .min(255) as u8;
+                ddata[di + 1] =
+                    (u32::from(sdata[si + 1]) + (u32::from(ddata[di + 1]) * inv_a + 127) / 255)
+                        .min(255) as u8;
+                ddata[di + 2] =
+                    (u32::from(sdata[si + 2]) + (u32::from(ddata[di + 2]) * inv_a + 127) / 255)
+                        .min(255) as u8;
+                ddata[di + 3] =
+                    (sa + (u32::from(ddata[di + 3]) * inv_a + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+}
+
+pub(super) fn norm_f32_bits(v: f32) -> u32 {
     if v == 0.0 {
         0.0f32.to_bits()
     } else {
@@ -371,7 +423,7 @@ pub enum OverlayOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum InteractionMode {
+pub(super) enum InteractionMode {
     Hover,
     DraggingSelection {
         start_x: i32,
@@ -474,34 +526,34 @@ fn read_imm_cursor_pos(himc: HIMC) -> usize {
 }
 
 /// Pure-memory canvas-native inline text editor state (zero `HWND`, zero owned GDI handles).
-struct InlineTextEditor {
-    draft: TextDraft,
-    layout: WrappedTextLayout,
-    display_text: String,
-    wrapped_display: String,
-    preedit_range: Option<(usize, usize)>,
-    visual_caret: usize,
-    line_h: i32,
-    caret_visible: bool,
+pub(super) struct InlineTextEditor {
+    pub(super) draft: TextDraft,
+    pub(super) layout: WrappedTextLayout,
+    pub(super) display_text: String,
+    pub(super) wrapped_display: String,
+    pub(super) preedit_range: Option<(usize, usize)>,
+    pub(super) visual_caret: usize,
+    pub(super) line_h: i32,
+    pub(super) caret_visible: bool,
     pending_high_surrogate: Option<u16>,
     /// Index of the existing `Annotation::Text` being re-edited, or `None` when creating a new one.
-    editing_index: Option<usize>,
+    pub(super) editing_index: Option<usize>,
     /// Unclamped anchor coordinates (preserved during auto-grow so deleting lines restores position).
     anchor_x: i32,
     anchor_y: i32,
     /// Virtual desktop coordinates of the displayed text editor box on screen.
-    origin_x: i32,
-    origin_y: i32,
+    pub(super) origin_x: i32,
+    pub(super) origin_y: i32,
     /// Annotation-space coordinates (equals virtual coords in desktop mode, image coords in stitched review).
     ann_origin: (f32, f32),
     ann_font_size: f32,
-    width: i32,
-    height: i32,
-    color: RgbaColor,
+    pub(super) width: i32,
+    pub(super) height: i32,
+    pub(super) color: RgbaColor,
     font_size: f32,
-    bold: bool,
-    italic: bool,
-    outline: bool,
+    pub(super) bold: bool,
+    pub(super) italic: bool,
+    pub(super) outline: bool,
 }
 
 impl InlineTextEditor {
@@ -561,7 +613,7 @@ impl InlineTextEditor {
         editor
     }
 
-    fn font_px(&self) -> i32 {
+    pub(super) fn font_px(&self) -> i32 {
         self.font_size
             .round()
             .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32) as i32
@@ -628,13 +680,13 @@ impl InlineTextEditor {
         self.height = bounds.height;
     }
 
-    fn inner_viewport_height(&self) -> i32 {
+    pub(super) fn inner_viewport_height(&self) -> i32 {
         (self.height - TEXT_EDIT_PAD_Y_PX * 2).max(self.line_h)
     }
 
     /// Computes the minimal line-aligned vertical scroll offset so the caret line stays inside
     /// the inner viewport when multi-line text overflows a short selection.
-    fn vertical_scroll_y(&self) -> i32 {
+    pub(super) fn vertical_scroll_y(&self) -> i32 {
         let inner_h = self.inner_viewport_height();
         let content_h = self.layout.content_size().1;
         if content_h <= inner_h {
@@ -659,11 +711,6 @@ impl InlineTextEditor {
             self.origin_x + TEXT_EDIT_MARGIN_X_PX + cx - vleft,
             self.origin_y + TEXT_EDIT_PAD_Y_PX + vis_cy - vtop,
         )
-    }
-
-    fn caret_dirty_rect_local(&self, vleft: i32, vtop: i32) -> ScreenRect {
-        let (cx, cy) = self.caret_client_pos(vleft, vtop);
-        ScreenRect::new(cx - 3, cy - 2, cx + 4, cy + self.line_h + 3)
     }
 
     fn hit_interior(&self, vx: i32, vy: i32) -> bool {
@@ -701,446 +748,96 @@ impl InlineTextEditor {
         outer.contains(vx, vy) && !inner.contains(vx, vy)
     }
 
-    /// Virtual screen dirty bounds covering the 1px border, outline halo, and symmetric drag hit zone.
-    fn chrome_dirty_rect(&self, scale: f32, _monitor_bounds: ScreenRect) -> ScreenRect {
-        ScreenRect::new(
-            self.origin_x,
-            self.origin_y,
-            self.origin_x + self.width,
-            self.origin_y + self.height,
-        )
-        .inflate((6.0 * scale).round().max(6.0) as i32)
-    }
 }
 
-const MAX_DIRTY_RECTS: usize = 24;
-
-#[inline]
-fn rect_area_i64(r: ScreenRect) -> i64 {
-    (r.width() as i64) * (r.height() as i64)
-}
-
-#[inline]
-fn rect_contains_rect(outer: ScreenRect, inner: ScreenRect) -> bool {
-    inner.left >= outer.left
-        && inner.top >= outer.top
-        && inner.right <= outer.right
-        && inner.bottom <= outer.bottom
-}
-
-/// Returns up to 4 mutually disjoint sub-rectangles covering `src \ cut`.
-fn subtract_rect(src: ScreenRect, cut: ScreenRect) -> [ScreenRect; 4] {
-    let empty = ScreenRect::default();
-    if src.is_empty() || cut.is_empty() || src.intersect(cut).is_empty() {
-        return [src, empty, empty, empty];
-    }
-    let mut out = [empty; 4];
-    let mut n = 0usize;
-    if cut.top > src.top {
-        out[n] = ScreenRect::new(src.left, src.top, src.right, cut.top);
-        n += 1;
-    }
-    if src.bottom > cut.bottom {
-        out[n] = ScreenRect::new(src.left, cut.bottom, src.right, src.bottom);
-        n += 1;
-    }
-    let mid_top = src.top.max(cut.top);
-    let mid_bot = src.bottom.min(cut.bottom);
-    if mid_bot > mid_top {
-        if cut.left > src.left {
-            out[n] = ScreenRect::new(src.left, mid_top, cut.left, mid_bot);
-            n += 1;
-        }
-        if src.right > cut.right {
-            out[n] = ScreenRect::new(cut.right, mid_top, src.right, mid_bot);
-        }
-    }
-    out
-}
-
-/// Compact multi-rectangle dirty region modeled on Snow Shot's damage tracking:
-/// keeps up to `MAX_DIRTY_RECTS` strictly pairwise non-overlapping rectangles so distant
-/// small updates (e.g., magnifier, toolbar, size badge) never collapse into a giant
-/// full-screen bounding box and translucent overlays never double-alpha-blend.
-#[derive(Debug, Clone, Default)]
-struct DirtyRegion {
-    rects: Vec<ScreenRect>,
-}
-
-impl DirtyRegion {
-    fn new() -> Self {
-        Self {
-            rects: Vec::with_capacity(MAX_DIRTY_RECTS),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.rects.is_empty()
-    }
-
-    fn clear(&mut self) {
-        self.rects.clear();
-    }
-
-    fn rects(&self) -> &[ScreenRect] {
-        &self.rects
-    }
-
-    #[cfg(test)]
-    fn total_area(&self) -> i64 {
-        self.rects.iter().map(|&r| rect_area_i64(r)).sum()
-    }
-
-    fn bounding_box(&self) -> Option<ScreenRect> {
-        let mut acc = ScreenRect::default();
-        for &r in &self.rects {
-            acc = acc.union(r);
-        }
-        (!acc.is_empty()).then_some(acc)
-    }
-
-    fn intersects(&self, rect: ScreenRect) -> bool {
-        !rect.is_empty() && self.rects.iter().any(|&r| !r.intersect(rect).is_empty())
-    }
-
-    fn contains(&self, rect: ScreenRect) -> bool {
-        if rect.is_empty() {
-            return true;
-        }
-        if self.rects.iter().any(|&r| rect_contains_rect(r, rect)) {
-            return true;
-        }
-        let mut remaining = vec![rect];
-        for &e in &self.rects {
-            let mut next = Vec::with_capacity(remaining.len() + 4);
-            for p in remaining {
-                for piece in subtract_rect(p, e) {
-                    if !piece.is_empty() {
-                        next.push(piece);
-                    }
+/// Extracts the vertically visible text slice for `InlineTextEditor` so overflow inside short
+/// selections never bleeds outside the editor viewport (shared by GPU & test software paths).
+pub(super) fn inline_visible_text(
+    ed: &InlineTextEditor,
+    scroll_y: i32,
+    inner_h: i32,
+    overflows: bool,
+) -> std::borrow::Cow<'_, str> {
+    if overflows {
+        let vis_end = scroll_y.saturating_add(inner_h);
+        let mut buf = String::new();
+        let mut first = true;
+        for line in &ed.layout.lines {
+            if line.y >= scroll_y && line.y.saturating_add(ed.line_h) <= vis_end {
+                if !first {
+                    buf.push('\n');
                 }
-            }
-            remaining = next;
-            if remaining.is_empty() {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn clamp_all(&mut self, bounds: ScreenRect) {
-        let mut next = Vec::with_capacity(self.rects.len());
-        for r in self.rects.drain(..) {
-            let c = r.clamp_to(bounds);
-            if !c.is_empty() {
-                next.push(c);
-            }
-        }
-        self.rects = next;
-    }
-
-    fn push(&mut self, rect: ScreenRect) {
-        if rect.is_empty() {
-            return;
-        }
-        if self.rects.iter().any(|&e| rect_contains_rect(e, rect)) {
-            return;
-        }
-        self.rects.retain(|&e| !rect_contains_rect(rect, e));
-
-        // Subtract all existing rects from `rect` so newly inserted pieces stay strictly disjoint.
-        let mut pieces = vec![rect];
-        for &e in &self.rects {
-            if pieces.is_empty() {
-                break;
-            }
-            let mut next = Vec::with_capacity(pieces.len() + 4);
-            for p in pieces {
-                for sub in subtract_rect(p, e) {
-                    if !sub.is_empty() {
-                        next.push(sub);
-                    }
-                }
-            }
-            pieces = next;
-        }
-        self.rects.extend(pieces);
-        self.coalesce_collinear();
-        while self.rects.len() > MAX_DIRTY_RECTS {
-            self.merge_best_pair();
-        }
-    }
-
-    /// Pushes only the symmetric difference (`old XOR new`) border/handle bands when resizing or
-    /// translating a selection, avoiding full interior redraws on 1px drags.
-    fn push_rect_xor_bands(&mut self, old_r: ScreenRect, new_r: ScreenRect, pad: i32) {
-        let old_outer = old_r.inflate(pad);
-        let new_outer = new_r.inflate(pad);
-        let safe_inner = old_r.deflate(pad).intersect(new_r.deflate(pad));
-        if safe_inner.is_empty() {
-            self.push(old_outer);
-            self.push(new_outer);
-            return;
-        }
-        for band in subtract_rect(old_outer, safe_inner) {
-            if !band.is_empty() {
-                self.push(band);
-            }
-        }
-        for band in subtract_rect(new_outer, safe_inner) {
-            if !band.is_empty() {
-                self.push(band);
-            }
-        }
-    }
-
-    /// Zero-waste merge of adjacent disjoint rects that share an exact full edge.
-    fn coalesce_collinear(&mut self) {
-        let mut merged = true;
-        while merged {
-            merged = false;
-            'outer: for i in 0..self.rects.len() {
-                for j in (i + 1)..self.rects.len() {
-                    let a = self.rects[i];
-                    let b = self.rects[j];
-                    let can_merge = (a.left == b.left
-                        && a.right == b.right
-                        && (a.bottom == b.top || b.bottom == a.top))
-                        || (a.top == b.top
-                            && a.bottom == b.bottom
-                            && (a.right == b.left || b.right == a.left));
-                    if can_merge {
-                        self.rects[i] = a.union(b);
-                        self.rects.swap_remove(j);
-                        merged = true;
-                        break 'outer;
-                    }
+                first = false;
+                let s_b = line.byte_start.min(ed.display_text.len());
+                let e_b = line.byte_end.min(ed.display_text.len()).max(s_b);
+                if ed.display_text.is_char_boundary(s_b) && ed.display_text.is_char_boundary(e_b) {
+                    buf.push_str(&ed.display_text[s_b..e_b]);
                 }
             }
         }
-    }
-
-    /// Fallback when exceeding `MAX_DIRTY_RECTS`: merges the pair whose transitive overlap-free
-    /// closure adds the fewest wasted pixels, preserving strict disjointness.
-    fn merge_best_pair(&mut self) {
-        let n = self.rects.len();
-        if n <= 1 {
-            return;
-        }
-        let mut best_waste = i64::MAX;
-        let mut best_area = i64::MAX;
-        let mut best_merged = ScreenRect::default();
-        let mut best_absorbed = Vec::new();
-        let mut absorbed_buf = vec![false; n];
-
-        for i in 0..n {
-            for j in (i + 1)..n {
-                absorbed_buf.fill(false);
-                absorbed_buf[i] = true;
-                absorbed_buf[j] = true;
-                let mut u = self.rects[i].union(self.rects[j]);
-                let mut absorbed_area = rect_area_i64(self.rects[i]) + rect_area_i64(self.rects[j]);
-                loop {
-                    let mut grew = false;
-                    for (k, &rk) in self.rects.iter().enumerate() {
-                        if !absorbed_buf[k] && !u.intersect(rk).is_empty() {
-                            absorbed_buf[k] = true;
-                            u = u.union(rk);
-                            absorbed_area += rect_area_i64(rk);
-                            grew = true;
-                        }
-                    }
-                    if !grew {
-                        break;
-                    }
-                }
-                let u_area = rect_area_i64(u);
-                let waste = u_area - absorbed_area;
-                if waste < best_waste || (waste == best_waste && u_area < best_area) {
-                    best_waste = waste;
-                    best_area = u_area;
-                    best_merged = u;
-                    best_absorbed = absorbed_buf.clone();
-                }
-            }
-        }
-
-        let mut next = Vec::with_capacity(n);
-        next.push(best_merged);
-        for (k, r) in self.rects.drain(..).enumerate() {
-            if !best_absorbed.get(k).copied().unwrap_or(false) {
-                next.push(r);
-            }
-        }
-        self.rects = next;
-        self.coalesce_collinear();
+        std::borrow::Cow::Owned(buf)
+    } else {
+        std::borrow::Cow::Borrowed(&ed.wrapped_display)
     }
 }
 
-struct BackBuffer {
-    mem_dc: HDC,
-    hbmp: HBITMAP,
-    old_bmp: *mut std::ffi::c_void,
-    bits: *mut u8,
-    byte_len: usize,
-    width: i32,
-    height: i32,
-}
-
-impl BackBuffer {
-    fn new(width: i32, height: i32) -> Result<Self, String> {
-        if width <= 0 || height <= 0 {
-            return Err("双缓冲尺寸无效".to_string());
-        }
-        let byte_len = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| "双缓冲尺寸溢出".to_string())?;
-        // SAFETY: Allocates memory DC + 32bpp top-down DIB section for double-buffered painting.
-        unsafe {
-            let mem_dc = CreateCompatibleDC(std::ptr::null_mut());
-            if mem_dc.is_null() {
-                return Err("创建双缓冲 DC 失败".to_string());
-            }
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width,
-                    biHeight: -height,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [std::mem::zeroed(); 1],
-            };
-            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-            let hbmp = CreateDIBSection(
-                mem_dc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits_ptr,
-                std::ptr::null_mut(),
-                0,
-            );
-            if hbmp.is_null() || bits_ptr.is_null() {
-                DeleteDC(mem_dc);
-                return Err("创建双缓冲 DIB 失败".to_string());
-            }
-            let old_bmp = SelectObject(mem_dc, hbmp as _);
-            Ok(Self {
-                mem_dc,
-                hbmp,
-                old_bmp,
-                bits: bits_ptr as *mut u8,
-                byte_len,
-                width,
-                height,
-            })
-        }
-    }
-
-    fn as_bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `bits` is valid for `byte_len` bytes until `hbmp` is deleted in `Drop`.
-        unsafe { std::slice::from_raw_parts_mut(self.bits, self.byte_len) }
-    }
-}
-
-impl Drop for BackBuffer {
-    fn drop(&mut self) {
-        // SAFETY: Restores original bitmap and deletes GDI resources cleanly.
-        unsafe {
-            if !self.old_bmp.is_null() && self.old_bmp as isize != -1 {
-                SelectObject(self.mem_dc, self.old_bmp);
-            }
-            DeleteObject(self.hbmp as _);
-            DeleteDC(self.mem_dc);
-        }
-    }
-}
-
-struct StitchedView {
+pub(super) struct StitchedView {
     /// Full-resolution stitched image stored as premultiplied RGBA8.
-    pixmap: Pixmap,
+    pub(super) pixmap: Pixmap,
     /// Display scale factor (`<= 1.0`, fitting cleanly inside monitor width).
-    view_scale: f32,
+    pub(super) view_scale: f32,
     /// Current vertical scroll offset in full-resolution image pixels.
-    scroll_y: f32,
+    pub(super) scroll_y: f32,
     /// Maximum vertical scroll offset in full-resolution image pixels.
-    max_scroll_y: f32,
+    pub(super) max_scroll_y: f32,
 }
 
-struct OverlayState {
+pub(super) struct OverlayState {
     hwnd: HWND,
-    capture: DesktopCapture,
-    stitched_view: Option<StitchedView>,
+    pub(super) capture: DesktopCapture,
+    pub(super) stitched_view: Option<StitchedView>,
+    #[cfg(test)]
     frame_pixmap: Pixmap,
-    backbuffer: BackBuffer,
-    mode: InteractionMode,
-    cursor_x: i32,
-    cursor_y: i32,
-    hover_snap_rect: ScreenRect,
-    selection: Option<ScreenRect>,
-    active_tool: Option<AnnotationTool>,
-    shape_kind: ShapeKind,
-    shape_style: ShapeStyle,
-    pen_kind: PenKind,
-    eraser_mode: EraserMode,
-    text_bold: bool,
-    text_italic: bool,
-    text_outline: bool,
-    color_idx: usize,
-    tool_sizes: ToolSizeState,
+    gpu_renderer: Option<OverlayGpuRenderer>,
+    pub(super) mode: InteractionMode,
+    pub(super) cursor_x: i32,
+    pub(super) cursor_y: i32,
+    pub(super) hover_snap_rect: ScreenRect,
+    pub(super) selection: Option<ScreenRect>,
+    pub(super) active_tool: Option<AnnotationTool>,
+    pub(super) shape_kind: ShapeKind,
+    pub(super) shape_style: ShapeStyle,
+    pub(super) pen_kind: PenKind,
+    pub(super) eraser_mode: EraserMode,
+    pub(super) text_bold: bool,
+    pub(super) text_italic: bool,
+    pub(super) text_outline: bool,
+    pub(super) color_idx: usize,
+    pub(super) tool_sizes: ToolSizeState,
     wheel_accum: WheelAccumulator,
-    mosaic_mode: MosaicMode,
-    history: AnnotationHistory,
-    selected_index: Option<usize>,
-    active_draft: Option<Annotation>,
+    pub(super) mosaic_mode: MosaicMode,
+    pub(super) history: AnnotationHistory,
+    pub(super) selected_index: Option<usize>,
+    pub(super) active_draft: Option<Annotation>,
+    pub(super) draft_rev: u64,
     rect_anchor_ann: (f32, f32),
-    inline_text: Option<InlineTextEditor>,
-    toolbar_layout: Option<ToolbarLayout>,
-    subbar_layout: Option<SubBarLayout>,
-    hovered_action: Option<ToolbarAction>,
-    hovered_subbar: Option<SubBarItem>,
-    hovered_slider: bool,
-    hovered_text_index: Option<usize>,
-    hovered_eraser_index: Option<usize>,
-    hovered_inline_border: bool,
-    hovered_font_trigger: bool,
-    font_dropdown_open: bool,
-    hovered_font_preset: Option<usize>,
-    magnifier_rgb_mode: bool,
-    size_hud: Option<(String, Instant)>,
-    toast_message: Option<(String, Instant)>,
-    committed_sel_cache: Option<CommittedSelectionCache>,
-    draft_mosaic_cache: Option<DraftMosaicCache>,
-    has_rendered_full: bool,
-    full_redraw: bool,
-    pending_dirty: DirtyRegion,
-    #[cfg(test)]
-    last_rendered_dirty_local: Option<ScreenRect>,
-    #[cfg(test)]
-    last_rendered_dirty_rects: Vec<ScreenRect>,
-    prev_active_rect_raw: Option<ScreenRect>,
-    prev_active_rect_dirty: Option<ScreenRect>,
-    prev_toolbar_dirty: Option<ScreenRect>,
-    prev_subbar_dirty: Option<ScreenRect>,
-    prev_font_dropdown_dirty: Option<ScreenRect>,
-    prev_tooltip_dirty: Option<ScreenRect>,
-    prev_size_badge_dirty: Option<ScreenRect>,
-    prev_magnifier_dirty: Option<ScreenRect>,
-    prev_size_hud_dirty: Option<ScreenRect>,
-    prev_toast_dirty: Option<ScreenRect>,
-    prev_inline_text_dirty: Option<ScreenRect>,
-    prev_cursor_preview_dirty: Option<ScreenRect>,
-    prev_selected_ann_dirty: Option<ScreenRect>,
-    prev_hover_text_dirty: Option<ScreenRect>,
-    prev_hover_eraser_dirty: Option<ScreenRect>,
-    prev_draft_dirty: Option<ScreenRect>,
+    pub(super) inline_text: Option<InlineTextEditor>,
+    pub(super) toolbar_layout: Option<ToolbarLayout>,
+    pub(super) subbar_layout: Option<SubBarLayout>,
+    pub(super) hovered_action: Option<ToolbarAction>,
+    pub(super) hovered_subbar: Option<SubBarItem>,
+    pub(super) hovered_slider: bool,
+    pub(super) hovered_text_index: Option<usize>,
+    pub(super) hovered_eraser_index: Option<usize>,
+    pub(super) hovered_inline_border: bool,
+    pub(super) hovered_font_trigger: bool,
+    pub(super) font_dropdown_open: bool,
+    pub(super) hovered_font_preset: Option<usize>,
+    pub(super) magnifier_rgb_mode: bool,
+    pub(super) size_hud: Option<(String, Instant)>,
+    pub(super) toast_message: Option<(String, Instant)>,
+    pub(super) committed_sel_cache: Option<CommittedSelectionCache>,
+    pub(super) draft_mosaic_cache: Option<DraftMosaicCache>,
     /// Tracks a just-committed single-click `Number` badge or 1-point `Mosaic` / `Pen` dot
     /// `(history_index, vx, vy, timestamp)` so a follow-up double-click targeting an
     /// existing `Text` annotation rolls back the accidental stamp cleanly.
@@ -1152,9 +849,10 @@ struct OverlayState {
 
 impl Drop for OverlayState {
     fn drop(&mut self) {
-        // Guarantee inline EDIT + GDI handles are freed and the fullscreen topmost window is
+        // Guarantee GPU swap chain/caches, inline editor, and fullscreen topmost window are
         // detached from GWLP_USERDATA and destroyed even if `GetMessageW` fails or exits early.
         let _ = self.inline_text.take();
+        self.release_gpu_resources();
         if !self.hwnd.is_null() {
             let hwnd = self.hwnd;
             self.hwnd = std::ptr::null_mut();
@@ -1172,11 +870,12 @@ impl Drop for OverlayState {
 
 impl OverlayState {
     fn new(capture: DesktopCapture) -> Result<Self, String> {
-        let vw = capture.virtual_bounds.width();
-        let vh = capture.virtual_bounds.height();
-        let frame_pixmap =
-            Pixmap::new(vw as u32, vh as u32).ok_or_else(|| "创建渲染帧缓冲失败".to_string())?;
-        let backbuffer = BackBuffer::new(vw, vh)?;
+        #[cfg(test)]
+        let frame_pixmap = Pixmap::new(
+            capture.virtual_bounds.width() as u32,
+            capture.virtual_bounds.height() as u32,
+        )
+        .ok_or_else(|| "创建渲染帧缓冲失败".to_string())?;
 
         let mut pt = POINT { x: 0, y: 0 };
         // SAFETY: Standard Win32 cursor query.
@@ -1195,8 +894,9 @@ impl OverlayState {
             hwnd: std::ptr::null_mut(),
             capture,
             stitched_view: None,
+            #[cfg(test)]
             frame_pixmap,
-            backbuffer,
+            gpu_renderer: None,
             mode: InteractionMode::Hover,
             cursor_x: pt.x,
             cursor_y: pt.y,
@@ -1217,6 +917,7 @@ impl OverlayState {
             history: AnnotationHistory::new(),
             selected_index: None,
             active_draft: None,
+            draft_rev: 0,
             rect_anchor_ann: (0.0, 0.0),
             inline_text: None,
             toolbar_layout: None,
@@ -1235,29 +936,6 @@ impl OverlayState {
             toast_message: None,
             committed_sel_cache: None,
             draft_mosaic_cache: None,
-            has_rendered_full: false,
-            full_redraw: true,
-            pending_dirty: DirtyRegion::new(),
-            #[cfg(test)]
-            last_rendered_dirty_local: None,
-            #[cfg(test)]
-            last_rendered_dirty_rects: Vec::new(),
-            prev_active_rect_raw: None,
-            prev_active_rect_dirty: None,
-            prev_toolbar_dirty: None,
-            prev_subbar_dirty: None,
-            prev_font_dropdown_dirty: None,
-            prev_tooltip_dirty: None,
-            prev_size_badge_dirty: None,
-            prev_magnifier_dirty: None,
-            prev_size_hud_dirty: None,
-            prev_toast_dirty: None,
-            prev_inline_text_dirty: None,
-            prev_cursor_preview_dirty: None,
-            prev_selected_ann_dirty: None,
-            prev_hover_text_dirty: None,
-            prev_hover_eraser_dirty: None,
-            prev_draft_dirty: None,
             last_single_click_stamp: None,
             dirty: true,
             pending_destroy: false,
@@ -1296,14 +974,17 @@ impl OverlayState {
         if vw <= 0 || vh <= 0 {
             return Err("目标显示器尺寸无效".to_string());
         }
+        #[cfg(test)]
         let mut dimmed_pixmap =
             Pixmap::new(vw as u32, vh as u32).ok_or_else(|| "分配长图背景画布失败".to_string())?;
+        #[cfg(test)]
         dimmed_pixmap.fill(Color::from_rgba8(18, 24, 38, 255));
         let base_pixmap = Pixmap::new(1, 1).ok_or_else(|| "分配占位画布失败".to_string())?;
 
         let capture = DesktopCapture {
             virtual_bounds: bounds,
             base_pixmap,
+            #[cfg(test)]
             dimmed_pixmap,
             monitors: vec![monitor],
             window_rects: Vec::new(),
@@ -1337,9 +1018,9 @@ impl OverlayState {
         let visible_img_h = (disp_h as f32) / view_scale;
         let max_scroll_y = ((img_h as f32) - visible_img_h).max(0.0);
 
+        #[cfg(test)]
         let frame_pixmap =
             Pixmap::new(vw as u32, vh as u32).ok_or_else(|| "创建渲染帧缓冲失败".to_string())?;
-        let backbuffer = BackBuffer::new(vw, vh)?;
 
         let mut pt = POINT { x: 0, y: 0 };
         unsafe {
@@ -1355,8 +1036,9 @@ impl OverlayState {
                 scroll_y: 0.0,
                 max_scroll_y,
             }),
+            #[cfg(test)]
             frame_pixmap,
-            backbuffer,
+            gpu_renderer: None,
             mode: InteractionMode::Ready,
             cursor_x: pt.x,
             cursor_y: pt.y,
@@ -1377,6 +1059,7 @@ impl OverlayState {
             history: AnnotationHistory::new(),
             selected_index: None,
             active_draft: None,
+            draft_rev: 0,
             rect_anchor_ann: (0.0, 0.0),
             inline_text: None,
             toolbar_layout: None,
@@ -1395,29 +1078,6 @@ impl OverlayState {
             toast_message: initial_toast.map(|m| (m, Instant::now() + Duration::from_millis(2600))),
             committed_sel_cache: None,
             draft_mosaic_cache: None,
-            has_rendered_full: false,
-            full_redraw: true,
-            pending_dirty: DirtyRegion::new(),
-            #[cfg(test)]
-            last_rendered_dirty_local: None,
-            #[cfg(test)]
-            last_rendered_dirty_rects: Vec::new(),
-            prev_active_rect_raw: None,
-            prev_active_rect_dirty: None,
-            prev_toolbar_dirty: None,
-            prev_subbar_dirty: None,
-            prev_font_dropdown_dirty: None,
-            prev_tooltip_dirty: None,
-            prev_size_badge_dirty: None,
-            prev_magnifier_dirty: None,
-            prev_size_hud_dirty: None,
-            prev_toast_dirty: None,
-            prev_inline_text_dirty: None,
-            prev_cursor_preview_dirty: None,
-            prev_selected_ann_dirty: None,
-            prev_hover_text_dirty: None,
-            prev_hover_eraser_dirty: None,
-            prev_draft_dirty: None,
             last_single_click_stamp: None,
             dirty: true,
             pending_destroy: false,
@@ -1427,13 +1087,66 @@ impl OverlayState {
         Ok(state)
     }
 
-    fn is_stitched_review(&self) -> bool {
+    /// Explicitly drops all GPU swap chain, bitmap cache, brush, and DirectWrite resources.
+    fn release_gpu_resources(&mut self) {
+        self.gpu_renderer = None;
+    }
+
+    /// Renders a GPU frame if `self.dirty` is set, recovering automatically once on `DeviceLost`.
+    fn render_gpu_if_needed(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        if let Err(err) = self.render_gpu_with_recovery(1) {
+            tracing::warn!(%err, "screenshot overlay GPU frame render failed");
+        }
+    }
+
+    /// Renders a frame through `OverlayGpuRenderer` with automatic one-shot rebuild on device loss.
+    fn render_gpu_with_recovery(&mut self, sync_interval: u32) -> Result<(), String> {
+        if self.hwnd.is_null() {
+            return Ok(());
+        }
+        if self.gpu_renderer.is_none() {
+            self.gpu_renderer = Some(OverlayGpuRenderer::new(self.hwnd, &self.capture)?);
+        }
+        let mut attempt = 0u8;
+        loop {
+            let Some(mut renderer) = self.gpu_renderer.take() else {
+                return Err("GPU 渲染器未就绪".to_string());
+            };
+            let res = renderer.render_frame(self, sync_interval);
+            match res {
+                Ok(()) => {
+                    self.gpu_renderer = Some(renderer);
+                    return Ok(());
+                }
+                Err(OverlayRenderError::DeviceLost(reason)) if attempt == 0 => {
+                    attempt += 1;
+                    tracing::warn!(%reason, "Overlay GPU device lost; rebuilding renderer and retrying once");
+                    drop(renderer);
+                    self.gpu_renderer = Some(OverlayGpuRenderer::new(self.hwnd, &self.capture)?);
+                }
+                Err(OverlayRenderError::DeviceLost(reason)) => {
+                    drop(renderer);
+                    return Err(format!("GPU 设备丢失且重建失败：{reason}"));
+                }
+                Err(OverlayRenderError::Other(msg)) => {
+                    self.gpu_renderer = Some(renderer);
+                    return Err(msg);
+                }
+            }
+        }
+    }
+
+    pub(super) fn is_stitched_review(&self) -> bool {
         self.stitched_view.is_some()
     }
 
     /// Converts virtual desktop cursor coordinates `(vx, vy)` into annotation coordinate space
     /// (virtual desktop pixels in normal capture; full-resolution image pixels in stitched review).
-    fn screen_to_ann_point(&self, vx: i32, vy: i32) -> (f32, f32) {
+    pub(super) fn screen_to_ann_point(&self, vx: i32, vy: i32) -> (f32, f32) {
         if let (Some(sv), Some(vp)) = (&self.stitched_view, self.selection) {
             (
                 (vx - vp.left) as f32 / sv.view_scale,
@@ -1461,7 +1174,7 @@ impl OverlayState {
         }
     }
 
-    fn ann_to_local_f32(&self, ax: f32, ay: f32) -> (f32, f32) {
+    pub(super) fn ann_to_local_f32(&self, ax: f32, ay: f32) -> (f32, f32) {
         let ox = self.capture.virtual_bounds.left as f32;
         let oy = self.capture.virtual_bounds.top as f32;
         if let (Some(sv), Some(vp)) = (&self.stitched_view, self.selection) {
@@ -1475,7 +1188,7 @@ impl OverlayState {
     }
 
     /// Clip rect in annotation coordinate space matching rendering bounds for text hit-testing & clamping.
-    fn annotation_clip_rect(&self) -> Option<ScreenRect> {
+    pub(super) fn annotation_clip_rect(&self) -> Option<ScreenRect> {
         if let Some(sv) = &self.stitched_view {
             Some(ScreenRect::new(
                 0,
@@ -1494,14 +1207,14 @@ impl OverlayState {
             .map(Annotation::tool)
     }
 
-    fn subbar_tool(&self) -> Option<AnnotationTool> {
+    pub(super) fn subbar_tool(&self) -> Option<AnnotationTool> {
         if self.inline_text.is_some() {
             return Some(AnnotationTool::Text);
         }
         self.active_tool.or_else(|| self.selected_annotation_tool())
     }
 
-    fn live_excluded_index(&self) -> Option<usize> {
+    pub(super) fn live_excluded_index(&self) -> Option<usize> {
         if let Some(idx) = self.inline_text.as_ref().and_then(|ed| ed.editing_index) {
             return Some(idx);
         }
@@ -1548,7 +1261,7 @@ impl OverlayState {
         }
     }
 
-    fn stitched_scroll_key(&self) -> Option<(u32, u32)> {
+    pub(super) fn stitched_scroll_key(&self) -> Option<(u32, u32)> {
         self.stitched_view
             .as_ref()
             .map(|sv| (norm_f32_bits(sv.scroll_y), norm_f32_bits(sv.view_scale)))
@@ -1837,11 +1550,11 @@ impl OverlayState {
         }
     }
 
-    fn current_color(&self) -> RgbaColor {
+    pub(super) fn current_color(&self) -> RgbaColor {
         ANNOTATION_PALETTE[self.color_idx.min(ANNOTATION_PALETTE.len() - 1)]
     }
 
-    fn active_monitor_for_selection(&self) -> MonitorInfo {
+    pub(super) fn active_monitor_for_selection(&self) -> MonitorInfo {
         let (x, y) = if let Some(sel) = self.selection {
             sel.center()
         } else {
@@ -1851,24 +1564,6 @@ impl OverlayState {
     }
 
     fn recompute_bars(&mut self) {
-        let old_tb = self.toolbar_layout.as_ref().map(|tb| tb.bar_rect);
-        let old_sb = self.subbar_layout.as_ref().map(|sb| sb.bar_rect);
-        let ox = self.capture.virtual_bounds.left;
-        let oy = self.capture.virtual_bounds.top;
-        if let Some(r) = old_tb {
-            self.prev_toolbar_dirty = Some(
-                self.prev_toolbar_dirty
-                    .unwrap_or_default()
-                    .union(r.offset_by(-ox, -oy).inflate(24)),
-            );
-        }
-        if let Some(r) = old_sb {
-            self.prev_subbar_dirty = Some(
-                self.prev_subbar_dirty
-                    .unwrap_or_default()
-                    .union(r.offset_by(-ox, -oy).inflate(30)),
-            );
-        }
         if let Some(sel) = self.selection
             && !matches!(
                 self.mode,
@@ -1897,7 +1592,7 @@ impl OverlayState {
     }
 
     /// Computes the floating font-size preset dropdown layout anchored to `SubBarKind::Text`'s `value_rect`.
-    fn font_dropdown_layout(&self) -> Option<(ScreenRect, Vec<(f32, ScreenRect)>)> {
+    pub(super) fn font_dropdown_layout(&self) -> Option<(ScreenRect, Vec<(f32, ScreenRect)>)> {
         if !self.font_dropdown_open || self.subbar_tool() != Some(AnnotationTool::Text) {
             return None;
         }
@@ -2045,7 +1740,7 @@ impl OverlayState {
                         SetCapture(self.hwnd);
                     }
                 }
-                self.request_redraw_virtual_rect(sb.bar_rect.inflate(30));
+                self.request_redraw();
                 return true;
             }
             if sb.bar_rect.contains(vx, vy) {
@@ -2192,7 +1887,7 @@ impl OverlayState {
         }
     }
 
-    fn clear_size_hud(&mut self) {
+    pub(super) fn clear_size_hud(&mut self) {
         self.size_hud = None;
         if !self.hwnd.is_null() {
             // SAFETY: Cleanly destroys the HUD timer when no longer needed.
@@ -2218,9 +1913,8 @@ impl OverlayState {
         }
     }
 
-    /// Recomputes layout/bounds, resets caret blink, syncs IME position, and queues only the
-    /// union of old & new inline editor dirty rectangles (never triggers a full-screen repaint).
-    fn refresh_inline_text_after_edit(&mut self, old_dirty: Option<ScreenRect>, relayout: bool) {
+    /// Recomputes layout/bounds, resets caret blink, syncs IME position, and schedules a GPU redraw.
+    fn refresh_inline_text_after_edit(&mut self, relayout: bool) {
         let mon = self.active_monitor_for_selection();
         let s = mon.scale();
         let selection = self.selection;
@@ -2233,16 +1927,7 @@ impl OverlayState {
         }
         self.reset_caret_blink();
         self.sync_ime_candidate_pos();
-        let new_dirty = self
-            .inline_text
-            .as_ref()
-            .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
-        let dirty = old_dirty
-            .unwrap_or_default()
-            .union(new_dirty.unwrap_or_default());
-        if !dirty.is_empty() {
-            self.request_redraw_virtual_rect(dirty);
-        }
+        self.request_redraw();
     }
 
     /// Updates the active canvas-native inline text editor's style and layout live when the user
@@ -2258,10 +1943,6 @@ impl OverlayState {
         let next_color = self.current_color();
         let selection = self.selection;
         let max_wrap_cap = self.max_inline_text_wrap_cap();
-        let old_dirty = self
-            .inline_text
-            .as_ref()
-            .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
 
         if let Some(ed) = &mut self.inline_text {
             ed.font_size = next_font_size;
@@ -2275,20 +1956,7 @@ impl OverlayState {
         self.update_inline_editor_ann_origin();
         self.reset_caret_blink();
         self.sync_ime_candidate_pos();
-        let new_dirty = self
-            .inline_text
-            .as_ref()
-            .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
-        let mut dirty = old_dirty.unwrap_or_default();
-        if let Some(nr) = new_dirty {
-            dirty = dirty.union(nr);
-        }
-        if let Some(sb) = &self.subbar_layout {
-            dirty = dirty.union(sb.bar_rect.inflate(24));
-        }
-        if !dirty.is_empty() {
-            self.request_redraw_virtual_rect(dirty);
-        }
+        self.request_redraw();
     }
 
     fn handle_inline_text_keydown(&mut self, vk: i32, ctrl: bool, shift: bool) -> bool {
@@ -2320,13 +1988,6 @@ impl OverlayState {
             self.adjust_text_font_size_by_step(-1);
             return true;
         }
-
-        let mon = self.active_monitor_for_selection();
-        let s = mon.scale();
-        let old_dirty = self
-            .inline_text
-            .as_ref()
-            .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
 
         let mut text_changed = false;
         let mut nav_or_sel_changed = false;
@@ -2453,7 +2114,7 @@ impl OverlayState {
         }
 
         if text_changed || nav_or_sel_changed {
-            self.refresh_inline_text_after_edit(old_dirty, text_changed);
+            self.refresh_inline_text_after_edit(text_changed);
         }
         true
     }
@@ -2465,12 +2126,6 @@ impl OverlayState {
         if ctrl_no_altgr || ch_u16 < 0x20 || ch_u16 == 0x7F {
             return true;
         }
-        let mon = self.active_monitor_for_selection();
-        let s = mon.scale();
-        let old_dirty = self
-            .inline_text
-            .as_ref()
-            .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
 
         let mut inserted = false;
         if let Some(ed) = &mut self.inline_text {
@@ -2493,7 +2148,7 @@ impl OverlayState {
             }
         }
         if inserted {
-            self.refresh_inline_text_after_edit(old_dirty, true);
+            self.refresh_inline_text_after_edit(true);
         }
         true
     }
@@ -2502,12 +2157,6 @@ impl OverlayState {
         if self.inline_text.is_none() {
             return;
         }
-        let mon = self.active_monitor_for_selection();
-        let s = mon.scale();
-        let old_dirty = self
-            .inline_text
-            .as_ref()
-            .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
 
         let mut result_str = None;
         let mut comp_update: Option<Option<ImePreedit>> = None;
@@ -2546,7 +2195,7 @@ impl OverlayState {
             }
         }
         if changed {
-            self.refresh_inline_text_after_edit(old_dirty, true);
+            self.refresh_inline_text_after_edit(true);
         } else {
             self.sync_ime_candidate_pos();
         }
@@ -2564,17 +2213,7 @@ impl OverlayState {
         if tool == AnnotationTool::Text && self.inline_text.is_some() {
             self.sync_inline_text_style();
             self.show_size_hud(self.tool_sizes.hud_label(tool, self.pen_kind));
-            if let Some(prev_hud) = self.prev_size_hud_dirty {
-                self.request_redraw_local_rect(prev_hud);
-            }
-            if let Some(cur_hud) = self.active_size_hud_dirty_local() {
-                self.request_redraw_local_rect(cur_hud);
-            }
-            if let Some(sb) = &self.subbar_layout {
-                let ox = self.capture.virtual_bounds.left;
-                let oy = self.capture.virtual_bounds.top;
-                self.request_redraw_local_rect(sb.bar_rect.offset_by(-ox, -oy).inflate(30));
-            }
+            self.request_redraw();
         } else {
             if self.selected_annotation_tool() == Some(tool) {
                 self.apply_selected_annotation_size(true);
@@ -2610,215 +2249,17 @@ impl OverlayState {
         }
     }
 
-    fn request_redraw_full(&mut self) {
+    fn request_redraw(&mut self) {
         self.dirty = true;
-        self.full_redraw = true;
-        self.pending_dirty.clear();
         if !self.hwnd.is_null() {
-            // SAFETY: Invalidates entire overlay client rect without background erase.
+            // SAFETY: Invalidates overlay client area without erasing background; GPU presents next frame.
             unsafe {
                 InvalidateRect(self.hwnd, std::ptr::null(), 0);
             }
         }
     }
 
-    fn request_redraw_local_rect(&mut self, local_rect: ScreenRect) {
-        let vw = self.capture.virtual_bounds.width();
-        let vh = self.capture.virtual_bounds.height();
-        let full = ScreenRect::new(0, 0, vw, vh);
-        let clipped = local_rect.clamp_to(full);
-        if clipped.is_empty() {
-            return;
-        }
-        self.dirty = true;
-        if !self.has_rendered_full || self.full_redraw {
-            self.full_redraw = true;
-            if !self.hwnd.is_null() {
-                unsafe {
-                    InvalidateRect(self.hwnd, std::ptr::null(), 0);
-                }
-            }
-            return;
-        }
-        self.pending_dirty.push(clipped);
-        if !self.hwnd.is_null() {
-            let rc = RECT {
-                left: clipped.left,
-                top: clipped.top,
-                right: clipped.right,
-                bottom: clipped.bottom,
-            };
-            // SAFETY: Invalidates only the minimal dirty client sub-rectangle without erasing background.
-            unsafe {
-                InvalidateRect(self.hwnd, &rc, 0);
-            }
-        }
-    }
-
-    /// Incrementally invalidates only `old XOR new` selection edge bands plus changed chrome
-    /// (size badge, toolbars, magnifier) during selection drag/move/resize.
-    fn request_redraw_selection_transition(&mut self, prev_sel: Option<ScreenRect>) {
-        if !self.has_rendered_full || self.full_redraw {
-            self.request_redraw_full();
-            return;
-        }
-        let ox = self.capture.virtual_bounds.left;
-        let oy = self.capture.virtual_bounds.top;
-        let mon = self.active_monitor_for_selection();
-        let s = mon.scale();
-        let pad = (12.0 * s).ceil() as i32;
-        let mut region = DirtyRegion::new();
-        let has_text = self
-            .history
-            .items()
-            .iter()
-            .any(|a| matches!(a, Annotation::Text { .. }));
-        match (prev_sel, self.selection) {
-            (Some(old_v), Some(new_v))
-                if !self.is_stitched_review()
-                    && !has_text
-                    && !old_v.intersect(new_v).is_empty() =>
-            {
-                region.push_rect_xor_bands(old_v.offset_by(-ox, -oy), new_v.offset_by(-ox, -oy), pad);
-            }
-            (old_opt, new_opt) => {
-                if let Some(old_v) = old_opt {
-                    region.push(old_v.offset_by(-ox, -oy).inflate((20.0 * s).round() as i32));
-                }
-                if let Some(new_v) = new_opt {
-                    region.push(new_v.offset_by(-ox, -oy).inflate((20.0 * s).round() as i32));
-                }
-            }
-        }
-        let cur_tb = self.toolbar_layout.as_ref().map(|tb| {
-            tb.bar_rect
-                .offset_by(-ox, -oy)
-                .inflate((22.0 * s).round() as i32)
-        });
-        let cur_sb = self.subbar_layout.as_ref().map(|sb| {
-            sb.bar_rect
-                .offset_by(-ox, -oy)
-                .inflate((30.0 * s).round() as i32)
-        });
-        let cur_badge = self
-            .selection
-            .map(|sel| self.compute_size_badge_rect(sel, mon).1)
-            .map(|r| r.offset_by(-ox, -oy).inflate((14.0 * s).round() as i32));
-        let cur_mag = self.active_magnifier_dirty_local();
-        for (prev_o, cur_o) in [
-            (self.prev_toolbar_dirty, cur_tb),
-            (self.prev_subbar_dirty, cur_sb),
-            (self.prev_size_badge_dirty, cur_badge),
-            (self.prev_magnifier_dirty, cur_mag),
-        ] {
-            if prev_o != cur_o {
-                if let Some(p) = prev_o {
-                    region.push(p);
-                }
-                if let Some(c) = cur_o {
-                    region.push(c);
-                }
-            }
-        }
-        for &r in region.rects() {
-            self.request_redraw_local_rect(r);
-        }
-    }
-
-    fn request_redraw_virtual_rect(&mut self, virtual_rect: ScreenRect) {
-        let ox = self.capture.virtual_bounds.left;
-        let oy = self.capture.virtual_bounds.top;
-        self.request_redraw_local_rect(virtual_rect.offset_by(-ox, -oy));
-    }
-
-    fn current_interaction_dirty_local(&self) -> ScreenRect {
-        let ox = self.capture.virtual_bounds.left;
-        let oy = self.capture.virtual_bounds.top;
-        let mon = self.active_monitor_for_selection();
-        let s = mon.scale();
-        let mut dirty = ScreenRect::default();
-
-        if let Some(sel) = self.selection {
-            dirty = dirty.union(sel.offset_by(-ox, -oy).inflate((20.0 * s).round() as i32));
-        }
-        if self.mode == InteractionMode::Hover {
-            dirty = dirty.union(
-                self.hover_snap_rect
-                    .offset_by(-ox, -oy)
-                    .inflate((12.0 * s).round() as i32),
-            );
-        }
-        if let Some(tb) = &self.toolbar_layout {
-            dirty = dirty.union(
-                tb.bar_rect
-                    .offset_by(-ox, -oy)
-                    .inflate((24.0 * s).round() as i32),
-            );
-        }
-        if let Some(sb) = &self.subbar_layout {
-            dirty = dirty.union(
-                sb.bar_rect
-                    .offset_by(-ox, -oy)
-                    .inflate((24.0 * s).round() as i32),
-            );
-        }
-        if let Some((menu_rect, _)) = self.font_dropdown_layout() {
-            dirty = dirty.union(
-                menu_rect
-                    .offset_by(-ox, -oy)
-                    .inflate((18.0 * s).round() as i32),
-            );
-        }
-        if let Some(ed) = &self.inline_text {
-            dirty = dirty.union(ed.chrome_dirty_rect(s, mon.bounds).offset_by(-ox, -oy));
-        }
-        if let Some(mag) = self.active_magnifier_dirty_local() {
-            dirty = dirty.union(mag);
-        }
-        if let Some(cp) = self.active_cursor_preview_dirty_local() {
-            dirty = dirty.union(cp);
-        }
-        if let Some(hud) = self.active_size_hud_dirty_local() {
-            dirty = dirty.union(hud);
-        }
-        for prev in [
-            self.prev_active_rect_dirty,
-            self.prev_toolbar_dirty,
-            self.prev_subbar_dirty,
-            self.prev_font_dropdown_dirty,
-            self.prev_tooltip_dirty,
-            self.prev_size_badge_dirty,
-            self.prev_magnifier_dirty,
-            self.prev_size_hud_dirty,
-            self.prev_toast_dirty,
-            self.prev_inline_text_dirty,
-            self.prev_cursor_preview_dirty,
-            self.prev_selected_ann_dirty,
-            self.prev_hover_text_dirty,
-            self.prev_hover_eraser_dirty,
-            self.prev_draft_dirty,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            dirty = dirty.union(prev);
-        }
-        dirty
-    }
-
-    fn request_redraw(&mut self) {
-        if !self.has_rendered_full || self.full_redraw {
-            self.request_redraw_full();
-            return;
-        }
-        let dirty = self.current_interaction_dirty_local();
-        if dirty.is_empty() {
-            self.request_redraw_full();
-        } else {
-            self.request_redraw_local_rect(dirty);
-        }
-    }
-
+    #[cfg(test)]
     fn active_magnifier_dirty_local(&self) -> Option<ScreenRect> {
         if !matches!(
             self.mode,
@@ -2849,59 +2290,7 @@ impl OverlayState {
         ))
     }
 
-    fn active_cursor_preview_dirty_local(&self) -> Option<ScreenRect> {
-        let tool = self.active_tool?;
-        let sel = self.selection?;
-        if !sel.contains(self.cursor_x, self.cursor_y) {
-            return None;
-        }
-        let s = self.active_monitor_for_selection().scale();
-        let r = match tool {
-            AnnotationTool::Mosaic
-                if matches!(
-                    self.mode,
-                    InteractionMode::Ready | InteractionMode::DrawingAnnotation
-                ) =>
-            {
-                (self.tool_sizes.mosaic_brush_radius(s) + 6.0 * s)
-                    .ceil()
-                    .max(10.0) as i32
-            }
-            AnnotationTool::Eraser
-                if self.eraser_mode == EraserMode::Brush
-                    && matches!(
-                        self.mode,
-                        InteractionMode::Ready | InteractionMode::DrawingAnnotation
-                    ) =>
-            {
-                (self.tool_sizes.eraser_radius(s) + 6.0 * s)
-                    .ceil()
-                    .max(10.0) as i32
-            }
-            AnnotationTool::Number
-                if self.mode == InteractionMode::Ready && self.inline_text.is_none() =>
-            {
-                (self.tool_sizes.badge_radius(s) + 6.0 * s).ceil().max(10.0) as i32
-            }
-            _ => return None,
-        };
-        let lx = self.cursor_x - self.capture.virtual_bounds.left;
-        let ly = self.cursor_y - self.capture.virtual_bounds.top;
-        Some(ScreenRect::new(lx - r, ly - r, lx + r, ly + r))
-    }
-
-    fn active_size_hud_dirty_local(&self) -> Option<ScreenRect> {
-        let (label, until) = self.size_hud.as_ref()?;
-        if Instant::now() >= *until {
-            return None;
-        }
-        Some(self.compute_size_hud_rect(label).1.offset_by(
-            -self.capture.virtual_bounds.left,
-            -self.capture.virtual_bounds.top,
-        ))
-    }
-
-    fn compute_size_hud_rect(&self, label: &str) -> (MonitorInfo, ScreenRect) {
+    pub(super) fn compute_size_hud_rect(&self, label: &str) -> (MonitorInfo, ScreenRect) {
         let mon = find_monitor_at(
             &self.capture.monitors,
             self.cursor_x,
@@ -3137,18 +2526,13 @@ impl OverlayState {
         let tx = editor.origin_x + TEXT_EDIT_MARGIN_X_PX;
         let ty = editor.origin_y + TEXT_EDIT_PAD_Y_PX;
         editor.ann_origin = self.screen_to_ann_point(tx, ty);
-        let dirty = editor.chrome_dirty_rect(s, mon.bounds);
         self.inline_text = Some(editor);
         self.hovered_inline_border = false;
         self.reset_caret_blink();
         self.set_ime_enabled(true);
         self.sync_ime_candidate_pos();
         self.recompute_bars();
-        if let Some(sb) = &self.subbar_layout {
-            self.request_redraw_virtual_rect(dirty.union(sb.bar_rect.inflate(24)));
-        } else {
-            self.request_redraw_virtual_rect(dirty);
-        }
+        self.request_redraw();
     }
 
     /// Resolves a left double-click cleanly regardless of which annotation tool is active:
@@ -3594,7 +2978,7 @@ impl OverlayState {
     }
 
     /// Reads the RGB color of the desktop capture at virtual desktop coordinate `(vx, vy)`.
-    fn sample_desktop_rgb(&self, vx: i32, vy: i32) -> (u8, u8, u8) {
+    pub(super) fn sample_desktop_rgb(&self, vx: i32, vy: i32) -> (u8, u8, u8) {
         let lx = (vx - self.capture.virtual_bounds.left)
             .clamp(0, (self.capture.base_pixmap.width() as i32) - 1) as usize;
         let ly = (vy - self.capture.virtual_bounds.top)
@@ -3604,7 +2988,7 @@ impl OverlayState {
         (data[idx], data[idx + 1], data[idx + 2])
     }
 
-    fn ensure_committed_selection_cache(&mut self, sel: ScreenRect) -> Option<usize> {
+    pub(super) fn ensure_committed_selection_cache(&mut self, sel: ScreenRect) -> Option<usize> {
         let target_key = self.current_selection_cache_key(sel);
         self.ensure_committed_selection_cache_for_key(sel, target_key)
     }
@@ -3743,7 +3127,7 @@ impl OverlayState {
     /// Incrementally advances the in-progress `Annotation::Mosaic` or `Annotation::Eraser`
     /// draft canvas by only the newly appended stroke segment(s).
     /// Returns the frame-local dirty rectangle modified, if any.
-    fn advance_draft_mosaic_cache(&mut self, sel: ScreenRect) -> Option<ScreenRect> {
+    pub(super) fn advance_draft_mosaic_cache(&mut self, sel: ScreenRect) -> Option<ScreenRect> {
         let (kind, brush_radius, points) = match &self.active_draft {
             Some(Annotation::Mosaic {
                 mode,
@@ -3914,7 +3298,7 @@ impl OverlayState {
         }
     }
 
-    fn annotation_dirty_rect_local(&self, ann: &Annotation) -> Option<ScreenRect> {
+    pub(super) fn annotation_dirty_rect_local(&self, ann: &Annotation) -> Option<ScreenRect> {
         let ox = self.capture.virtual_bounds.left;
         let oy = self.capture.virtual_bounds.top;
         let s = self.active_monitor_for_selection().scale();
@@ -4065,7 +3449,7 @@ impl OverlayState {
         .filter(|r| !r.is_empty() && (ox != i32::MIN || oy != i32::MIN))
     }
 
-    fn compute_size_badge_rect(&self, sel: ScreenRect, mon: MonitorInfo) -> (String, ScreenRect) {
+    pub(super) fn compute_size_badge_rect(&self, sel: ScreenRect, mon: MonitorInfo) -> (String, ScreenRect) {
         let s = mon.scale();
         let font_px = (12.0 * s).round() as i32;
         let label = if let Some(sv) = &self.stitched_view {
@@ -4100,7 +3484,7 @@ impl OverlayState {
         (label, ScreenRect::new(bx, by, bx + badge_w, by + badge_h))
     }
 
-    fn compute_tooltip_rect(&self, text: &str, anchor: ScreenRect, scale: f32) -> ScreenRect {
+    pub(super) fn compute_tooltip_rect(&self, text: &str, anchor: ScreenRect, scale: f32) -> ScreenRect {
         let mon = find_monitor_at(
             &self.capture.monitors,
             anchor.left,
@@ -4141,7 +3525,7 @@ impl OverlayState {
         ScreenRect::new(left, top, left + w, top + h)
     }
 
-    fn compute_toast_rect(&self, msg: &str) -> ScreenRect {
+    pub(super) fn compute_toast_rect(&self, msg: &str) -> ScreenRect {
         let mon = self.active_monitor_for_selection();
         let s = mon.scale();
         let font_px = (12.5 * s).round() as i32;
@@ -4168,59 +3552,9 @@ impl OverlayState {
         ScreenRect::new(left, top, left + w, top + h)
     }
 
-    /// Expands `dirty_region` to a fixed point so no translucent floating overlay (shadow, tooltip,
-    /// HUD, inline editor chrome, selection overlay, resize handles) is ever half-redrawn or
-    /// double-alpha-blended across frames — while keeping unrelated distant rects strictly separate.
-    fn expand_dirty_region_for_overlays(
-        dirty_region: &mut DirtyRegion,
-        full_local: ScreenRect,
-        overlay_rects: &[ScreenRect],
-    ) {
-        dirty_region.clamp_all(full_local);
-        let mut changed = true;
-        let mut guard = 0usize;
-        while changed && guard < 8 {
-            changed = false;
-            guard += 1;
-            for &r in overlay_rects {
-                let cr = r.clamp_to(full_local);
-                if !cr.is_empty() && dirty_region.intersects(cr) && !dirty_region.contains(cr) {
-                    dirty_region.push(cr);
-                    changed = true;
-                }
-            }
-        }
-        dirty_region.clamp_all(full_local);
-    }
-
-    #[cfg(test)]
-    fn expand_dirty_for_overlays(
-        dirty_local: ScreenRect,
-        full_local: ScreenRect,
-        overlay_rects: &[ScreenRect],
-    ) -> ScreenRect {
-        let mut expanded = dirty_local.clamp_to(full_local);
-        let mut changed = true;
-        let mut guard = 0usize;
-        while changed && guard < 8 {
-            changed = false;
-            guard += 1;
-            for &r in overlay_rects {
-                if !r.is_empty() && !expanded.intersect(r).is_empty() {
-                    let next = expanded.union(r).clamp_to(full_local);
-                    if next != expanded {
-                        expanded = next;
-                        changed = true;
-                    }
-                }
-            }
-        }
-        expanded
-    }
-
     /// Returns active `TextTransformHint` and unioned preview dirty bounds while dragging a
     /// `TextCorner` handle so rendering stays in zero-GDI `Transform` mode until mouse release.
-    fn active_text_transform_hint(
+    pub(super) fn active_text_transform_hint(
         &self,
         ann_idx: usize,
         ann: &Annotation,
@@ -4292,7 +3626,470 @@ impl OverlayState {
 
     #[cfg(test)]
     fn render_frame(&mut self) {
-        self.render_frame_with_paint_rect(None);
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let vw = self.capture.virtual_bounds.width();
+        let vh = self.capture.virtual_bounds.height();
+        let full_local = ScreenRect::new(0, 0, vw, vh);
+        let mon = self.active_monitor_for_selection();
+        let s = mon.scale();
+
+        let active_rect = match self.mode {
+            InteractionMode::Hover => Some(self.hover_snap_rect),
+            _ => self.selection,
+        };
+        let active_toast_msg = self
+            .toast_message
+            .as_ref()
+            .and_then(|(msg, until)| (Instant::now() < *until).then(|| msg.clone()));
+        if active_toast_msg.is_none() {
+            self.toast_message = None;
+        }
+
+        // 1. Clean full-frame dimmed backdrop (matches GPU full-frame composition with zero ghosting).
+        self.frame_pixmap
+            .data_mut()
+            .copy_from_slice(self.capture.dimmed_pixmap.data());
+
+        // 2. Highlighted selection or hover window-snap rect.
+        if let Some(sel) = active_rect {
+            let local = sel.offset_by(-ox, -oy).clamp_to(full_local);
+            if !local.is_empty() {
+                if self.selection.is_some() && !matches!(self.mode, InteractionMode::Hover) {
+                    let is_pixel_draft = matches!(
+                        self.active_draft,
+                        Some(Annotation::Mosaic { .. } | Annotation::Eraser { .. })
+                    );
+                    let can_direct_blit_base = !self.is_stitched_review()
+                        && self.history.items().is_empty()
+                        && self.active_draft.is_none()
+                        && self.inline_text.is_none();
+
+                    if can_direct_blit_base {
+                        self.draft_mosaic_cache = None;
+                        self.committed_sel_cache = None;
+                        blit_pixmap_rect(
+                            &self.capture.base_pixmap,
+                            0,
+                            0,
+                            &mut self.frame_pixmap,
+                            local,
+                        );
+                    } else if is_pixel_draft {
+                        let _ = self.advance_draft_mosaic_cache(sel);
+                        if let Some(dc) = &self.draft_mosaic_cache {
+                            if let Some(sv) = &self.stitched_view {
+                                let dst_data = self.frame_pixmap.data_mut();
+                                let dst_w = vw as usize;
+                                let slice_data = dc.draft_pixmap.data();
+                                let sw = dc.draft_pixmap.width() as usize;
+                                let sh = dc.draft_pixmap.height() as usize;
+                                let frac_y = sv.scroll_y - (dc.origin_y as f32);
+                                let inv_s = 1.0 / sv.view_scale;
+                                for y in local.top..local.bottom {
+                                    let dy = y - local.top;
+                                    let sy = (((dy as f32) * inv_s + frac_y).round() as isize)
+                                        .clamp(0, (sh - 1) as isize)
+                                        as usize;
+                                    let s_row = sy * sw;
+                                    let d_row = y as usize * dst_w;
+                                    for x in local.left..local.right {
+                                        let dx = x - local.left;
+                                        let sx = (((dx as f32) * inv_s).round() as isize)
+                                            .clamp(0, (sw - 1) as isize)
+                                            as usize;
+                                        let si = (s_row + sx) * 4;
+                                        let di = (d_row + x as usize) * 4;
+                                        dst_data[di..di + 4]
+                                            .copy_from_slice(&slice_data[si..si + 4]);
+                                    }
+                                }
+                            } else {
+                                blit_pixmap_rect(
+                                    &dc.draft_pixmap,
+                                    local.left,
+                                    local.top,
+                                    &mut self.frame_pixmap,
+                                    local,
+                                );
+                            }
+                        }
+                    } else {
+                        self.draft_mosaic_cache = None;
+                        let _ = self.ensure_committed_selection_cache(sel);
+                        if let Some(cache) = &self.committed_sel_cache {
+                            blit_pixmap_rect(
+                                &cache.pixmap,
+                                cache.local_rect.left,
+                                cache.local_rect.top,
+                                &mut self.frame_pixmap,
+                                local,
+                            );
+                        }
+                    }
+
+                    // Stitched review scrollbar thumb.
+                    if let Some(sv) = &self.stitched_view
+                        && sv.max_scroll_y > 0.5
+                    {
+                        let track_w = (6.0 * s).round().max(4.0);
+                        let track_pad = (4.0 * s).round();
+                        let track_h = (local.height() as f32 - track_pad * 2.0).max(24.0);
+                        let visible_frac = ((local.height() as f32 / sv.view_scale)
+                            / (sv.pixmap.height() as f32))
+                            .clamp(0.08, 1.0);
+                        let thumb_h = (track_h * visible_frac).max(28.0 * s).min(track_h);
+                        let progress = (sv.scroll_y / sv.max_scroll_y).clamp(0.0, 1.0);
+                        let thumb_y = local.top as f32 + track_pad + (track_h - thumb_h) * progress;
+                        let thumb_x = local.right as f32 - track_pad - track_w;
+                        fill_rounded_rect(
+                            &mut self.frame_pixmap,
+                            thumb_x,
+                            thumb_y,
+                            track_w,
+                            thumb_h,
+                            track_w * 0.5,
+                            Color::from_rgba8(15, 23, 42, 130),
+                        );
+                    }
+
+                    if let Some((dst_local, live_pm)) = self.render_live_ann_to_pixmap(sel) {
+                        alpha_blit_pixmap_rect(
+                            &live_pm,
+                            dst_local.left,
+                            dst_local.top,
+                            &mut self.frame_pixmap,
+                            local,
+                        );
+                    }
+
+                    self.render_hovered_text_hint();
+                    self.render_hovered_eraser_hint();
+                    self.render_selected_annotation_overlay(sel);
+                } else {
+                    blit_pixmap_rect(
+                        &self.capture.base_pixmap,
+                        0,
+                        0,
+                        &mut self.frame_pixmap,
+                        local,
+                    );
+                }
+
+                // Crisp 1px thin black selection border (#000000).
+                let border_w = (1.0 * s).max(1.0);
+                let mut border_paint = Paint::default();
+                border_paint.set_color(Color::from_rgba8(0, 0, 0, 255));
+                border_paint.anti_alias = false;
+                if let Some(rect) = tiny_skia::Rect::from_xywh(
+                    local.left as f32 + 0.5,
+                    local.top as f32 + 0.5,
+                    (local.width() as f32 - 1.0).max(1.0),
+                    (local.height() as f32 - 1.0).max(1.0),
+                ) {
+                    let path = PathBuilder::from_rect(rect);
+                    let stroke = Stroke {
+                        width: border_w,
+                        ..Stroke::default()
+                    };
+                    self.frame_pixmap.stroke_path(
+                        &path,
+                        &border_paint,
+                        &stroke,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+
+                // 8-direction white/black-bordered handles.
+                if !self.is_stitched_review()
+                    && self.selection.is_some()
+                    && !matches!(
+                        self.mode,
+                        InteractionMode::Hover | InteractionMode::DraggingSelection { .. }
+                    )
+                {
+                    let stroke_w = (1.25 * s).max(1.0);
+                    let shadow_color = Color::from_rgba8(15, 23, 42, 42);
+                    let border_color = Color::from_rgba8(0, 0, 0, 255);
+                    for handle in ResizeHandle::ALL {
+                        let (hx, hy) = handle.anchor_point(sel);
+                        let lx = hx - ox;
+                        let ly = hy - oy;
+                        let (hw, hh, hr) = match handle {
+                            ResizeHandle::North | ResizeHandle::South => {
+                                (10.0 * s, 3.0 * s, 1.5 * s)
+                            }
+                            ResizeHandle::East | ResizeHandle::West => (3.0 * s, 10.0 * s, 1.5 * s),
+                            ResizeHandle::NorthWest
+                            | ResizeHandle::NorthEast
+                            | ResizeHandle::SouthEast
+                            | ResizeHandle::SouthWest => (6.0 * s, 6.0 * s, 1.5 * s),
+                        };
+                        let hx0 = lx as f32 - hw * 0.5;
+                        let hy0 = ly as f32 - hh * 0.5;
+                        fill_rounded_rect(
+                            &mut self.frame_pixmap,
+                            hx0 - 0.4 * s,
+                            hy0 + 0.75 * s,
+                            hw + 0.8 * s,
+                            hh + 0.8 * s,
+                            hr + 0.4 * s,
+                            shadow_color,
+                        );
+                        fill_rounded_rect(
+                            &mut self.frame_pixmap,
+                            hx0,
+                            hy0,
+                            hw,
+                            hh,
+                            hr,
+                            Color::WHITE,
+                        );
+                        stroke_rounded_rect(
+                            &mut self.frame_pixmap,
+                            hx0,
+                            hy0,
+                            hw,
+                            hh,
+                            hr,
+                            stroke_w,
+                            border_color,
+                        );
+                    }
+                }
+
+                self.render_size_badge(sel, mon);
+            }
+        }
+
+        self.render_inline_text_chrome(mon);
+        self.render_cursor_tool_preview();
+        self.render_toolbar();
+        self.render_subbar();
+        self.render_font_dropdown();
+        if matches!(
+            self.mode,
+            InteractionMode::Hover
+                | InteractionMode::DraggingSelection { .. }
+                | InteractionMode::ResizingSelection { .. }
+        ) {
+            self.render_magnifier();
+        }
+        self.render_size_hud();
+        if let Some(msg) = active_toast_msg {
+            self.render_toast(msg);
+        }
+    }
+
+    /// Renders only the live excluded annotation (being dragged/resized/scaled) and/or any active
+    /// non-pixel draft (`Shape` / `Arrow` / `Pen`) into a tightly bounded transparent `Pixmap`.
+    /// Shared directly by `OverlayGpuRenderer` and unit-test software rendering.
+    pub(super) fn render_live_ann_to_pixmap(&self, sel: ScreenRect) -> Option<(ScreenRect, Pixmap)> {
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let vw = self.capture.virtual_bounds.width();
+        let vh = self.capture.virtual_bounds.height();
+        let local = sel
+            .offset_by(-ox, -oy)
+            .clamp_to(ScreenRect::new(0, 0, vw, vh));
+        if local.is_empty() {
+            return None;
+        }
+
+        let ex_opt = self
+            .live_excluded_index()
+            .filter(|&i| self.inline_text.as_ref().and_then(|ed| ed.editing_index) != Some(i))
+            .and_then(|idx| self.history.items().get(idx).map(|ann| (idx, ann)));
+        let draft_opt = self
+            .active_draft
+            .as_ref()
+            .filter(|d| !matches!(d, Annotation::Mosaic { .. } | Annotation::Eraser { .. }));
+
+        if ex_opt.is_none() && draft_opt.is_none() {
+            return None;
+        }
+
+        let mut bbox = ScreenRect::default();
+        if let Some((idx, ann)) = ex_opt {
+            if let Some(d) = self.annotation_dirty_rect_local(ann) {
+                bbox = bbox.union(d);
+            }
+            if let Some((_, pd)) = self.active_text_transform_hint(idx, ann) {
+                bbox = bbox.union(pd);
+            }
+        }
+        if let Some(draft) = draft_opt
+            && let Some(d) = self.annotation_dirty_rect_local(draft)
+        {
+            bbox = bbox.union(d);
+        }
+        let dst_local = bbox.clamp_to(local);
+        if dst_local.is_empty() {
+            return None;
+        }
+
+        let mut out = Pixmap::new(dst_local.width() as u32, dst_local.height() as u32)?;
+        if let Some(sv) = &self.stitched_view {
+            let vis_y0 = (sv.scroll_y.floor() as i32)
+                .clamp(0, (sv.pixmap.height() as i32 - 1).max(0));
+            let img_w = sv.pixmap.width();
+            let vis_h = (((local.height() as f32 / sv.view_scale).ceil() as i32 + 1)
+                .min(sv.pixmap.height() as i32 - vis_y0))
+            .max(1) as u32;
+            let mut live_layer = Pixmap::new(img_w, vis_h)?;
+            if let Some((idx, ann)) = ex_opt {
+                let thint = self
+                    .active_text_transform_hint(idx, ann)
+                    .filter(|_| self.selected_index == Some(idx))
+                    .map(|(h, _)| h);
+                let tq = if thint.is_some() {
+                    PaintQuality::Transform
+                } else {
+                    PaintQuality::Exact
+                };
+                render_annotation_with_quality(&mut live_layer, None, ann, 0, vis_y0, None, tq, thint);
+            }
+            if let Some(draft) = draft_opt {
+                render_annotation(&mut live_layer, draft, 0, vis_y0, None);
+            }
+            let frac_y = sv.scroll_y - (vis_y0 as f32);
+            let inv_s = 1.0 / sv.view_scale;
+            let src = live_layer.data();
+            let sw = img_w as usize;
+            let sh = vis_h as usize;
+            let dst = out.data_mut();
+            let out_w = dst_local.width() as usize;
+            for y in dst_local.top..dst_local.bottom {
+                let dy = y - local.top;
+                let sy = (((dy as f32) * inv_s + frac_y).round() as isize)
+                    .clamp(0, (sh - 1) as isize) as usize;
+                for x in dst_local.left..dst_local.right {
+                    let dx = x - local.left;
+                    let sx = (((dx as f32) * inv_s).round() as isize).clamp(0, (sw - 1) as isize)
+                        as usize;
+                    let si = (sy * sw + sx) * 4;
+                    let di = ((y - dst_local.top) as usize * out_w + (x - dst_local.left) as usize)
+                        * 4;
+                    dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                }
+            }
+        } else {
+            let origin_x = ox + dst_local.left;
+            let origin_y = oy + dst_local.top;
+            if let Some((idx, ann)) = ex_opt {
+                let thint = self
+                    .active_text_transform_hint(idx, ann)
+                    .filter(|_| self.selected_index == Some(idx))
+                    .map(|(h, _)| h);
+                let tq = if thint.is_some() {
+                    PaintQuality::Transform
+                } else {
+                    PaintQuality::Exact
+                };
+                render_annotation_with_quality(
+                    &mut out,
+                    None,
+                    ann,
+                    origin_x,
+                    origin_y,
+                    Some(sel),
+                    tq,
+                    thint,
+                );
+            }
+            if let Some(draft) = draft_opt {
+                render_annotation(&mut out, draft, origin_x, origin_y, Some(sel));
+            }
+        }
+        Some((dst_local, out))
+    }
+
+    /// Rasterizes the active `InlineTextEditor` text body (including bold/italic/color/outline
+    /// halo or soft drop shadow for very light text) into a tiny premultiplied `Pixmap` for GPU
+    /// texture caching with exact WYSIWYG parity against committed `Annotation::Text`.
+    pub(super) fn render_inline_text_body_to_pixmap(&self) -> Option<(ScreenRect, Pixmap)> {
+        let ed = self.inline_text.as_ref()?;
+        let inner_h = ed.inner_viewport_height();
+        let scroll_y = ed.vertical_scroll_y();
+        let overflows = ed.layout.content_size().1 > inner_h;
+        let visible_text = inline_visible_text(ed, scroll_y, inner_h, overflows);
+        if visible_text.is_empty() {
+            return None;
+        }
+        let fpx = ed.font_px();
+        let pad = if fpx >= 30 { 4 } else { 3 };
+        let pm_w = (ed.width + pad * 2).max(1) as u32;
+        let pm_h = (inner_h + pad * 2).max(1) as u32;
+        let mut pixmap = Pixmap::new(pm_w, pm_h)?;
+
+        let outline_opt = if ed.outline {
+            let halo_r = if fpx >= 30 { 2 } else { 1 };
+            let halo_color = if ed.color.is_very_light() {
+                TextColor {
+                    r: 15,
+                    g: 23,
+                    b: 42,
+                    a: 235,
+                }
+            } else {
+                TextColor {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 240,
+                }
+            };
+            Some((halo_color, halo_r))
+        } else if ed.color.is_very_light() {
+            draw_edit_text_onto_pixmap_styled(
+                &mut pixmap,
+                &visible_text,
+                pad + 1,
+                pad + 1,
+                fpx,
+                ed.bold,
+                ed.italic,
+                TextColor {
+                    r: 15,
+                    g: 23,
+                    b: 42,
+                    a: 185,
+                },
+                None,
+                None,
+            );
+            None
+        } else {
+            None
+        };
+        draw_edit_text_onto_pixmap_styled(
+            &mut pixmap,
+            &visible_text,
+            pad,
+            pad,
+            fpx,
+            ed.bold,
+            ed.italic,
+            ed.color.to_text_color(),
+            outline_opt,
+            None,
+        );
+
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let dst_local = ScreenRect::new(
+            ed.origin_x + TEXT_EDIT_MARGIN_X_PX - ox - pad,
+            ed.origin_y + TEXT_EDIT_PAD_Y_PX - oy - pad,
+            ed.origin_x + TEXT_EDIT_MARGIN_X_PX - ox - pad + pm_w as i32,
+            ed.origin_y + TEXT_EDIT_PAD_Y_PX - oy - pad + pm_h as i32,
+        );
+        Some((dst_local, pixmap))
     }
 
     /// Places a new auto-incrementing number badge and records a single-click stamp so a
@@ -4349,795 +4146,13 @@ impl OverlayState {
         false
     }
 
-    #[cfg(test)]
-    fn render_frame_with_paint_rect(
-        &mut self,
-        paint_rect_local: Option<ScreenRect>,
-    ) -> Option<ScreenRect> {
-        self.render_frame_with_paint_region(paint_rect_local)
-            .and_then(|r| r.bounding_box())
-    }
-
-    fn render_frame_with_paint_region(
-        &mut self,
-        paint_rect_local: Option<ScreenRect>,
-    ) -> Option<DirtyRegion> {
-        if !self.dirty {
-            return None;
-        }
-        self.dirty = false;
-
-        let ox = self.capture.virtual_bounds.left;
-        let oy = self.capture.virtual_bounds.top;
-        let vw = self.capture.virtual_bounds.width();
-        let vh = self.capture.virtual_bounds.height();
-        let full_local = ScreenRect::new(0, 0, vw, vh);
-        let mon = self.active_monitor_for_selection();
-        let s = mon.scale();
-
-        let do_full = !self.has_rendered_full || self.full_redraw;
-        self.full_redraw = false;
-
-        let active_rect = match self.mode {
-            InteractionMode::Hover => Some(self.hover_snap_rect),
-            _ => self.selection,
-        };
-        let cur_active_rect_raw = active_rect.map(|r| r.offset_by(-ox, -oy));
-
-        // Precompute overlay dirty bounds (frame-local) for fixed-point dirty expansion.
-        let cur_active_rect_dirty =
-            cur_active_rect_raw.map(|r| r.inflate((20.0 * s).round() as i32));
-        let cur_tb_dirty = self.toolbar_layout.as_ref().map(|tb| {
-            tb.bar_rect
-                .offset_by(-ox, -oy)
-                .inflate((22.0 * s).round() as i32)
-        });
-        let cur_sb_dirty = self.subbar_layout.as_ref().map(|sb| {
-            sb.bar_rect
-                .offset_by(-ox, -oy)
-                .inflate((30.0 * s).round() as i32)
-        });
-        let cur_font_dropdown_dirty = self
-            .font_dropdown_layout()
-            .map(|(r, _)| r.offset_by(-ox, -oy).inflate((18.0 * s).round() as i32));
-        let cur_tooltip_dirty = self
-            .toolbar_layout
-            .as_ref()
-            .zip(self.hovered_action)
-            .and_then(|(tb, act)| {
-                tb.buttons
-                    .iter()
-                    .find(|b| b.action == act)
-                    .map(|b| self.compute_tooltip_rect(act.tooltip(), b.rect, tb.scale))
-            })
-            .map(|r| r.offset_by(-ox, -oy).inflate((14.0 * s).round() as i32));
-        let cur_size_badge_dirty = active_rect
-            .map(|sel| self.compute_size_badge_rect(sel, mon).1)
-            .map(|r| r.offset_by(-ox, -oy).inflate((14.0 * s).round() as i32));
-        let cur_inline_dirty = self
-            .inline_text
-            .as_ref()
-            .map(|ed| ed.chrome_dirty_rect(s, mon.bounds).offset_by(-ox, -oy));
-        let cur_mag_dirty = self.active_magnifier_dirty_local();
-        let cur_cursor_dirty = self.active_cursor_preview_dirty_local();
-        let cur_hud_dirty = self.active_size_hud_dirty_local();
-        let active_toast_msg = self
-            .toast_message
-            .as_ref()
-            .and_then(|(msg, until)| (Instant::now() < *until).then(|| msg.clone()));
-        if active_toast_msg.is_none() {
-            self.toast_message = None;
-        }
-        let cur_toast_dirty = active_toast_msg.as_ref().map(|msg| {
-            self.compute_toast_rect(msg)
-                .offset_by(-ox, -oy)
-                .inflate((18.0 * s).round() as i32)
-        });
-        let (sel_transform_hint, cur_sel_ann_dirty) = if let Some(idx) = self.selected_index
-            && let Some(ann) = self.history.items().get(idx)
-        {
-            let base_d = self.annotation_dirty_rect_local(ann);
-            if let Some((hint, preview_d)) = self.active_text_transform_hint(idx, ann) {
-                (Some(hint), Some(base_d.unwrap_or_default().union(preview_d)))
-            } else {
-                (None, base_d)
-            }
-        } else {
-            (None, None)
-        };
-        let cur_hover_text_dirty = self
-            .hovered_text_index
-            .filter(|&idx| {
-                Some(idx) != self.selected_index
-                    && self.inline_text.as_ref().and_then(|ed| ed.editing_index) != Some(idx)
-            })
-            .and_then(|idx| self.history.items().get(idx))
-            .and_then(|ann| self.annotation_dirty_rect_local(ann));
-        let cur_hover_eraser_dirty = self
-            .hovered_eraser_index
-            .filter(|_| {
-                self.active_tool == Some(AnnotationTool::Eraser)
-                    && self.eraser_mode == EraserMode::Object
-            })
-            .and_then(|idx| self.history.items().get(idx))
-            .and_then(|ann| self.annotation_dirty_rect_local(ann));
-        let cur_draft_dirty = match &self.active_draft {
-            Some(Annotation::Mosaic { .. } | Annotation::Eraser { .. }) => None, // Tracked per-segment via DraftMosaicCache
-            Some(ann) => self.annotation_dirty_rect_local(ann),
-            None => None,
-        };
-
-        let mut dirty_region = if do_full {
-            let mut r = DirtyRegion::new();
-            r.push(full_local);
-            self.pending_dirty.clear();
-            r
-        } else {
-            let mut region = std::mem::take(&mut self.pending_dirty);
-            // Ignore Windows' coarse bounding-box `ps.rcPaint` when we already have exact
-            // multi-rect damage queued from `request_redraw_local_rect`.
-            if region.is_empty()
-                && let Some(pr) = paint_rect_local
-            {
-                region.push(pr);
-            }
-            // Incremental `old XOR new` edge-band update when selection resizes or translates.
-            if self.prev_active_rect_raw != cur_active_rect_raw {
-                let has_text = self
-                    .history
-                    .items()
-                    .iter()
-                    .any(|a| matches!(a, Annotation::Text { .. }));
-                match (self.prev_active_rect_raw, cur_active_rect_raw) {
-                    (Some(old_r), Some(new_r))
-                        if !self.is_stitched_review()
-                            && !has_text
-                            && !old_r.intersect(new_r).is_empty() =>
-                    {
-                        region.push_rect_xor_bands(old_r, new_r, (12.0 * s).ceil() as i32);
-                    }
-                    _ => {
-                        if let Some(prev) = self.prev_active_rect_dirty {
-                            region.push(prev);
-                        }
-                        if let Some(cur) = cur_active_rect_dirty {
-                            region.push(cur);
-                        }
-                    }
-                }
-            }
-            for (prev_opt, cur_opt) in [
-                (self.prev_toolbar_dirty, cur_tb_dirty),
-                (self.prev_subbar_dirty, cur_sb_dirty),
-                (self.prev_font_dropdown_dirty, cur_font_dropdown_dirty),
-                (self.prev_tooltip_dirty, cur_tooltip_dirty),
-                (self.prev_size_badge_dirty, cur_size_badge_dirty),
-                (self.prev_magnifier_dirty, cur_mag_dirty),
-                (self.prev_size_hud_dirty, cur_hud_dirty),
-                (self.prev_toast_dirty, cur_toast_dirty),
-                (self.prev_inline_text_dirty, cur_inline_dirty),
-                (self.prev_cursor_preview_dirty, cur_cursor_dirty),
-                (self.prev_selected_ann_dirty, cur_sel_ann_dirty),
-                (self.prev_hover_text_dirty, cur_hover_text_dirty),
-                (self.prev_hover_eraser_dirty, cur_hover_eraser_dirty),
-                (self.prev_draft_dirty, cur_draft_dirty),
-            ] {
-                if prev_opt != cur_opt {
-                    if let Some(prev) = prev_opt {
-                        region.push(prev);
-                    }
-                    if let Some(cur) = cur_opt {
-                        region.push(cur);
-                    }
-                } else if let Some(prev) = prev_opt
-                    && (region.is_empty() || region.intersects(prev))
-                {
-                    region.push(prev);
-                }
-            }
-            if region.is_empty() {
-                let fallback = self.current_interaction_dirty_local();
-                if !fallback.is_empty() {
-                    region.push(fallback);
-                } else {
-                    region.push(full_local);
-                }
-            }
-            region
-        };
-
-        // Collect all active overlay rectangles to avoid half-restoring translucent shadows/badges
-        // while keeping unrelated distant dirty rects completely separate.
-        if !do_full {
-            let mut overlay_rects: Vec<ScreenRect> = Vec::with_capacity(22);
-            for r in [
-                cur_tb_dirty,
-                cur_sb_dirty,
-                cur_font_dropdown_dirty,
-                cur_tooltip_dirty,
-                cur_size_badge_dirty,
-                cur_inline_dirty,
-                cur_mag_dirty,
-                cur_cursor_dirty,
-                cur_hud_dirty,
-                cur_toast_dirty,
-                cur_sel_ann_dirty,
-                cur_hover_text_dirty,
-                cur_hover_eraser_dirty,
-                cur_draft_dirty,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                overlay_rects.push(r);
-            }
-            if !self.is_stitched_review()
-                && let Some(sel) = self.selection
-                && !matches!(
-                    self.mode,
-                    InteractionMode::Hover | InteractionMode::DraggingSelection { .. }
-                )
-            {
-                let hpad = (8.0 * s).ceil() as i32;
-                for handle in ResizeHandle::ALL {
-                    let (hx, hy) = handle.anchor_point(sel);
-                    let lx = hx - ox;
-                    let ly = hy - oy;
-                    overlay_rects.push(ScreenRect::new(lx - hpad, ly - hpad, lx + hpad, ly + hpad));
-                }
-            }
-            Self::expand_dirty_region_for_overlays(&mut dirty_region, full_local, &overlay_rects);
-        }
-
-        dirty_region.clamp_all(full_local);
-        if dirty_region.is_empty() {
-            return None;
-        }
-
-        // 1. Restore pre-dimmed desktop backdrop strictly inside each independent dirty sub-rect.
-        if do_full || (dirty_region.rects().len() == 1 && dirty_region.rects()[0] == full_local) {
-            self.frame_pixmap
-                .data_mut()
-                .copy_from_slice(self.capture.dimmed_pixmap.data());
-        } else {
-            for &d_rect in dirty_region.rects() {
-                blit_pixmap_rect(
-                    &self.capture.dimmed_pixmap,
-                    0,
-                    0,
-                    &mut self.frame_pixmap,
-                    d_rect,
-                );
-            }
-        }
-
-        // 2. Highlighted selection (via O(1) CommittedSelectionCache / incremental DraftMosaicCache)
-        //    or smart-snapped window rect.
-        let mut cur_scrollbar_dirty = None;
-        if let Some(sel) = active_rect {
-            let local = sel
-                .offset_by(-ox, -oy)
-                .clamp_to(ScreenRect::new(0, 0, vw, vh));
-            if !local.is_empty() {
-                if self.selection.is_some() && !matches!(self.mode, InteractionMode::Hover) {
-                    let is_pixel_draft = matches!(
-                        self.active_draft,
-                        Some(Annotation::Mosaic { .. } | Annotation::Eraser { .. })
-                    );
-                    let can_direct_blit_base = !self.is_stitched_review()
-                        && self.history.items().is_empty()
-                        && self.active_draft.is_none()
-                        && self.inline_text.is_none();
-
-                    if can_direct_blit_base {
-                        self.draft_mosaic_cache = None;
-                        self.committed_sel_cache = None;
-                    } else if is_pixel_draft {
-                        let _ = self.advance_draft_mosaic_cache(sel);
-                    } else {
-                        self.draft_mosaic_cache = None;
-                        let _ = self.ensure_committed_selection_cache(sel);
-                    }
-
-                    for &d_rect in dirty_region.rects() {
-                        let sel_dirty = d_rect.intersect(local);
-                        if sel_dirty.is_empty() {
-                            continue;
-                        }
-                        if can_direct_blit_base {
-                            blit_pixmap_rect(
-                                &self.capture.base_pixmap,
-                                0,
-                                0,
-                                &mut self.frame_pixmap,
-                                sel_dirty,
-                            );
-                        } else if let Some(dc) = &self.draft_mosaic_cache {
-                            if let Some(sv) = &self.stitched_view {
-                                // Blit only the dirty region from the stitched draft slice.
-                                let dst_data = self.frame_pixmap.data_mut();
-                                let dst_w = vw as usize;
-                                let slice_data = dc.draft_pixmap.data();
-                                let sw = dc.draft_pixmap.width() as usize;
-                                let sh = dc.draft_pixmap.height() as usize;
-                                let frac_y = sv.scroll_y - (dc.origin_y as f32);
-                                let inv_s = 1.0 / sv.view_scale;
-                                for y in sel_dirty.top..sel_dirty.bottom {
-                                    let dy = y - local.top;
-                                    let sy = (((dy as f32) * inv_s + frac_y).round() as isize)
-                                        .clamp(0, (sh - 1) as isize)
-                                        as usize;
-                                    let s_row = sy * sw;
-                                    let d_row = y as usize * dst_w;
-                                    for x in sel_dirty.left..sel_dirty.right {
-                                        let dx = x - local.left;
-                                        let sx = (((dx as f32) * inv_s).round() as isize)
-                                            .clamp(0, (sw - 1) as isize)
-                                            as usize;
-                                        let si = (s_row + sx) * 4;
-                                        let di = (d_row + x as usize) * 4;
-                                        dst_data[di..di + 4]
-                                            .copy_from_slice(&slice_data[si..si + 4]);
-                                    }
-                                }
-                            } else {
-                                blit_pixmap_rect(
-                                    &dc.draft_pixmap,
-                                    local.left,
-                                    local.top,
-                                    &mut self.frame_pixmap,
-                                    sel_dirty,
-                                );
-                            }
-                        } else if let Some(cache) = &self.committed_sel_cache {
-                            blit_pixmap_rect(
-                                &cache.pixmap,
-                                cache.local_rect.left,
-                                cache.local_rect.top,
-                                &mut self.frame_pixmap,
-                                sel_dirty,
-                            );
-                        }
-                    }
-
-                    let sel_dirty = dirty_region
-                        .bounding_box()
-                        .unwrap_or_default()
-                        .intersect(local);
-
-                    // Draw stitched scrollbar thumb on top when taller than viewport.
-                    if let Some(sv) = &self.stitched_view
-                        && sv.max_scroll_y > 0.5
-                    {
-                        let track_w = (6.0 * s).round().max(4.0);
-                        let track_pad = (4.0 * s).round();
-                        let track_h = (local.height() as f32 - track_pad * 2.0).max(24.0);
-                        let visible_frac = ((local.height() as f32 / sv.view_scale)
-                            / (sv.pixmap.height() as f32))
-                            .clamp(0.08, 1.0);
-                        let thumb_h = (track_h * visible_frac).max(28.0 * s).min(track_h);
-                        let progress = (sv.scroll_y / sv.max_scroll_y).clamp(0.0, 1.0);
-                        let thumb_y = local.top as f32 + track_pad + (track_h - thumb_h) * progress;
-                        let thumb_x = local.right as f32 - track_pad - track_w;
-                        let thumb_rect = ScreenRect::new(
-                            thumb_x.floor() as i32 - 1,
-                            thumb_y.floor() as i32 - 1,
-                            (thumb_x + track_w).ceil() as i32 + 1,
-                            (thumb_y + thumb_h).ceil() as i32 + 1,
-                        );
-                        cur_scrollbar_dirty = Some(thumb_rect);
-                        if dirty_region.intersects(thumb_rect) {
-                            fill_rounded_rect(
-                                &mut self.frame_pixmap,
-                                thumb_x,
-                                thumb_y,
-                                track_w,
-                                thumb_h,
-                                track_w * 0.5,
-                                Color::from_rgba8(15, 23, 42, 130),
-                            );
-                        }
-                    }
-
-                    // Render live excluded annotation (selected/dragging/sizing) topmost on top of cached layer.
-                    // Uses `PaintQuality::Transform` during `TextCorner` drags for zero GDI churn.
-                    if let Some(ex_idx) = self.live_excluded_index()
-                        && self.inline_text.as_ref().and_then(|ed| ed.editing_index) != Some(ex_idx)
-                        && cur_sel_ann_dirty.is_some_and(|r| dirty_region.intersects(r))
-                        && let Some(ann) = self.history.items().get(ex_idx).cloned()
-                    {
-                        let (tq, thint) = if sel_transform_hint.is_some()
-                            && self.selected_index == Some(ex_idx)
-                        {
-                            (PaintQuality::Transform, sel_transform_hint)
-                        } else {
-                            (PaintQuality::Exact, None)
-                        };
-                        if let Some(sv) = &self.stitched_view {
-                            let vis_y0 = (sv.scroll_y.floor() as i32)
-                                .clamp(0, (sv.pixmap.height() as i32 - 1).max(0));
-                            let img_w = sv.pixmap.width();
-                            let vis_h = (((local.height() as f32 / sv.view_scale).ceil() as i32
-                                + 1)
-                            .min(sv.pixmap.height() as i32 - vis_y0))
-                            .max(1) as u32;
-                            if let Some(mut live_layer) = Pixmap::new(img_w, vis_h) {
-                                render_annotation_with_quality(
-                                    &mut live_layer,
-                                    None,
-                                    &ann,
-                                    0,
-                                    vis_y0,
-                                    None,
-                                    tq,
-                                    thint,
-                                );
-                                let frac_y = sv.scroll_y - (vis_y0 as f32);
-                                let inv_s = 1.0 / sv.view_scale;
-                                let src = live_layer.data();
-                                let sw = img_w as usize;
-                                let sh = vis_h as usize;
-                                let dst = self.frame_pixmap.data_mut();
-                                let dst_w = vw as usize;
-                                for y in sel_dirty.top..sel_dirty.bottom {
-                                    let dy = y - local.top;
-                                    let sy = (((dy as f32) * inv_s + frac_y).round() as isize)
-                                        .clamp(0, (sh - 1) as isize)
-                                        as usize;
-                                    for x in sel_dirty.left..sel_dirty.right {
-                                        let dx = x - local.left;
-                                        let sx = (((dx as f32) * inv_s).round() as isize)
-                                            .clamp(0, (sw - 1) as isize)
-                                            as usize;
-                                        let si = (sy * sw + sx) * 4;
-                                        let sa = u32::from(src[si + 3]);
-                                        if sa == 0 {
-                                            continue;
-                                        }
-                                        let di = (y as usize * dst_w + x as usize) * 4;
-                                        if sa == 255 {
-                                            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
-                                        } else {
-                                            let inv_a = 255 - sa;
-                                            dst[di] = (u32::from(src[si])
-                                                + (u32::from(dst[di]) * inv_a + 127) / 255)
-                                                .min(255)
-                                                as u8;
-                                            dst[di + 1] = (u32::from(src[si + 1])
-                                                + (u32::from(dst[di + 1]) * inv_a + 127) / 255)
-                                                .min(255)
-                                                as u8;
-                                            dst[di + 2] = (u32::from(src[si + 2])
-                                                + (u32::from(dst[di + 2]) * inv_a + 127) / 255)
-                                                .min(255)
-                                                as u8;
-                                            dst[di + 3] = (sa
-                                                + (u32::from(dst[di + 3]) * inv_a + 127) / 255)
-                                                .min(255)
-                                                as u8;
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            render_annotation_with_quality(
-                                &mut self.frame_pixmap,
-                                None,
-                                &ann,
-                                ox,
-                                oy,
-                                Some(sel),
-                                tq,
-                                thint,
-                            );
-                        }
-                    }
-
-                    // Render in-progress non-pixel draft (`Shape` / `Arrow` / `Pen`) directly on top of cache.
-                    if !is_pixel_draft
-                        && cur_draft_dirty.is_some_and(|r| dirty_region.intersects(r))
-                        && let Some(draft) = &self.active_draft
-                    {
-                        if let Some(sv) = &self.stitched_view {
-                            let vis_y0 = (sv.scroll_y.floor() as i32)
-                                .clamp(0, (sv.pixmap.height() as i32 - 1).max(0));
-                            let img_w = sv.pixmap.width();
-                            let vis_h = (((local.height() as f32 / sv.view_scale).ceil() as i32
-                                + 1)
-                            .min(sv.pixmap.height() as i32 - vis_y0))
-                            .max(1) as u32;
-                            if let Some(mut live_layer) = Pixmap::new(img_w, vis_h) {
-                                render_annotation(&mut live_layer, draft, 0, vis_y0, None);
-                                let frac_y = sv.scroll_y - (vis_y0 as f32);
-                                let inv_s = 1.0 / sv.view_scale;
-                                let src = live_layer.data();
-                                let sw = img_w as usize;
-                                let sh = vis_h as usize;
-                                let dst = self.frame_pixmap.data_mut();
-                                let dst_w = vw as usize;
-                                for y in sel_dirty.top..sel_dirty.bottom {
-                                    let dy = y - local.top;
-                                    let sy = (((dy as f32) * inv_s + frac_y).round() as isize)
-                                        .clamp(0, (sh - 1) as isize)
-                                        as usize;
-                                    for x in sel_dirty.left..sel_dirty.right {
-                                        let dx = x - local.left;
-                                        let sx = (((dx as f32) * inv_s).round() as isize)
-                                            .clamp(0, (sw - 1) as isize)
-                                            as usize;
-                                        let si = (sy * sw + sx) * 4;
-                                        let sa = u32::from(src[si + 3]);
-                                        if sa == 0 {
-                                            continue;
-                                        }
-                                        let di = (y as usize * dst_w + x as usize) * 4;
-                                        if sa == 255 {
-                                            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
-                                        } else {
-                                            let inv_a = 255 - sa;
-                                            dst[di] = (u32::from(src[si])
-                                                + (u32::from(dst[di]) * inv_a + 127) / 255)
-                                                .min(255)
-                                                as u8;
-                                            dst[di + 1] = (u32::from(src[si + 1])
-                                                + (u32::from(dst[di + 1]) * inv_a + 127) / 255)
-                                                .min(255)
-                                                as u8;
-                                            dst[di + 2] = (u32::from(src[si + 2])
-                                                + (u32::from(dst[di + 2]) * inv_a + 127) / 255)
-                                                .min(255)
-                                                as u8;
-                                            dst[di + 3] = (sa
-                                                + (u32::from(dst[di + 3]) * inv_a + 127) / 255)
-                                                .min(255)
-                                                as u8;
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            render_annotation(&mut self.frame_pixmap, draft, ox, oy, Some(sel));
-                        }
-                    }
-
-                    // Faint hover border hint on existing text annotations (discoverability).
-                    if cur_hover_text_dirty.is_some_and(|r| dirty_region.intersects(r)) {
-                        self.render_hovered_text_hint();
-                    }
-
-                    // Soft crimson target outline when hovering an item with Object Eraser.
-                    if cur_hover_eraser_dirty.is_some_and(|r| dirty_region.intersects(r)) {
-                        self.render_hovered_eraser_hint();
-                    }
-
-                    // Secondary-editing selection border & Figma handles (overlay-only, never exported).
-                    if cur_sel_ann_dirty.is_some_and(|r| dirty_region.intersects(r)) {
-                        self.render_selected_annotation_overlay(sel);
-                    }
-                } else {
-                    // Hover window-snap preview: copy crisp undimmed pixels strictly per dirty sub-rect.
-                    for &d_rect in dirty_region.rects() {
-                        let snap_dirty = d_rect.intersect(local);
-                        if !snap_dirty.is_empty() {
-                            blit_pixmap_rect(
-                                &self.capture.base_pixmap,
-                                0,
-                                0,
-                                &mut self.frame_pixmap,
-                                snap_dirty,
-                            );
-                        }
-                    }
-                }
-
-                // 4. Crisp single-layer thin black selection border (no outer white halo).
-                let border_w = (1.0 * s).max(1.0);
-                let border_touches_dirty = {
-                    let b = border_w.ceil() as i32 + 1;
-                    let top_e = ScreenRect::new(
-                        local.left - b,
-                        local.top - b,
-                        local.right + b,
-                        local.top + b,
-                    );
-                    let bot_e = ScreenRect::new(
-                        local.left - b,
-                        local.bottom - b,
-                        local.right + b,
-                        local.bottom + b,
-                    );
-                    let l_e = ScreenRect::new(
-                        local.left - b,
-                        local.top - b,
-                        local.left + b,
-                        local.bottom + b,
-                    );
-                    let r_e = ScreenRect::new(
-                        local.right - b,
-                        local.top - b,
-                        local.right + b,
-                        local.bottom + b,
-                    );
-                    dirty_region.intersects(top_e)
-                        || dirty_region.intersects(bot_e)
-                        || dirty_region.intersects(l_e)
-                        || dirty_region.intersects(r_e)
-                };
-                if border_touches_dirty {
-                    let mut border_paint = Paint::default();
-                    border_paint.set_color(Color::from_rgba8(0, 0, 0, 255));
-                    border_paint.anti_alias = false;
-                    if let Some(rect) = tiny_skia::Rect::from_xywh(
-                        local.left as f32 + 0.5,
-                        local.top as f32 + 0.5,
-                        (local.width() as f32 - 1.0).max(1.0),
-                        (local.height() as f32 - 1.0).max(1.0),
-                    ) {
-                        let path = PathBuilder::from_rect(rect);
-                        let stroke = Stroke {
-                            width: border_w,
-                            ..Stroke::default()
-                        };
-                        self.frame_pixmap.stroke_path(
-                            &path,
-                            &border_paint,
-                            &stroke,
-                            Transform::identity(),
-                            None,
-                        );
-                    }
-                }
-
-                // 5. Refined 8-direction resize handles: 6×6px micro-rounded corner squares +
-                //    slender 10×3px (or 3×10px) edge midpoint capsules (desktop capture mode only).
-                if !self.is_stitched_review()
-                    && self.selection.is_some()
-                    && !matches!(
-                        self.mode,
-                        InteractionMode::Hover | InteractionMode::DraggingSelection { .. }
-                    )
-                {
-                    let hpad = (8.0 * s).ceil() as i32;
-                    let stroke_w = (1.25 * s).max(1.0);
-                    let shadow_color = Color::from_rgba8(15, 23, 42, 42);
-                    let border_color = Color::from_rgba8(0, 0, 0, 255);
-                    for handle in ResizeHandle::ALL {
-                        let (hx, hy) = handle.anchor_point(sel);
-                        let lx = hx - ox;
-                        let ly = hy - oy;
-                        let hbox = ScreenRect::new(lx - hpad, ly - hpad, lx + hpad, ly + hpad);
-                        if !dirty_region.intersects(hbox) {
-                            continue;
-                        }
-                        let (hw, hh, hr) = match handle {
-                            ResizeHandle::North | ResizeHandle::South => {
-                                (10.0 * s, 3.0 * s, 1.5 * s)
-                            }
-                            ResizeHandle::East | ResizeHandle::West => (3.0 * s, 10.0 * s, 1.5 * s),
-                            ResizeHandle::NorthWest
-                            | ResizeHandle::NorthEast
-                            | ResizeHandle::SouthEast
-                            | ResizeHandle::SouthWest => (6.0 * s, 6.0 * s, 1.5 * s),
-                        };
-                        let hx0 = lx as f32 - hw * 0.5;
-                        let hy0 = ly as f32 - hh * 0.5;
-                        fill_rounded_rect(
-                            &mut self.frame_pixmap,
-                            hx0 - 0.4 * s,
-                            hy0 + 0.75 * s,
-                            hw + 0.8 * s,
-                            hh + 0.8 * s,
-                            hr + 0.4 * s,
-                            shadow_color,
-                        );
-                        fill_rounded_rect(
-                            &mut self.frame_pixmap,
-                            hx0,
-                            hy0,
-                            hw,
-                            hh,
-                            hr,
-                            Color::WHITE,
-                        );
-                        stroke_rounded_rect(
-                            &mut self.frame_pixmap,
-                            hx0,
-                            hy0,
-                            hw,
-                            hh,
-                            hr,
-                            stroke_w,
-                            border_color,
-                        );
-                    }
-                }
-
-                // 6. Selection dimensions badge (`W × H`) above top-left.
-                if cur_size_badge_dirty.is_some_and(|r| dirty_region.intersects(r)) {
-                    self.render_size_badge(sel, mon);
-                }
-            }
-        }
-
-        // 7. Canvas-native inline text editor (WYSIWYG outline, selection, IME preedit, caret, 1px solid border).
-        if cur_inline_dirty.is_some_and(|r| dirty_region.intersects(r)) {
-            self.render_inline_text_chrome(mon);
-        }
-
-        // 7b. Live Snipaste-style brush / badge cursor preview inside selection (below toolbars).
-        if cur_cursor_dirty.is_some_and(|r| dirty_region.intersects(r)) {
-            self.render_cursor_tool_preview();
-        }
-
-        // 8. Floating toolbar, style sub-bar & font-size preset dropdown.
-        if cur_tb_dirty.is_some_and(|r| dirty_region.intersects(r))
-            || cur_tooltip_dirty.is_some_and(|r| dirty_region.intersects(r))
-        {
-            self.render_toolbar();
-        }
-        if cur_sb_dirty.is_some_and(|r| dirty_region.intersects(r)) {
-            self.render_subbar();
-        }
-        if cur_font_dropdown_dirty.is_some_and(|r| dirty_region.intersects(r)) {
-            self.render_font_dropdown();
-        }
-
-        // 9. Pixel-level magnifier during Hover, Drag-Selecting, or Handle-Resizing.
-        if cur_mag_dirty.is_some_and(|r| dirty_region.intersects(r)) {
-            self.render_magnifier();
-        }
-
-        // 9b. Transient wheel-sizing numeric HUD capsule near cursor.
-        if cur_hud_dirty.is_some_and(|r| dirty_region.intersects(r)) {
-            self.render_size_hud();
-        }
-
-        // 10. Optional transient toast inside overlay.
-        if let Some(msg) = active_toast_msg
-            && cur_toast_dirty.is_some_and(|r| dirty_region.intersects(r))
-        {
-            self.render_toast(msg);
-        }
-
-        // Record current overlay footprints so moving/hiding clears them cleanly next frame.
-        self.prev_active_rect_raw = cur_active_rect_raw;
-        self.prev_active_rect_dirty = cur_active_rect_dirty;
-        self.prev_toolbar_dirty = cur_tb_dirty;
-        self.prev_subbar_dirty = cur_sb_dirty;
-        self.prev_font_dropdown_dirty = cur_font_dropdown_dirty;
-        self.prev_tooltip_dirty = cur_tooltip_dirty;
-        self.prev_size_badge_dirty = cur_size_badge_dirty;
-        self.prev_magnifier_dirty = cur_mag_dirty;
-        self.prev_size_hud_dirty = cur_hud_dirty;
-        self.prev_toast_dirty = cur_toast_dirty;
-        self.prev_inline_text_dirty = cur_inline_dirty;
-        self.prev_cursor_preview_dirty = cur_cursor_dirty;
-        self.prev_selected_ann_dirty = cur_sel_ann_dirty;
-        self.prev_hover_text_dirty = cur_hover_text_dirty;
-        self.prev_hover_eraser_dirty = cur_hover_eraser_dirty;
-        self.prev_draft_dirty = cur_draft_dirty.or(cur_scrollbar_dirty);
-        self.has_rendered_full = true;
-
-        #[cfg(test)]
-        {
-            self.last_rendered_dirty_local = dirty_region.bounding_box();
-            self.last_rendered_dirty_rects = dirty_region.rects().to_vec();
-        }
-
-        // Flush ONLY each independent dirty sub-rectangle RGBA -> Win32 BGRA backbuffer.
-        let dst_bgra = self.backbuffer.as_bytes_mut();
-        for &d_rect in dirty_region.rects() {
-            copy_pixmap_rgba_to_bgra_rect(&self.frame_pixmap, dst_bgra, d_rect);
-        }
-        Some(dirty_region)
-    }
-
     /// Renders the canvas-native inline text editor in exact WYSIWYG order:
     /// 1) Selection highlight (`rgba(51,112,255,0.26)`),
     /// 2) Text glyphs with live bold/italic/color/outline halo (shared `TextAlphaMaskCache`),
     /// 3) Active IME preedit underline (`rgba(51,112,255,0.78)`),
     /// 4) `1.5px` crisp caret (with subtle contrast guard when outlined or light-colored),
     /// 5) Minimal `1px` soft solid blue border (`0.52` idle / `0.90` hover or drag, zero dashes).
+    #[cfg(test)]
     fn render_inline_text_chrome(&mut self, mon: MonitorInfo) {
         let Some(ed) = &self.inline_text else {
             return;
@@ -5340,6 +4355,7 @@ impl OverlayState {
 
     /// Renders an ultra-faint 1px hover border around an existing `Annotation::Text` so users
     /// immediately notice text blocks can be double-clicked to edit from any tool mode.
+    #[cfg(test)]
     fn render_hovered_text_hint(&mut self) {
         let Some(idx) = self.hovered_text_index else {
             return;
@@ -5379,6 +4395,7 @@ impl OverlayState {
 
     /// Highlights the target annotation under the cursor in `EraserMode::Object` with a restrained
     /// `1px` solid `#EF4444` outline and ultra-faint rose tint so users know unambiguously what clicking deletes.
+    #[cfg(test)]
     fn render_hovered_eraser_hint(&mut self) {
         let Some(idx) = self.hovered_eraser_index else {
             return;
@@ -5497,6 +4514,7 @@ impl OverlayState {
     /// Draws crisp Figma-style selection border (`1px` solid `rgba(51,112,255,0.72)`) and compact
     /// control handles (`6×6px` micro-rounded squares on Shape/Text, `3.5px` dots on Arrow).
     /// Strictly overlay-only (never invoked during PNG/clipboard/OCR/Pin export).
+    #[cfg(test)]
     fn render_selected_annotation_overlay(&mut self, sel: ScreenRect) {
         let Some(sel_idx) = self.selected_index else {
             return;
@@ -5711,6 +4729,7 @@ impl OverlayState {
         }
     }
 
+    #[cfg(test)]
     fn render_size_badge(&mut self, sel: ScreenRect, mon: MonitorInfo) {
         let ox = self.capture.virtual_bounds.left;
         let oy = self.capture.virtual_bounds.top;
@@ -5790,22 +4809,26 @@ impl OverlayState {
         );
     }
 
-    fn render_toolbar(&mut self) {
-        let Some(tb) = self.toolbar_layout.clone() else {
-            return;
-        };
-        let ox = self.capture.virtual_bounds.left;
-        let oy = self.capture.virtual_bounds.top;
+    /// Renders the 16-button Lucide toolbar into a compact local `Pixmap` with shadow margin
+    /// (without the tooltip pill, which Direct2D draws directly on top for translation invariance).
+    pub(super) fn render_toolbar_to_pixmap(&self) -> Option<(i32, Pixmap)> {
+        let tb = self.toolbar_layout.as_ref()?;
         let s = tb.scale;
+        let pad = (22.0 * s).ceil() as i32;
+        let pm_w = (tb.bar_rect.width() + pad * 2).max(1) as u32;
+        let pm_h = (tb.bar_rect.height() + pad * 2).max(1) as u32;
+        let mut pixmap = Pixmap::new(pm_w, pm_h)?;
+        let ox = tb.bar_rect.left - pad;
+        let oy = tb.bar_rect.top - pad;
         let bx = (tb.bar_rect.left - ox) as f32;
         let by = (tb.bar_rect.top - oy) as f32;
         let bw = tb.bar_rect.width() as f32;
         let bh = tb.bar_rect.height() as f32;
         let radius = 10.0 * s;
 
-        draw_floating_shadow(&mut self.frame_pixmap, bx, by, bw, bh, radius, s);
+        draw_floating_shadow(&mut pixmap, bx, by, bw, bh, radius, s);
         fill_rounded_rect(
-            &mut self.frame_pixmap,
+            &mut pixmap,
             bx,
             by,
             bw,
@@ -5814,7 +4837,7 @@ impl OverlayState {
             Color::from_rgba8(255, 255, 255, 247),
         );
         stroke_rounded_rect(
-            &mut self.frame_pixmap,
+            &mut pixmap,
             bx + 0.5,
             by + 0.5,
             bw - 1.0,
@@ -5824,7 +4847,6 @@ impl OverlayState {
             Color::from_rgba8(226, 232, 240, 238),
         );
 
-        // 1px vertical group dividers (#E2E8F0).
         let mut div_paint = Paint::default();
         div_paint.set_color(Color::from_rgba8(226, 232, 240, 255));
         for &(dx, dt, db) in &tb.dividers {
@@ -5834,13 +4856,10 @@ impl OverlayState {
                 (1.0 * s).max(1.0),
                 (db - dt).max(1) as f32,
             ) {
-                self.frame_pixmap
-                    .fill_rect(r, &div_paint, Transform::identity(), None);
+                pixmap.fill_rect(r, &div_paint, Transform::identity(), None);
             }
         }
 
-        // Render each button with crisp active / hover / disabled / primary state.
-        let mut hovered_btn_rect: Option<(ToolbarAction, ScreenRect)> = None;
         for btn in &tb.buttons {
             let is_hovered = self.hovered_action == Some(btn.action);
             let is_active = match btn.action {
@@ -5872,20 +4891,12 @@ impl OverlayState {
                 } else {
                     Color::from_rgba8(51, 112, 255, 255)
                 };
-                fill_rounded_rect(&mut self.frame_pixmap, rx, ry, rw, rh, btn_r, bg);
-                draw_toolbar_icon(
-                    &mut self.frame_pixmap,
-                    btn.action,
-                    btn.rect,
-                    ox,
-                    oy,
-                    s,
-                    Color::WHITE,
-                );
+                fill_rounded_rect(&mut pixmap, rx, ry, rw, rh, btn_r, bg);
+                draw_toolbar_icon(&mut pixmap, btn.action, btn.rect, ox, oy, s, Color::WHITE);
             } else {
                 if is_active {
                     fill_rounded_rect(
-                        &mut self.frame_pixmap,
+                        &mut pixmap,
                         rx,
                         ry,
                         rw,
@@ -5899,7 +4910,7 @@ impl OverlayState {
                     } else {
                         Color::from_rgba8(241, 245, 249, 255)
                     };
-                    fill_rounded_rect(&mut self.frame_pixmap, rx, ry, rw, rh, btn_r, hover_bg);
+                    fill_rounded_rect(&mut pixmap, rx, ry, rw, rh, btn_r, hover_bg);
                 }
 
                 let icon_color = if is_disabled {
@@ -5911,36 +4922,62 @@ impl OverlayState {
                 } else {
                     Color::from_rgba8(51, 65, 85, 255)
                 };
-                draw_toolbar_icon(
-                    &mut self.frame_pixmap,
-                    btn.action,
-                    btn.rect,
-                    ox,
-                    oy,
-                    s,
-                    icon_color,
-                );
-            }
-
-            if is_hovered && !is_disabled {
-                hovered_btn_rect = Some((btn.action, btn.rect));
+                draw_toolbar_icon(&mut pixmap, btn.action, btn.rect, ox, oy, s, icon_color);
             }
         }
+        Some((pad, pixmap))
+    }
 
-        // Render crisp tooltip bubble for hovered toolbar button.
-        if let Some((act, rect)) = hovered_btn_rect {
-            self.render_tooltip(act.tooltip(), rect, s);
+    #[cfg(test)]
+    fn render_toolbar(&mut self) {
+        let Some(tb) = self.toolbar_layout.clone() else {
+            return;
+        };
+        let Some((pad, pm)) = self.render_toolbar_to_pixmap() else {
+            return;
+        };
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let clip = ScreenRect::new(
+            0,
+            0,
+            self.frame_pixmap.width() as i32,
+            self.frame_pixmap.height() as i32,
+        );
+        alpha_blit_pixmap_rect(
+            &pm,
+            tb.bar_rect.left - ox - pad,
+            tb.bar_rect.top - oy - pad,
+            &mut self.frame_pixmap,
+            clip,
+        );
+        if let Some(act) = self.hovered_action {
+            let is_disabled = match act {
+                ToolbarAction::Undo => !self.history.can_undo(),
+                ToolbarAction::Redo => !self.history.can_redo(),
+                ToolbarAction::ScrollCapture => self.is_stitched_review(),
+                _ => false,
+            };
+            if !is_disabled
+                && let Some(btn) = tb.buttons.iter().find(|b| b.action == act)
+            {
+                self.render_tooltip(act.tooltip(), btn.rect, tb.scale);
+            }
         }
     }
 
-    fn render_subbar(&mut self) {
-        let Some(sb) = self.subbar_layout.clone() else {
-            return;
-        };
+    /// Renders the contextual style sub-bar (pointer, icons, swatches, slider) into a compact
+    /// local `Pixmap` with shadow margin for GPU texture caching.
+    pub(super) fn render_subbar_to_pixmap(&self) -> Option<(i32, Pixmap)> {
+        let sb = self.subbar_layout.as_ref()?;
         let mon = self.active_monitor_for_selection();
         let s = mon.scale();
-        let ox = self.capture.virtual_bounds.left;
-        let oy = self.capture.virtual_bounds.top;
+        let pad = (30.0 * s).ceil() as i32;
+        let pm_w = (sb.bar_rect.width() + pad * 2).max(1) as u32;
+        let pm_h = (sb.bar_rect.height() + pad * 2).max(1) as u32;
+        let mut frame_pixmap = Pixmap::new(pm_w, pm_h)?;
+        let ox = sb.bar_rect.left - pad;
+        let oy = sb.bar_rect.top - pad;
         let bx = (sb.bar_rect.left - ox) as f32;
         let by = (sb.bar_rect.top - oy) as f32;
         let bw = sb.bar_rect.width() as f32;
@@ -5948,7 +4985,7 @@ impl OverlayState {
         let radius = 10.0 * s;
 
         draw_subbar_pill_with_pointer(
-            &mut self.frame_pixmap,
+            &mut frame_pixmap,
             bx,
             by,
             bw,
@@ -5968,8 +5005,7 @@ impl OverlayState {
                 (1.0 * s).max(1.0),
                 (db - dt).max(1) as f32,
             ) {
-                self.frame_pixmap
-                    .fill_rect(r, &div_paint, Transform::identity(), None);
+                frame_pixmap.fill_rect(r, &div_paint, Transform::identity(), None);
             }
         }
 
@@ -6040,9 +5076,9 @@ impl OverlayState {
                         SubBarItem::FontSizeMinus => (false, SubBarIcon::StepMinus),
                         _ => (false, SubBarIcon::StepPlus),
                     };
-                    draw_btn_bg(&mut self.frame_pixmap, rx, ry, rw, rh, active, hovered);
+                    draw_btn_bg(&mut frame_pixmap, rx, ry, rw, rh, active, hovered);
                     draw_subbar_icon(
-                        &mut self.frame_pixmap,
+                        &mut frame_pixmap,
                         icon,
                         *rect,
                         ox,
@@ -6055,7 +5091,7 @@ impl OverlayState {
                     let is_brush = *item == SubBarItem::EraserBrush;
                     let active = (is_brush && self.eraser_mode == EraserMode::Brush)
                         || (!is_brush && self.eraser_mode == EraserMode::Object);
-                    draw_btn_bg(&mut self.frame_pixmap, rx, ry, rw, rh, active, hovered);
+                    draw_btn_bg(&mut frame_pixmap, rx, ry, rw, rh, active, hovered);
                     let fg_skia = if active { brand_blue } else { slate_icon };
                     let fg_text = if active {
                         TextColor {
@@ -6083,20 +5119,12 @@ impl OverlayState {
                         rect.left + (20.0 * s).round() as i32,
                         rect.bottom,
                     );
-                    draw_subbar_icon(
-                        &mut self.frame_pixmap,
-                        icon,
-                        icon_rect,
-                        ox,
-                        oy,
-                        s * 0.9,
-                        fg_skia,
-                    );
+                    draw_subbar_icon(&mut frame_pixmap, icon, icon_rect, ox, oy, s * 0.9, fg_skia);
                     let label = if is_brush { "涂抹" } else { "整项" };
                     let text_left = rect.left + (20.0 * s).round() as i32 - ox;
                     let text_w = (rect.width() - (22.0 * s).round() as i32).max(16);
                     draw_text_onto_pixmap(
-                        &mut self.frame_pixmap,
+                        &mut frame_pixmap,
                         label,
                         text_left,
                         rect.top - oy,
@@ -6113,9 +5141,9 @@ impl OverlayState {
                         SubBarItem::TextItalic => (self.text_italic, SubBarIcon::TextItalic),
                         _ => (self.text_outline, SubBarIcon::TextOutline),
                     };
-                    draw_btn_bg(&mut self.frame_pixmap, rx, ry, rw, rh, active, hovered);
+                    draw_btn_bg(&mut frame_pixmap, rx, ry, rw, rh, active, hovered);
                     draw_subbar_icon(
-                        &mut self.frame_pixmap,
+                        &mut frame_pixmap,
                         icon,
                         *rect,
                         ox,
@@ -6134,7 +5162,7 @@ impl OverlayState {
                         .subbar_tool()
                         .map(|t| self.tool_sizes.nearest_preset(t, self.pen_kind))
                         == Some(preset);
-                    draw_btn_bg(&mut self.frame_pixmap, rx, ry, rw, rh, active, hovered);
+                    draw_btn_bg(&mut frame_pixmap, rx, ry, rw, rh, active, hovered);
                     let dot_r = match preset {
                         SizePreset::Small => 2.5 * s,
                         SizePreset::Medium => 4.0 * s,
@@ -6150,13 +5178,7 @@ impl OverlayState {
                             Color::from_rgba8(71, 85, 105, 255)
                         });
                         paint.anti_alias = true;
-                        self.frame_pixmap.fill_path(
-                            &p,
-                            &paint,
-                            FillRule::Winding,
-                            Transform::identity(),
-                            None,
-                        );
+                        frame_pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
                     }
                 }
                 SubBarItem::Color(idx) => {
@@ -6164,7 +5186,6 @@ impl OverlayState {
                     let active = self.color_idx == idx;
                     let swatch_r = 6.8 * s;
                     if active {
-                        // Crisp double-ring highlight: outer brand blue ring + pure white gap + swatch.
                         let mut outer_pb = PathBuilder::new();
                         outer_pb.push_circle(cx, cy, swatch_r + 2.8 * s);
                         if let Some(p) = outer_pb.finish() {
@@ -6175,13 +5196,7 @@ impl OverlayState {
                                 width: (1.75 * s).max(1.4),
                                 ..Stroke::default()
                             };
-                            self.frame_pixmap.stroke_path(
-                                &p,
-                                &rp,
-                                &st,
-                                Transform::identity(),
-                                None,
-                            );
+                            frame_pixmap.stroke_path(&p, &rp, &st, Transform::identity(), None);
                         }
                     } else if hovered {
                         let mut hover_pb = PathBuilder::new();
@@ -6194,13 +5209,7 @@ impl OverlayState {
                                 width: (1.25 * s).max(1.0),
                                 ..Stroke::default()
                             };
-                            self.frame_pixmap.stroke_path(
-                                &p,
-                                &hp,
-                                &st,
-                                Transform::identity(),
-                                None,
-                            );
+                            frame_pixmap.stroke_path(&p, &hp, &st, Transform::identity(), None);
                         }
                     }
                     let mut pb = PathBuilder::new();
@@ -6209,13 +5218,7 @@ impl OverlayState {
                         let mut fp = Paint::default();
                         fp.set_color(c.to_skia());
                         fp.anti_alias = true;
-                        self.frame_pixmap.fill_path(
-                            &p,
-                            &fp,
-                            FillRule::Winding,
-                            Transform::identity(),
-                            None,
-                        );
+                        frame_pixmap.fill_path(&p, &fp, FillRule::Winding, Transform::identity(), None);
                         if c.is_very_light() {
                             let mut bp = Paint::default();
                             bp.set_color(Color::from_rgba8(148, 163, 184, 230));
@@ -6224,20 +5227,13 @@ impl OverlayState {
                                 width: (1.0 * s).max(1.0),
                                 ..Stroke::default()
                             };
-                            self.frame_pixmap.stroke_path(
-                                &p,
-                                &bp,
-                                &st,
-                                Transform::identity(),
-                                None,
-                            );
+                            frame_pixmap.stroke_path(&p, &bp, &st, Transform::identity(), None);
                         }
                     }
                 }
             }
         }
 
-        // Compact numeric value readout pill (`px` size / radius / interactive font-size dropdown trigger).
         if let (Some(tool), Some(vr)) = (self.subbar_tool(), sb.value_rect) {
             let is_font_trigger = tool == AnnotationTool::Text;
             let trigger_hovered = is_font_trigger && self.hovered_font_trigger;
@@ -6253,7 +5249,7 @@ impl OverlayState {
                 Color::from_rgba8(241, 245, 249, 255)
             };
             fill_rounded_rect(
-                &mut self.frame_pixmap,
+                &mut frame_pixmap,
                 vrx,
                 vry + 2.0 * s,
                 vrw,
@@ -6263,7 +5259,7 @@ impl OverlayState {
             );
             if is_font_trigger && (self.font_dropdown_open || trigger_hovered) {
                 stroke_rounded_rect(
-                    &mut self.frame_pixmap,
+                    &mut frame_pixmap,
                     vrx + 0.5,
                     vry + 2.0 * s + 0.5,
                     (vrw - 1.0).max(1.0),
@@ -6284,7 +5280,7 @@ impl OverlayState {
                 vr.width()
             };
             draw_text_onto_pixmap(
-                &mut self.frame_pixmap,
+                &mut frame_pixmap,
                 &label,
                 vr.left - ox,
                 vr.top - oy,
@@ -6326,23 +5322,16 @@ impl OverlayState {
                         slate_icon
                     });
                     p.anti_alias = true;
-                    self.frame_pixmap.fill_path(
-                        &tp,
-                        &p,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        None,
-                    );
+                    frame_pixmap.fill_path(&tp, &p, FillRule::Winding, Transform::identity(), None);
                 }
             }
         }
 
-        // Mosaic granularity / blur intensity draggable slider + real-time numeric readout.
         if let Some(sr) = sb.slider_rect {
             let ratio = self.tool_sizes.mosaic_strength_ratio();
-            let pad = 7.0 * s;
-            let track_x0 = (sr.left - ox) as f32 + pad;
-            let track_x1 = ((sr.right - ox) as f32 - pad).max(track_x0 + 1.0);
+            let pad_s = 7.0 * s;
+            let track_x0 = (sr.left - ox) as f32 + pad_s;
+            let track_x1 = ((sr.right - ox) as f32 - pad_s).max(track_x0 + 1.0);
             let track_cy = (sr.top - oy) as f32 + sr.height() as f32 * 0.5;
             let track_h = (4.0 * s).max(3.0);
             let thumb_x = sb
@@ -6350,9 +5339,8 @@ impl OverlayState {
                 .map(|vx| vx - ox as f32)
                 .unwrap_or(track_x0 + ratio * (track_x1 - track_x0));
 
-            // Base track (#E2E8F0)
             fill_rounded_rect(
-                &mut self.frame_pixmap,
+                &mut frame_pixmap,
                 track_x0,
                 track_cy - track_h * 0.5,
                 track_x1 - track_x0,
@@ -6360,9 +5348,8 @@ impl OverlayState {
                 track_h * 0.5,
                 Color::from_rgba8(226, 232, 240, 255),
             );
-            // Active filled progress track (#3370FF)
             fill_rounded_rect(
-                &mut self.frame_pixmap,
+                &mut frame_pixmap,
                 track_x0,
                 track_cy - track_h * 0.5,
                 (thumb_x - track_x0).max(track_h * 0.5),
@@ -6370,7 +5357,6 @@ impl OverlayState {
                 track_h * 0.5,
                 brand_blue,
             );
-            // Interactive thumb (pure white + crisp brand blue ring + soft shadow)
             let is_active_thumb =
                 self.hovered_slider || self.mode == InteractionMode::DraggingMosaicSlider;
             let thumb_r = if is_active_thumb { 6.8 * s } else { 5.8 * s };
@@ -6380,13 +5366,7 @@ impl OverlayState {
                 let mut sp = Paint::default();
                 sp.set_color(Color::from_rgba8(15, 23, 42, 48));
                 sp.anti_alias = true;
-                self.frame_pixmap.fill_path(
-                    &p,
-                    &sp,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
+                frame_pixmap.fill_path(&p, &sp, FillRule::Winding, Transform::identity(), None);
             }
             let mut th_pb = PathBuilder::new();
             th_pb.push_circle(thumb_x, track_cy, thumb_r);
@@ -6394,13 +5374,7 @@ impl OverlayState {
                 let mut fp = Paint::default();
                 fp.set_color(Color::WHITE);
                 fp.anti_alias = true;
-                self.frame_pixmap.fill_path(
-                    &p,
-                    &fp,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
+                frame_pixmap.fill_path(&p, &fp, FillRule::Winding, Transform::identity(), None);
                 let mut rp = Paint::default();
                 rp.set_color(brand_blue);
                 rp.anti_alias = true;
@@ -6408,15 +5382,14 @@ impl OverlayState {
                     width: (2.0 * s).max(1.5),
                     ..Stroke::default()
                 };
-                self.frame_pixmap
-                    .stroke_path(&p, &rp, &st, Transform::identity(), None);
+                frame_pixmap.stroke_path(&p, &rp, &st, Transform::identity(), None);
             }
         }
         if let Some(svr) = sb.secondary_value_rect {
             let pct = mosaic_strength_pct(self.tool_sizes.mosaic_strength);
             let label = format!("{pct}%");
             draw_text_onto_pixmap(
-                &mut self.frame_pixmap,
+                &mut frame_pixmap,
                 &label,
                 svr.left - ox,
                 svr.top - oy,
@@ -6432,25 +5405,54 @@ impl OverlayState {
                 Some((svr.width(), svr.height())),
             );
         }
+        Some((pad, frame_pixmap))
     }
 
-    fn render_font_dropdown(&mut self) {
-        let Some((menu_rect, items)) = self.font_dropdown_layout() else {
+    #[cfg(test)]
+    fn render_subbar(&mut self) {
+        let Some(sb) = self.subbar_layout.clone() else {
             return;
         };
-        let mon = self.active_monitor_for_selection();
-        let s = mon.scale();
+        let Some((pad, pm)) = self.render_subbar_to_pixmap() else {
+            return;
+        };
         let ox = self.capture.virtual_bounds.left;
         let oy = self.capture.virtual_bounds.top;
+        let clip = ScreenRect::new(
+            0,
+            0,
+            self.frame_pixmap.width() as i32,
+            self.frame_pixmap.height() as i32,
+        );
+        alpha_blit_pixmap_rect(
+            &pm,
+            sb.bar_rect.left - ox - pad,
+            sb.bar_rect.top - oy - pad,
+            &mut self.frame_pixmap,
+            clip,
+        );
+    }
+
+    /// Renders the font-size preset dropdown into a compact local `Pixmap` with shadow margin.
+    pub(super) fn render_font_dropdown_to_pixmap(&self) -> Option<(i32, Pixmap)> {
+        let (menu_rect, items) = self.font_dropdown_layout()?;
+        let mon = self.active_monitor_for_selection();
+        let s = mon.scale();
+        let pad = (18.0 * s).ceil() as i32;
+        let pm_w = (menu_rect.width() + pad * 2).max(1) as u32;
+        let pm_h = (menu_rect.height() + pad * 2).max(1) as u32;
+        let mut frame_pixmap = Pixmap::new(pm_w, pm_h)?;
+        let ox = menu_rect.left - pad;
+        let oy = menu_rect.top - pad;
         let mx = (menu_rect.left - ox) as f32;
         let my = (menu_rect.top - oy) as f32;
         let mw = menu_rect.width() as f32;
         let mh = menu_rect.height() as f32;
         let radius = 8.0 * s;
 
-        draw_floating_shadow(&mut self.frame_pixmap, mx, my, mw, mh, radius, s);
+        draw_floating_shadow(&mut frame_pixmap, mx, my, mw, mh, radius, s);
         fill_rounded_rect(
-            &mut self.frame_pixmap,
+            &mut frame_pixmap,
             mx,
             my,
             mw,
@@ -6459,7 +5461,7 @@ impl OverlayState {
             Color::from_rgba8(255, 255, 255, 250),
         );
         stroke_rounded_rect(
-            &mut self.frame_pixmap,
+            &mut frame_pixmap,
             mx + 0.5,
             my + 0.5,
             (mw - 1.0).max(1.0),
@@ -6480,7 +5482,7 @@ impl OverlayState {
             let rh = rect.height() as f32;
             if active {
                 fill_rounded_rect(
-                    &mut self.frame_pixmap,
+                    &mut frame_pixmap,
                     rx,
                     ry,
                     rw,
@@ -6490,7 +5492,7 @@ impl OverlayState {
                 );
             } else if hovered {
                 fill_rounded_rect(
-                    &mut self.frame_pixmap,
+                    &mut frame_pixmap,
                     rx,
                     ry,
                     rw,
@@ -6501,7 +5503,7 @@ impl OverlayState {
             }
             let label = format!("{}px", sz.round() as i32);
             draw_text_onto_pixmap(
-                &mut self.frame_pixmap,
+                &mut frame_pixmap,
                 &label,
                 rect.left - ox,
                 rect.top - oy,
@@ -6526,12 +5528,39 @@ impl OverlayState {
                 Some((rect.width(), rect.height())),
             );
         }
+        Some((pad, frame_pixmap))
+    }
+
+    #[cfg(test)]
+    fn render_font_dropdown(&mut self) {
+        let Some((menu_rect, _)) = self.font_dropdown_layout() else {
+            return;
+        };
+        let Some((pad, pm)) = self.render_font_dropdown_to_pixmap() else {
+            return;
+        };
+        let ox = self.capture.virtual_bounds.left;
+        let oy = self.capture.virtual_bounds.top;
+        let clip = ScreenRect::new(
+            0,
+            0,
+            self.frame_pixmap.width() as i32,
+            self.frame_pixmap.height() as i32,
+        );
+        alpha_blit_pixmap_rect(
+            &pm,
+            menu_rect.left - ox - pad,
+            menu_rect.top - oy - pad,
+            &mut self.frame_pixmap,
+            clip,
+        );
     }
 
     /// Renders Snipaste-style anti-aliased live cursor previews inside the active selection:
     /// - Mosaic: high-contrast dual-ring circle (semi-transparent dark outer + pure white inner)
     ///   matching the exact brush diameter.
     /// - Number badge: lightweight translucent placement circle matching the active badge diameter.
+    #[cfg(test)]
     fn render_cursor_tool_preview(&mut self) {
         let Some(tool) = self.active_tool else {
             return;
@@ -6748,6 +5777,7 @@ impl OverlayState {
 
     /// Renders the minimalist floating dark translucent numeric HUD capsule near the top-right
     /// of the cursor when adjusting tool size via mouse wheel, clamping inside active monitor bounds.
+    #[cfg(test)]
     fn render_size_hud(&mut self) {
         let Some((label, until)) = self.size_hud.clone() else {
             return;
@@ -6850,6 +5880,7 @@ impl OverlayState {
         );
     }
 
+    #[cfg(test)]
     fn render_tooltip(&mut self, text: &str, anchor: ScreenRect, scale: f32) {
         let rect = self.compute_tooltip_rect(text, anchor, scale);
         let ox = self.capture.virtual_bounds.left;
@@ -6902,6 +5933,7 @@ impl OverlayState {
         );
     }
 
+    #[cfg(test)]
     fn render_magnifier(&mut self) {
         let mon = find_monitor_at(
             &self.capture.monitors,
@@ -7087,6 +6119,7 @@ impl OverlayState {
         );
     }
 
+    #[cfg(test)]
     fn render_toast(&mut self, msg: String) {
         let mon = self.active_monitor_for_selection();
         let s = mon.scale();
@@ -7185,7 +6218,6 @@ impl OverlayState {
                 self.request_redraw();
             }
             InteractionMode::DraggingAnnotationHandle {
-                index,
                 handle,
                 before_snapshot,
                 ..
@@ -7194,24 +6226,8 @@ impl OverlayState {
                 let _ = self.history.commit_snapshot(before_snapshot);
                 self.mode = InteractionMode::Ready;
                 self.recompute_bars();
-                if matches!(handle, AnnotationHandle::TextCorner(_)) {
-                    // Trigger one exact high-resolution GDI text render after `Transform` preview.
-                    if let Some(prev) = self.prev_selected_ann_dirty {
-                        self.request_redraw_local_rect(prev);
-                    }
-                    if let Some(cur) = self
-                        .history
-                        .items()
-                        .get(index)
-                        .and_then(|a| self.annotation_dirty_rect_local(a))
-                    {
-                        self.request_redraw_local_rect(cur);
-                    } else {
-                        self.request_redraw();
-                    }
-                } else {
-                    self.request_redraw();
-                }
+                let _ = handle;
+                self.request_redraw();
             }
             InteractionMode::DraggingInlineText { .. } => {
                 self.last_single_click_stamp = None;
@@ -7239,6 +6255,7 @@ impl OverlayState {
             }
             InteractionMode::DrawingAnnotation => {
                 if let Some(draft) = self.active_draft.take() {
+                    self.draft_rev = self.draft_rev.wrapping_add(1);
                     let valid = match &draft {
                         Annotation::Shape { rect, .. } => rect.width() >= 4 && rect.height() >= 4,
                         Annotation::Arrow { start, end, .. } => {
@@ -7305,6 +6322,7 @@ impl OverlayState {
             }
             InteractionMode::DrawingAnnotation => {
                 self.active_draft = None;
+                self.draft_rev = self.draft_rev.wrapping_add(1);
                 self.draft_mosaic_cache = None;
                 self.mode = InteractionMode::Ready;
                 self.request_redraw();
@@ -7325,7 +6343,6 @@ impl OverlayState {
                 self.request_redraw();
             }
             InteractionMode::DraggingAnnotationHandle {
-                index,
                 handle,
                 before_snapshot,
                 ..
@@ -7334,24 +6351,8 @@ impl OverlayState {
                 let _ = self.history.commit_snapshot(before_snapshot);
                 self.mode = InteractionMode::Ready;
                 self.recompute_bars();
-                if matches!(handle, AnnotationHandle::TextCorner(_)) {
-                    // Trigger one exact high-resolution GDI text render after `Transform` preview.
-                    if let Some(prev) = self.prev_selected_ann_dirty {
-                        self.request_redraw_local_rect(prev);
-                    }
-                    if let Some(cur) = self
-                        .history
-                        .items()
-                        .get(index)
-                        .and_then(|a| self.annotation_dirty_rect_local(a))
-                    {
-                        self.request_redraw_local_rect(cur);
-                    } else {
-                        self.request_redraw();
-                    }
-                } else {
-                    self.request_redraw();
-                }
+                let _ = handle;
+                self.request_redraw();
             }
             InteractionMode::DraggingInlineText { .. }
             | InteractionMode::SelectingInlineText
@@ -7525,6 +6526,22 @@ fn client_to_virtual(state: &OverlayState, lparam: LPARAM) -> (i32, i32) {
     )
 }
 
+/// Absorbs any backlogged `WM_MOUSEMOVE` messages queued for `hwnd` and returns the latest
+/// packed `(x, y)` `LPARAM` so high-polling mice never cause frame drops or input lag.
+fn coalesce_wm_mousemove_lparam(hwnd: HWND, initial_lparam: LPARAM) -> LPARAM {
+    let mut latest = initial_lparam;
+    let mut queued: MSG = unsafe { std::mem::zeroed() };
+    // SAFETY: Removes only queued `WM_MOUSEMOVE` messages belonging to our overlay HWND on this thread.
+    for _ in 0..128 {
+        if unsafe { PeekMessageW(&mut queued, hwnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE) } != 0 {
+            latest = queued.lParam;
+        } else {
+            break;
+        }
+    }
+    latest
+}
+
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -7574,6 +6591,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 unsafe {
                     let state = &mut *state_ptr;
                     let _ = state.inline_text.take();
+                    state.release_gpu_resources();
                     if state.outcome.is_none() {
                         state.outcome = Some(OverlayOutcome::Cancelled);
                     }
@@ -7692,11 +6710,6 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         }
         WM_IME_ENDCOMPOSITION => {
             if state.inline_text.is_some() {
-                let mon = state.active_monitor_for_selection();
-                let old_dirty = state
-                    .inline_text
-                    .as_ref()
-                    .map(|ed| ed.chrome_dirty_rect(mon.scale(), mon.bounds));
                 let had_preedit = state
                     .inline_text
                     .as_ref()
@@ -7705,7 +6718,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     ed.draft.set_ime_preedit(None);
                 }
                 if had_preedit {
-                    state.refresh_inline_text_after_edit(old_dirty, true);
+                    state.refresh_inline_text_after_edit(true);
                 }
                 0
             } else {
@@ -7736,29 +6749,19 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     KillTimer(hwnd, TIMER_TOAST_CLEAR);
                 }
                 state.toast_message = None;
-                if let Some(prev) = state.prev_toast_dirty {
-                    state.request_redraw_local_rect(prev);
-                } else {
-                    state.request_redraw();
-                }
+                state.request_redraw();
             } else if wparam == TIMER_SIZE_HUD_CLEAR {
                 state.clear_size_hud();
-                if let Some(prev) = state.prev_size_hud_dirty {
-                    state.request_redraw_local_rect(prev);
-                } else {
-                    state.request_redraw();
-                }
+                state.request_redraw();
             } else if wparam == TIMER_CARET_BLINK {
-                let ox = state.capture.virtual_bounds.left;
-                let oy = state.capture.virtual_bounds.top;
-                let caret_dirty = if let Some(ed) = &mut state.inline_text {
+                let toggled = if let Some(ed) = &mut state.inline_text {
                     ed.caret_visible = !ed.caret_visible;
-                    Some(ed.caret_dirty_rect_local(ox, oy))
+                    true
                 } else {
-                    None
+                    false
                 };
-                if let Some(r) = caret_dirty {
-                    state.request_redraw_local_rect(r);
+                if toggled {
+                    state.request_redraw();
                 } else {
                     state.stop_caret_blink();
                 }
@@ -7768,122 +6771,38 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            let full_rect = ScreenRect::new(0, 0, state.backbuffer.width, state.backbuffer.height);
-            let mut extra_rects: Vec<ScreenRect> = Vec::new();
             if !hdc.is_null() {
-                let ps_rect = ScreenRect::new(
-                    ps.rcPaint.left,
-                    ps.rcPaint.top,
-                    ps.rcPaint.right,
-                    ps.rcPaint.bottom,
-                );
-                let blit_rect = ps_rect.clamp_to(full_rect);
-                let rendered_region = if state.dirty {
-                    state.render_frame_with_paint_region(Some(ps_rect))
-                } else {
-                    None
-                };
-                if let Some(region) = rendered_region {
-                    // BackBuffer is a CPU-written DIB section holding the complete up-to-date frame.
-                    // Blit every exposed `ps.rcPaint` rect directly if `region` doesn't fully cover it,
-                    // preventing stale regions after external window occlusion without extra rendering.
-                    let blit_full_expose = !blit_rect.is_empty() && !region.contains(blit_rect);
-                    if blit_full_expose {
-                        unsafe {
-                            BitBlt(
-                                hdc,
-                                blit_rect.left,
-                                blit_rect.top,
-                                blit_rect.width(),
-                                blit_rect.height(),
-                                state.backbuffer.mem_dc,
-                                blit_rect.left,
-                                blit_rect.top,
-                                SRCCOPY,
-                            );
-                        }
-                    }
-                    for &r in region.rects() {
-                        let clipped = r.clamp_to(full_rect);
-                        if clipped.is_empty() {
-                            continue;
-                        }
-                        let covered = !blit_rect.is_empty()
-                            && clipped.left >= blit_rect.left
-                            && clipped.top >= blit_rect.top
-                            && clipped.right <= blit_rect.right
-                            && clipped.bottom <= blit_rect.bottom;
-                        if covered {
-                            if !blit_full_expose {
-                                unsafe {
-                                    BitBlt(
-                                        hdc,
-                                        clipped.left,
-                                        clipped.top,
-                                        clipped.width(),
-                                        clipped.height(),
-                                        state.backbuffer.mem_dc,
-                                        clipped.left,
-                                        clipped.top,
-                                        SRCCOPY,
-                                    );
-                                }
-                            }
-                        } else {
-                            extra_rects.push(clipped);
-                        }
-                    }
-                } else if !blit_rect.is_empty() {
-                    unsafe {
-                        BitBlt(
-                            hdc,
-                            blit_rect.left,
-                            blit_rect.top,
-                            blit_rect.width(),
-                            blit_rect.height(),
-                            state.backbuffer.mem_dc,
-                            blit_rect.left,
-                            blit_rect.top,
-                            SRCCOPY,
-                        );
-                    }
-                }
                 unsafe {
                     EndPaint(hwnd, &ps);
                 }
             }
-            if !extra_rects.is_empty() {
-                unsafe {
-                    let full_dc = GetDC(hwnd);
-                    if !full_dc.is_null() {
-                        for r in extra_rects {
-                            BitBlt(
-                                full_dc,
-                                r.left,
-                                r.top,
-                                r.width(),
-                                r.height(),
-                                state.backbuffer.mem_dc,
-                                r.left,
-                                r.top,
-                                SRCCOPY,
-                            );
-                        }
-                        ReleaseDC(hwnd, full_dc);
-                    }
-                }
-            }
+            state.dirty = true;
+            state.render_gpu_if_needed();
             0
         }
         WM_MOUSEMOVE => {
-            let (vx, vy) = client_to_virtual(state, lparam);
+            let recording_freehand = state.mode == InteractionMode::DrawingAnnotation
+                && matches!(
+                    state.active_draft,
+                    Some(
+                        Annotation::Pen { .. }
+                            | Annotation::Mosaic { .. }
+                            | Annotation::Eraser { .. }
+                    )
+                );
+            let latest_lparam = if recording_freehand {
+                lparam
+            } else {
+                coalesce_wm_mousemove_lparam(hwnd, lparam)
+            };
+            let (vx, vy) = client_to_virtual(state, latest_lparam);
+            let moved = vx != state.cursor_x || vy != state.cursor_y;
             state.cursor_x = vx;
             state.cursor_y = vy;
 
             match state.mode.clone() {
                 InteractionMode::Hover => {
                     let prev_snap = state.hover_snap_rect;
-                    let prev_mag = state.prev_magnifier_dirty;
                     let snap = pick_snap_rect(
                         &state.capture.window_rects,
                         &state.capture.monitors,
@@ -7892,34 +6811,8 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         state.capture.virtual_bounds,
                     );
                     state.hover_snap_rect = snap;
-                    let ox = state.capture.virtual_bounds.left;
-                    let oy = state.capture.virtual_bounds.top;
-                    let hover_mon = find_monitor_at(
-                        &state.capture.monitors,
-                        vx,
-                        vy,
-                        state.capture.virtual_bounds,
-                    );
-                    // Dirty ONLY old/new magnifier rects (no full-monitor crosshair guides).
-                    if let Some(pm) = prev_mag {
-                        state.request_redraw_local_rect(pm);
-                    }
-                    if let Some(cm) = state.active_magnifier_dirty_local() {
-                        state.request_redraw_local_rect(cm);
-                    }
-                    // Only touch snap window rectangles when the snapped target actually switches.
-                    if snap != prev_snap {
-                        state.request_redraw_local_rect(prev_snap.offset_by(-ox, -oy).inflate(16));
-                        state.request_redraw_local_rect(snap.offset_by(-ox, -oy).inflate(16));
-                        if let Some(pb) = state.prev_size_badge_dirty {
-                            state.request_redraw_local_rect(pb);
-                        }
-                        let cur_badge = state
-                            .compute_size_badge_rect(snap, hover_mon)
-                            .1
-                            .offset_by(-ox, -oy)
-                            .inflate((14.0 * hover_mon.scale()).round() as i32);
-                        state.request_redraw_local_rect(cur_badge);
+                    if moved || snap != prev_snap {
+                        state.request_redraw();
                     }
                 }
                 InteractionMode::DraggingSelection { start_x, start_y } => {
@@ -7927,22 +6820,26 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     let r = ScreenRect::from_points(start_x, start_y, vx, vy)
                         .clamp_to(state.capture.virtual_bounds);
                     state.selection = Some(r);
-                    state.request_redraw_selection_transition(prev_sel);
+                    if moved || state.selection != prev_sel {
+                        state.request_redraw();
+                    }
                 }
                 InteractionMode::MovingSelection { last_x, last_y } => {
                     if let Some(sel) = state.selection {
-                        let moved = sel.move_clamped(
+                        let moved_sel = sel.move_clamped(
                             vx - last_x,
                             vy - last_y,
                             state.capture.virtual_bounds,
                         );
-                        state.selection = Some(moved);
+                        state.selection = Some(moved_sel);
                         state.mode = InteractionMode::MovingSelection {
                             last_x: vx,
                             last_y: vy,
                         };
                         state.recompute_bars();
-                        state.request_redraw_selection_transition(Some(sel));
+                        if moved_sel != sel || moved {
+                            state.request_redraw();
+                        }
                     }
                 }
                 InteractionMode::ResizingSelection { handle, orig_rect } => {
@@ -7957,7 +6854,9 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     );
                     state.selection = Some(resized);
                     state.recompute_bars();
-                    state.request_redraw_selection_transition(prev_sel);
+                    if moved || state.selection != prev_sel {
+                        state.request_redraw();
+                    }
                 }
                 InteractionMode::DraggingMosaicSlider => {
                     if let Some(ratio) = state
@@ -7966,9 +6865,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         .and_then(|sb| sb.slider_ratio_for_x(vx))
                     {
                         state.tool_sizes.set_mosaic_strength_from_ratio(ratio);
-                        if let Some(sb) = &state.subbar_layout {
-                            state.request_redraw_virtual_rect(sb.bar_rect.inflate(30));
-                        }
+                        state.request_redraw();
                     }
                 }
                 InteractionMode::ErasingObjects { .. } => {
@@ -7978,14 +6875,10 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     let clip = state.annotation_clip_rect();
                     if let Some(hit_idx) =
                         hit_test_annotation_for_eraser(state.history.items(), ax, ay, ann_tol, clip)
-                        && let Some(removed) = state.history.remove_at_unrecorded(hit_idx)
+                        && state.history.remove_at_unrecorded(hit_idx).is_some()
                     {
                         state.hovered_eraser_index = None;
-                        if let Some(dirty) = state.annotation_dirty_rect_local(&removed) {
-                            state.request_redraw_local_rect(dirty.inflate(8));
-                        } else {
-                            state.request_redraw();
-                        }
+                        state.request_redraw();
                     }
                 }
                 InteractionMode::DrawingAnnotation => {
@@ -8053,39 +6946,18 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         }
                     }
                     if is_pixel_brush {
-                        let mut dirty = state.prev_cursor_preview_dirty.unwrap_or_default().union(
-                            state
-                                .active_cursor_preview_dirty_local()
-                                .unwrap_or_default(),
-                        );
-                        if pixel_pushed
-                            && let Some(sel) = state.selection
-                            && let Some(seg_roi) = state.advance_draft_mosaic_cache(sel)
-                        {
-                            dirty = dirty.union(seg_roi.inflate(4));
-                        }
-                        if let Some(hud) = state.active_size_hud_dirty_local() {
-                            dirty = dirty.union(hud);
-                        }
-                        if dirty.is_empty() {
+                        if pixel_pushed {
+                            state.draft_rev = state.draft_rev.wrapping_add(1);
+                            if let Some(sel) = state.selection {
+                                let _ = state.advance_draft_mosaic_cache(sel);
+                            }
                             state.request_redraw();
-                        } else {
-                            state.request_redraw_local_rect(dirty);
+                        } else if moved {
+                            state.request_redraw();
                         }
                     } else {
-                        let mut dirty = state.prev_draft_dirty.unwrap_or_default();
-                        if let Some(cur) = state
-                            .active_draft
-                            .as_ref()
-                            .and_then(|d| state.annotation_dirty_rect_local(d))
-                        {
-                            dirty = dirty.union(cur);
-                        }
-                        if dirty.is_empty() {
-                            state.request_redraw();
-                        } else {
-                            state.request_redraw_local_rect(dirty);
-                        }
+                        state.draft_rev = state.draft_rev.wrapping_add(1);
+                        state.request_redraw();
                     }
                 }
                 InteractionMode::DraggingAnnotation {
@@ -8098,26 +6970,8 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     let clip = state.annotation_clip_rect();
                     let mut next = orig;
                     next.translate_clamped(ax - start_ann.0, ay - start_ann.1, clip);
-                    let old_dirty = state
-                        .history
-                        .items()
-                        .get(index)
-                        .and_then(|a| state.annotation_dirty_rect_local(a));
                     if state.history.set_item_unrecorded(index, next) {
-                        let new_dirty = state
-                            .history
-                            .items()
-                            .get(index)
-                            .and_then(|a| state.annotation_dirty_rect_local(a));
-                        let dirty = old_dirty
-                            .unwrap_or_default()
-                            .union(new_dirty.unwrap_or_default())
-                            .union(state.prev_selected_ann_dirty.unwrap_or_default());
-                        if dirty.is_empty() {
-                            state.request_redraw();
-                        } else {
-                            state.request_redraw_local_rect(dirty);
-                        }
+                        state.request_redraw();
                     }
                 }
                 InteractionMode::DraggingAnnotationHandle {
@@ -8204,51 +7058,9 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         }
                         _ => {}
                     }
-                    let old_dirty = state.history.items().get(index).and_then(|a| {
-                        let base_d = state.annotation_dirty_rect_local(a);
-                        state
-                            .active_text_transform_hint(index, a)
-                            .map(|(_, pd)| base_d.unwrap_or_default().union(pd))
-                            .or(base_d)
-                    });
                     if state.history.set_item_unrecorded(index, next) {
-                        let new_dirty = state.history.items().get(index).and_then(|a| {
-                            let base_d = state.annotation_dirty_rect_local(a);
-                            state
-                                .active_text_transform_hint(index, a)
-                                .map(|(_, pd)| base_d.unwrap_or_default().union(pd))
-                                .or(base_d)
-                        });
-                        let ann_dirty = old_dirty
-                            .unwrap_or_default()
-                            .union(new_dirty.unwrap_or_default())
-                            .union(state.prev_selected_ann_dirty.unwrap_or_default());
-                        let mut queued = false;
-                        if !ann_dirty.is_empty() {
-                            state.request_redraw_local_rect(ann_dirty);
-                            queued = true;
-                        }
-                        if resized_text_hud {
-                            if let Some(ph) = state.prev_size_hud_dirty {
-                                state.request_redraw_local_rect(ph);
-                                queued = true;
-                            }
-                            if let Some(ch) = state.active_size_hud_dirty_local() {
-                                state.request_redraw_local_rect(ch);
-                                queued = true;
-                            }
-                            if let Some(sb) = &state.subbar_layout {
-                                let ox = state.capture.virtual_bounds.left;
-                                let oy = state.capture.virtual_bounds.top;
-                                state.request_redraw_local_rect(
-                                    sb.bar_rect.offset_by(-ox, -oy).inflate(30),
-                                );
-                                queued = true;
-                            }
-                        }
-                        if !queued {
-                            state.request_redraw();
-                        }
+                        let _ = resized_text_hud;
+                        state.request_redraw();
                     }
                 }
                 InteractionMode::DraggingInlineText { offset_x, offset_y } => {
@@ -8256,10 +7068,6 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     let s = mon.scale();
                     let sel = state.selection;
                     let max_wrap_cap = state.max_inline_text_wrap_cap();
-                    let old_dirty = state
-                        .inline_text
-                        .as_ref()
-                        .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
                     if let Some(ed) = &mut state.inline_text {
                         ed.anchor_x = vx - offset_x;
                         ed.anchor_y = vy - offset_y;
@@ -8269,30 +7077,15 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     }
                     state.update_inline_editor_ann_origin();
                     state.sync_ime_candidate_pos();
-                    let new_dirty = state
-                        .inline_text
-                        .as_ref()
-                        .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
-                    let dirty = old_dirty
-                        .unwrap_or_default()
-                        .union(new_dirty.unwrap_or_default());
-                    if !dirty.is_empty() {
-                        state.request_redraw_virtual_rect(dirty);
-                    }
+                    state.request_redraw();
                 }
                 InteractionMode::SelectingInlineText => {
-                    let mon = state.active_monitor_for_selection();
-                    let s = mon.scale();
-                    let old_dirty = state
-                        .inline_text
-                        .as_ref()
-                        .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
                     if let Some(ed) = &mut state.inline_text {
                         let byte_idx = ed.point_to_byte(vx, vy);
                         ed.draft.set_caret(byte_idx, true);
                         ed.visual_caret = ed.draft.display_text_with_preedit().2;
                     }
-                    state.refresh_inline_text_after_edit(old_dirty, false);
+                    state.refresh_inline_text_after_edit(false);
                 }
                 InteractionMode::Ready => {
                     let mon = state.active_monitor_for_selection();
@@ -8366,7 +7159,6 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         None
                     };
                     let eraser_hover_changed = next_hover_eraser != state.hovered_eraser_index;
-                    let old_hover_eraser = state.hovered_eraser_index;
                     if eraser_hover_changed {
                         state.hovered_eraser_index = next_hover_eraser;
                     }
@@ -8393,18 +7185,17 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         None
                     };
                     let text_hover_changed = next_hover_text != state.hovered_text_index;
-                    let old_hover_text = state.hovered_text_index;
                     if text_hover_changed {
                         state.hovered_text_index = next_hover_text;
                     }
 
-                    let needs_cursor_preview = matches!(
-                        state.active_tool,
-                        Some(AnnotationTool::Mosaic | AnnotationTool::Number)
-                    ) || (state.active_tool
-                        == Some(AnnotationTool::Eraser)
-                        && state.eraser_mode == EraserMode::Brush)
-                        || state.size_hud.is_some();
+                    let needs_cursor_preview = moved
+                        && (matches!(
+                            state.active_tool,
+                            Some(AnnotationTool::Mosaic | AnnotationTool::Number)
+                        ) || (state.active_tool == Some(AnnotationTool::Eraser)
+                            && state.eraser_mode == EraserMode::Brush)
+                            || state.size_hud.is_some());
 
                     if hover_changed
                         || inline_hover_changed
@@ -8412,71 +7203,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         || eraser_hover_changed
                         || needs_cursor_preview
                     {
-                        let ox = state.capture.virtual_bounds.left;
-                        let oy = state.capture.virtual_bounds.top;
-                        // Queue each independent dirty rectangle separately so distant chrome
-                        // (e.g., cursor circle vs toolbar/subbar) never inflates into a giant box.
-                        if hover_changed {
-                            if let Some(tb) = &state.toolbar_layout {
-                                state.request_redraw_local_rect(
-                                    tb.bar_rect.offset_by(-ox, -oy).inflate(24),
-                                );
-                            }
-                            if let Some(sb) = &state.subbar_layout {
-                                state.request_redraw_local_rect(
-                                    sb.bar_rect.offset_by(-ox, -oy).inflate(30),
-                                );
-                            }
-                            if let Some((mr, _)) = state.font_dropdown_layout() {
-                                state
-                                    .request_redraw_local_rect(mr.offset_by(-ox, -oy).inflate(18));
-                            }
-                            if let Some(prev_dd) = state.prev_font_dropdown_dirty {
-                                state.request_redraw_local_rect(prev_dd);
-                            }
-                            if let Some(prev_tt) = state.prev_tooltip_dirty {
-                                state.request_redraw_local_rect(prev_tt);
-                            }
-                        }
-                        if inline_hover_changed && let Some(ed) = &state.inline_text {
-                            state.request_redraw_local_rect(
-                                ed.chrome_dirty_rect(s, mon.bounds).offset_by(-ox, -oy),
-                            );
-                        }
-                        if text_hover_changed {
-                            for idx in [old_hover_text, next_hover_text].into_iter().flatten() {
-                                if let Some(ann) = state.history.items().get(idx)
-                                    && let Some(r) = state.annotation_dirty_rect_local(ann)
-                                {
-                                    state.request_redraw_local_rect(r);
-                                }
-                            }
-                        }
-                        if eraser_hover_changed {
-                            if let Some(prev_e) = state.prev_hover_eraser_dirty {
-                                state.request_redraw_local_rect(prev_e);
-                            }
-                            for idx in [old_hover_eraser, next_hover_eraser].into_iter().flatten() {
-                                if let Some(ann) = state.history.items().get(idx)
-                                    && let Some(r) = state.annotation_dirty_rect_local(ann)
-                                {
-                                    state.request_redraw_local_rect(r);
-                                }
-                            }
-                        }
-                        if needs_cursor_preview {
-                            for r in [
-                                state.prev_cursor_preview_dirty,
-                                state.active_cursor_preview_dirty_local(),
-                                state.prev_size_hud_dirty,
-                                state.active_size_hud_dirty_local(),
-                            ]
-                            .into_iter()
-                            .flatten()
-                            {
-                                state.request_redraw_local_rect(r);
-                            }
-                        }
+                        state.request_redraw();
                     }
                 }
             }
@@ -8509,7 +7236,6 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     return 0;
                 }
                 if ed.hit_interior(vx, vy) {
-                    let old_dirty = Some(ed.chrome_dirty_rect(s, mon.bounds));
                     let had_preedit = ed.draft.ime_preedit().is_some();
                     if had_preedit {
                         state.cancel_ime_composition();
@@ -8527,7 +7253,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         ed_mut.visual_caret = ed_mut.draft.display_text_with_preedit().2;
                     }
                     state.mode = InteractionMode::SelectingInlineText;
-                    state.refresh_inline_text_after_edit(old_dirty, false);
+                    state.refresh_inline_text_after_edit(false);
                     unsafe {
                         SetCapture(hwnd);
                     }
@@ -8664,6 +7390,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                             color,
                                             stroke_width: state.tool_sizes.stroke_width(s),
                                         });
+                                        state.draft_rev = state.draft_rev.wrapping_add(1);
                                         state.mode = InteractionMode::DrawingAnnotation;
                                         unsafe {
                                             SetCapture(hwnd);
@@ -8676,6 +7403,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                             color,
                                             stroke_width: state.tool_sizes.stroke_width(s),
                                         });
+                                        state.draft_rev = state.draft_rev.wrapping_add(1);
                                         state.mode = InteractionMode::DrawingAnnotation;
                                         unsafe {
                                             SetCapture(hwnd);
@@ -8690,6 +7418,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                                 .pen_width(state.pen_kind, s),
                                             points: vec![(ax, ay)],
                                         });
+                                        state.draft_rev = state.draft_rev.wrapping_add(1);
                                         state.mode = InteractionMode::DrawingAnnotation;
                                         unsafe {
                                             SetCapture(hwnd);
@@ -8703,6 +7432,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                             block_size: state.tool_sizes.mosaic_block_size(s),
                                             points: vec![(ax, ay)],
                                         });
+                                        state.draft_rev = state.draft_rev.wrapping_add(1);
                                         state.mode = InteractionMode::DrawingAnnotation;
                                         unsafe {
                                             SetCapture(hwnd);
@@ -8715,6 +7445,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                                 brush_radius: state.tool_sizes.eraser_radius(s),
                                                 points: vec![(ax, ay)],
                                             });
+                                            state.draft_rev = state.draft_rev.wrapping_add(1);
                                             state.mode = InteractionMode::DrawingAnnotation;
                                             unsafe {
                                                 SetCapture(hwnd);
@@ -8799,18 +7530,12 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 .as_ref()
                 .is_some_and(|ed| ed.hit_interior(vx, vy))
             {
-                let mon = state.active_monitor_for_selection();
-                let s = mon.scale();
-                let old_dirty = state
-                    .inline_text
-                    .as_ref()
-                    .map(|ed| ed.chrome_dirty_rect(s, mon.bounds));
                 if let Some(ed) = &mut state.inline_text {
                     let byte_idx = ed.point_to_byte(vx, vy);
                     ed.draft.select_word_at(byte_idx);
                     ed.visual_caret = ed.draft.display_text_with_preedit().2;
                 }
-                state.refresh_inline_text_after_edit(old_dirty, false);
+                state.refresh_inline_text_after_edit(false);
                 return 0;
             }
             match state.resolve_double_click_action(vx, vy) {
@@ -8876,6 +7601,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 state.clear_size_hud();
                 state.history.clear();
                 state.active_draft = None;
+                state.draft_rev = state.draft_rev.wrapping_add(1);
                 state.committed_sel_cache = None;
                 state.draft_mosaic_cache = None;
                 state.toolbar_layout = None;
@@ -8888,7 +7614,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     state.cursor_y,
                     state.capture.virtual_bounds,
                 );
-                state.request_redraw_full();
+                state.request_redraw();
             } else {
                 state.finish_with(OverlayOutcome::Cancelled);
             }
@@ -8955,11 +7681,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 && (lparam & (1 << 30)) == 0
             {
                 state.magnifier_rgb_mode = !state.magnifier_rgb_mode;
-                if let Some(mag) = state.active_magnifier_dirty_local() {
-                    state.request_redraw_local_rect(mag);
-                } else {
-                    state.request_redraw();
-                }
+                state.request_redraw();
                 return 0;
             }
 
@@ -9081,6 +7803,7 @@ unsafe fn overlay_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         }
         WM_DESTROY => {
             let _ = state.inline_text.take();
+            state.release_gpu_resources();
             state.hwnd = std::ptr::null_mut();
             unsafe {
                 KillTimer(hwnd, TIMER_TOAST_CLEAR);
@@ -9130,10 +7853,21 @@ pub fn run_stitched_review_overlay(
 }
 
 fn run_overlay_state_loop(
-    mut state: Box<OverlayState>,
+    state: Box<OverlayState>,
     vbounds: ScreenRect,
     title: &str,
 ) -> Result<OverlayOutcome, String> {
+    let _com = match ComApartmentGuard::init() {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            tracing::warn!(%err, "COM STA init warning on screenshot overlay thread");
+            None
+        }
+    };
+    // Shadow `state` after `_com` so LIFO drop always releases `gpu_renderer` and `hwnd`
+    // before `CoUninitialize()` runs on every early return or unwind path.
+    let mut state = state;
+
     let class_w: Vec<u16> = OVERLAY_CLASS_NAME
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -9160,13 +7894,14 @@ fn run_overlay_state_loop(
 
     let state_ptr = (&mut *state) as *mut OverlayState;
 
-    // SAFETY: Creates borderless topmost native popup covering the target screen bounds.
+    // SAFETY: Creates borderless topmost native popup covering target bounds, initially hidden
+    // until the first GPU frame is presented so hotkey activation has zero white/black flash.
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_w.as_ptr(),
             title_w.as_ptr(),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP,
             vbounds.left,
             vbounds.top,
             vbounds.width(),
@@ -9197,10 +7932,20 @@ fn run_overlay_state_loop(
             vbounds.height(),
             0,
         );
+    }
+
+    // Initialize DXGI Flip-Model GPU renderer and present the complete first frame before reveal.
+    state.gpu_renderer = Some(OverlayGpuRenderer::new(hwnd, &state.capture)?);
+    if let Err(err) = state.render_gpu_with_recovery(0) {
+        state.release_gpu_resources();
+        return Err(err);
+    }
+    state.dirty = false;
+
+    unsafe {
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
-        InvalidateRect(hwnd, std::ptr::null(), 0);
     }
     state.set_ime_enabled(false);
 
@@ -9217,8 +7962,9 @@ fn run_overlay_state_loop(
         }
     }
 
-    // Extract outcome; `state` Drop guarantees GWLP_USERDATA is cleared and any surviving HWND
-    // or inline editor GDI handles are released on every exit path.
+    // Release GPU swap chain & caches explicitly before `_com` drops; `state` Drop also guarantees
+    // GWLP_USERDATA cleanup and window destruction on every exit path.
+    state.release_gpu_resources();
     Ok(state.outcome.take().unwrap_or(OverlayOutcome::Cancelled))
 }
 
@@ -9926,10 +8672,10 @@ mod tests {
             Some(1)
         );
 
-        // Hover / cursor move / partial dirty redraw reuses cache with ZERO rebuilds.
+        // Hover / cursor move / full-frame redraw reuses cache with ZERO rebuilds.
         state.cursor_x = 300;
         state.cursor_y = 200;
-        state.request_redraw_local_rect(ScreenRect::new(260, 160, 340, 240));
+        state.request_redraw();
         state.render_frame();
         assert_eq!(
             state.committed_sel_cache.as_ref().map(|c| c.rebuild_count),
@@ -9995,40 +8741,60 @@ mod tests {
     }
 
     #[test]
-    fn dirty_rect_union_overlay_expansion_and_partial_blit_bounds() {
-        let full = ScreenRect::new(0, 0, 800, 600);
-        let a = ScreenRect::new(100, 100, 160, 160);
-        let b = ScreenRect::new(180, 140, 260, 220);
-        assert_eq!(a.union(b), ScreenRect::new(100, 100, 260, 220));
-        assert_eq!(ScreenRect::default().union(a), a);
+    fn mousemove_coalescing_keeps_only_latest_position() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-        // Out-of-bounds rect clamps strictly inside frame bounds.
-        let outside = ScreenRect::new(-50, -30, 900, 700);
-        assert_eq!(outside.clamp_to(full), full);
-
-        // Fixed-point expansion pulls in intersecting translucent overlays, not disjoint ones.
-        let disjoint = ScreenRect::new(500, 400, 700, 460);
-        let touching = ScreenRect::new(150, 150, 300, 210);
-        let chained = ScreenRect::new(290, 200, 360, 280);
-        let expanded =
-            OverlayState::expand_dirty_for_overlays(a, full, &[disjoint, touching, chained]);
-        assert_eq!(expanded, ScreenRect::new(100, 100, 360, 280));
-
-        // Verify partial invalidation renders strictly a subset of the screen (never full 800×600).
-        let mut state = make_synthetic_overlay(vec![]);
-        let sel = ScreenRect::new(60, 50, 740, 500);
-        state.selection = Some(sel);
-        state.mode = InteractionMode::Ready;
-        state.active_tool = Some(AnnotationTool::Mosaic);
-        state.recompute_bars();
-        state.render_frame();
-        assert_eq!(state.last_rendered_dirty_local, Some(full)); // First frame is always full.
-
-        let patch = ScreenRect::new(200, 200, 260, 260);
-        state.request_redraw_local_rect(patch);
-        state.render_frame();
-        let last = state.last_rendered_dirty_local.expect("partial dirty rect");
-        assert!(last.width() < full.width() && last.height() < full.height());
+        let class_w: Vec<u16> = OVERLAY_CLASS_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(std::ptr::null()) };
+        REGISTER_OVERLAY_CLASS.call_once(|| unsafe {
+            let wc = WNDCLASSW {
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(overlay_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_CROSS),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_w.as_ptr(),
+            };
+            RegisterClassW(&wc);
+        });
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_w.as_ptr(),
+                class_w.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                160,
+                120,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let pack_lp = |x: i16, y: i16| -> LPARAM {
+            ((u16::from_ne_bytes(x.to_ne_bytes()) as usize)
+                | ((u16::from_ne_bytes(y.to_ne_bytes()) as usize) << 16)) as LPARAM
+        };
+        unsafe {
+            assert_ne!(PostMessageW(hwnd, WM_MOUSEMOVE, 0, pack_lp(20, 30)), 0);
+            assert_ne!(PostMessageW(hwnd, WM_MOUSEMOVE, 0, pack_lp(55, 66)), 0);
+            assert_ne!(PostMessageW(hwnd, WM_MOUSEMOVE, 0, pack_lp(123, 98)), 0);
+        }
+        let coalesced = coalesce_wm_mousemove_lparam(hwnd, pack_lp(1, 2));
+        assert_eq!(coalesced, pack_lp(123, 98));
+        unsafe {
+            DestroyWindow(hwnd);
+        }
     }
 
     #[test]
@@ -10321,67 +9087,6 @@ mod tests {
     }
 
     #[test]
-    fn transient_overlay_move_or_hide_unconditionally_dirties_prev_rect() {
-        let mut state = make_synthetic_overlay(vec![]);
-        let sel = ScreenRect::new(60, 50, 740, 500);
-        state.selection = Some(sel);
-        state.mode = InteractionMode::Ready;
-        state.active_tool = Some(AnnotationTool::Mosaic);
-        state.recompute_bars();
-        state.cursor_x = 180;
-        state.cursor_y = 180;
-        state.render_frame();
-
-        // 1. Move cursor far away while passing only a disjoint paint rect: `prev` MUST still be dirty.
-        let old_cursor_rect = state
-            .prev_cursor_preview_dirty
-            .expect("prev cursor preview rect");
-        state.cursor_x = 620;
-        state.cursor_y = 380;
-        let new_cursor_rect = state
-            .active_cursor_preview_dirty_local()
-            .expect("new cursor preview rect");
-        assert!(old_cursor_rect.intersect(new_cursor_rect).is_empty());
-
-        state.dirty = true;
-        let rendered_move = state
-            .render_frame_with_paint_rect(Some(ScreenRect::new(600, 360, 640, 400)))
-            .expect("rendered dirty rect on move");
-        assert!(
-            rendered_move.left <= old_cursor_rect.left
-                && rendered_move.top <= old_cursor_rect.top
-                && rendered_move.right >= old_cursor_rect.right
-                && rendered_move.bottom >= old_cursor_rect.bottom,
-            "previous cursor preview footprint {old_cursor_rect:?} must be covered by {rendered_move:?}"
-        );
-        assert!(
-            rendered_move.left <= new_cursor_rect.left
-                && rendered_move.top <= new_cursor_rect.top
-                && rendered_move.right >= new_cursor_rect.right
-                && rendered_move.bottom >= new_cursor_rect.bottom,
-            "new cursor preview footprint {new_cursor_rect:?} must be covered by {rendered_move:?}"
-        );
-
-        // 2. Hide a transient overlay (`size_hud`) while passing an unrelated paint rect: `prev` MUST still be dirty.
-        state.show_size_hud("字号 28 px".to_string());
-        state.dirty = true;
-        let _ = state.render_frame_with_paint_rect(None);
-        let old_hud_rect = state.prev_size_hud_dirty.expect("prev size hud rect");
-        state.clear_size_hud();
-        state.dirty = true;
-        let rendered_hide = state
-            .render_frame_with_paint_rect(Some(ScreenRect::new(100, 100, 120, 120)))
-            .expect("rendered dirty rect on hide");
-        assert!(
-            rendered_hide.left <= old_hud_rect.left
-                && rendered_hide.top <= old_hud_rect.top
-                && rendered_hide.right >= old_hud_rect.right
-                && rendered_hide.bottom >= old_hud_rect.bottom,
-            "disappeared HUD footprint {old_hud_rect:?} must be erased in {rendered_hide:?}"
-        );
-    }
-
-    #[test]
     fn double_click_text_rolls_back_accidental_number_and_mosaic_stamps() {
         let mut state = make_synthetic_overlay(vec![]);
         let sel = ScreenRect::new(60, 50, 740, 520);
@@ -10605,10 +9310,6 @@ mod tests {
 
         state.dirty = true;
         state.render_frame();
-        assert!(
-            state.prev_selected_ann_dirty.is_some(),
-            "cur_sel_ann_dirty must track selected_index so handles render even after an eraser stroke"
-        );
         // Verify a crisp white/brand handle pixel is drawn at the top-left corner of the shape.
         let idx = (100usize * (state.frame_pixmap.width() as usize) + 120usize) * 4;
         let corner_px = &state.frame_pixmap.data()[idx..idx + 4];
@@ -10684,12 +9385,12 @@ mod tests {
         state.dirty = true;
         state.render_frame();
 
-        // 2. Shrink selection to 400×300 and render incremental dirty frame.
+        // 2. Shrink selection to 400×300 and render cleanly.
         let sel_small = ScreenRect::new(120, 80, 520, 380);
         state.selection = Some(sel_small);
         state.recompute_bars();
         state.dirty = true;
-        let _ = state.render_frame_with_paint_rect(None);
+        state.render_frame();
 
         let exclude_small = sel_small.inflate(22);
         let exclude_tb = state
@@ -10723,7 +9424,7 @@ mod tests {
         state.selection = Some(sel_moved);
         state.recompute_bars();
         state.dirty = true;
-        let _ = state.render_frame_with_paint_rect(None);
+        state.render_frame();
 
         let ex_moved = sel_moved.inflate(22);
         let ex_tb2 = state
@@ -10756,7 +9457,6 @@ mod tests {
         state.hover_snap_rect = ScreenRect::new(120, 80, 920, 680);
         state.cursor_x = 300;
         state.cursor_y = 200;
-        state.full_redraw = true;
         state.dirty = true;
         state.render_frame();
 
@@ -10767,7 +9467,7 @@ mod tests {
         let drag_rect = ScreenRect::new(300, 200, 310, 210);
         state.selection = Some(drag_rect);
         state.dirty = true;
-        let _ = state.render_frame_with_paint_rect(None);
+        state.render_frame();
 
         let ex_drag = drag_rect.inflate(24);
         let ex_mag = state.active_magnifier_dirty_local().unwrap_or_default();
@@ -11118,32 +9818,6 @@ mod tests {
     }
 
     #[test]
-    fn stationary_selection_local_redraw_does_not_inflate_to_full_selection() {
-        let mut state = make_synthetic_overlay(vec![]);
-        let sel = ScreenRect::new(40, 40, 740, 480);
-        state.selection = Some(sel);
-        state.mode = InteractionMode::Ready;
-        state.recompute_bars();
-        state.dirty = true;
-        state.render_frame();
-
-        // Request a small 40×40 local redraw well inside the stationary 700×440 selection.
-        let local_patch = ScreenRect::new(300, 220, 340, 260);
-        state.request_redraw_local_rect(local_patch);
-        let rendered = state
-            .render_frame_with_paint_rect(Some(local_patch))
-            .expect("rendered dirty rect");
-        let last_dirty = state
-            .last_rendered_dirty_local
-            .expect("last_rendered_dirty_local");
-        assert_eq!(rendered, last_dirty);
-        assert_eq!(
-            last_dirty, local_patch,
-            "stationary selection must NOT inflate local 40×40 redraw to full selection"
-        );
-    }
-
-    #[test]
     fn unannotated_selection_direct_blits_base_without_allocating_cache() {
         let mut state = make_synthetic_overlay(vec![]);
         let sel = ScreenRect::new(80, 60, 600, 420);
@@ -11164,7 +9838,7 @@ mod tests {
             state.selection = Some(next_sel);
             state.recompute_bars();
             state.dirty = true;
-            let _ = state.render_frame_with_paint_rect(None);
+            state.render_frame();
             assert!(state.committed_sel_cache.is_none());
 
             let (cx, cy) = next_sel.center();
@@ -11229,53 +9903,152 @@ mod tests {
     }
 
     #[test]
-    fn dirty_region_keeps_disjoint_rects_separate_and_caps_at_twelve() {
-        let mut region = DirtyRegion::new();
-        let top_left = ScreenRect::new(20, 20, 80, 80);
-        let bottom_right = ScreenRect::new(3600, 2000, 3800, 2120);
-        region.push(top_left);
-        region.push(bottom_right);
-        assert_eq!(region.rects().len(), 2);
+    fn gpu_overlay_renders_selection_resize_magnifier_and_black_border_without_panic() {
+        let _com = ComApartmentGuard::init();
+        let class_w: Vec<u16> = OVERLAY_CLASS_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(std::ptr::null()) };
+        REGISTER_OVERLAY_CLASS.call_once(|| unsafe {
+            let wc = WNDCLASSW {
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(overlay_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_CROSS),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_w.as_ptr(),
+            };
+            RegisterClassW(&wc);
+        });
+
+        let mut state = Box::new(make_synthetic_overlay(vec![ScreenRect::new(80, 60, 520, 420)]));
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_w.as_ptr(),
+                class_w.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                800,
+                600,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        state.hwnd = hwnd;
+        let state_ptr = (&mut *state) as *mut OverlayState;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        }
+
+        // 1. Hover mode with magnifier (Hardware or WARP).
+        state.gpu_renderer = Some(OverlayGpuRenderer::new(hwnd, &state.capture).expect("gpu init"));
+        let backend = state.gpu_renderer.as_ref().unwrap().backend();
+        assert!(matches!(
+            backend,
+            super::super::gpu_d2d::GpuBackendKind::Hardware
+                | super::super::gpu_d2d::GpuBackendKind::Warp
+        ));
+        state.mode = InteractionMode::Hover;
+        state.cursor_x = 120;
+        state.cursor_y = 90;
+        state.hover_snap_rect = ScreenRect::new(80, 60, 520, 420);
+        state.render_gpu_with_recovery(0).expect("hover gpu frame");
+
+        // 2. Drag/select + repeated resizes + magnifier + toolbar.
+        let sel1 = ScreenRect::new(100, 80, 460, 340);
+        state.selection = Some(sel1);
+        state.mode = InteractionMode::ResizingSelection {
+            handle: ResizeHandle::SouthEast,
+            orig_rect: sel1,
+        };
+        for (rx, ry) in [(480, 360), (540, 410), (360, 290), (620, 440)] {
+            state.selection = Some(ScreenRect::new(100, 80, rx, ry));
+            state.cursor_x = rx;
+            state.cursor_y = ry;
+            state.recompute_bars();
+            state
+                .render_gpu_with_recovery(0)
+                .expect("resize gpu frame");
+        }
+
+        // 3. Ready mode with toolbar, sub-bar, font dropdown, annotation, inline text, HUD, toast.
+        state.mode = InteractionMode::Ready;
+        state.active_tool = Some(AnnotationTool::Text);
+        state.font_dropdown_open = true;
+        state.hovered_action = Some(ToolbarAction::CopyPrimary);
+        state.history.push(Annotation::Shape {
+            kind: ShapeKind::Rect,
+            style: ShapeStyle::Outline,
+            rect: ScreenRect::new(140, 120, 300, 220),
+            color: ANNOTATION_PALETTE[0],
+            stroke_width: 3.0,
+        });
+        state.select_annotation(0);
+        state.show_size_hud("字号 20 px".to_string());
+        state.toast_message = Some(("测试提示".to_string(), Instant::now() + Duration::from_secs(2)));
+        state.recompute_bars();
+        state
+            .render_gpu_with_recovery(0)
+            .expect("full toolbar+ann+hud gpu frame");
+
+        // Also assert thin black border on the reference software render path.
+        state.dirty = true;
+        state.render_frame();
+        let border_px = state.frame_pixmap.pixel(619, 200).expect("border pixel");
         assert_eq!(
-            region.total_area(),
-            rect_area_i64(top_left) + rect_area_i64(bottom_right),
-            "distant small dirty rects must NOT merge into a giant bounding box"
+            (border_px.red(), border_px.green(), border_px.blue()),
+            (0, 0, 0),
+            "selection border must remain crisp 1px black"
         );
 
-        // Crossing 1px H and V strips must stay strictly disjoint without collapsing to full 4K.
-        let mut cross = DirtyRegion::new();
-        let h_line = ScreenRect::new(0, 500, 3840, 501);
-        let v_line = ScreenRect::new(1200, 0, 1201, 2160);
-        cross.push(h_line);
-        cross.push(v_line);
-        assert_eq!(cross.rects().len(), 3);
-        assert_eq!(cross.total_area(), 3840 + 2160 - 1);
-        for i in 0..cross.rects().len() {
-            for j in (i + 1)..cross.rects().len() {
-                assert!(
-                    cross.rects()[i].intersect(cross.rects()[j]).is_empty(),
-                    "dirty region rects must be strictly pairwise disjoint"
-                );
-            }
+        // 4. Clean teardown via Escape releases GPU renderer and posts WM_QUIT.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                VK_ESCAPE as WPARAM,
+                0,
+            );
+            // First Esc clears selected_index; second closes? Wait: font_dropdown -> deselect -> close.
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                VK_ESCAPE as WPARAM,
+                0,
+            );
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                VK_ESCAPE as WPARAM,
+                0,
+            );
         }
-
-        // Pushing > MAX_DIRTY_RECTS rects enforces the cap while keeping pairwise disjointness.
-        let mut many = DirtyRegion::new();
-        for idx in 0..(MAX_DIRTY_RECTS as i32 + 8) {
-            let x = idx * 120;
-            let y = idx * 80;
-            many.push(ScreenRect::new(x, y, x + 40, y + 30));
-        }
-        assert!(many.rects().len() <= MAX_DIRTY_RECTS);
-        for i in 0..many.rects().len() {
-            for j in (i + 1)..many.rects().len() {
-                assert!(many.rects()[i].intersect(many.rects()[j]).is_empty());
-            }
+        assert!(state.gpu_renderer.is_none());
+        assert!(state.hwnd.is_null());
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        unsafe {
+            let _ = PeekMessageW(
+                &mut msg,
+                std::ptr::null_mut(),
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                PM_REMOVE,
+            );
         }
     }
 
     #[test]
-    fn hover_mousemove_4k_dirty_area_under_two_percent_and_no_positioning_lines() {
+    fn hover_mode_draws_no_positioning_lines() {
         let w = 3840u32;
         let h = 2160u32;
         let vbounds = ScreenRect::new(0, 0, w as i32, h as i32);
@@ -11309,7 +10082,11 @@ mod tests {
             .pixel(3000, 600)
             .expect("far horizontal probe");
         assert_eq!(
-            (far_guide_probe.red(), far_guide_probe.green(), far_guide_probe.blue()),
+            (
+                far_guide_probe.red(),
+                far_guide_probe.green(),
+                far_guide_probe.blue()
+            ),
             (130, 134, 140),
             "hover mode must not draw horizontal positioning guide lines"
         );
@@ -11322,31 +10099,6 @@ mod tests {
             (130, 134, 140),
             "hover mode must not draw vertical positioning guide lines"
         );
-
-        // Move cursor within the same snapped window — should dirty only old/new magnifiers.
-        state.cursor_x = 1400;
-        state.cursor_y = 950;
-        state.dirty = true;
-        let region = state
-            .render_frame_with_paint_region(None)
-            .expect("hover dirty region");
-        let total_area = region.total_area();
-        let screen_area = i64::from(w) * i64::from(h);
-        assert!(
-            region.rects().len() <= MAX_DIRTY_RECTS,
-            "hover dirty rects exceeded cap: {}",
-            region.rects().len()
-        );
-        assert!(
-            total_area * 50 < screen_area,
-            "4K hover redraw area {total_area} / {screen_area} must be < 2%"
-        );
-        // Verify strict pairwise disjointness across the rendered 4K hover region.
-        for i in 0..region.rects().len() {
-            for j in (i + 1)..region.rects().len() {
-                assert!(region.rects()[i].intersect(region.rects()[j]).is_empty());
-            }
-        }
     }
 
     #[test]
@@ -11386,7 +10138,6 @@ mod tests {
 
         // Grow selection right & bottom across multiple steps — old inner edges must revert to base_rgb.
         for step in [516, 532, 560] {
-            let prev = state.selection;
             let next = ScreenRect::new(100, 80, step, 380 + (step - 500) / 2);
             state.selection = Some(next);
             state.mode = InteractionMode::ResizingSelection {
@@ -11396,7 +10147,7 @@ mod tests {
             state.cursor_x = 10;
             state.cursor_y = 10;
             state.recompute_bars();
-            state.request_redraw_selection_transition(prev);
+            state.request_redraw();
             state.render_frame();
         }
         for old_x in [499u32, 515, 531] {
@@ -11426,7 +10177,7 @@ mod tests {
             last_y: 250,
         };
         state.recompute_bars();
-        state.request_redraw_selection_transition(Some(before_drag));
+        state.request_redraw();
         state.render_frame();
         let old_left = state
             .frame_pixmap
@@ -11452,7 +10203,7 @@ mod tests {
         let after_drag2 = before_drag2.offset_by(-20, -16);
         state.selection = Some(after_drag2);
         state.recompute_bars();
-        state.request_redraw_selection_transition(Some(before_drag2));
+        state.request_redraw();
         state.render_frame();
         let old_right = state
             .frame_pixmap
@@ -11475,7 +10226,7 @@ mod tests {
         );
         state.selection = Some(after_drag3);
         state.recompute_bars();
-        state.request_redraw_selection_transition(Some(before_drag3));
+        state.request_redraw();
         state.render_frame();
         let inner_old_right = state
             .frame_pixmap
@@ -11507,6 +10258,7 @@ mod tests {
             PM_REMOVE, PeekMessageW, SendMessageW, WM_QUIT,
         };
 
+        let _com = ComApartmentGuard::init();
         let class_w: Vec<u16> = OVERLAY_CLASS_NAME
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -11529,7 +10281,7 @@ mod tests {
             RegisterClassW(&wc);
         });
 
-        for session in 1..=2 {
+        for session in 1..=3 {
             let mut state = Box::new(make_synthetic_overlay(vec![]));
             let state_ptr = (&mut *state) as *mut OverlayState;
             let hwnd = unsafe {
@@ -11540,32 +10292,66 @@ mod tests {
                     WS_POPUP,
                     0,
                     0,
-                    160,
-                    120,
+                    800,
+                    600,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     hinst,
                     std::ptr::null(),
                 )
             };
-            assert!(!hwnd.is_null(), "session {session}: failed to create overlay hwnd");
+            assert!(
+                !hwnd.is_null(),
+                "session {session}: failed to create overlay hwnd"
+            );
             state.hwnd = hwnd;
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-                SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE as WPARAM, 0);
             }
+
+            // Initialize real GPU renderer, render initial frame + selection resize frame.
+            state.gpu_renderer =
+                Some(OverlayGpuRenderer::new(hwnd, &state.capture).expect("gpu init"));
+            state
+                .render_gpu_with_recovery(0)
+                .expect("initial GPU frame");
+            let sel = ScreenRect::new(60, 50, 420, 320);
+            state.selection = Some(sel);
+            state.mode = InteractionMode::Ready;
+            state.recompute_bars();
+            state
+                .render_gpu_with_recovery(0)
+                .expect("selection GPU frame");
+
+            // Sessions 1 & 2 cancel via Esc; session 3 commits normally via Enter (CopyImage).
+            let key = if session < 3 { VK_ESCAPE } else { VK_RETURN };
+            unsafe {
+                SendMessageW(hwnd, WM_KEYDOWN, key as WPARAM, 0);
+            }
+            assert!(
+                state.gpu_renderer.is_none(),
+                "session {session}: WM_DESTROY must release GPU renderer before exit"
+            );
             assert!(
                 state.hwnd.is_null(),
                 "session {session}: WM_DESTROY did not run and clear state.hwnd (outcome={:?}, pending_destroy={})",
                 state.outcome,
                 state.pending_destroy
             );
-            assert!(
-                matches!(state.outcome, Some(OverlayOutcome::Cancelled)),
-                "session {session}: expected Cancelled outcome"
-            );
+            if session < 3 {
+                assert!(
+                    matches!(state.outcome, Some(OverlayOutcome::Cancelled)),
+                    "session {session}: expected Cancelled outcome"
+                );
+            } else {
+                assert!(
+                    matches!(state.outcome, Some(OverlayOutcome::CopyImage { .. })),
+                    "session {session}: expected CopyImage outcome on Enter commit"
+                );
+            }
             let mut msg: MSG = unsafe { std::mem::zeroed() };
-            let got_quit = unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE) };
+            let got_quit =
+                unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE) };
             assert_ne!(
                 got_quit, 0,
                 "session {session}: WM_QUIT must be posted so GetMessageW exits and releases CAPTURE_IN_PROGRESS"
@@ -11574,55 +10360,8 @@ mod tests {
     }
 
     #[test]
-    fn selection_xor_edge_bands_skip_unchanged_interior_and_text_transform_refines_on_release() {
+    fn text_corner_transform_preview_refines_to_exact_on_release() {
         let mut state = make_synthetic_overlay(vec![]);
-        let sel1 = ScreenRect::new(100, 80, 620, 440);
-        state.selection = Some(sel1);
-        state.mode = InteractionMode::Ready;
-        state.recompute_bars();
-        state.dirty = true;
-        state.render_frame();
-
-        // Nudge right edge by 2px with cursor at CI's (512, 384) midpoint — interior pixels must NOT be re-rendered.
-        let sel2 = ScreenRect::new(100, 80, 622, 440);
-        state.selection = Some(sel2);
-        state.cursor_x = 512;
-        state.cursor_y = 384;
-        state.mode = InteractionMode::ResizingSelection {
-            handle: ResizeHandle::East,
-            orig_rect: sel1,
-        };
-        state.recompute_bars();
-        state.dirty = true;
-        let region = state
-            .render_frame_with_paint_region(None)
-            .expect("xor resize region");
-        let interior_probe = ScreenRect::new(260, 200, 460, 320);
-        assert!(
-            !region.intersects(interior_probe),
-            "2px selection edge resize must skip unchanged interior: {:?}",
-            region.rects()
-        );
-
-        // Nudge another 2px with cursor directly on the dragged East handle (magnifier flips left
-        // of x=624 around x=442..614, while the untouched left-center interior stays clean).
-        let sel3 = ScreenRect::new(100, 80, 624, 440);
-        state.selection = Some(sel3);
-        state.cursor_x = sel3.right;
-        state.cursor_y = (sel3.top + sel3.bottom) / 2;
-        state.recompute_bars();
-        state.dirty = true;
-        let region2 = state
-            .render_frame_with_paint_region(None)
-            .expect("xor handle resize region");
-        let left_center_probe = ScreenRect::new(160, 140, 400, 360);
-        assert!(
-            !region2.intersects(left_center_probe),
-            "handle-anchored selection resize must skip unchanged interior: {:?}",
-            region2.rects()
-        );
-
-        // Verify TextCorner drag renders via Transform mode and releases cleanly back to Exact.
         let orig_text = Annotation::Text {
             origin: (180.0, 140.0),
             content: "缩放预览测试".to_string(),

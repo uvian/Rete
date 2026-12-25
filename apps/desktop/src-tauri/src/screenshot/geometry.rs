@@ -127,6 +127,7 @@ impl ScreenRect {
 
     /// Shrinks a non-empty rectangle inward by `pad` pixels on every side using saturating math.
     /// Returns an empty rectangle if shrinking collapses width or height to `<= 0`.
+    #[cfg(test)]
     pub const fn deflate(&self, pad: i32) -> ScreenRect {
         if self.is_empty() || pad <= 0 {
             return *self;

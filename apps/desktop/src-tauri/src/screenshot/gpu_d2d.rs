@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{HWND, S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
@@ -41,13 +41,14 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISurface,
-    IDXGISwapChain1,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
+    IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::{Error, HRESULT, Interface, PCWSTR};
@@ -97,6 +98,9 @@ pub enum GpuBackendKind {
     Hardware,
     Warp,
 }
+
+/// Direct2D error indicating the underlying render target must be recreated (e.g. driver reset).
+const D2DERR_RECREATE_TARGET: HRESULT = HRESULT(0x8899_000C_u32 as i32);
 
 /// Monotonically increasing generation counter assigned to every newly created [`GpuContext`]
 /// so sibling windows detect device-lost rebuilds without cascading redundant resets.
@@ -184,6 +188,11 @@ impl GpuContext {
         Self::is_device_lost_hr(err.code())
     }
 
+    /// Returns `true` when `err` signals a GPU driver reset, adapter removal, or lost D2D target.
+    pub fn is_device_lost_or_recreate(err: &Error) -> bool {
+        Self::is_device_lost_hr(err.code()) || err.code() == D2DERR_RECREATE_TARGET
+    }
+
     /// Returns `true` when `hr` equals `DXGI_ERROR_DEVICE_REMOVED` or `DXGI_ERROR_DEVICE_RESET`.
     pub fn is_device_lost_hr(hr: HRESULT) -> bool {
         hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET
@@ -263,6 +272,86 @@ impl GpuContext {
             .map_err(|e| format!("上传 RGBA 纹理至 GPU 失败：{e}"))
     }
 
+    /// Uploads **already-premultiplied** RGBA8 pixels (e.g. `tiny_skia::Pixmap`) into GPU memory
+    /// as an `ID2D1Bitmap1` (`96 DPI`, 1 DIP == 1 physical pixel) with a pure `R <-> B` channel swap
+    /// and zero double-premultiplication.
+    pub fn upload_premultiplied_rgba8_to_d2d_bitmap(
+        &self,
+        dc: &ID2D1DeviceContext,
+        premul_rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<ID2D1Bitmap1, String> {
+        if width == 0 || height == 0 {
+            return Err("无法上传 GPU 纹理：图片尺寸无效".to_string());
+        }
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "无法上传 GPU 纹理：图片尺寸溢出".to_string())?;
+        if premul_rgba.len() != expected_len {
+            return Err(format!(
+                "无法上传 GPU 纹理：预乘 RGBA 字节长度不匹配（期望 {expected_len}，实际 {}）",
+                premul_rgba.len()
+            ));
+        }
+
+        // SAFETY: Queries the maximum 2D bitmap dimension supported by this D2D device context.
+        let max_dim = unsafe { dc.GetMaximumBitmapSize() }.max(2048);
+        let (upload_rgba, upload_w, upload_h): (Cow<'_, [u8]>, u32, u32) =
+            if width > max_dim || height > max_dim {
+                let scale = (f64::from(max_dim) / f64::from(width))
+                    .min(f64::from(max_dim) / f64::from(height));
+                let dst_w = ((f64::from(width) * scale).floor() as u32).clamp(1, max_dim);
+                let dst_h = ((f64::from(height) * scale).floor() as u32).clamp(1, max_dim);
+                tracing::info!(
+                    src_w = width,
+                    src_h = height,
+                    dst_w,
+                    dst_h,
+                    max_dim,
+                    "Downsampling oversized premultiplied image to fit GPU maximum bitmap size"
+                );
+                (
+                    Cow::Owned(downsample_premultiplied_rgba8_box(
+                        premul_rgba,
+                        width,
+                        height,
+                        dst_w,
+                        dst_h,
+                    )),
+                    dst_w,
+                    dst_h,
+                )
+            } else {
+                (Cow::Borrowed(premul_rgba), width, height)
+            };
+
+        let pitch = upload_w
+            .checked_mul(4)
+            .ok_or_else(|| "无法上传 GPU 纹理：行字节步长溢出".to_string())?;
+
+        let bgra = premultiplied_rgba_to_bgra(&upload_rgba)?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: ManuallyDrop::new(None),
+        };
+        let size = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+            width: upload_w,
+            height: upload_h,
+        };
+
+        // SAFETY: `bgra` has exact length `pitch * upload_h` and lives for the synchronous copy.
+        unsafe { dc.CreateBitmap(size, Some(bgra.as_ptr().cast()), pitch, &props) }
+            .map_err(|e| format!("上传预乘 RGBA 纹理至 GPU 失败：{e}"))
+    }
+
     /// Commits pending DirectComposition visual tree changes to DWM.
     pub fn commit(&self) -> windows::core::Result<()> {
         // SAFETY: `dcomp_device` is valid and used exclusively on its owning UI thread.
@@ -336,6 +425,71 @@ pub fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+/// Swaps channels of **already-premultiplied** RGBA8 pixels (`tiny_skia::Pixmap`) into
+/// premultiplied BGRA8 bytes with zero multiplication or division (never double-premultiplies).
+pub fn premultiplied_rgba_to_bgra(premul_rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if !premul_rgba.len().is_multiple_of(4) {
+        return Err(format!("RGBA 字节长度不是 4 的倍数：{}", premul_rgba.len()));
+    }
+    let mut out = vec![0u8; premul_rgba.len()];
+    let (src_chunks, _) = premul_rgba.as_chunks::<4>();
+    let (dst_chunks, _) = out.as_chunks_mut::<4>();
+    for (src, dst) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+    Ok(out)
+}
+
+/// Linear box downsampler for already-premultiplied RGBA8 buffers (premultiplied space is linear).
+fn downsample_premultiplied_rgba8_box(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w.max(1) as usize;
+    let dh = dst_h.max(1) as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+
+    for dy in 0..dh {
+        let sy0 = (dy * sh) / dh;
+        let sy1 = (((dy + 1) * sh) / dh).max(sy0 + 1).min(sh);
+        for dx in 0..dw {
+            let sx0 = (dx * sw) / dw;
+            let sx1 = (((dx + 1) * sw) / dw).max(sx0 + 1).min(sw);
+            let mut sum_r: u64 = 0;
+            let mut sum_g: u64 = 0;
+            let mut sum_b: u64 = 0;
+            let mut sum_a: u64 = 0;
+            let mut count: u64 = 0;
+            for sy in sy0..sy1 {
+                let row_off = sy * sw * 4;
+                for sx in sx0..sx1 {
+                    let i = row_off + sx * 4;
+                    sum_r += u64::from(src[i]);
+                    sum_g += u64::from(src[i + 1]);
+                    sum_b += u64::from(src[i + 2]);
+                    sum_a += u64::from(src[i + 3]);
+                    count += 1;
+                }
+            }
+            let denom = count.max(1);
+            let di = (dy * dw + dx) * 4;
+            out[di] = ((sum_r + denom / 2) / denom).min(255) as u8;
+            out[di + 1] = ((sum_g + denom / 2) / denom).min(255) as u8;
+            out[di + 2] = ((sum_b + denom / 2) / denom).min(255) as u8;
+            out[di + 3] = ((sum_a + denom / 2) / denom).min(255) as u8;
+        }
+    }
+    out
 }
 
 /// Alpha-weighted box downsampler returning a fresh straight RGBA8 buffer within `dst_w x dst_h`.
@@ -434,7 +588,9 @@ pub struct DCompSurface {
     pub dcomp_target: IDCompositionTarget,
     pub dcomp_visual: IDCompositionVisual,
     pub swap_chain: IDXGISwapChain1,
+    #[allow(dead_code)]
     pub width: u32,
+    #[allow(dead_code)]
     pub height: u32,
 }
 
@@ -595,6 +751,144 @@ impl Drop for DCompSurface {
     }
 }
 
+/// Lightweight opaque HWND DXGI Flip-Model rendering surface for the fullscreen screenshot overlay.
+///
+/// Uses `DXGI_SWAP_EFFECT_FLIP_DISCARD` (automatically falling back to `FLIP_SEQUENTIAL` on older
+/// Windows versions) with `DXGI_ALPHA_MODE_IGNORE` — zero DirectComposition transparency overhead
+/// and maximum compatibility with legacy GPUs and WARP.
+pub struct HwndSwapChainSurface {
+    pub d2d_context: ID2D1DeviceContext,
+    pub target_bitmap: Option<ID2D1Bitmap1>,
+    pub swap_chain: IDXGISwapChain1,
+    #[allow(dead_code)]
+    pub width: u32,
+    #[allow(dead_code)]
+    pub height: u32,
+}
+
+impl HwndSwapChainSurface {
+    /// Creates an opaque double-buffered DXGI Flip-Model swap chain bound directly to `hwnd`.
+    pub fn create_for_hwnd(
+        gpu: &GpuContext,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+
+        // SAFETY: Creates a per-window Direct2D device context sharing the thread's GPU device.
+        let d2d_context: ID2D1DeviceContext = unsafe {
+            gpu.d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+        }
+        .map_err(|e| format!("创建 ID2D1DeviceContext 失败：{e}"))?;
+        // SAFETY: Per-Monitor V2 UI threads operate in exact physical pixels (`96 DPI` == `1:1`).
+        unsafe {
+            d2d_context.SetDpi(96.0, 96.0);
+            d2d_context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            d2d_context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
+
+        let make_desc = |swap_effect| DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: swap_effect,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: 0,
+        };
+
+        // Prefer FLIP_DISCARD; fall back to FLIP_SEQUENTIAL on older Windows builds.
+        // SAFETY: `gpu.d3d_device` and `hwnd` are valid on the owning UI thread.
+        let swap_chain: IDXGISwapChain1 = unsafe {
+            gpu.dxgi_factory.CreateSwapChainForHwnd(
+                &gpu.d3d_device,
+                hwnd,
+                &make_desc(DXGI_SWAP_EFFECT_FLIP_DISCARD),
+                None,
+                None,
+            )
+        }
+        .or_else(|discard_err| {
+            tracing::warn!(
+                %discard_err,
+                "DXGI_SWAP_EFFECT_FLIP_DISCARD unavailable; falling back to FLIP_SEQUENTIAL"
+            );
+            unsafe {
+                gpu.dxgi_factory.CreateSwapChainForHwnd(
+                    &gpu.d3d_device,
+                    hwnd,
+                    &make_desc(DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL),
+                    None,
+                    None,
+                )
+            }
+        })
+        .map_err(|e| format!("创建 HWND DXGI Flip SwapChain 失败：{e}"))?;
+
+        let mut surface = Self {
+            d2d_context,
+            target_bitmap: None,
+            swap_chain,
+            width: w,
+            height: h,
+        };
+        surface
+            .bind_backbuffer()
+            .map_err(|e| format!("绑定 HWND SwapChain Backbuffer 至 Direct2D 失败：{e}"))?;
+        Ok(surface)
+    }
+
+    /// Presents the current swap chain frame (`sync_interval = 1` for VSync, `0` for immediate).
+    pub fn present(&self, sync_interval: u32) -> windows::core::Result<()> {
+        // SAFETY: Standard DXGI swap chain present on its owning thread.
+        unsafe { self.swap_chain.Present(sync_interval, DXGI_PRESENT(0)).ok() }
+    }
+
+    fn bind_backbuffer(&mut self) -> windows::core::Result<()> {
+        // SAFETY: Retrieves buffer 0 as `IDXGISurface` and binds it as an opaque D2D render target.
+        let dxgi_surface: IDXGISurface = unsafe { self.swap_chain.GetBuffer(0)? };
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: ManuallyDrop::new(None),
+        };
+        let target: ID2D1Bitmap1 = unsafe {
+            self.d2d_context
+                .CreateBitmapFromDxgiSurface(&dxgi_surface, Some(&props))?
+        };
+        unsafe {
+            self.d2d_context.SetTarget(&target);
+        }
+        self.target_bitmap = Some(target);
+        Ok(())
+    }
+}
+
+impl Drop for HwndSwapChainSurface {
+    fn drop(&mut self) {
+        // SAFETY: Detaches D2D target bitmap and clears `target_bitmap` before `swap_chain` drops.
+        unsafe {
+            self.d2d_context.SetTarget(None);
+        }
+        self.target_bitmap = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +967,105 @@ mod tests {
         let dst = downsample_rgba8_box(&src, 4, 2, 1, 1);
         // Alpha-weighted straight RGB must stay pure red (no dark/green halo from alpha=0 pixels).
         assert_eq!(dst, vec![255, 0, 0, 128]);
+    }
+
+    #[test]
+    fn premultiplied_rgba_to_bgra_swaps_channels_without_double_premultiplying() {
+        // Already-premultiplied semi-transparent pixel: straight (200, 100, 50, 128) -> premul (100, 50, 25, 128).
+        let premul = vec![
+            100, 50, 25, 128, // semi-transparent premultiplied
+            255, 10, 20, 255, // opaque
+            0, 0, 0, 0, // transparent
+        ];
+        let bgra = premultiplied_rgba_to_bgra(&premul).expect("valid premul RGBA");
+        // Must swap R <-> B verbatim without multiplying by alpha/255 again!
+        assert_eq!(&bgra[0..4], &[25, 50, 100, 128]);
+        assert_eq!(&bgra[4..8], &[20, 10, 255, 255]);
+        assert_eq!(&bgra[8..12], &[0, 0, 0, 0]);
+        assert!(premultiplied_rgba_to_bgra(&[1, 2, 3]).is_err());
+
+        let _com = ComApartmentGuard::init();
+        let gpu = GpuContext::new().expect("Hardware or WARP GPU context");
+        let dc = unsafe {
+            gpu.d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+        }
+        .expect("CreateDeviceContext");
+        let bmp = gpu
+            .upload_premultiplied_rgba8_to_d2d_bitmap(&dc, &premul, 3, 1)
+            .expect("upload premultiplied bitmap");
+        let px = unsafe { bmp.GetPixelSize() };
+        assert_eq!((px.width, px.height), (3, 1));
+    }
+
+    #[test]
+    fn hwnd_swap_chain_surface_creates_presents_and_drops_cleanly() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW,
+            WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        let _com = ComApartmentGuard::init();
+        let gpu = GpuContext::new().expect("Hardware or WARP GPU context");
+
+        let class_w: Vec<u16> = "LimesGpuHwndSurfaceTest\0".encode_utf16().collect();
+        let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+        unsafe {
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(DefWindowProcW),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_w.as_ptr(),
+            };
+            let _ = RegisterClassW(&wc);
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_w.as_ptr(),
+                class_w.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                160,
+                120,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null(), "hidden test HWND creation must succeed");
+
+        let surface = HwndSwapChainSurface::create_for_hwnd(&gpu, HWND(hwnd), 160, 120)
+            .expect("HwndSwapChainSurface must initialize");
+        unsafe {
+            surface.d2d_context.BeginDraw();
+            surface
+                .d2d_context
+                .Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                    r: 0.06,
+                    g: 0.09,
+                    b: 0.16,
+                    a: 1.0,
+                }));
+            surface
+                .d2d_context
+                .EndDraw(None, None)
+                .expect("EndDraw must succeed");
+        }
+        surface.present(0).expect("Present must succeed");
+        drop(surface);
+        drop(gpu);
+        unsafe {
+            DestroyWindow(hwnd);
+        }
     }
 }
