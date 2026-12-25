@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "limes-desktop"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2515,7 +2515,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "lm-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "axum",
  "blake3",
@@ -2536,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "lm-crypto"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "argon2",
  "blake3",
@@ -2554,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "lm-net"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -2577,7 +2577,7 @@ dependencies = [
 
 [[package]]
 name = "lm-ocr"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "image",
  "imageproc",
@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "lm-proto"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "postcard",
  "serde",
@@ -2601,7 +2601,7 @@ dependencies = [
 
 [[package]]
 name = "lm-storage"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "blake3",
  "libc",

@@ -508,7 +508,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli-node"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1324,7 +1324,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lm-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "axum",
  "blake3",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "lm-crypto"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "argon2",
  "blake3",
@@ -1363,7 +1363,7 @@ dependencies = [
 
 [[package]]
 name = "lm-ffi"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "lm-core",
  "lm-net",
@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "lm-net"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -1403,7 +1403,7 @@ dependencies = [
 
 [[package]]
 name = "lm-ocr"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "image",
  "imageproc",
@@ -1417,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "lm-proto"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "postcard",
  "serde",
@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "lm-storage"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "blake3",
  "libc",
