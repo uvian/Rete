@@ -1,62 +1,73 @@
-//! Pure Win32 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED` Pin-to-Screen floating windows.
+//! Pure Win32 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP` Pin-to-Screen
+//! floating windows rendered end-to-end with Direct2D 1.1 + DirectComposition + DirectWrite.
 //!
 //! Architecture highlights:
-//! - Zero WebView2, zero `winit`/`tao` conflict.
-//! - All pinned windows run on a SINGLE dedicated native Win32 message thread (`limes-pin-manager`).
-//! - Temporary GDI layered surface handles are released immediately after `UpdateLayeredWindow`,
-//!   keeping steady-state per-pin memory to just the cropped RGBA buffer (typically < 2 MB, well below 5 MB).
-//! - Supports drag-to-move, smooth mouse-wheel zoom (10%–400%), `Ctrl+Wheel` opacity (20%–100%),
-//!   double-click / Esc close, `Ctrl+C` dual-format copy, `Ctrl+S` save, and native right-click menu.
+//! - Zero WebView2, zero `winit`/`tao` conflict, zero `WS_EX_LAYERED` mixing, zero CPU resize/blitting.
+//! - All pinned windows share ONE dedicated Win32 message thread (`limes-pin-manager`) and ONE
+//!   shared [`GpuContext`] (`Hardware` with seamless `WARP` fallback).
+//! - Each image is uploaded to GPU VRAM once as an `ID2D1Bitmap1`; drag moves use `SWP_NOREDRAW`,
+//!   rapid wheel zoom coalesces queued `WM_MOUSEWHEEL` deltas before one GPU `ResizeBuffers` +
+//!   `DrawBitmap(..., HIGH_QUALITY_CUBIC)`, and `Ctrl+Wheel` opacity skips `ResizeBuffers` entirely.
+//! - Automatic device-lost recovery rebuilds the GPU context, recreates the window's DirectComposition
+//!   surface, and re-uploads the original RGBA texture if the driver resets.
 
 #![cfg(target_os = "windows")]
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 
-use image::{RgbaImage, imageops};
-use tiny_skia::{Color, Pixmap};
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::HWND as WinHwnd;
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_METRICS, IDWriteTextFormat,
+};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush,
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, SelectObject,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW,
     GetWindowRect, HWND_TOPMOST, IDC_SIZEALL, KillTimer, LoadCursorW, MF_SEPARATOR, MF_STRING, MSG,
-    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage,
-    ULW_ALPHA, UpdateLayeredWindow, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONUP, WM_TIMER, WM_USER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_NOSIZE, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use super::capture_win::{
-    copy_pixmap_rgba_to_bgra, enable_per_monitor_v2_for_thread, show_native_save_png_dialog,
-};
+use super::capture_win::{enable_per_monitor_v2_for_thread, show_native_save_png_dialog};
 use super::clipboard_img::encode_rgba_to_png;
-use super::icons::fill_rounded_rect;
-use super::text_gdi::{TextColor, draw_text_onto_pixmap, measure_text};
+use super::gpu_d2d::{ComApartmentGuard, DCompSurface, GpuBackendKind, GpuContext};
 
-const PIN_CLASS_NAME: &str = "LimesNativePinWindowV1";
+const PIN_CLASS_NAME: &str = "LimesNativePinWindowGpuV2";
+const WS_EX_NOREDIRECTIONBITMAP_FLAG: u32 = 0x0020_0000;
 const WM_SPAWN_PIN: u32 = WM_USER + 70;
 const WM_CLOSE_ALL_PINS: u32 = WM_USER + 71;
+const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
 const TIMER_HUD_CLEAR: usize = 201;
 
 const SHADOW_PAD: i32 = 6;
 const MK_CONTROL_BIT: u32 = 0x0008;
+const WHEEL_DELTA_F32: f32 = 120.0;
 const MIN_SCALE: f32 = 0.10;
 const MAX_SCALE: f32 = 4.00;
 const MIN_OPACITY: f32 = 0.20;
 const MAX_OPACITY: f32 = 1.00;
+const HUD_FONT_FAMILY: &str = "Microsoft YaHei UI";
+const HUD_FONT_SIZE_PX: f32 = 12.0;
 
 const MENU_COPY: u32 = 1001;
 const MENU_SEND_CHAT: u32 = 1002;
@@ -106,6 +117,39 @@ static ACTIVE_PIN_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PENDING_PINS: OnceLock<Mutex<VecDeque<PinCreateRequest>>> = OnceLock::new();
 static LIVE_PIN_HWNDS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
 
+thread_local! {
+    /// Shared GPU context owned by the single `limes-pin-manager` thread (or test thread).
+    static THREAD_GPU_CTX: RefCell<Option<GpuContext>> = const { RefCell::new(None) };
+}
+
+fn ensure_thread_gpu_context() -> Result<GpuContext, String> {
+    if let Some(existing) = THREAD_GPU_CTX.with(|cell| cell.borrow().clone()) {
+        return Ok(existing);
+    }
+    let created = GpuContext::new()?;
+    THREAD_GPU_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(created.clone());
+    });
+    Ok(created)
+}
+
+fn rebuild_thread_gpu_context() -> Result<GpuContext, String> {
+    THREAD_GPU_CTX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    let created = GpuContext::new()?;
+    THREAD_GPU_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(created.clone());
+    });
+    Ok(created)
+}
+
+fn drop_thread_gpu_context() {
+    THREAD_GPU_CTX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
 fn pending_queue() -> &'static Mutex<VecDeque<PinCreateRequest>> {
     PENDING_PINS.get_or_init(|| Mutex::new(VecDeque::new()))
 }
@@ -118,7 +162,7 @@ pub fn active_pin_count() -> usize {
     ACTIVE_PIN_COUNT.load(Ordering::Acquire)
 }
 
-/// Spawns a new native always-on-top Win32 Pin-to-Screen window on the shared pin manager thread.
+/// Spawns a new native always-on-top Win32 GPU Pin-to-Screen window on the shared pin manager thread.
 pub fn spawn_pin_window(req: PinCreateRequest) -> Result<(), String> {
     if req.width == 0 || req.height == 0 {
         return Err("无法贴图：图片尺寸无效".to_string());
@@ -196,8 +240,14 @@ fn ensure_pin_thread_started() -> Result<(), String> {
     }
 }
 
+enum RenderFailure {
+    DeviceLost(String),
+    Other(String),
+}
+
 struct PinWindowState {
     hwnd: HWND,
+    /// Original straight RGBA8 buffer kept strictly for Copy / SendToChat / OCR / SaveAs / DeviceLost recovery.
     rgba: Vec<u8>,
     orig_w: u32,
     orig_h: u32,
@@ -209,6 +259,12 @@ struct PinWindowState {
     drag_start_cursor: POINT,
     drag_start_pos: (i32, i32),
     hud_label: Option<String>,
+    surface: Option<DCompSurface>,
+    gpu_bitmap: Option<ID2D1Bitmap1>,
+    hud_text_format: Option<IDWriteTextFormat>,
+    gpu_generation: u64,
+    max_bitmap_dim: u32,
+    needs_dcomp_commit: bool,
     callback: PinActionCallback,
 }
 
@@ -216,14 +272,29 @@ fn default_pin_file_name(ts: &str) -> String {
     format!("Rete_贴图_{ts}.png")
 }
 
+#[inline]
+fn rgba8_f(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a: a.clamp(0.0, 1.0),
+    }
+}
+
 impl PinWindowState {
     fn scaled_image_dims(&self) -> (u32, u32) {
+        let max_img_dim = self
+            .max_bitmap_dim
+            .max(2048)
+            .saturating_sub((SHADOW_PAD as u32) * 2)
+            .clamp(24, 4096) as f32;
         let sw = ((self.orig_w as f32) * self.scale)
             .round()
-            .clamp(24.0, 4096.0) as u32;
+            .clamp(24.0, max_img_dim) as u32;
         let sh = ((self.orig_h as f32) * self.scale)
             .round()
-            .clamp(24.0, 4096.0) as u32;
+            .clamp(24.0, max_img_dim) as u32;
         (sw, sh)
     }
 
@@ -235,217 +306,357 @@ impl PinWindowState {
     fn show_hud(&mut self, text: String) {
         self.hud_label = Some(text);
         if !self.hwnd.is_null() {
-            // SAFETY: Valid pin window timer.
+            // SAFETY: Valid pin window timer handle.
             unsafe {
                 SetTimer(self.hwnd, TIMER_HUD_CLEAR, 850, None);
             }
         }
     }
 
-    /// Renders the layered RGBA surface with subtle 1px border + soft shadow + optional HUD pill
-    /// and commits it to DWM via `UpdateLayeredWindow`, releasing all scratch GDI handles right away.
-    fn update_layered_surface(&self) {
-        if self.hwnd.is_null() {
-            return;
+    /// Explicitly drops all GPU / DirectComposition COM resources owned by this window.
+    fn release_gpu_resources(&mut self) {
+        self.gpu_bitmap = None;
+        self.hud_text_format = None;
+        self.surface = None;
+        self.gpu_generation = 0;
+    }
+
+    fn ensure_gpu_resources(
+        &mut self,
+        gpu: &GpuContext,
+        win_w: u32,
+        win_h: u32,
+    ) -> Result<(), String> {
+        if self.surface.is_none() {
+            let surface = DCompSurface::create_for_hwnd(gpu, WinHwnd(self.hwnd), win_w, win_h)?;
+            // SAFETY: Queries the device context's maximum supported bitmap dimension.
+            self.max_bitmap_dim = unsafe { surface.d2d_context.GetMaximumBitmapSize() }.max(2048);
+            self.surface = Some(surface);
+            self.gpu_bitmap = None;
+            self.gpu_generation = gpu.generation;
+            self.needs_dcomp_commit = true;
         }
+        if self.gpu_bitmap.is_none()
+            && let Some(surface) = &self.surface
+        {
+            let bitmap = gpu.upload_rgba8_to_d2d_bitmap(
+                &surface.d2d_context,
+                &self.rgba,
+                self.orig_w,
+                self.orig_h,
+            )?;
+            self.gpu_bitmap = Some(bitmap);
+        }
+        if self.hud_text_format.is_none() {
+            match gpu.create_hud_text_format(HUD_FONT_FAMILY, HUD_FONT_SIZE_PX) {
+                Ok(fmt) => self.hud_text_format = Some(fmt),
+                Err(err) => tracing::warn!(%err, "failed to create DirectWrite HUD text format"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Renders the pin window purely on GPU via Direct2D + DirectComposition.
+    ///
+    /// Automatically attempts one full device-lost recovery (`GpuContext` rebuild + surface
+    /// recreation + RGBA texture re-upload) if DXGI signals `DEVICE_REMOVED` or `DEVICE_RESET`.
+    fn render_gpu(&mut self, resize_needed: bool) -> Result<(), String> {
+        if self.hwnd.is_null() {
+            return Ok(());
+        }
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let gpu = if attempt == 0 {
+                match ensure_thread_gpu_context() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        tracing::warn!(%e, "GPU context initialization failed for pin window");
+                        return Err(e);
+                    }
+                }
+            } else {
+                self.release_gpu_resources();
+                match rebuild_thread_gpu_context() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        tracing::warn!(%e, "GPU context rebuild failed after device lost");
+                        return Err(e);
+                    }
+                }
+            };
+
+            match self.render_gpu_once(&gpu, resize_needed) {
+                Ok(()) => return Ok(()),
+                Err(RenderFailure::DeviceLost(err)) if attempt == 0 => {
+                    tracing::warn!(%err, "DXGI device lost in pin window; rebuilding GPU context and retrying");
+                    last_err = err;
+                }
+                Err(RenderFailure::DeviceLost(err)) | Err(RenderFailure::Other(err)) => {
+                    tracing::warn!(%err, attempt, "GPU pin window render failed");
+                    return Err(err);
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn render_gpu_once(
+        &mut self,
+        gpu: &GpuContext,
+        resize_needed: bool,
+    ) -> Result<(), RenderFailure> {
+        // If a sibling pin window already triggered a `GpuContext` rebuild after device loss,
+        // drop this window's stale COM objects and recreate them against the new generation.
+        if self.surface.is_some() && self.gpu_generation != gpu.generation {
+            tracing::info!(
+                old_gen = self.gpu_generation,
+                new_gen = gpu.generation,
+                "GPU context generation changed; recreating pin window surface and bitmap"
+            );
+            self.release_gpu_resources();
+        }
+
         let (img_w, img_h) = self.scaled_image_dims();
         let win_w = img_w + (SHADOW_PAD as u32) * 2;
         let win_h = img_h + (SHADOW_PAD as u32) * 2;
 
-        let Some(mut pixmap) = Pixmap::new(win_w, win_h) else {
-            return;
-        };
-
-        // 1. Soft drop shadow around the image frame so white screenshots stand out on white backgrounds.
-        let shadow_layers = [(5.0f32, 2.0f32, 16u8), (3.0, 1.5, 28), (1.5, 0.8, 44)];
-        for (sp, dy, alpha) in shadow_layers {
-            fill_rounded_rect(
-                &mut pixmap,
-                SHADOW_PAD as f32 - sp,
-                SHADOW_PAD as f32 - sp * 0.5 + dy,
-                img_w as f32 + sp * 2.0,
-                img_h as f32 + sp * 1.5,
-                (sp + 2.0).min(8.0),
-                Color::from_rgba8(15, 23, 42, alpha),
-            );
-        }
-
-        // 2. Blit original or smoothly resized image into the center rect `(SHADOW_PAD, SHADOW_PAD)`.
-        let scaled_rgba: Vec<u8> = if img_w == self.orig_w && img_h == self.orig_h {
-            self.rgba.clone()
-        } else if let Some(src_img) =
-            RgbaImage::from_raw(self.orig_w, self.orig_h, self.rgba.clone())
-        {
-            imageops::resize(&src_img, img_w, img_h, imageops::FilterType::Triangle).into_raw()
-        } else {
-            return;
-        };
-
-        let dst = pixmap.data_mut();
-        let pad = SHADOW_PAD as usize;
-        let win_w_us = win_w as usize;
-        for y in 0..img_h as usize {
-            let s_row = y * (img_w as usize) * 4;
-            let d_row = ((y + pad) * win_w_us + pad) * 4;
-            for x in 0..img_w as usize {
-                let si = s_row + x * 4;
-                let di = d_row + x * 4;
-                let a = u16::from(scaled_rgba[si + 3]);
-                if a == 255 {
-                    dst[di] = scaled_rgba[si];
-                    dst[di + 1] = scaled_rgba[si + 1];
-                    dst[di + 2] = scaled_rgba[si + 2];
-                    dst[di + 3] = 255;
+        // If the window size changed and we already have a live surface, sync window bounds and
+        // resize the swap chain backbuffers safely (releasing D2D target ref first inside `resize_raw`).
+        let mut surface_just_created = self.surface.is_none();
+        if resize_needed && !surface_just_created {
+            // SAFETY: Moves & resizes the live pin HWND without redrawing or stealing focus.
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    self.pos_x,
+                    self.pos_y,
+                    win_w as i32,
+                    win_h as i32,
+                    SWP_NOACTIVATE | SWP_NOREDRAW,
+                );
+            }
+            if let Some(surface) = &mut self.surface
+                && let Err(e) = surface.resize_raw(win_w, win_h)
+            {
+                let msg = format!("调整贴图 SwapChain 尺寸失败：{e}");
+                return if GpuContext::is_device_lost(&e) {
+                    Err(RenderFailure::DeviceLost(msg))
                 } else {
-                    dst[di] = ((u16::from(scaled_rgba[si]) * a) / 255) as u8;
-                    dst[di + 1] = ((u16::from(scaled_rgba[si + 1]) * a) / 255) as u8;
-                    dst[di + 2] = ((u16::from(scaled_rgba[si + 2]) * a) / 255) as u8;
-                    dst[di + 3] = a as u8;
+                    Err(RenderFailure::Other(msg))
+                };
+            }
+            self.needs_dcomp_commit = true;
+        }
+
+        if let Err(e) = self.ensure_gpu_resources(gpu, win_w, win_h) {
+            return Err(RenderFailure::Other(e));
+        }
+        if surface_just_created {
+            // Ensure HWND bounds match initial surface dimensions cleanly.
+            // SAFETY: Standard window positioning with `SWP_NOREDRAW` (DComp handles presentation).
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    self.pos_x,
+                    self.pos_y,
+                    win_w as i32,
+                    win_h as i32,
+                    SWP_NOACTIVATE | SWP_NOREDRAW,
+                );
+            }
+        }
+        // In case an earlier surface failed mid-way and was recreated in `ensure_gpu_resources`.
+        surface_just_created |= self.needs_dcomp_commit;
+
+        let Some(surface) = &self.surface else {
+            return Err(RenderFailure::Other("贴图 DCompSurface 缺失".to_string()));
+        };
+        let Some(gpu_bitmap) = &self.gpu_bitmap else {
+            return Err(RenderFailure::Other("贴图 GPU 位图缺失".to_string()));
+        };
+        let dc = &surface.d2d_context;
+        let opacity = self.opacity.clamp(MIN_OPACITY, MAX_OPACITY);
+
+        // SAFETY: Valid Direct2D draw bracket strictly paired with `EndDraw()`.
+        let draw_result: windows::core::Result<()> = unsafe {
+            dc.BeginDraw();
+            dc.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+
+            let brush =
+                dc.CreateSolidColorBrush(&rgba8_f(15, 23, 42, (16.0 / 255.0) * opacity), None);
+            if let Ok(brush) = brush {
+                // 1. Soft multi-layer drop shadow (`slate-900`, zero blue).
+                let shadow_layers = [
+                    (5.0f32, 2.0f32, 16.0f32 / 255.0),
+                    (3.0, 1.5, 28.0 / 255.0),
+                    (1.5, 0.8, 44.0 / 255.0),
+                ];
+                let fx = SHADOW_PAD as f32;
+                let fy = SHADOW_PAD as f32;
+                let fw = img_w as f32;
+                let fh = img_h as f32;
+                for (sp, dy, alpha) in shadow_layers {
+                    brush.SetColor(&rgba8_f(15, 23, 42, alpha * opacity));
+                    let left = fx - sp;
+                    let top = fy - sp * 0.5 + dy;
+                    let radius = (sp + 2.0).min(8.0);
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left,
+                            top,
+                            right: left + fw + sp * 2.0,
+                            bottom: top + fh + sp * 1.5,
+                        },
+                        radiusX: radius,
+                        radiusY: radius,
+                    };
+                    dc.FillRoundedRectangle(&rr, &brush);
                 }
-            }
-        }
 
-        // 3. Crisp 1px outer frame (`slate-900 @ 30%`) + subtle inner 1px highlight so edges are always distinct.
-        let fx = SHADOW_PAD as f32;
-        let fy = SHADOW_PAD as f32;
-        let fw = img_w as f32;
-        let fh = img_h as f32;
-        super::icons::stroke_rounded_rect(
-            &mut pixmap,
-            fx - 0.5,
-            fy - 0.5,
-            fw + 1.0,
-            fh + 1.0,
-            1.5,
-            1.0,
-            Color::from_rgba8(15, 23, 42, 85),
-        );
-        if img_w >= 8 && img_h >= 8 {
-            super::icons::stroke_rounded_rect(
-                &mut pixmap,
-                fx + 0.5,
-                fy + 0.5,
-                fw - 1.0,
-                fh - 1.0,
-                1.0,
-                1.0,
-                Color::from_rgba8(255, 255, 255, 95),
-            );
-        }
+                // 2. Adaptive GPU bitmap draw (cubic on hardware GPUs, linear on WARP software GPU).
+                let dst_rect = D2D_RECT_F {
+                    left: fx,
+                    top: fy,
+                    right: fx + fw,
+                    bottom: fy + fh,
+                };
+                let interp_mode = match gpu.backend {
+                    GpuBackendKind::Hardware => D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    GpuBackendKind::Warp => D2D1_INTERPOLATION_MODE_LINEAR,
+                };
+                dc.DrawBitmap(
+                    gpu_bitmap,
+                    Some(&dst_rect),
+                    opacity,
+                    interp_mode,
+                    None,
+                    None,
+                );
 
-        // 4. Optional transient zoom / opacity HUD pill.
-        if let Some(label) = &self.hud_label
-            && img_w >= 64
-            && img_h >= 36
-        {
-            let font_px = 12;
-            let (tw, th) = measure_text(label, font_px, false, None);
-            let pill_w = (tw + 14).min(img_w as i32 - 8).max(24);
-            let pill_h = th + 6;
-            let px = SHADOW_PAD + img_w as i32 - pill_w - 6;
-            let py = SHADOW_PAD + img_h as i32 - pill_h - 6;
-            fill_rounded_rect(
-                &mut pixmap,
-                px as f32,
-                py as f32,
-                pill_w as f32,
-                pill_h as f32,
-                5.0,
-                Color::from_rgba8(15, 23, 42, 218),
-            );
-            draw_text_onto_pixmap(
-                &mut pixmap,
-                label,
-                px,
-                py,
-                font_px,
-                false,
-                TextColor::WHITE,
-                None,
-                Some((pill_w, pill_h)),
-            );
-        }
+                // 3. Crisp 1px thin dark-gray outer border + faint 1px inner highlight (no blue, no dashes).
+                brush.SetColor(&rgba8_f(15, 23, 42, 0.35 * opacity));
+                let outer_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: fx - 0.5,
+                        top: fy - 0.5,
+                        right: fx + fw + 0.5,
+                        bottom: fy + fh + 0.5,
+                    },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                dc.DrawRoundedRectangle(&outer_rr, &brush, 1.0, None);
 
-        // 5. Commit to DWM via `UpdateLayeredWindow` and immediately free scratch DIB/DC.
-        // SAFETY: Standard Win32 `UpdateLayeredWindow` lifecycle; all GDI objects released before returning.
-        unsafe {
-            let mem_dc = CreateCompatibleDC(std::ptr::null_mut());
-            if mem_dc.is_null() {
-                return;
-            }
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: win_w as i32,
-                    biHeight: -(win_h as i32), // top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [std::mem::zeroed(); 1],
-            };
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let hbmp = CreateDIBSection(
-                mem_dc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits,
-                std::ptr::null_mut(),
-                0,
-            );
-            if !hbmp.is_null() && !bits.is_null() {
-                if let Some(byte_len) = (win_w as usize)
-                    .checked_mul(win_h as usize)
-                    .and_then(|n| n.checked_mul(4))
+                if img_w >= 8 && img_h >= 8 {
+                    brush.SetColor(&rgba8_f(255, 255, 255, 0.35 * opacity));
+                    let inner_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: fx + 0.5,
+                            top: fy + 0.5,
+                            right: fx + fw - 0.5,
+                            bottom: fy + fh - 0.5,
+                        },
+                        radiusX: 1.0,
+                        radiusY: 1.0,
+                    };
+                    dc.DrawRoundedRectangle(&inner_rr, &brush, 1.0, None);
+                }
+
+                // 4. Optional transient zoom / opacity HUD pill rendered via DirectWrite.
+                if let Some(label) = &self.hud_label
+                    && let Some(text_fmt) = &self.hud_text_format
+                    && img_w >= 64
+                    && img_h >= 36
                 {
-                    let old_bmp = SelectObject(mem_dc, hbmp as _);
-                    let dst_slice = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
-                    copy_pixmap_rgba_to_bgra(&pixmap, dst_slice);
-                    GdiFlush();
-
-                    let dst_pt = POINT {
-                        x: self.pos_x,
-                        y: self.pos_y,
+                    let label_w: Vec<u16> = label.encode_utf16().collect();
+                    let (tw, th) = measure_dwrite_text(gpu, &label_w, text_fmt, fw - 12.0);
+                    let pill_w = (tw + 16.0).clamp(32.0, (fw - 8.0).max(32.0));
+                    let pill_h = (th + 8.0).clamp(20.0, (fh - 8.0).max(20.0));
+                    let px = fx + fw - pill_w - 6.0;
+                    let py = fy + fh - pill_h - 6.0;
+                    let pill_rect = D2D_RECT_F {
+                        left: px,
+                        top: py,
+                        right: px + pill_w,
+                        bottom: py + pill_h,
                     };
-                    let src_pt = POINT { x: 0, y: 0 };
-                    let size = SIZE {
-                        cx: win_w as i32,
-                        cy: win_h as i32,
-                    };
-                    let alpha_u8 =
-                        (self.opacity.clamp(MIN_OPACITY, MAX_OPACITY) * 255.0).round() as u8;
-                    let blend = BLENDFUNCTION {
-                        BlendOp: AC_SRC_OVER as u8,
-                        BlendFlags: 0,
-                        SourceConstantAlpha: alpha_u8,
-                        AlphaFormat: AC_SRC_ALPHA as u8,
-                    };
-
-                    UpdateLayeredWindow(
-                        self.hwnd,
-                        std::ptr::null_mut(),
-                        &dst_pt,
-                        &size,
-                        mem_dc,
-                        &src_pt,
-                        0,
-                        &blend,
-                        ULW_ALPHA,
+                    brush.SetColor(&rgba8_f(15, 23, 42, 218.0 / 255.0));
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: pill_rect,
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        },
+                        &brush,
                     );
-
-                    if !old_bmp.is_null() && old_bmp as isize != -1 {
-                        SelectObject(mem_dc, old_bmp);
-                    }
+                    brush.SetColor(&D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    });
+                    dc.DrawText(
+                        &label_w,
+                        text_fmt,
+                        &pill_rect,
+                        &brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
                 }
-                DeleteObject(hbmp as _);
             }
-            DeleteDC(mem_dc);
+
+            dc.EndDraw(None, None)
+        };
+
+        if let Err(e) = draw_result {
+            let msg = format!("Direct2D EndDraw 失败：{e}");
+            return if GpuContext::is_device_lost(&e) {
+                Err(RenderFailure::DeviceLost(msg))
+            } else {
+                Err(RenderFailure::Other(msg))
+            };
         }
+
+        // Synchronize coalesced resize frames to VSync (1), while opacity/HUD/initial updates present immediately (0).
+        let sync_interval = u32::from(resize_needed);
+        if let Err(e) = surface.present(sync_interval) {
+            let msg = format!("DXGI Present 失败：{e}");
+            return if GpuContext::is_device_lost(&e) {
+                Err(RenderFailure::DeviceLost(msg))
+            } else {
+                Err(RenderFailure::Other(msg))
+            };
+        }
+
+        if surface_just_created || resize_needed {
+            if let Err(e) = gpu.commit() {
+                let msg = format!("DirectComposition Commit 失败：{e}");
+                return if GpuContext::is_device_lost(&e) {
+                    Err(RenderFailure::DeviceLost(msg))
+                } else {
+                    Err(RenderFailure::Other(msg))
+                };
+            }
+            self.needs_dcomp_commit = false;
+        }
+        Ok(())
+    }
+
+    fn apply_reset(&mut self) {
+        let old_dims = self.window_dims();
+        self.scale = 1.0;
+        self.opacity = 1.0;
+        let resize_needed = self.window_dims() != old_dims;
+        self.show_hud("100%".to_string());
+        let _ = self.render_gpu(resize_needed);
     }
 
     fn trigger_copy(&self) {
@@ -552,12 +763,7 @@ impl PinWindowState {
                 std::ptr::null(),
             ) as u32;
             // Per Win32 contract, post WM_NULL after TrackPopupMenu so menu dismissal completes cleanly.
-            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                self.hwnd,
-                windows_sys::Win32::UI::WindowsAndMessaging::WM_NULL,
-                0,
-                0,
-            );
+            PostMessageW(self.hwnd, WM_NULL, 0, 0);
             DestroyMenu(hmenu);
             chosen
         };
@@ -567,23 +773,86 @@ impl PinWindowState {
             MENU_SEND_CHAT => self.trigger_send_to_chat(),
             MENU_OCR => self.trigger_ocr(),
             MENU_SAVE => self.trigger_save_as(),
-            MENU_RESET => {
-                self.scale = 1.0;
-                self.opacity = 1.0;
-                self.show_hud("100%".to_string());
-                self.update_layered_surface();
+            MENU_RESET => self.apply_reset(),
+            MENU_CLOSE => {
+                // SAFETY: Posts `WM_CLOSE` asynchronously so `DestroyWindow` runs outside `&mut PinWindowState`.
+                unsafe {
+                    PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+                }
             }
-            MENU_CLOSE => unsafe {
-                DestroyWindow(self.hwnd);
-            },
             _ => {}
         }
+    }
+}
+
+fn measure_dwrite_text(
+    gpu: &GpuContext,
+    text_utf16: &[u16],
+    text_fmt: &IDWriteTextFormat,
+    max_width: f32,
+) -> (f32, f32) {
+    let mw = max_width.max(32.0);
+    // SAFETY: Valid DirectWrite factory and format created on the same UI thread.
+    let layout_res = unsafe {
+        gpu.dwrite_factory
+            .CreateTextLayout(text_utf16, text_fmt, mw, 48.0)
+    };
+    let Ok(layout) = layout_res else {
+        return ((text_utf16.len() as f32) * 8.0, 16.0);
+    };
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    // SAFETY: Writes layout metrics into stack struct.
+    if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+        (
+            metrics.widthIncludingTrailingWhitespace.ceil(),
+            metrics.height.ceil(),
+        )
+    } else {
+        ((text_utf16.len() as f32) * 8.0, 16.0)
     }
 }
 
 fn is_ctrl_down() -> bool {
     // SAFETY: Standard Win32 modifier key query.
     (unsafe { GetKeyState(VK_CONTROL as i32) } as u16 & 0x8000) != 0
+}
+
+/// Coalesces consecutive queued `WM_MOUSEWHEEL` messages for `hwnd` that share the same `Ctrl`
+/// modifier state, leaving any message with a different modifier untouched in the queue.
+fn coalesce_wheel_delta(hwnd: HWND, initial_wparam: WPARAM) -> (i32, bool) {
+    let mut total_delta: i32 = i32::from(((initial_wparam >> 16) as u16) as i16);
+    let initial_ctrl_flag = ((initial_wparam & 0xFFFF) as u32 & MK_CONTROL_BIT) != 0;
+    let is_ctrl = initial_ctrl_flag || is_ctrl_down();
+
+    let mut next_msg: MSG = unsafe { std::mem::zeroed() };
+    for _ in 0..64 {
+        // SAFETY: Inspects next queued wheel message for this window without removing it yet.
+        let has_next = unsafe {
+            PeekMessageW(
+                &mut next_msg,
+                hwnd,
+                WM_MOUSEWHEEL,
+                WM_MOUSEWHEEL,
+                PM_NOREMOVE,
+            )
+        };
+        if has_next == 0 {
+            break;
+        }
+        let next_ctrl_flag = ((next_msg.wParam & 0xFFFF) as u32 & MK_CONTROL_BIT) != 0;
+        if next_ctrl_flag != initial_ctrl_flag {
+            break;
+        }
+        // SAFETY: Matches modifier state; remove and fold into `total_delta`.
+        let removed =
+            unsafe { PeekMessageW(&mut next_msg, hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE) };
+        if removed == 0 {
+            break;
+        }
+        total_delta =
+            total_delta.saturating_add(i32::from(((next_msg.wParam >> 16) as u16) as i16));
+    }
+    (total_delta, is_ctrl)
 }
 
 unsafe extern "system" fn pin_wnd_proc(
@@ -601,7 +870,7 @@ unsafe extern "system" fn pin_wnd_proc(
             let reason = super::panic_payload_to_string(&*payload);
             tracing::error!(msg, %reason, "panic caught in screenshot pin_wnd_proc");
             unsafe {
-                if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd {
+                if GetCapture() == hwnd {
                     ReleaseCapture();
                 }
             }
@@ -611,6 +880,15 @@ unsafe extern "system" fn pin_wnd_proc(
 }
 
 unsafe fn pin_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Handle `WM_CLOSE` before borrowing `GWLP_USERDATA` as `&mut PinWindowState` so synchronous
+    // `DestroyWindow` -> `WM_DESTROY` -> `WM_NCDESTROY` teardown cannot alias or UAF `state`.
+    if msg == WM_CLOSE {
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    }
+
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinWindowState };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -636,20 +914,23 @@ unsafe fn pin_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 unsafe {
                     GetCursorPos(&mut pt);
                 }
-                let dx = pt.x - state.drag_start_cursor.x;
-                let dy = pt.y - state.drag_start_cursor.y;
-                state.pos_x = state.drag_start_pos.0 + dx;
-                state.pos_y = state.drag_start_pos.1 + dy;
-                unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        state.pos_x,
-                        state.pos_y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
+                let new_x = state.drag_start_pos.0 + (pt.x - state.drag_start_cursor.x);
+                let new_y = state.drag_start_pos.1 + (pt.y - state.drag_start_cursor.y);
+                if new_x != state.pos_x || new_y != state.pos_y {
+                    state.pos_x = new_x;
+                    state.pos_y = new_y;
+                    // Pure window move: 0 redraw, 0 ResizeBuffers, 0 CPU pixel copy.
+                    unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            state.pos_x,
+                            state.pos_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+                        );
+                    }
                 }
             }
             0
@@ -658,12 +939,14 @@ unsafe fn pin_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             if state.dragging {
                 state.dragging = false;
                 unsafe {
-                    ReleaseCapture();
+                    if GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
                 }
             }
             0
         }
-        0x0215 /* WM_CAPTURECHANGED */ => {
+        WM_CAPTURECHANGED_MSG => {
             if (lparam as HWND) != hwnd {
                 state.dragging = false;
             }
@@ -671,7 +954,7 @@ unsafe fn pin_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         WM_LBUTTONDBLCLK => {
             unsafe {
-                DestroyWindow(hwnd);
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
             0
         }
@@ -680,20 +963,26 @@ unsafe fn pin_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             0
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam >> 16) as u16 as i16) as f32;
-            let keys = (wparam & 0xFFFF) as u32;
-            let step_sign = if delta > 0.0 { 1.0 } else { -1.0 };
+            let (total_delta, is_ctrl) = coalesce_wheel_delta(hwnd, wparam);
+            if total_delta == 0 {
+                return 0;
+            }
+            let steps = total_delta as f32 / WHEEL_DELTA_F32;
 
-            if (keys & MK_CONTROL_BIT) != 0 || is_ctrl_down() {
-                state.opacity = (state.opacity + step_sign * 0.10).clamp(MIN_OPACITY, MAX_OPACITY);
+            if is_ctrl {
+                // Opacity adjustment NEVER calls `ResizeBuffers`.
+                let new_opacity = (state.opacity + steps * 0.10).clamp(MIN_OPACITY, MAX_OPACITY);
+                if (new_opacity - state.opacity).abs() > 1e-4 {
+                    state.opacity = new_opacity;
+                }
                 let pct = (state.opacity * 100.0).round() as i32;
                 state.show_hud(format!("透明度 {pct}%"));
-                state.update_layered_surface();
+                let _ = state.render_gpu(false);
             } else {
-                // Smooth multiplicative zoom anchored cleanly around the mouse cursor.
+                // Coalesced multiplicative zoom anchored cleanly around the mouse cursor.
                 let old_scale = state.scale;
-                let factor = if delta > 0.0 { 1.10 } else { 1.0 / 1.10 };
-                let new_scale = (old_scale * factor).clamp(MIN_SCALE, MAX_SCALE);
+                let (old_w, old_h) = state.scaled_image_dims();
+                let new_scale = (old_scale * 1.10_f32.powf(steps)).clamp(MIN_SCALE, MAX_SCALE);
                 if (new_scale - old_scale).abs() > 1e-4 {
                     let mut pt = POINT { x: 0, y: 0 };
                     unsafe {
@@ -701,14 +990,17 @@ unsafe fn pin_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     }
                     let rel_x = (pt.x - (state.pos_x + SHADOW_PAD)) as f32;
                     let rel_y = (pt.y - (state.pos_y + SHADOW_PAD)) as f32;
-                    let ratio = new_scale / old_scale;
-                    state.pos_x = (pt.x as f32 - rel_x * ratio - SHADOW_PAD as f32).round() as i32;
-                    state.pos_y = (pt.y as f32 - rel_y * ratio - SHADOW_PAD as f32).round() as i32;
                     state.scale = new_scale;
+                    let (new_w, new_h) = state.scaled_image_dims();
+                    let rx = new_w as f32 / old_w.max(1) as f32;
+                    let ry = new_h as f32 / old_h.max(1) as f32;
+                    state.pos_x = (pt.x as f32 - rel_x * rx - SHADOW_PAD as f32).round() as i32;
+                    state.pos_y = (pt.y as f32 - rel_y * ry - SHADOW_PAD as f32).round() as i32;
 
                     let pct = (state.scale * 100.0).round() as i32;
                     state.show_hud(format!("{pct}%"));
-                    state.update_layered_surface();
+                    let resize_needed = new_w != old_w || new_h != old_h;
+                    let _ = state.render_gpu(resize_needed);
                 }
             }
             0
@@ -718,17 +1010,14 @@ unsafe fn pin_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             let ctrl = is_ctrl_down();
             if vk == VK_ESCAPE as i32 {
                 unsafe {
-                    DestroyWindow(hwnd);
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
             } else if ctrl && vk == 'C' as i32 {
                 state.trigger_copy();
             } else if ctrl && vk == 'S' as i32 {
                 state.trigger_save_as();
             } else if vk == '0' as i32 {
-                state.scale = 1.0;
-                state.opacity = 1.0;
-                state.show_hud("100%".to_string());
-                state.update_layered_surface();
+                state.apply_reset();
             }
             0
         }
@@ -738,33 +1027,33 @@ unsafe fn pin_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     KillTimer(hwnd, TIMER_HUD_CLEAR);
                 }
                 state.hud_label = None;
-                state.update_layered_surface();
+                let _ = state.render_gpu(false);
             }
             0
         }
         WM_DESTROY => {
             unsafe {
                 KillTimer(hwnd, TIMER_HUD_CLEAR);
-                if state.dragging {
-                    state.dragging = false;
-                    if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd {
-                        ReleaseCapture();
-                    }
+                state.dragging = false;
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
                 }
             }
+            // Release all COM/GPU/DirectComposition objects bound to this HWND before teardown completes.
+            state.release_gpu_resources();
             if let Ok(mut list) = live_hwnds().lock() {
                 list.retain(|&h| h != hwnd as isize);
             }
             ACTIVE_PIN_COUNT.fetch_sub(1, Ordering::AcqRel);
-            0
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_NCDESTROY => {
-            // Reclaim heap-allocated `PinWindowState` (including RGBA image buffer) cleanly on window teardown.
+            // Reclaim heap-allocated `PinWindowState` (including RGBA buffer) cleanly on teardown.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
@@ -818,7 +1107,15 @@ fn compute_initial_pin_placement(
     (scale, clamped_x, clamped_y)
 }
 
-fn create_pin_window_on_thread(req: PinCreateRequest) {
+fn create_pin_window_on_thread(req: PinCreateRequest) -> Option<HWND> {
+    if let Err(err) = ensure_thread_gpu_context() {
+        tracing::warn!(%err, "failed to initialize GPU context before creating pin window");
+        (req.callback)(PinCallbackAction::Error(format!(
+            "初始化贴图 GPU 渲染引擎失败：{err}"
+        )));
+        return None;
+    }
+
     let class_w: Vec<u16> = PIN_CLASS_NAME
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -846,6 +1143,7 @@ fn create_pin_window_on_thread(req: PinCreateRequest) {
     let (init_scale, init_x, init_y) =
         compute_initial_pin_placement(req.width, req.height, req.screen_x, req.screen_y);
 
+    let callback = req.callback.clone();
     let mut boxed = Box::new(PinWindowState {
         hwnd: std::ptr::null_mut(),
         rgba: req.rgba,
@@ -863,6 +1161,12 @@ fn create_pin_window_on_thread(req: PinCreateRequest) {
         } else {
             None
         },
+        surface: None,
+        gpu_bitmap: None,
+        hud_text_format: None,
+        gpu_generation: 0,
+        max_bitmap_dim: 4096,
+        needs_dcomp_commit: true,
         callback: req.callback,
     });
 
@@ -870,10 +1174,10 @@ fn create_pin_window_on_thread(req: PinCreateRequest) {
     let pos_x = boxed.pos_x;
     let pos_y = boxed.pos_y;
 
-    // SAFETY: Creates borderless always-on-top layered Win32 tool window.
+    // SAFETY: Creates borderless always-on-top DirectComposition tool window (NO `WS_EX_LAYERED`).
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP_FLAG,
             class_w.as_ptr(),
             title_w.as_ptr(),
             WS_POPUP,
@@ -888,7 +1192,8 @@ fn create_pin_window_on_thread(req: PinCreateRequest) {
         )
     };
     if hwnd.is_null() {
-        return;
+        (callback)(PinCallbackAction::Error("创建贴图原生窗口失败".to_string()));
+        return None;
     }
 
     boxed.hwnd = hwnd;
@@ -901,8 +1206,16 @@ fn create_pin_window_on_thread(req: PinCreateRequest) {
     // SAFETY: Transfers ownership of `raw_ptr` to the Win32 window until `WM_NCDESTROY` drops it.
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
-        let state_ref = &*raw_ptr;
-        state_ref.update_layered_surface();
+        let render_res = {
+            let state_ref = &mut *raw_ptr;
+            state_ref.render_gpu(false)
+        };
+        if let Err(err) = render_res {
+            tracing::warn!(%err, "initial GPU render failed for pin window; destroying cleanly");
+            (callback)(PinCallbackAction::Error(format!("渲染贴图失败：{err}")));
+            DestroyWindow(hwnd);
+            return None;
+        }
         ShowWindow(hwnd, SW_SHOW);
         // Ensure Z-order stays topmost without stealing focus unexpectedly.
         let mut rc = std::mem::zeroed();
@@ -914,13 +1227,21 @@ fn create_pin_window_on_thread(req: PinCreateRequest) {
             pos_y,
             0,
             0,
-            SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
         );
     }
+    Some(hwnd)
 }
 
 fn run_pin_manager_loop(ready_tx: std::sync::mpsc::SyncSender<Result<u32, String>>) {
     enable_per_monitor_v2_for_thread();
+    let _com = match ComApartmentGuard::init() {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            tracing::warn!(%err, "COM STA initialization returned error on pin manager thread");
+            None
+        }
+    };
 
     // Ensure a Win32 message queue exists before publishing the thread ID.
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -949,7 +1270,7 @@ fn run_pin_manager_loop(ready_tx: std::sync::mpsc::SyncSender<Result<u32, String
                     while let Some(req) =
                         pending_queue().lock().ok().and_then(|mut q| q.pop_front())
                     {
-                        create_pin_window_on_thread(req);
+                        let _ = create_pin_window_on_thread(req);
                     }
                     continue;
                 }
@@ -972,9 +1293,7 @@ fn run_pin_manager_loop(ready_tx: std::sync::mpsc::SyncSender<Result<u32, String
         }
     }
 
-    // Ensure no orphaned pin windows survive loop exit and allow clean restart if needed.
-    // Destroy surviving windows on this thread before clearing `PIN_MANAGER_TID` so no new
-    // manager thread starts racing with `live_hwnds`.
+    // Destroy all surviving pin windows BEFORE releasing the shared GPU context and clearing `PIN_MANAGER_TID`.
     let remaining: Vec<isize> = live_hwnds().lock().map(|g| g.clone()).unwrap_or_default();
     for h in remaining {
         // SAFETY: Destroys surviving pin windows owned by this exiting manager thread.
@@ -982,12 +1301,16 @@ fn run_pin_manager_loop(ready_tx: std::sync::mpsc::SyncSender<Result<u32, String
             DestroyWindow(h as HWND);
         }
     }
+    drop_thread_gpu_context();
     PIN_MANAGER_TID.store(0, Ordering::Release);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongW, SendMessageW, WS_EX_LAYERED,
+    };
 
     #[test]
     fn default_pin_filename_uses_rete_prefix() {
@@ -995,5 +1318,152 @@ mod tests {
         assert!(name.starts_with("Rete_贴图_"));
         assert!(name.ends_with(".png"));
         assert!(!name.contains("Limes"));
+    }
+
+    #[test]
+    fn gpu_pin_window_creates_resizes_adjusts_opacity_and_reopens_cleanly() {
+        enable_per_monitor_v2_for_thread();
+        let _com = ComApartmentGuard::init();
+
+        let gpu = ensure_thread_gpu_context().expect("GPU context must initialize");
+        let backend = gpu.backend;
+        assert!(matches!(
+            backend,
+            super::super::gpu_d2d::GpuBackendKind::Hardware
+                | super::super::gpu_d2d::GpuBackendKind::Warp
+        ));
+
+        let width = 120u32;
+        let height = 80u32;
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.extend_from_slice(&[((x * 2) % 256) as u8, ((y * 3) % 256) as u8, 180, 255]);
+            }
+        }
+        let callback: PinActionCallback = std::sync::Arc::new(|_| {});
+
+        let wheel_wparam = |delta: i16, ctrl: bool| -> WPARAM {
+            let low = if ctrl { MK_CONTROL_BIT as usize } else { 0 };
+            (((delta as u16) as usize) << 16) | low
+        };
+
+        for round in 0..3 {
+            let req = PinCreateRequest {
+                rgba: rgba.clone(),
+                width,
+                height,
+                screen_x: 120 + round * 20,
+                screen_y: 120 + round * 20,
+                callback: callback.clone(),
+            };
+            let hwnd = create_pin_window_on_thread(req)
+                .expect("GPU pin window must create cleanly on every round");
+            assert_eq!(
+                active_pin_count(),
+                1,
+                "round {round} should have 1 active pin"
+            );
+
+            // SAFETY: Inspects window extended styles to enforce no `WS_EX_LAYERED` mixing.
+            let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+            assert_ne!(
+                ex_style & WS_EX_NOREDIRECTIONBITMAP_FLAG,
+                0,
+                "GPU pin window must enable WS_EX_NOREDIRECTIONBITMAP"
+            );
+            assert_eq!(
+                ex_style & WS_EX_LAYERED,
+                0,
+                "GPU pin window must NOT mix WS_EX_LAYERED with DXGI SwapChain"
+            );
+
+            // Zoom to ~200% via coalesced mouse wheel messages (+840 ~= 7 notches -> 1.1^7 = 1.9487).
+            unsafe {
+                PostMessageW(hwnd, WM_MOUSEWHEEL, wheel_wparam(360, false), 0);
+                PostMessageW(hwnd, WM_MOUSEWHEEL, wheel_wparam(480, false), 0);
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let (scale_up, surface_w_up) = unsafe {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PinWindowState;
+                assert!(!ptr.is_null());
+                let s = &*ptr;
+                (s.scale, s.surface.as_ref().map(|sf| sf.width).unwrap_or(0))
+            };
+            assert!(
+                scale_up > 1.8 && scale_up < 2.1,
+                "unexpected scale_up={scale_up}"
+            );
+            assert!(surface_w_up > width + (SHADOW_PAD as u32) * 2);
+
+            // Zoom down to ~50% via mouse wheel (-1680 = -14 notches -> 1.9487 * 1.1^-14 ~= 0.513).
+            unsafe {
+                SendMessageW(hwnd, WM_MOUSEWHEEL, wheel_wparam(-1680, false), 0);
+            }
+            let (scale_down, surface_w_down) = unsafe {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PinWindowState;
+                assert!(!ptr.is_null());
+                let s = &*ptr;
+                (s.scale, s.surface.as_ref().map(|sf| sf.width).unwrap_or(0))
+            };
+            assert!(
+                scale_down > 0.45 && scale_down < 0.60,
+                "unexpected scale_down={scale_down}"
+            );
+            assert!(surface_w_down < width);
+
+            // Reset to 100% via '0' key.
+            unsafe {
+                SendMessageW(hwnd, WM_KEYDOWN, '0' as usize, 0);
+            }
+            let (scale_reset, surface_w_reset) = unsafe {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PinWindowState;
+                assert!(!ptr.is_null());
+                let s = &*ptr;
+                (s.scale, s.surface.as_ref().map(|sf| sf.width).unwrap_or(0))
+            };
+            assert!((scale_reset - 1.0).abs() < 1e-4);
+            assert_eq!(surface_w_reset, width + (SHADOW_PAD as u32) * 2);
+
+            // Adjust opacity to 50% via Ctrl+Wheel (-600 = -5 notches -> 1.0 - 0.5 = 0.5).
+            unsafe {
+                SendMessageW(hwnd, WM_MOUSEWHEEL, wheel_wparam(-600, true), 0);
+            }
+            let (opacity, surface_w_after_opacity) = unsafe {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PinWindowState;
+                assert!(!ptr.is_null());
+                let s = &*ptr;
+                (
+                    s.opacity,
+                    s.surface.as_ref().map(|sf| sf.width).unwrap_or(0),
+                )
+            };
+            assert!((opacity - 0.5).abs() < 1e-4, "unexpected opacity={opacity}");
+            assert_eq!(surface_w_after_opacity, surface_w_reset);
+
+            // Close via Esc -> asynchronous `WM_CLOSE` -> `DestroyWindow` -> `WM_DESTROY` -> `WM_NCDESTROY`
+            // to ensure zero aliasing UAF or teardown hang across repeated open/close rounds.
+            unsafe {
+                SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            assert_eq!(
+                active_pin_count(),
+                0,
+                "round {round} must decrement active_pin_count to 0"
+            );
+            let live_empty = live_hwnds().lock().map(|g| g.is_empty()).unwrap_or(false);
+            assert!(live_empty, "round {round} must clear live_hwnds");
+        }
+
+        drop_thread_gpu_context();
     }
 }

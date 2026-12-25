@@ -11,6 +11,8 @@ pub mod annotation;
 pub mod capture_win;
 pub mod clipboard_img;
 pub mod geometry;
+#[cfg(target_os = "windows")]
+pub mod gpu_d2d;
 pub mod icons;
 #[cfg(target_os = "windows")]
 pub mod overlay_win;
