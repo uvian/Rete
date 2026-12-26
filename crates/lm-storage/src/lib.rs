@@ -53,8 +53,11 @@ pub use disk::{
 pub use error::StorageError;
 pub use fts::{build_fts_query, extract_searchable_source, is_cjk_ideograph, prepare_fts_text};
 pub use migration_ops::{
-    CleanupReport, DataDirMigrationReport, MigrationProgress, RecvDirMigrationReport, StorageStats,
-    migrate_data_dir,
+    CleanupReport, DataDirMigrationOptions, DataDirMigrationReport, MigrationProgress,
+    RecvDirMigrationOptions, RecvDirMigrationReport, StorageStats, cleanup_pending_old_data_dir,
+    migrate_data_dir, migrate_data_dir_with_options, migrate_recv_dir_sync,
+    migrate_recv_dir_with_options, normalize_migration_path, preflight_data_dir_migration,
+    rewrite_path_prefix, validate_non_overlapping_dirs,
 };
 pub use migrations::{
     LATEST_SCHEMA_VERSION, MIGRATIONS, pre_migration_backup_path, run_migrations,
@@ -1474,11 +1477,32 @@ impl Storage {
     where
         F: FnMut(MigrationProgress),
     {
-        migration_ops::migrate_recv_dir_sync(
+        self.migrate_recv_dir_with_options(
+            new_recv_dir,
+            RecvDirMigrationOptions {
+                move_existing_files,
+                delete_source_files: false,
+            },
+            disk_free_reserve_mb,
+            on_progress,
+        )
+    }
+
+    pub fn migrate_recv_dir_with_options<F>(
+        &self,
+        new_recv_dir: &Path,
+        options: RecvDirMigrationOptions,
+        disk_free_reserve_mb: u64,
+        on_progress: F,
+    ) -> Result<RecvDirMigrationReport, StorageError>
+    where
+        F: FnMut(MigrationProgress),
+    {
+        migration_ops::migrate_recv_dir_with_options(
             &self.layout,
             &self.db,
             new_recv_dir,
-            move_existing_files,
+            options,
             disk_free_reserve_mb,
             on_progress,
         )

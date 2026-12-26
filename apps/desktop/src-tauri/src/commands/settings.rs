@@ -13,9 +13,10 @@ use lm_core::{
 use lm_net::Route;
 use lm_proto::{PROTO_VERSION, PairingQrPayload, PresenceStatus};
 use lm_storage::{
-    BackupExportOptions, BootstrapConfig, DataDirLayout, DeviceKind, LimesConfig,
-    ReadableExportFormat, available_disk_bytes, migrate_data_dir as storage_migrate_data_dir,
-    restore_backup_full_sync, verify_app_lock_password,
+    BackupExportOptions, BootstrapConfig, DataDirLayout, DataDirMigrationOptions, DeviceKind,
+    LimesConfig, MigrationProgress, ReadableExportFormat, RecvDirMigrationOptions, TransferState,
+    available_disk_bytes, migrate_data_dir_with_options, normalize_migration_path,
+    preflight_data_dir_migration, restore_backup_full_sync, verify_app_lock_password,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -27,8 +28,9 @@ use crate::dto::{
     AppLockResetDto, AppLockStatusDto, AppSettingsDto, BackupExportDto, BackupMergeDto,
     CleanupResultDto, DataDirMigrationDto, DiagnosticExportDto, MultiDeviceFilePolicyDto,
     MyDeviceDto, PairingJoinResultDto, PairingPayloadPreviewDto, PairingQrDto, RecvDirMigrationDto,
-    StorageStatsDto, UiConnectionKind, UiDeviceType, UpdateMultiDeviceFilePolicyRequest,
-    is_image_file_name, mime_for_image_name,
+    STORAGE_MIGRATION_PROGRESS_EVENT, StorageMigrationProgressDto, StorageStatsDto,
+    UiConnectionKind, UiDeviceType, UpdateMultiDeviceFilePolicyRequest, is_image_file_name,
+    mime_for_image_name,
 };
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::notify::{SETTINGS_UPDATED_EVENT, dismiss_notify_popup_inner, normalize_notify_style};
@@ -1119,28 +1121,108 @@ pub async fn cleanup_storage(
     })
 }
 
+fn emit_storage_migration_progress(
+    app: &AppHandle,
+    kind: &str,
+    stage: &str,
+    files_copied: usize,
+    total_files: usize,
+    bytes_copied: u64,
+    total_bytes: u64,
+) {
+    let payload = StorageMigrationProgressDto {
+        kind: kind.to_string(),
+        stage: stage.to_string(),
+        files_copied,
+        total_files,
+        bytes_copied,
+        total_bytes,
+    };
+    if let Err(err) = app.emit(STORAGE_MIGRATION_PROGRESS_EVENT, payload) {
+        warn!(%err, kind, stage, "failed emitting storage migration progress event");
+    }
+}
+
+fn make_throttled_progress_emitter(
+    app: AppHandle,
+    kind: &'static str,
+) -> impl FnMut(MigrationProgress) {
+    let mut last_emit: Option<std::time::Instant> = None;
+    let mut last_files_copied = usize::MAX;
+    let mut verifying_emitted = false;
+    move |p: MigrationProgress| {
+        let now = std::time::Instant::now();
+        let file_changed = p.files_copied != last_files_copied;
+        let finished_copy = p.total_files > 0 && p.files_copied >= p.total_files;
+        let due =
+            last_emit.is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(80));
+        if !(file_changed || finished_copy || due) {
+            return;
+        }
+        let stage = if finished_copy {
+            if verifying_emitted {
+                return;
+            }
+            verifying_emitted = true;
+            "verifying"
+        } else {
+            "copying"
+        };
+        last_emit = Some(now);
+        last_files_copied = p.files_copied;
+        emit_storage_migration_progress(
+            &app,
+            kind,
+            stage,
+            p.files_copied,
+            p.total_files,
+            p.bytes_copied,
+            p.total_bytes,
+        );
+    }
+}
+
 #[tauri::command]
 pub async fn change_recv_dir(
+    app: AppHandle,
     state: State<'_, DesktopAppState>,
     new_recv_dir: String,
     move_existing_files: bool,
+    delete_source_files: Option<bool>,
 ) -> Result<RecvDirMigrationDto, String> {
     let trimmed = new_recv_dir.trim();
     if trimmed.is_empty() {
         return Err("请选择有效的文件接收目录".to_string());
     }
+    let _settings_guard = state.settings_write_lock.lock().await;
     let new_path = PathBuf::from(trimmed);
     let reserve_mb = state.config_snapshot().storage.disk_free_reserve_mb;
     let storage = state.core.storage().clone();
+    let options = RecvDirMigrationOptions {
+        move_existing_files,
+        delete_source_files: move_existing_files && delete_source_files.unwrap_or(false),
+    };
 
+    emit_storage_migration_progress(&app, "recv_dir", "preparing", 0, 0, 0, 0);
+    let progress_cb = make_throttled_progress_emitter(app.clone(), "recv_dir");
     let report = tokio::task::spawn_blocking(move || {
-        storage.migrate_recv_dir(&new_path, move_existing_files, reserve_mb, |_| {})
+        storage.migrate_recv_dir_with_options(&new_path, options, reserve_mb, progress_cb)
     })
     .await
     .map_err(err_str)?
     .map_err(err_str)?;
 
-    // Reload config from disk (updated by `migrate_recv_dir`) and sync live `recv_root` in `lm-net`.
+    emit_storage_migration_progress(
+        &app,
+        "recv_dir",
+        "done",
+        report.files_migrated,
+        report.files_migrated,
+        report.bytes_migrated,
+        report.bytes_migrated,
+    );
+
+    // Reload config from disk (updated by `migrate_recv_dir_with_options`) and sync live `recv_root`.
     match state.core.storage().load_config() {
         Ok(reloaded) => state.replace_config(reloaded),
         Err(err) => warn!(%err, "failed reloading limes.toml after change_recv_dir"),
@@ -1150,6 +1232,8 @@ pub async fn change_recv_dir(
     info!(
         new_recv_dir = %report.new_recv_dir.display(),
         files_migrated = report.files_migrated,
+        source_files_deleted = report.source_files_deleted,
+        source_delete_failed = report.source_delete_failed,
         "Updated recv_dir and live file receive root"
     );
 
@@ -1158,43 +1242,112 @@ pub async fn change_recv_dir(
         files_migrated: report.files_migrated,
         bytes_migrated: report.bytes_migrated,
         db_rows_updated: report.db_rows_updated,
+        source_files_deleted: report.source_files_deleted,
+        source_delete_failed: report.source_delete_failed,
     })
 }
 
 #[tauri::command]
 pub async fn migrate_data_dir(
+    app: AppHandle,
     state: State<'_, DesktopAppState>,
     target_dir: String,
+    delete_source_after_restart: Option<bool>,
 ) -> Result<DataDirMigrationDto, String> {
     let trimmed = target_dir.trim();
     if trimmed.is_empty() {
         return Err("请选择目标数据目录".to_string());
     }
+    let _settings_guard = state.settings_write_lock.lock().await;
+
+    // 1. Pre-flight checks while keeping network online.
+    let active_transfers = state
+        .core
+        .storage()
+        .list_file_transfers_by_state(vec![TransferState::Transferring])
+        .await
+        .map_err(err_str)?;
+    if !active_transfers.is_empty() {
+        return Err("当前有正在进行的文件传输，请等待完成或暂停后再执行数据搬家".to_string());
+    }
+
     let source = state.data_dir.clone();
     let target = PathBuf::from(trimmed);
     let boot_path = bootstrap_toml_path()?;
     let reserve_mb = state.config_snapshot().storage.disk_free_reserve_mb;
 
-    // 1. Flush WAL cleanly on the live writer connection before copying.
-    state
-        .core
-        .storage()
-        .checkpoint_wal_truncate()
-        .await
-        .map_err(err_str)?;
-
-    let boot_clone = boot_path.clone();
-    let report = tokio::task::spawn_blocking(move || {
-        storage_migrate_data_dir(&source, &target, &boot_clone, reserve_mb, |_| {})
+    let (total_files, total_bytes) = tokio::task::spawn_blocking({
+        let src = source.clone();
+        let tgt = target.clone();
+        move || preflight_data_dir_migration(&src, &tgt, reserve_mb)
     })
     .await
     .map_err(err_str)?
     .map_err(err_str)?;
 
+    // 2. Freeze network I/O and flush SQLite WAL so no writes race or get dropped during copy.
+    emit_storage_migration_progress(
+        &app,
+        "data_dir",
+        "preparing",
+        0,
+        total_files,
+        0,
+        total_bytes,
+    );
+    if let Err(err) = state.core.prepare_for_exit().await {
+        warn!(%err, "failed freezing core before data dir migration");
+        return Err(
+            "无法安全暂停后台收发与刷新本地数据库（原目录完好无损，请重启应用以恢复连接）"
+                .to_string(),
+        );
+    }
+
+    let options = DataDirMigrationOptions {
+        delete_source_after_restart: delete_source_after_restart.unwrap_or(false),
+    };
+    let boot_clone = boot_path.clone();
+    let progress_cb = make_throttled_progress_emitter(app.clone(), "data_dir");
+    let report = tokio::task::spawn_blocking(move || {
+        migrate_data_dir_with_options(
+            &source,
+            &target,
+            &boot_clone,
+            reserve_mb,
+            options,
+            progress_cb,
+        )
+    })
+    .await
+    .map_err(|err| {
+        format!(
+            "数据目录迁移未完成（原目录完好无损，请重启应用以恢复连接）：{}",
+            err_str(err)
+        )
+    })?
+    .map_err(|err| {
+        format!(
+            "数据目录迁移未完成（原目录完好无损，请重启应用以恢复连接）：{}",
+            err_str(err)
+        )
+    })?;
+
+    emit_storage_migration_progress(
+        &app,
+        "data_dir",
+        "done",
+        report.files_copied,
+        report.files_copied,
+        report.bytes_copied,
+        report.bytes_copied,
+    );
+
     info!(
         from = %report.source_dir.display(),
         to = %report.target_dir.display(),
         files = report.files_copied,
+        db_rows_updated = report.db_rows_updated,
+        cleanup_scheduled = report.cleanup_scheduled,
         "Completed <DataDir> migration and atomic bootstrap.toml update"
     );
 
@@ -1206,6 +1359,8 @@ pub async fn migrate_data_dir(
         verified_schema_version: report.verified_schema_version,
         bootstrap_path: boot_path.to_string_lossy().into_owned(),
         requires_restart: true,
+        db_rows_updated: report.db_rows_updated,
+        cleanup_scheduled: report.cleanup_scheduled,
     })
 }
 
@@ -1304,12 +1459,10 @@ pub async fn restore_backup_full(
             let layout = DataDirLayout::new(&target);
             let rep = restore_backup_full_sync(&layout, &backup, clean_pass.as_deref())
                 .map_err(err_str)?;
-            let canon = std::fs::canonicalize(&target).unwrap_or(target);
-            BootstrapConfig {
-                data_dir: canon.clone(),
-            }
-            .save_atomic(&boot)
-            .map_err(err_str)?;
+            let canon = normalize_migration_path(&std::fs::canonicalize(&target).unwrap_or(target));
+            BootstrapConfig::new(canon.clone())
+                .save_atomic(&boot)
+                .map_err(err_str)?;
             Ok((rep, canon))
         }
     })
@@ -1324,6 +1477,8 @@ pub async fn restore_backup_full(
         verified_schema_version: lm_storage::LATEST_SCHEMA_VERSION,
         bootstrap_path: boot_path.to_string_lossy().into_owned(),
         requires_restart: true,
+        db_rows_updated: 0,
+        cleanup_scheduled: false,
     })
 }
 

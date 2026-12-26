@@ -33,6 +33,7 @@ import type {
   MyDeviceDto,
   PairingPayloadPreviewDto,
   PairingQrDto,
+  StorageMigrationProgressDto,
   StorageStatsDto,
   UpdateAppSettingsPatch,
 } from "../types/limes";
@@ -1915,6 +1916,120 @@ export function StorageAndBackupModal({
 // 4. Storage Location Modal (`recv_dir` change + One-Click `<DataDir>` Move)
 // ---------------------------------------------------------------------------
 
+function normalizePathForCompare(raw: string): string {
+  let s = raw.trim();
+  if (/^\\\\\?\\unc\\/i.test(s)) {
+    s = `\\\\${s.slice(8)}`;
+  } else if (/^\\\\\?\\[a-zA-Z]:/.test(s)) {
+    s = s.slice(4);
+  }
+  s = s.replace(/\//g, "\\");
+  while (
+    s.endsWith("\\") &&
+    s.length > 1 &&
+    !(s.length === 3 && s[1] === ":")
+  ) {
+    s = s.slice(0, -1);
+  }
+  return s.toLowerCase();
+}
+
+function isPathInsideOrSame(candidate: string, parent: string): boolean {
+  if (candidate === parent) return true;
+  const prefix = parent.endsWith("\\") ? parent : `${parent}\\`;
+  return candidate.startsWith(prefix);
+}
+
+function migrationProgressPercent(p: StorageMigrationProgressDto): number {
+  if (p.stage === "verifying" || p.stage === "cleaning" || p.stage === "done") {
+    return 100;
+  }
+  if (p.total_bytes > 0) {
+    return Math.min(
+      100,
+      Math.max(0, Math.round((p.bytes_copied / p.total_bytes) * 100)),
+    );
+  }
+  if (p.total_files > 0) {
+    return Math.min(
+      100,
+      Math.max(0, Math.round((p.files_copied / p.total_files) * 100)),
+    );
+  }
+  return 0;
+}
+
+function migrationStageLabel(p: StorageMigrationProgressDto): string {
+  switch (p.stage) {
+    case "preparing":
+      return p.kind === "data_dir"
+        ? "正在安全暂停消息收发并准备迁移..."
+        : "正在准备目标目录与检查空间...";
+    case "copying":
+      return p.kind === "data_dir"
+        ? "正在复制并校验数据文件..."
+        : "正在复制并校验历史接收文件...";
+    case "verifying":
+      return p.kind === "data_dir"
+        ? "正在更新历史文件路径索引并校验数据库..."
+        : "正在更新历史文件路径索引...";
+    case "cleaning":
+      return "正在清理旧目录中已迁移的文件...";
+    case "done":
+      return "迁移校验完成";
+  }
+}
+
+function MigrationProgressBar({
+  progress,
+}: {
+  progress: StorageMigrationProgressDto;
+}) {
+  const percent = migrationProgressPercent(progress);
+  const indeterminate =
+    progress.stage === "preparing" &&
+    progress.total_files === 0 &&
+    progress.total_bytes === 0;
+  return (
+    <div className="space-y-2 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-canvas-subtle)] p-3 text-[11px]">
+      <div className="flex items-center justify-between gap-2">
+        <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-[var(--lm-text-primary)]">
+          <RefreshCw
+            size={12}
+            strokeWidth={1.75}
+            className="shrink-0 animate-spin text-[var(--lm-brand-text)]"
+          />
+          <span className="truncate">{migrationStageLabel(progress)}</span>
+        </span>
+        {!indeterminate ? (
+          <span className="shrink-0 font-medium text-[var(--lm-brand-text)] tabular-nums">
+            {percent}%
+          </span>
+        ) : null}
+      </div>
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--lm-border)]">
+        <div
+          className={`h-full rounded-full bg-[var(--lm-brand)] transition-all duration-150 ${
+            indeterminate ? "w-2/5 animate-pulse" : ""
+          }`}
+          style={indeterminate ? undefined : { width: `${percent}%` }}
+        />
+      </div>
+      {progress.total_files > 0 || progress.total_bytes > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-[var(--lm-text-muted)] tabular-nums">
+          <span>
+            已处理 {progress.files_copied} / {progress.total_files} 个文件
+          </span>
+          <span>
+            已复制 {formatBytes(progress.bytes_copied)} /{" "}
+            {formatBytes(progress.total_bytes)}
+          </span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function StorageLocationModal({
   settings,
   onReloadSettings,
@@ -1928,13 +2043,67 @@ export function StorageLocationModal({
 }) {
   const [newRecvDir, setNewRecvDir] = useState(settings.effective_recv_dir);
   const [moveExistingRecv, setMoveExistingRecv] = useState(false);
+  const [deleteSourceRecv, setDeleteSourceRecv] = useState(false);
   const [newDataDir, setNewDataDir] = useState("");
+  const [deleteSourceAfterRestart, setDeleteSourceAfterRestart] =
+    useState(false);
   const [busy, setBusy] = useState(false);
+  const [activeKind, setActiveKind] = useState<"recv_dir" | "data_dir" | null>(
+    null,
+  );
+  const [progress, setProgress] = useState<StorageMigrationProgressDto | null>(
+    null,
+  );
   const [migResult, setMigResult] = useState<DataDirMigrationDto | null>(null);
-  useEscapeClose(true, onClose, !busy);
+  const [migFrozenError, setMigFrozenError] = useState<string | null>(null);
+  const coreFrozen = migResult !== null || migFrozenError !== null;
+  const modalLocked = busy || coreFrozen;
+  useEscapeClose(true, onClose, !modalLocked);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void limesApi
+      .onStorageMigrationProgress((payload) => {
+        if (!disposed) {
+          setProgress(payload);
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const normDataDir = normalizePathForCompare(settings.data_dir);
+  const normCustomRecv = settings.custom_recv_dir
+    ? normalizePathForCompare(settings.custom_recv_dir)
+    : null;
+  const hasExternalCustomRecvDir =
+    normCustomRecv !== null &&
+    !isPathInsideOrSame(normCustomRecv, normDataDir);
+  const dataDirSectionLocked = modalLocked;
+
+  const handleRestartApp = () => {
+    if (busy) return;
+    setBusy(true);
+    void limesApi.restartApp().catch((err) => {
+      onNotify(`重启应用失败：${String(err)}`, "error");
+      setBusy(false);
+    });
+  };
 
   const handleBrowseRecv = async () => {
-    if (busy) return;
+    if (modalLocked) return;
     if (!isTauriRuntime()) {
       onNotify("选择目录需在桌面客户端中运行");
       return;
@@ -1948,35 +2117,75 @@ export function StorageLocationModal({
   };
 
   const handleSaveRecvDir = async () => {
-    if (busy) return;
+    if (modalLocked) return;
     if (!isTauriRuntime()) {
       onNotify("更改接收目录需在桌面客户端中运行");
       return;
     }
     const target = newRecvDir.trim();
     if (!target) return;
+    if (
+      normalizePathForCompare(target) ===
+      normalizePathForCompare(settings.effective_recv_dir)
+    ) {
+      onNotify("新目录与当前接收目录相同，请选择其他目录");
+      return;
+    }
     setBusy(true);
+    setActiveKind("recv_dir");
+    setProgress({
+      kind: "recv_dir",
+      stage: "preparing",
+      files_copied: 0,
+      total_files: 0,
+      bytes_copied: 0,
+      total_bytes: 0,
+    });
     try {
-      const rep = await limesApi.changeRecvDir(target, moveExistingRecv);
-      await onReloadSettings();
-      onNotify(
-        `文件接收目录已更新${rep.files_migrated > 0 ? `，已校验迁移 ${rep.files_migrated} 个历史文件` : "，立即对新接收文件生效"}`,
+      const shouldDelete = moveExistingRecv && deleteSourceRecv;
+      const rep = await limesApi.changeRecvDir(
+        target,
+        moveExistingRecv,
+        shouldDelete,
       );
+      await onReloadSettings();
+      setNewRecvDir(rep.new_recv_dir);
+      const details: string[] = ["文件接收目录已更新"];
+      if (rep.files_migrated > 0) {
+        details.push(
+          `已校验迁移 ${rep.files_migrated} 个历史文件（${formatBytes(rep.bytes_migrated)}）`,
+        );
+      } else {
+        details.push("立即对新接收文件生效");
+      }
+      if (rep.source_files_deleted > 0) {
+        details.push(`已释放旧文件 ${rep.source_files_deleted} 个`);
+      }
+      if (rep.source_delete_failed > 0) {
+        details.push(
+          `${rep.source_delete_failed} 个旧文件因被占用未删除，可稍后手动清理`,
+        );
+      }
+      onNotify(details.join("，"));
     } catch (err) {
       onNotify(`更改接收目录失败：${String(err)}`, "error");
     } finally {
       setBusy(false);
+      setActiveKind(null);
+      setProgress(null);
     }
   };
 
   const handleBrowseDataDir = async () => {
-    if (busy) return;
+    if (dataDirSectionLocked) return;
     if (!isTauriRuntime()) {
       onNotify("选择目录需在桌面客户端中运行");
       return;
     }
     try {
-      const picked = await limesApi.pickDirectory("选择新的数据根目录（如 D:\\LimesData）");
+      const picked = await limesApi.pickDirectory(
+        "选择新的数据根目录（如 D:\\LimesData）",
+      );
       if (picked) setNewDataDir(picked);
     } catch (err) {
       onNotify(`选择目录失败：${String(err)}`, "error");
@@ -1984,37 +2193,63 @@ export function StorageLocationModal({
   };
 
   const handleMigrateDataDir = async () => {
-    if (busy) return;
+    if (dataDirSectionLocked) return;
     if (!isTauriRuntime()) {
       onNotify("迁移数据目录需在桌面客户端中运行");
       return;
     }
     const target = newDataDir.trim();
     if (!target) return;
-    if (
-      target.replace(/[\\/]+$/, "").toLowerCase() ===
-      settings.data_dir.replace(/[\\/]+$/, "").toLowerCase()
-    ) {
+    if (normalizePathForCompare(target) === normDataDir) {
       onNotify("新目录与当前数据目录相同，请选择其他目录", "error");
       return;
     }
     setBusy(true);
+    setActiveKind("data_dir");
+    setProgress({
+      kind: "data_dir",
+      stage: "preparing",
+      files_copied: 0,
+      total_files: 0,
+      bytes_copied: 0,
+      total_bytes: 0,
+    });
     try {
-      const rep = await limesApi.migrateDataDir(target);
+      const rep = await limesApi.migrateDataDir(
+        target,
+        deleteSourceAfterRestart,
+      );
       setMigResult(rep);
-      onNotify(`数据目录迁移成功（已校验 ${rep.files_copied} 个文件），请重启应用生效`);
+      onNotify(
+        `数据目录迁移成功（已校验 ${rep.files_copied} 个文件，更新 ${rep.db_rows_updated} 条路径索引），请重启应用生效`,
+      );
     } catch (err) {
-      onNotify(`数据目录迁移失败（原目录完好无损）：${String(err)}`, "error");
+      const message = String(err);
+      if (message.includes("请重启应用以恢复连接")) {
+        setMigFrozenError(message);
+      }
+      onNotify(message, "error");
     } finally {
       setBusy(false);
+      setActiveKind(null);
+      setProgress(null);
     }
   };
+
+  const recvProgress =
+    busy && activeKind === "recv_dir" && progress?.kind === "recv_dir"
+      ? progress
+      : null;
+  const dataProgress =
+    busy && activeKind === "data_dir" && progress?.kind === "data_dir"
+      ? progress
+      : null;
 
   return (
     <div
       className={modalOverlayClass}
       onClick={() => {
-        if (!busy) onClose();
+        if (!modalLocked) onClose();
       }}
     >
       <div
@@ -2025,87 +2260,139 @@ export function StorageLocationModal({
       >
         <div className="flex h-13 shrink-0 items-center justify-between border-b border-[var(--lm-border)] px-5">
           <div className="flex items-center gap-2">
-            <FolderCog size={16} strokeWidth={1.75} className="text-[var(--lm-brand-text)]" />
+            <FolderCog
+              size={16}
+              strokeWidth={1.75}
+              className="text-[var(--lm-brand-text)]"
+            />
             <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
               文件接收路径与数据目录搬家
             </h2>
           </div>
           <button
             type="button"
+            disabled={modalLocked}
             onClick={onClose}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)] disabled:opacity-35"
             aria-label="关闭"
           >
             <X size={16} strokeWidth={1.75} />
           </button>
         </div>
 
-        <div className="space-y-5 overflow-y-auto p-5 text-xs">
+        <div className="space-y-4 overflow-y-auto p-5 text-xs">
           {/* 1. Change recv_dir */}
           <section className="space-y-3 rounded-lg border border-[var(--lm-border)] p-4">
             <div className="font-semibold text-[var(--lm-text-primary)]">
-              默认文件接收目录
+              更改文件接收目录
             </div>
             <div className="flex gap-2">
               <input
                 value={newRecvDir}
+                disabled={modalLocked}
                 onChange={(e) => setNewRecvDir(e.target.value)}
-                className={`${inputClass} font-mono`}
+                className={`${inputClass} font-mono disabled:opacity-60`}
               />
               <button
                 type="button"
-                disabled={busy}
+                disabled={modalLocked}
                 onClick={() => void handleBrowseRecv()}
                 className={secondaryBtnClass}
               >
                 浏览...
               </button>
             </div>
-            <label className="flex items-center gap-2 text-[var(--lm-text-secondary)]">
-              <input
-                type="checkbox"
-                checked={moveExistingRecv}
-                onChange={(e) => setMoveExistingRecv(e.target.checked)}
-                className="accent-[var(--lm-brand)]"
-              />
-              将历史已接收文件一并拷贝校验并迁移至新目录
-            </label>
+            <div className="space-y-2">
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--lm-text-secondary)]">
+                <input
+                  type="checkbox"
+                  disabled={modalLocked}
+                  checked={moveExistingRecv}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setMoveExistingRecv(checked);
+                    if (!checked) setDeleteSourceRecv(false);
+                  }}
+                  className="accent-[var(--lm-brand)]"
+                />
+                将历史已接收文件一并迁移至新目录
+              </label>
+              {moveExistingRecv ? (
+                <label className="flex cursor-pointer items-start gap-2 pl-6 text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
+                  <input
+                    type="checkbox"
+                    disabled={modalLocked}
+                    checked={deleteSourceRecv}
+                    onChange={(e) => setDeleteSourceRecv(e.target.checked)}
+                    className="mt-0.5 shrink-0 accent-[var(--lm-brand)]"
+                  />
+                  <span>
+                    迁移校验成功后，删除旧目录中已迁移的文件（释放原盘空间）
+                  </span>
+                </label>
+              ) : null}
+            </div>
+
+            {recvProgress ? (
+              <MigrationProgressBar progress={recvProgress} />
+            ) : null}
+
             <div className="flex justify-end">
               <button
                 type="button"
-                disabled={busy || !newRecvDir.trim()}
+                disabled={modalLocked || !newRecvDir.trim()}
                 onClick={() => void handleSaveRecvDir()}
                 className={primaryBtnClass}
               >
-                {busy ? "应用中..." : "保存接收目录"}
+                {busy && activeKind === "recv_dir"
+                  ? "迁移中..."
+                  : "保存接收目录"}
               </button>
             </div>
           </section>
 
           {/* 2. One-click <DataDir> migration */}
           <section className="space-y-3 rounded-lg border border-[var(--lm-border)] p-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="font-semibold text-[var(--lm-text-primary)]">
-                更改数据存储目录
+                整体数据搬家（聊天记录 + 图片缓存 + 默认接收文件）
               </span>
-              <span className="rounded bg-[var(--lm-surface)] px-1.5 py-0.5 text-[10px] text-[var(--lm-text-muted)]">
+              <span className="shrink-0 rounded bg-[var(--lm-surface)] px-1.5 py-0.5 text-[10px] text-[var(--lm-text-muted)]">
                 自动校验迁移
               </span>
             </div>
-            <p className="text-[11px] leading-relaxed [overflow-wrap:anywhere] text-[var(--lm-text-muted)]">
-              当前目录：<code className="break-all font-mono text-[var(--lm-text-primary)]">{settings.data_dir}</code>。
-              会将现有聊天记录与缓存完整复制并校验至新目录，若中途失败则保持原目录不变。
-            </p>
+            <div className="space-y-1 text-[11px] leading-relaxed [overflow-wrap:anywhere] text-[var(--lm-text-muted)]">
+              <p>
+                当前目录：
+                <code className="break-all font-mono text-[var(--lm-text-primary)]">
+                  {settings.data_dir}
+                </code>
+              </p>
+              {hasExternalCustomRecvDir ? (
+                <p>
+                  聊天记录与缓存将完整迁入新目录；外部自定义接收目录（
+                  <code className="break-all font-mono text-[var(--lm-text-secondary)]">
+                    {settings.custom_recv_dir}
+                  </code>
+                  ）保持不变。
+                </p>
+              ) : (
+                <p>
+                  聊天记录、图片缓存与默认接收文件将一并迁入新目录，并自动更新历史文件路径索引。
+                </p>
+              )}
+            </div>
             <div className="flex gap-2">
               <input
                 value={newDataDir}
+                disabled={dataDirSectionLocked}
                 onChange={(e) => setNewDataDir(e.target.value)}
                 placeholder="选择新目录，例如 D:\LimesData_New"
-                className={`${inputClass} font-mono`}
+                className={`${inputClass} font-mono disabled:opacity-60`}
               />
               <button
                 type="button"
-                disabled={busy}
+                disabled={dataDirSectionLocked}
                 onClick={() => void handleBrowseDataDir()}
                 className={secondaryBtnClass}
               >
@@ -2113,48 +2400,101 @@ export function StorageLocationModal({
               </button>
             </div>
 
+            {!migResult && !migFrozenError ? (
+              <div className="space-y-1 rounded-md bg-[var(--lm-canvas-subtle)] px-3 py-2">
+                <label className="flex cursor-pointer items-center gap-2 text-[var(--lm-text-secondary)]">
+                  <input
+                    type="checkbox"
+                    disabled={dataDirSectionLocked}
+                    checked={deleteSourceAfterRestart}
+                    onChange={(e) =>
+                      setDeleteSourceAfterRestart(e.target.checked)
+                    }
+                    className="accent-[var(--lm-brand)]"
+                  />
+                  重启切换到新目录后，自动清理旧数据目录以释放空间
+                </label>
+                <p className="pl-5 text-[10.5px] leading-relaxed text-[var(--lm-text-muted)]">
+                  仅在新目录验证正常启动后才执行清理；若中途失败，原目录完好无损。
+                </p>
+              </div>
+            ) : null}
+
+            {dataProgress ? (
+              <MigrationProgressBar progress={dataProgress} />
+            ) : null}
+
             {migResult ? (
-              <div className="space-y-2 rounded-md border border-[#C6E8C3] bg-[#F2FBF1] p-3 text-[11px] text-[#1D7F14] dark:border-[#2B4E30] dark:bg-[#1A2F1D] dark:text-[#6CD368]">
+              <div className="space-y-2 rounded-lg border border-[#C6E8C3] bg-[#F2FBF1] p-3 text-[11px] leading-relaxed text-[#1D7F14] dark:border-[#2B4E30] dark:bg-[#1A2F1D] dark:text-[#6CD368]">
                 <div className="flex items-center gap-1.5 font-semibold">
-                  <ShieldCheck size={14} strokeWidth={1.75} />
-                  迁移校验通过（共 {migResult.files_copied} 个文件，{formatBytes(migResult.bytes_copied)}）
+                  <ShieldCheck size={14} strokeWidth={1.75} className="shrink-0" />
+                  <span>
+                    迁移校验通过（共 {migResult.files_copied} 个文件，
+                    {formatBytes(migResult.bytes_copied)}）
+                  </span>
                 </div>
-                <div className="[overflow-wrap:anywhere]">
-                  数据目录已切换至 <code className="break-all font-mono">{migResult.target_dir}</code>
-                  ，旧目录保留供您核对后自行清理。
+                <div className="space-y-1 [overflow-wrap:anywhere]">
+                  <div>
+                    新数据目录：
+                    <code className="break-all font-mono">
+                      {migResult.target_dir}
+                    </code>
+                  </div>
+                  <div>
+                    已自动更新 {migResult.db_rows_updated} 条历史文件路径索引
+                    {" · "}
+                    {migResult.cleanup_scheduled
+                      ? "已预约重启切换到新目录后自动清理旧数据目录"
+                      : "旧数据目录已保留供您核对后自行清理"}
+                  </div>
                 </div>
                 <div className="flex justify-end pt-1">
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => {
-                      setBusy(true);
-                      void limesApi
-                        .restartApp()
-                        .catch((err) => {
-                          onNotify(`重启应用失败：${String(err)}`, "error");
-                          setBusy(false);
-                        });
-                    }}
+                    onClick={handleRestartApp}
                     className={primaryBtnClass}
                   >
                     立即重启应用切换到新目录
                   </button>
                 </div>
               </div>
+            ) : migFrozenError ? (
+              <div className="space-y-2 rounded-lg border border-[#F9C6C4] bg-[#FEECEB] p-3 text-[11px] leading-relaxed text-[#D83931] dark:border-[#5C2B2C] dark:bg-[#422325] dark:text-[#FF827D]">
+                <div className="flex items-start gap-1.5 font-medium">
+                  <ShieldAlert
+                    size={14}
+                    strokeWidth={1.75}
+                    className="mt-0.5 shrink-0"
+                  />
+                  <span className="[overflow-wrap:anywhere]">
+                    {migFrozenError}
+                  </span>
+                </div>
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleRestartApp}
+                    className={primaryBtnClass}
+                  >
+                    重启应用恢复连接
+                  </button>
+                </div>
+              </div>
             ) : (
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <span className="inline-flex items-center gap-1 text-[11px] text-[var(--lm-text-muted)]">
-                  <AlertTriangle size={12} strokeWidth={1.75} />
-                  迁移完成后需要重启应用切换新目录
+                  <AlertTriangle size={12} strokeWidth={1.75} className="shrink-0" />
+                  迁移期间会短暂暂停消息收发，完成后需重启应用生效
                 </span>
                 <button
                   type="button"
-                  disabled={busy || !newDataDir.trim()}
+                  disabled={dataDirSectionLocked || !newDataDir.trim()}
                   onClick={() => void handleMigrateDataDir()}
                   className={primaryBtnClass}
                 >
-                  {busy ? "迁移中..." : "开始迁移"}
+                  {busy && activeKind === "data_dir" ? "迁移中..." : "开始迁移"}
                 </button>
               </div>
             )}

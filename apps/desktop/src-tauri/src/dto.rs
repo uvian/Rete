@@ -1206,12 +1206,26 @@ pub struct CleanupResultDto {
     pub vacuumed: bool,
 }
 
+pub const STORAGE_MIGRATION_PROGRESS_EVENT: &str = "limes://storage-migration-progress";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageMigrationProgressDto {
+    pub kind: String,  // "recv_dir" | "data_dir"
+    pub stage: String, // "preparing" | "copying" | "verifying" | "cleaning" | "done"
+    pub files_copied: usize,
+    pub total_files: usize,
+    pub bytes_copied: u64,
+    pub total_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecvDirMigrationDto {
     pub new_recv_dir: String,
     pub files_migrated: usize,
     pub bytes_migrated: u64,
     pub db_rows_updated: usize,
+    pub source_files_deleted: usize,
+    pub source_delete_failed: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1223,6 +1237,8 @@ pub struct DataDirMigrationDto {
     pub verified_schema_version: i64,
     pub bootstrap_path: String,
     pub requires_restart: bool,
+    pub db_rows_updated: usize,
+    pub cleanup_scheduled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

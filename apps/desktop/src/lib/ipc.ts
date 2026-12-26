@@ -53,6 +53,7 @@ import type {
   SharePullStartResultDto,
   ShareSearchResponseDto,
   ShortcutStatusDto,
+  StorageMigrationProgressDto,
   StorageStatsDto,
   TransferCleanupScope,
   TransferDto,
@@ -1085,15 +1086,34 @@ export const limesApi = {
   changeRecvDir(
     newRecvDir: string,
     moveExistingFiles: boolean,
+    deleteSourceFiles = false,
   ): Promise<RecvDirMigrationDto> {
     return invoke<RecvDirMigrationDto>("change_recv_dir", {
       newRecvDir,
       moveExistingFiles,
+      deleteSourceFiles,
     });
   },
 
-  migrateDataDir(targetDir: string): Promise<DataDirMigrationDto> {
-    return invoke<DataDirMigrationDto>("migrate_data_dir", { targetDir });
+  migrateDataDir(
+    targetDir: string,
+    deleteSourceAfterRestart = false,
+  ): Promise<DataDirMigrationDto> {
+    return invoke<DataDirMigrationDto>("migrate_data_dir", {
+      targetDir,
+      deleteSourceAfterRestart,
+    });
+  },
+
+  onStorageMigrationProgress(
+    handler: (progress: StorageMigrationProgressDto) => void,
+  ): Promise<UnlistenFn> {
+    return listen<StorageMigrationProgressDto>(
+      "limes://storage-migration-progress",
+      (event) => {
+        handler(event.payload);
+      },
+    );
   },
 
   exportEncryptedBackup(

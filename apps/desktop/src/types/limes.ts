@@ -1073,11 +1073,22 @@ export interface CleanupResultDto {
   vacuumed: boolean;
 }
 
+export interface StorageMigrationProgressDto {
+  kind: "recv_dir" | "data_dir";
+  stage: "preparing" | "copying" | "verifying" | "cleaning" | "done";
+  files_copied: number;
+  total_files: number;
+  bytes_copied: number;
+  total_bytes: number;
+}
+
 export interface RecvDirMigrationDto {
   new_recv_dir: string;
   files_migrated: number;
   bytes_migrated: number;
   db_rows_updated: number;
+  source_files_deleted: number;
+  source_delete_failed: number;
 }
 
 export interface DataDirMigrationDto {
@@ -1088,6 +1099,8 @@ export interface DataDirMigrationDto {
   verified_schema_version: number;
   bootstrap_path: string;
   requires_restart: boolean;
+  db_rows_updated: number;
+  cleanup_scheduled: boolean;
 }
 
 export interface BackupExportDto {

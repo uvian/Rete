@@ -8,13 +8,16 @@ use lm_crypto::hash_reader_chunked;
 use lm_proto::{bitmap_has_chunk, chunk_count};
 use lm_storage::{
     BackupExportOptions, BootstrapConfig, ConversationRecord, ConversationType,
-    DeliveryOutboxRecord, DeviceKind, DeviceRecord, DraftRecord, FileTransferRecord,
-    GroupMemberRecord, GroupRecord, GroupRole, LATEST_SCHEMA_VERSION, MessageRecord, MessageStatus,
-    MessageType, PartTransferWriter, PeerRecord, ReadableExportFormat, Storage, StorageError,
-    SyncCursorRecord, TransferDirection, TransferState, check_disk_space_against, day_range_utc_ms,
-    disable_app_lock, is_app_lock_enabled, migrate_data_dir, part_path_for,
-    reset_app_lock_with_recovery_code, resolve_safe_recv_path, restore_backup_full_sync,
-    sanitize_file_name, sanitize_rel_path, setup_app_lock, verify_app_lock_password,
+    DataDirMigrationOptions, DeliveryOutboxRecord, DeviceKind, DeviceRecord, DraftRecord,
+    FileTransferRecord, GroupMemberRecord, GroupRecord, GroupRole, LATEST_SCHEMA_VERSION,
+    MessageRecord, MessageStatus, MessageType, PartTransferWriter, PeerRecord,
+    ReadableExportFormat, RecvDirMigrationOptions, Storage, StorageError, SyncCursorRecord,
+    TransferDirection, TransferState, check_disk_space_against, cleanup_pending_old_data_dir,
+    day_range_utc_ms, disable_app_lock, is_app_lock_enabled, migrate_data_dir,
+    migrate_data_dir_with_options, normalize_migration_path, part_path_for,
+    preflight_data_dir_migration, reset_app_lock_with_recovery_code, resolve_safe_recv_path,
+    restore_backup_full_sync, rewrite_path_prefix, sanitize_file_name, sanitize_rel_path,
+    setup_app_lock, validate_non_overlapping_dirs, verify_app_lock_password,
 };
 
 /// RAII temporary test directory placed under `D:\LimesData\test-tmp` on Windows (when `D:\` exists)
@@ -5003,4 +5006,553 @@ async fn session19_count_group_read_receipts_filters_sender_outsiders_and_batche
         .await
         .unwrap();
     assert_eq!(detail_210.read_count as u32, counts["m_rc_210"]);
+}
+
+#[tokio::test]
+async fn migrate_data_dir_rewrites_local_paths_and_survives_old_dir_deletion() {
+    // Unit-check verbatim stripping and prefix boundary matching.
+    assert_eq!(
+        normalize_migration_path(Path::new(r"\\?\D:\LimesData")),
+        PathBuf::from(r"D:\LimesData")
+    );
+    assert_eq!(
+        normalize_migration_path(Path::new(r"\\?\UNC\server\share\Limes")),
+        PathBuf::from(r"\\server\share\Limes")
+    );
+    assert_eq!(
+        normalize_migration_path(Path::new(r"\\?\Volume{abc-123}\")),
+        PathBuf::from(r"\\?\Volume{abc-123}\")
+    );
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            rewrite_path_prefix(
+                r"\\?\d:/limesdata/RecvFiles/2026-12/doc.pdf",
+                Path::new(r"D:\LimesData"),
+                Path::new(r"E:\NewLimes"),
+            )
+            .as_deref(),
+            Some(r"E:\NewLimes\RecvFiles\2026-12\doc.pdf")
+        );
+        assert_eq!(
+            rewrite_path_prefix(
+                r"D:\LimesData2\keep.dwg",
+                Path::new(r"D:\LimesData"),
+                Path::new(r"E:\NewLimes"),
+            ),
+            None
+        );
+    }
+
+    let tmp = TestDir::new("s21-data-dir-rewrite");
+    let dir_old = tmp.path().join("data_old");
+    let dir_old_sibling = tmp.path().join("data_old2");
+    let dir_new = tmp.path().join("data_new");
+    let dir_ext = tmp.path().join("external");
+    let bootstrap_path = tmp.path().join("bootstrap.toml");
+    std::fs::create_dir_all(&dir_old_sibling).expect("mkdir sibling");
+    std::fs::create_dir_all(&dir_ext).expect("mkdir ext");
+
+    let storage = Storage::open(&dir_old).expect("open old");
+    let mut cfg = storage.load_config().expect("load cfg");
+    let old_custom_recv = dir_old.join("RecvFiles").join("custom_sub");
+    std::fs::create_dir_all(&old_custom_recv).expect("mkdir old_custom_recv");
+    cfg.storage.recv_dir = Some(old_custom_recv.clone());
+    storage.save_config(&cfg).expect("save cfg");
+
+    storage
+        .upsert_conversation(make_conv("dm:u_lin", ConversationType::Dm, "林工"))
+        .await
+        .expect("conv");
+    storage
+        .insert_message(
+            make_text_msg(
+                "01JS2100000000000000000001",
+                "dm:u_lin",
+                "u_lin",
+                "无感搬家路径重写验证",
+                1_766_100_000_000,
+            ),
+            None,
+        )
+        .await
+        .expect("msg");
+
+    let recv_file = old_custom_recv.join("2026-12").join("report.pdf");
+    std::fs::create_dir_all(recv_file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&recv_file, b"PDF-RECV-BYTES").expect("write recv");
+
+    let send_copy = storage.layout().cas_dir().join("ab").join("send_copy.png");
+    std::fs::create_dir_all(send_copy.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&send_copy, b"PNG-SEND-COPY-BYTES").expect("write send copy");
+
+    let ext_file = dir_ext.join("orig.dwg");
+    std::fs::write(&ext_file, b"DWG-EXT-BYTES").expect("write ext");
+
+    let sibling_file = dir_old_sibling.join("keep.dwg");
+    std::fs::write(&sibling_file, b"DWG-SIBLING-BYTES").expect("write sibling");
+
+    let recv_local_raw = if cfg!(windows) {
+        format!(r"\\?\{}", normalize_migration_path(&recv_file).display())
+    } else {
+        recv_file.to_string_lossy().into_owned()
+    };
+    let rows = [
+        (
+            "ft_recv_internal",
+            TransferDirection::Recv,
+            recv_local_raw,
+            14u64,
+        ),
+        (
+            "ft_send_internal",
+            TransferDirection::Send,
+            send_copy.to_string_lossy().into_owned(),
+            19u64,
+        ),
+        (
+            "ft_ext",
+            TransferDirection::Send,
+            ext_file.to_string_lossy().into_owned(),
+            13u64,
+        ),
+        (
+            "ft_sibling",
+            TransferDirection::Recv,
+            sibling_file.to_string_lossy().into_owned(),
+            17u64,
+        ),
+    ];
+    for (tid, dir, path, size) in rows {
+        storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: tid.to_string(),
+                msg_id: "01JS2100000000000000000001".to_string(),
+                direction: dir,
+                peer_did: "dev-lin".to_string(),
+                file_name: "file.bin".to_string(),
+                rel_path: String::new(),
+                total_size: size,
+                chunk_size: 1_048_576,
+                blake3_hash: None,
+                local_path: path,
+                chunk_bitmap: vec![1],
+                transferred: size,
+                state: TransferState::Done,
+                updated_at: 1_766_100_000_000,
+                has_remote_copy: false,
+            })
+            .await
+            .expect("upsert ft");
+    }
+    storage.checkpoint_wal_truncate().await.expect("checkpoint");
+    drop(storage);
+
+    // Pre-flight rejects identical and nested target directories without touching source.
+    assert!(preflight_data_dir_migration(&dir_old, &dir_old, 1).is_err());
+    assert!(preflight_data_dir_migration(&dir_old, &dir_old.join("nested_child"), 1).is_err());
+
+    let (preflight_files, preflight_bytes) =
+        preflight_data_dir_migration(&dir_old, &dir_new, 1).expect("preflight ok");
+    assert!(preflight_files >= 4);
+    assert!(preflight_bytes > 0);
+    // Ensure probe file was removed.
+    let probe_leftover = std::fs::read_dir(&dir_new)
+        .expect("read dir_new")
+        .filter_map(Result::ok)
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".limes-write-probe-")
+        });
+    assert!(!probe_leftover);
+
+    let report = migrate_data_dir_with_options(
+        &dir_old,
+        &dir_new,
+        &bootstrap_path,
+        1,
+        DataDirMigrationOptions {
+            delete_source_after_restart: true,
+        },
+        |_| {},
+    )
+    .expect("migrate data dir with options");
+    assert_eq!(report.db_rows_updated, 2);
+    assert!(report.cleanup_scheduled);
+    assert_eq!(report.verified_schema_version, LATEST_SCHEMA_VERSION);
+    assert!(!report.target_dir.to_string_lossy().starts_with(r"\\?\"));
+
+    // Verify bootstrap.toml contains clean paths and pending_cleanup_dir.
+    let raw_boot = std::fs::read_to_string(&bootstrap_path).expect("read bootstrap");
+    assert!(!raw_boot.contains(r"\\?\"));
+    let boot = BootstrapConfig::load(&bootstrap_path)
+        .expect("load bootstrap")
+        .expect("bootstrap exists");
+    assert_eq!(boot.data_dir, report.target_dir);
+    assert_eq!(
+        boot.pending_cleanup_dir.as_deref(),
+        Some(report.source_dir.as_path())
+    );
+
+    // Delete old directory completely and verify all rewritten paths remain readable in new dir.
+    std::fs::remove_dir_all(&dir_old).expect("delete old dir");
+    assert!(!dir_old.exists());
+
+    let migrated = Storage::open(&dir_new).expect("open migrated");
+    let migrated_cfg = migrated.load_config().expect("load migrated cfg");
+    let migrated_recv_dir = migrated_cfg.storage.recv_dir.expect("recv_dir rewritten");
+    assert!(migrated_recv_dir.starts_with(&report.target_dir));
+    assert!(!migrated_recv_dir.to_string_lossy().starts_with(r"\\?\"));
+
+    let ft_recv = migrated
+        .get_file_transfer("ft_recv_internal".into())
+        .await
+        .expect("get recv")
+        .expect("recv exists");
+    assert!(Path::new(&ft_recv.local_path).starts_with(&report.target_dir));
+    assert!(!ft_recv.local_path.starts_with(r"\\?\"));
+    assert_eq!(
+        std::fs::read(&ft_recv.local_path).expect("read migrated recv"),
+        b"PDF-RECV-BYTES"
+    );
+
+    let ft_send = migrated
+        .get_file_transfer("ft_send_internal".into())
+        .await
+        .expect("get send")
+        .expect("send exists");
+    assert!(Path::new(&ft_send.local_path).starts_with(&report.target_dir));
+    assert_eq!(
+        std::fs::read(&ft_send.local_path).expect("read migrated send copy"),
+        b"PNG-SEND-COPY-BYTES"
+    );
+
+    let ft_ext = migrated
+        .get_file_transfer("ft_ext".into())
+        .await
+        .expect("get ext")
+        .expect("ext exists");
+    assert_eq!(PathBuf::from(&ft_ext.local_path), ext_file);
+    assert_eq!(
+        std::fs::read(&ft_ext.local_path).expect("read ext"),
+        b"DWG-EXT-BYTES"
+    );
+
+    let ft_sib = migrated
+        .get_file_transfer("ft_sibling".into())
+        .await
+        .expect("get sibling")
+        .expect("sibling exists");
+    assert_eq!(PathBuf::from(&ft_sib.local_path), sibling_file);
+    assert_eq!(
+        std::fs::read(&ft_sib.local_path).expect("read sibling"),
+        b"DWG-SIBLING-BYTES"
+    );
+
+    let hits = migrated
+        .search_messages("路径重写".into(), None, 10, 0)
+        .await
+        .expect("fts search");
+    assert_eq!(hits.len(), 1);
+}
+
+#[test]
+fn cleanup_pending_old_data_dir_guards_and_cleans() {
+    let tmp = TestDir::new("s21-cleanup-guards");
+    let active_dir = tmp.path().join("active_data");
+    let old_valid = tmp.path().join("old_valid");
+    let plain_dir = tmp.path().join("ordinary_folder");
+    let bootstrap_path = tmp.path().join("bootstrap.toml");
+
+    std::fs::create_dir_all(&active_dir).expect("mkdir active");
+    std::fs::write(active_dir.join("limes.toml"), "").expect("write active marker");
+    std::fs::create_dir_all(&old_valid).expect("mkdir old_valid");
+    std::fs::write(old_valid.join("limes.db"), b"sqlite").expect("write old marker");
+    std::fs::create_dir_all(&plain_dir).expect("mkdir plain_dir");
+    std::fs::write(plain_dir.join("notes.txt"), b"keep me").expect("write plain note");
+
+    // Legacy bootstrap.toml without `pending_cleanup_dir` still loads cleanly.
+    let legacy_raw = format!(
+        "data_dir = {}\n",
+        toml::Value::String(active_dir.to_string_lossy().into_owned())
+    );
+    std::fs::write(&bootstrap_path, legacy_raw).expect("write legacy bootstrap");
+    let loaded_legacy = BootstrapConfig::load(&bootstrap_path)
+        .expect("load legacy")
+        .expect("exists");
+    assert_eq!(loaded_legacy.pending_cleanup_dir, None);
+    assert_eq!(
+        cleanup_pending_old_data_dir(&bootstrap_path, &active_dir).expect("no pending"),
+        None
+    );
+
+    // 1. Guard: refuses filesystem / drive root and clears pending marker.
+    let fs_root = if cfg!(windows) {
+        PathBuf::from(r"D:\")
+    } else {
+        PathBuf::from("/")
+    };
+    BootstrapConfig {
+        data_dir: active_dir.clone(),
+        pending_cleanup_dir: Some(fs_root),
+    }
+    .save_atomic(&bootstrap_path)
+    .expect("save root pending");
+    assert_eq!(
+        cleanup_pending_old_data_dir(&bootstrap_path, &active_dir).expect("guard root"),
+        None
+    );
+    assert_eq!(
+        BootstrapConfig::load(&bootstrap_path)
+            .expect("reload")
+            .expect("exists")
+            .pending_cleanup_dir,
+        None
+    );
+
+    // 2. Guard: refuses deleting active_data_dir and clears pending marker.
+    BootstrapConfig {
+        data_dir: active_dir.clone(),
+        pending_cleanup_dir: Some(active_dir.clone()),
+    }
+    .save_atomic(&bootstrap_path)
+    .expect("save active pending");
+    assert_eq!(
+        cleanup_pending_old_data_dir(&bootstrap_path, &active_dir).expect("guard active"),
+        None
+    );
+    assert!(active_dir.is_dir());
+    assert_eq!(
+        BootstrapConfig::load(&bootstrap_path)
+            .expect("reload")
+            .expect("exists")
+            .pending_cleanup_dir,
+        None
+    );
+
+    // 3. Guard: refuses deleting ordinary directory lacking limes.db / limes.toml markers.
+    BootstrapConfig {
+        data_dir: active_dir.clone(),
+        pending_cleanup_dir: Some(plain_dir.clone()),
+    }
+    .save_atomic(&bootstrap_path)
+    .expect("save plain pending");
+    assert_eq!(
+        cleanup_pending_old_data_dir(&bootstrap_path, &active_dir).expect("guard plain"),
+        None
+    );
+    assert!(plain_dir.join("notes.txt").is_file());
+    assert_eq!(
+        BootstrapConfig::load(&bootstrap_path)
+            .expect("reload")
+            .expect("exists")
+            .pending_cleanup_dir,
+        None
+    );
+
+    // 4. Valid old <DataDir> is removed and pending_cleanup_dir is cleared.
+    BootstrapConfig {
+        data_dir: active_dir.clone(),
+        pending_cleanup_dir: Some(old_valid.clone()),
+    }
+    .save_atomic(&bootstrap_path)
+    .expect("save valid pending");
+    let removed = cleanup_pending_old_data_dir(&bootstrap_path, &active_dir)
+        .expect("cleanup valid")
+        .expect("removed path");
+    assert_eq!(
+        removed,
+        normalize_migration_path(
+            &std::fs::canonicalize(&active_dir)
+                .expect("canon")
+                .parent()
+                .expect("parent")
+                .join("old_valid")
+        )
+    );
+    assert!(!old_valid.exists());
+    assert_eq!(
+        BootstrapConfig::load(&bootstrap_path)
+            .expect("reload")
+            .expect("exists")
+            .pending_cleanup_dir,
+        None
+    );
+}
+
+#[tokio::test]
+async fn migrate_recv_dir_with_delete_source_and_overlap_guard() {
+    let tmp = TestDir::new("s21-recv-dir-delete");
+    let data_dir = tmp.path().join("data");
+    let new_recv = tmp.path().join("recv_new");
+    let storage = Storage::open(&data_dir).expect("open storage");
+    let old_recv = storage.layout().default_recv_files_dir();
+
+    // Overlap guards: identical, child inside source, parent containing source.
+    assert!(validate_non_overlapping_dirs(&old_recv, &old_recv).is_err());
+    assert!(
+        storage
+            .migrate_recv_dir_with_options(
+                &old_recv.join("sub"),
+                RecvDirMigrationOptions {
+                    move_existing_files: true,
+                    delete_source_files: true,
+                },
+                1,
+                |_| {},
+            )
+            .is_err()
+    );
+    assert!(
+        storage
+            .migrate_recv_dir_with_options(
+                &data_dir,
+                RecvDirMigrationOptions {
+                    move_existing_files: true,
+                    delete_source_files: false,
+                },
+                1,
+                |_| {},
+            )
+            .is_err()
+    );
+
+    storage
+        .upsert_conversation(make_conv("dm:u_alice", ConversationType::Dm, "Alice"))
+        .await
+        .expect("conv");
+    storage
+        .insert_message(
+            make_text_msg(
+                "01JS21RECV0000000000000001",
+                "dm:u_alice",
+                "u_alice",
+                "recv dir delete test",
+                1_766_200_000_000,
+            ),
+            None,
+        )
+        .await
+        .expect("msg");
+
+    // Seed two tracked files in old_recv plus one unrelated file, and external files
+    // (including two same-named `report.pdf` files from distinct external folders).
+    let doc1 = old_recv.join("2026-12").join("Alice").join("doc1.dwg");
+    let unrelated = old_recv.join("2026-12").join("Alice").join("unrelated.txt");
+    let doc2 = old_recv.join("2026-11").join("Bob").join("doc2.pdf");
+    let external_saved = tmp.path().join("desktop_saved.txt");
+    let ext_dup_a = tmp.path().join("ext_a").join("report.pdf");
+    let ext_dup_b = tmp.path().join("ext_b").join("report.pdf");
+
+    std::fs::create_dir_all(doc1.parent().expect("parent1")).expect("mkdir1");
+    std::fs::create_dir_all(doc2.parent().expect("parent2")).expect("mkdir2");
+    std::fs::create_dir_all(ext_dup_a.parent().expect("parent_ea")).expect("mkdir_ea");
+    std::fs::create_dir_all(ext_dup_b.parent().expect("parent_eb")).expect("mkdir_eb");
+    std::fs::write(&doc1, b"DOC1-BYTES").expect("write doc1");
+    std::fs::write(&unrelated, b"UNRELATED-KEEP").expect("write unrelated");
+    std::fs::write(&doc2, b"DOC2-BYTES").expect("write doc2");
+    std::fs::write(&external_saved, b"EXTERNAL-KEEP").expect("write external");
+    std::fs::write(&ext_dup_a, b"REPORT-FROM-EXT-A").expect("write ext_dup_a");
+    std::fs::write(&ext_dup_b, b"REPORT-FROM-EXT-B").expect("write ext_dup_b");
+
+    // Pre-place an existing `report.pdf` in new_recv to ensure external copies also avoid it.
+    std::fs::create_dir_all(&new_recv).expect("mkdir new_recv");
+    let pre_existing_report = new_recv.join("report.pdf");
+    std::fs::write(&pre_existing_report, b"PRE-EXISTING-REPORT").expect("write existing");
+
+    for (tid, path, size) in [
+        ("ft_r1", &doc1, 10u64),
+        ("ft_r2", &doc2, 10u64),
+        ("ft_ext", &external_saved, 13u64),
+        ("ft_ext_dup_a", &ext_dup_a, 17u64),
+        ("ft_ext_dup_b", &ext_dup_b, 17u64),
+    ] {
+        storage
+            .upsert_file_transfer(FileTransferRecord {
+                transfer_id: tid.to_string(),
+                msg_id: "01JS21RECV0000000000000001".to_string(),
+                direction: TransferDirection::Recv,
+                peer_did: "dev-alice".to_string(),
+                file_name: path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string(),
+                rel_path: String::new(),
+                total_size: size,
+                chunk_size: 1_048_576,
+                blake3_hash: None,
+                local_path: path.to_string_lossy().into_owned(),
+                chunk_bitmap: vec![1],
+                transferred: size,
+                state: TransferState::Done,
+                updated_at: 1_766_200_000_000,
+                has_remote_copy: false,
+            })
+            .await
+            .expect("insert ft");
+    }
+
+    let report = storage
+        .migrate_recv_dir_with_options(
+            &new_recv,
+            RecvDirMigrationOptions {
+                move_existing_files: true,
+                delete_source_files: true,
+            },
+            1,
+            |_| {},
+        )
+        .expect("migrate recv dir with delete");
+
+    assert_eq!(report.files_migrated, 5);
+    assert_eq!(report.db_rows_updated, 5);
+    assert_eq!(report.source_files_deleted, 2);
+    assert_eq!(report.source_delete_failed, 0);
+    assert!(!report.new_recv_dir.to_string_lossy().starts_with(r"\\?\"));
+
+    // All DB records point into new_recv and migrated files match bytes.
+    let mut dup_paths = Vec::new();
+    let mut dup_contents = Vec::new();
+    for (tid, expected) in [
+        ("ft_r1", b"DOC1-BYTES".as_slice()),
+        ("ft_r2", b"DOC2-BYTES".as_slice()),
+        ("ft_ext", b"EXTERNAL-KEEP".as_slice()),
+        ("ft_ext_dup_a", b"REPORT-FROM-EXT-A".as_slice()),
+        ("ft_ext_dup_b", b"REPORT-FROM-EXT-B".as_slice()),
+    ] {
+        let rec = storage
+            .get_file_transfer(tid.to_string())
+            .await
+            .expect("get ft")
+            .expect("exists");
+        assert!(Path::new(&rec.local_path).starts_with(&report.new_recv_dir));
+        assert!(!rec.local_path.starts_with(r"\\?\"));
+        let bytes = std::fs::read(&rec.local_path).expect("read new file");
+        assert_eq!(bytes.as_slice(), expected);
+        if tid == "ft_ext_dup_a" || tid == "ft_ext_dup_b" {
+            dup_paths.push(rec.local_path);
+            dup_contents.push(bytes);
+        }
+    }
+    assert_ne!(dup_paths[0], dup_paths[1]);
+    assert!(dup_paths.iter().all(|p| p.contains("report (")));
+    assert_eq!(
+        std::fs::read(&pre_existing_report).expect("read pre-existing"),
+        b"PRE-EXISTING-REPORT"
+    );
+
+    // Source files inside old_recv were deleted, empty month dir pruned, unrelated & root kept.
+    assert!(!doc1.exists());
+    assert!(!doc2.exists());
+    assert!(!old_recv.join("2026-11").exists());
+    assert!(unrelated.is_file());
+    assert!(old_recv.is_dir());
+    assert!(external_saved.is_file());
+    assert!(ext_dup_a.is_file());
+    assert!(ext_dup_b.is_file());
+
+    let saved_cfg = storage.load_config().expect("load cfg");
+    assert_eq!(saved_cfg.storage.recv_dir, Some(report.new_recv_dir));
 }

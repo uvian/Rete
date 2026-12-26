@@ -89,7 +89,16 @@ pub fn humanize_storage_error(err: &StorageError) -> String {
             if is_already_friendly_chinese(detail) {
                 detail.clone()
             } else {
-                "数据目录迁移已取消，请检查目标目录权限与剩余空间".to_string()
+                let lower = detail.to_ascii_lowercase();
+                if lower.contains("identical") {
+                    "目标目录与原目录相同，请选择其他目录".to_string()
+                } else if lower.contains("overlap") || lower.contains("nested") {
+                    "目标目录不能位于原目录内部，也不能包含原目录".to_string()
+                } else if lower.contains("not writable") || lower.contains("write probe") {
+                    "目标目录不可写，请检查目录权限后重试".to_string()
+                } else {
+                    "数据目录迁移已取消，请检查目标目录权限与剩余空间".to_string()
+                }
             }
         }
         StorageError::AppLockNotConfigured => {

@@ -17,7 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use lm_core::{CoreConfig, LimesCore};
-use lm_storage::{BootstrapConfig, DataDirLayout, LimesConfig};
+use lm_storage::{
+    BootstrapConfig, DataDirLayout, LimesConfig, cleanup_pending_old_data_dir,
+    normalize_migration_path,
+};
 use tauri::{Manager, RunEvent};
 use tracing::{error, info, warn};
 
@@ -39,7 +42,7 @@ fn resolve_data_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         let bootstrap_path = PathBuf::from(appdata).join("Limes").join("bootstrap.toml");
         if let Ok(Some(bootstrap)) = BootstrapConfig::load(&bootstrap_path) {
-            return bootstrap.data_dir;
+            return normalize_migration_path(&bootstrap.data_dir);
         }
     }
 
@@ -163,6 +166,29 @@ pub fn run() {
             return;
         }
     };
+
+    // Once the active `<DataDir>` has booted cleanly, asynchronously clean up any previous
+    // `<DataDir>` scheduled for deferred deletion in `bootstrap.toml` (never blocks startup).
+    let has_env_data_dir = std::env::var("LIMES_DATA_DIR")
+        .ok()
+        .is_some_and(|raw| !raw.trim().is_empty());
+    if !has_env_data_dir && let Ok(boot_path) = commands::settings::bootstrap_toml_path() {
+        let active_data_dir = data_dir.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            match cleanup_pending_old_data_dir(&boot_path, &active_data_dir) {
+                Ok(Some(removed)) => {
+                    info!(
+                        removed_dir = %removed.display(),
+                        "Cleaned up previous <DataDir> in background after restart"
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(%err, "Deferred cleanup of previous <DataDir> failed");
+                }
+            }
+        });
+    }
 
     let initial_shortcuts = persisted_cfg.shortcuts.clone();
     let app_state = DesktopAppState::new(Arc::clone(&core), data_dir, persisted_cfg);

@@ -144,9 +144,18 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Storag
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapConfig {
     pub data_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_cleanup_dir: Option<PathBuf>,
 }
 
 impl BootstrapConfig {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            pending_cleanup_dir: None,
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Option<Self>, StorageError> {
         if !path.is_file() {
             return Ok(None);
