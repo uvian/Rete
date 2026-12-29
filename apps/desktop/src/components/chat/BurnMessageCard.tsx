@@ -5,19 +5,26 @@ import type { BurnCardDto, MessageDto } from "../../types/limes";
 import { EmojiText } from "../ui/EmojiGlyph";
 import { TelegramBubbleTail } from "./chatHelpers";
 
+export const BURN_TTL_MIN_SECS = 3;
+export const BURN_TTL_MAX_SECS = 3600;
+
 export const BURN_TTL_OPTIONS: ReadonlyArray<{
   secs: number;
   label: string;
 }> = [
+  { secs: 3, label: "3秒" },
+  { secs: 5, label: "5秒" },
   { secs: 10, label: "10秒" },
   { secs: 30, label: "30秒" },
-  { secs: 60, label: "60秒" },
+  { secs: 60, label: "1分钟" },
   { secs: 300, label: "5分钟" },
 ];
 
 export function formatBurnTtl(secs: number): string {
-  if (secs >= 120 && secs % 60 === 0) {
-    return `${secs / 60}分钟`;
+  if (secs >= 60) {
+    const mins = Math.floor(secs / 60);
+    const rem = secs % 60;
+    return rem === 0 ? `${mins}分钟` : `${mins}分${rem}秒`;
   }
   return `${secs}秒`;
 }

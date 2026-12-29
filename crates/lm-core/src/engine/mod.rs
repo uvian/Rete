@@ -984,6 +984,24 @@ pub(super) async fn handle_net_event(state: &Arc<SharedCoreState>, ev: NetEvent)
                 if state.is_user_blocked(&pr.user_id) || state.is_device_revoked(&pr.device_id) {
                     return;
                 }
+                if pr.device_id != state.local_device_id() {
+                    let uid_hex = id_to_hex(&pr.user_id);
+                    let should_pull_profile =
+                        match state.storage.get_peer(uid_hex).await.ok().flatten() {
+                            None => true,
+                            Some(existing) => {
+                                !pr.display_name.is_empty()
+                                    && pr.display_name != existing.display_name
+                            }
+                        };
+                    if should_pull_profile {
+                        let st = Arc::clone(state);
+                        let did = pr.device_id;
+                        tokio::spawn(async move {
+                            let _ = pull_peer_profile_inner(&st, did, false).await;
+                        });
+                    }
+                }
                 state.emit(CoreEvent::PeerUpdated {
                     user_id: pr.user_id,
                     device_id: pr.device_id,

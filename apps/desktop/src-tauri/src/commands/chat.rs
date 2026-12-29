@@ -1061,14 +1061,17 @@ pub async fn send_burn_pasted_image(
 
 #[tauri::command]
 pub async fn reveal_burn_message(
+    app: AppHandle,
     state: State<'_, DesktopAppState>,
     msg_id: String,
 ) -> Result<String, String> {
-    state
+    let updated = state
         .core
         .reveal_burn_message(msg_id)
         .await
-        .map_err(err_str)
+        .map_err(err_str)?;
+    crate::tray::spawn_sync_tray_unread_state(&app);
+    Ok(updated)
 }
 
 #[tauri::command]

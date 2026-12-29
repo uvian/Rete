@@ -290,7 +290,7 @@ export function UserProfilePopoverCard({
               className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 text-xs font-medium text-[var(--lm-text-primary)] transition hover:border-[var(--lm-brand)]/45 hover:bg-[var(--lm-brand-soft)] hover:text-[var(--lm-brand-text)] focus:outline-none"
             >
               <AtSign size={14} strokeWidth={1.75} />
-              <span>@TA</span>
+              <span>提及 TA</span>
             </button>
           </div>
         ) : null}
@@ -341,7 +341,7 @@ export function UserProfilePopoverCard({
             className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 text-xs font-medium text-[var(--lm-text-primary)] transition hover:border-[var(--lm-brand)]/45 hover:bg-[var(--lm-brand-soft)] hover:text-[var(--lm-brand-text)] focus:outline-none"
           >
             <AtSign size={14} strokeWidth={1.75} />
-            <span>@TA</span>
+            <span>提及 TA</span>
           </button>
         </div>
       ) : null}

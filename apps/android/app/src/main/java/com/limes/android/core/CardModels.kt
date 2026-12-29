@@ -288,10 +288,10 @@ data class BurnMeta(
 
     companion object {
         const val EXTRA_KEY = "limes_burn"
-        const val TTL_MIN_SECS = 5
+        const val TTL_MIN_SECS = 3
         const val TTL_MAX_SECS = 3600
         const val DEFAULT_TTL_SECONDS = 30
-        val TTL_OPTIONS_SECONDS = listOf(10, 30, 60, 300)
+        val TTL_OPTIONS_SECONDS = listOf(3, 5, 10, 30, 60, 300)
 
         const val TEXT_PLACEHOLDER = "[阅后即焚消息]"
         const val IMAGE_PLACEHOLDER = "[阅后即焚图片]"
@@ -324,6 +324,7 @@ data class BurnMeta(
 
         fun formatTtlLabel(ttlSecs: Int): String = when {
             ttlSecs >= 60 && ttlSecs % 60 == 0 -> "${ttlSecs / 60}分钟"
+            ttlSecs >= 60 -> "${ttlSecs / 60}分${ttlSecs % 60}秒"
             else -> "${ttlSecs}秒"
         }
 

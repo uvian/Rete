@@ -1,13 +1,17 @@
-import type {
-  ClipboardEvent,
-  KeyboardEvent,
-  PointerEvent as ReactPointerEvent,
-  RefObject,
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
 } from "react";
 import {
   BarChart3,
   Bell,
   BookMarked,
+  Check,
   ClipboardCheck,
   Dices,
   FileText,
@@ -31,7 +35,12 @@ import {
   buildReplyPreviewFromMessage,
   type PendingPasteImage,
 } from "./chatHelpers";
-import { BURN_TTL_OPTIONS, formatBurnTtl } from "./BurnMessageCard";
+import {
+  BURN_TTL_MAX_SECS,
+  BURN_TTL_MIN_SECS,
+  BURN_TTL_OPTIONS,
+  formatBurnTtl,
+} from "./BurnMessageCard";
 import type { MentionCandidate } from "./mentionHelpers";
 import { MentionPopover } from "./MentionPopover";
 
@@ -88,6 +97,7 @@ interface ChatComposerProps {
   onBurnTtlChange: (secs: number) => void;
   onExitBurnMode: () => void;
   onStartScreenshot: (hideMain: boolean) => void;
+  onNotify?: (message: string, tone?: "info" | "error") => void;
 }
 
 export function ChatComposer({
@@ -143,7 +153,60 @@ export function ChatComposer({
   onBurnTtlChange,
   onExitBurnMode,
   onStartScreenshot,
+  onNotify,
 }: ChatComposerProps) {
+  const [customBurnOpen, setCustomBurnOpen] = useState(false);
+  const [customBurnDraft, setCustomBurnDraft] = useState("");
+  const customBurnInputRef = useRef<HTMLInputElement | null>(null);
+  const cancelCustomBurnRef = useRef(false);
+  const isCustomBurnTtl = !BURN_TTL_OPTIONS.some(
+    (opt) => opt.secs === burnTtlSecs,
+  );
+
+  useEffect(() => {
+    if (!burnMode || conversation.conv_type !== "dm") {
+      setCustomBurnOpen(false);
+    }
+  }, [burnMode, conversation.conv_type]);
+
+  useEffect(() => {
+    if (customBurnOpen) {
+      customBurnInputRef.current?.focus();
+      customBurnInputRef.current?.select();
+    }
+  }, [customBurnOpen]);
+
+  const commitCustomBurnTtl = () => {
+    if (cancelCustomBurnRef.current) {
+      cancelCustomBurnRef.current = false;
+      return;
+    }
+    const trimmed = customBurnDraft.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      onNotify?.(
+        `自定义时长需为 ${BURN_TTL_MIN_SECS}–${BURN_TTL_MAX_SECS} 秒之间的整数`,
+        "info",
+      );
+      setCustomBurnOpen(false);
+      return;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (
+      !Number.isFinite(parsed) ||
+      parsed < BURN_TTL_MIN_SECS ||
+      parsed > BURN_TTL_MAX_SECS
+    ) {
+      onNotify?.(
+        `自定义时长需为 ${BURN_TTL_MIN_SECS}–${BURN_TTL_MAX_SECS} 秒之间的整数`,
+        "info",
+      );
+      setCustomBurnOpen(false);
+      return;
+    }
+    onBurnTtlChange(parsed);
+    setCustomBurnOpen(false);
+  };
+
   return (
     <>
       {/* Resizable Borderless Full-Bleed Composer */}
@@ -455,12 +518,19 @@ export function ChatComposer({
               <Flame size={13} strokeWidth={1.75} />
               阅后即焚已开启 · 查看后 {formatBurnTtl(burnTtlSecs)} 销毁
             </span>
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               {BURN_TTL_OPTIONS.map((opt) => (
                 <button
                   key={opt.secs}
                   type="button"
-                  onClick={() => onBurnTtlChange(opt.secs)}
+                  onMouseDown={(e) => {
+                    if (customBurnOpen) e.preventDefault();
+                  }}
+                  onClick={() => {
+                    cancelCustomBurnRef.current = true;
+                    setCustomBurnOpen(false);
+                    onBurnTtlChange(opt.secs);
+                  }}
                   className={`inline-flex h-5 items-center rounded-full px-2 text-[11px] font-medium transition ${
                     burnTtlSecs === opt.secs
                       ? "bg-amber-500 text-white shadow-2xs dark:bg-amber-400 dark:text-amber-950"
@@ -470,10 +540,75 @@ export function ChatComposer({
                   {opt.label}
                 </button>
               ))}
+              {customBurnOpen ? (
+                <div className="inline-flex h-5 items-center gap-1 rounded-full border border-amber-500/45 bg-[var(--lm-canvas-bg)] pr-0.5 pl-2 dark:border-amber-400/45">
+                  <input
+                    ref={customBurnInputRef}
+                    type="number"
+                    inputMode="numeric"
+                    min={BURN_TTL_MIN_SECS}
+                    max={BURN_TTL_MAX_SECS}
+                    step={1}
+                    value={customBurnDraft}
+                    onChange={(e) => setCustomBurnDraft(e.target.value)}
+                    onBlur={commitCustomBurnTtl}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        e.currentTarget.blur();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        cancelCustomBurnRef.current = true;
+                        setCustomBurnOpen(false);
+                      }
+                    }}
+                    aria-label="自定义销毁秒数（3–3600）"
+                    placeholder="3-3600"
+                    className="w-12 bg-transparent text-[11px] font-medium text-[var(--lm-text-primary)] tabular-nums placeholder:text-[var(--lm-text-muted)] focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                  />
+                  <span className="text-[10.5px] text-[var(--lm-text-muted)]">
+                    秒
+                  </span>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={commitCustomBurnTtl}
+                    aria-label="确认自定义时长"
+                    className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-500 text-white hover:bg-amber-600 dark:bg-amber-400 dark:text-amber-950"
+                  >
+                    <Check size={10} strokeWidth={2.25} />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelCustomBurnRef.current = false;
+                    setCustomBurnDraft(String(burnTtlSecs));
+                    setCustomBurnOpen(true);
+                  }}
+                  className={`inline-flex h-5 items-center rounded-full px-2 text-[11px] font-medium transition ${
+                    isCustomBurnTtl
+                      ? "bg-amber-500 text-white shadow-2xs dark:bg-amber-400 dark:text-amber-950"
+                      : "border border-amber-500/30 bg-amber-500/5 text-amber-800 hover:bg-amber-500/15 dark:border-amber-400/30 dark:bg-amber-400/5 dark:text-amber-200 dark:hover:bg-amber-400/15"
+                  }`}
+                >
+                  {isCustomBurnTtl
+                    ? `自定义 · ${formatBurnTtl(burnTtlSecs)}`
+                    : "自定义"}
+                </button>
+              )}
             </div>
             <button
               type="button"
-              onClick={onExitBurnMode}
+              onMouseDown={(e) => {
+                if (customBurnOpen) e.preventDefault();
+              }}
+              onClick={() => {
+                cancelCustomBurnRef.current = true;
+                setCustomBurnOpen(false);
+                onExitBurnMode();
+              }}
               className="ml-auto inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-amber-700/75 hover:bg-amber-500/15 hover:text-amber-900 dark:text-amber-300/75 dark:hover:bg-amber-400/15 dark:hover:text-amber-100"
               aria-label="关闭阅后即焚模式"
             >

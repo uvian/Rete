@@ -21,7 +21,7 @@ use crate::state::SharedCoreState;
 pub const BURN_EXTRA_KEY: &str = "limes_burn";
 
 /// Minimum permitted countdown duration after reveal (seconds).
-pub const BURN_TTL_MIN_SECS: u32 = 5;
+pub const BURN_TTL_MIN_SECS: u32 = 3;
 
 /// Maximum permitted countdown duration after reveal (seconds).
 pub const BURN_TTL_MAX_SECS: u32 = 3600;
@@ -165,7 +165,7 @@ pub struct BurnImageWireEnvelope {
     pub burned: bool,
 }
 
-/// Validates that `ttl_secs` is within `5..=3600` seconds.
+/// Validates that `ttl_secs` is within `3..=3600` seconds.
 pub fn validate_burn_ttl(ttl_secs: u32) -> Result<u32, CoreError> {
     if !(BURN_TTL_MIN_SECS..=BURN_TTL_MAX_SECS).contains(&ttl_secs) {
         return Err(CoreError::InvalidArgument(format!(
@@ -765,9 +765,11 @@ mod tests {
 
     #[test]
     fn burn_extra_json_matches_contract_and_validates_ttl() {
-        assert!(validate_burn_ttl(4).is_err());
+        assert!(validate_burn_ttl(2).is_err());
         assert!(validate_burn_ttl(3601).is_err());
+        assert_eq!(validate_burn_ttl(3).ok(), Some(3));
         assert_eq!(validate_burn_ttl(5).ok(), Some(5));
+        assert_eq!(validate_burn_ttl(45).ok(), Some(45));
         assert_eq!(validate_burn_ttl(30).ok(), Some(30));
         assert_eq!(validate_burn_ttl(3600).ok(), Some(3600));
 

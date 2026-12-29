@@ -1579,6 +1579,7 @@ export const ChatPane = memo(function ChatPane({
           onBurnTtlChange={setBurnTtlSecs}
           onExitBurnMode={() => setBurnMode(false)}
           onStartScreenshot={onStartScreenshot}
+          onNotify={onNotify}
         />
 
         <ChatMainModals
@@ -1738,7 +1739,7 @@ export const ChatPane = memo(function ChatPane({
                   items: [
                     {
                       id: "mention-ta",
-                      label: "@TA",
+                      label: "提及 TA",
                       icon: AtSign,
                       onSelect: () => {
                         insertMentionMember(

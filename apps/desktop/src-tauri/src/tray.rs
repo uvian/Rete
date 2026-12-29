@@ -15,7 +15,7 @@ use crate::state::DesktopAppState;
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const TRAY_ID: &str = "limes-tray";
 pub const DEFAULT_TRAY_TOOLTIP: &str = "Rete — 局域网办公即时通讯";
-const TRAY_BLINK_INTERVAL_MS: u64 = 550;
+const TRAY_BLINK_INTERVAL_MS: u64 = 600;
 const TRAY_ICON_PNG_BYTES: &[u8] = include_bytes!("../icons/tray.png");
 const APP_ICON_PNG_BYTES: &[u8] = include_bytes!("../icons/icon.png");
 
@@ -154,14 +154,6 @@ fn blend_rgba_over(dst: &mut [u8], src_rgb: [u8; 3], src_a: f32) {
     dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
-/// Builds a fully transparent blink-off frame matching classic office IM alternating blink.
-fn build_tray_blank_icon(width: u32, height: u32) -> tauri::image::Image<'static> {
-    let byte_len = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4);
-    tauri::image::Image::new_owned(vec![0u8; byte_len], width, height)
-}
-
 fn apply_idle_tray_icon(app: &AppHandle, show_unread_badge: bool) {
     if let Some(tray) = app.tray_by_id(TRAY_ID)
         && let Some(normal_icon) = load_tray_icon(app)
@@ -194,7 +186,7 @@ pub fn format_tray_shortcut_label(base: &str, shortcut: &str) -> String {
     }
 }
 
-/// Starts classic alternating tray icon blinking (`red-badged icon ↔ blank frame` at 550ms)
+/// Starts gentle alternating tray icon blinking (`red-badged icon ↔ normal icon` at 600ms)
 /// until `stop_tray_blink` or `sync_tray_unread_state` stops it.
 pub fn start_tray_blink(app: &AppHandle) {
     let state = app.state::<DesktopAppState>();
@@ -221,7 +213,6 @@ pub fn start_tray_blink(app: &AppHandle) {
             return;
         };
         let unread_icon = build_tray_unread_icon(&normal_icon);
-        let blank_icon = build_tray_blank_icon(normal_icon.width(), normal_icon.height());
 
         loop {
             let mut show_unread = true;
@@ -238,7 +229,7 @@ pub fn start_tray_blink(app: &AppHandle) {
                     let target = if show_unread {
                         unread_icon.clone()
                     } else {
-                        blank_icon.clone()
+                        normal_icon.clone()
                     };
                     if let Err(err) = tray.set_icon(Some(target)) {
                         warn!(%err, "failed updating blinking tray icon");
@@ -743,22 +734,40 @@ mod tests {
     }
 
     #[test]
-    fn tray_unread_and_blank_frames_have_distinct_alpha() {
-        let tray_icon =
+    fn tray_blink_frames_are_visible_and_distinct() {
+        let normal =
             tauri::image::Image::from_bytes(TRAY_ICON_PNG_BYTES).expect("embedded tray.png");
-        let unread = build_tray_unread_icon(&tray_icon);
-        let blank = build_tray_blank_icon(tray_icon.width(), tray_icon.height());
-        assert_eq!(unread.width(), tray_icon.width());
-        assert_eq!(blank.height(), tray_icon.height());
-        assert!(blank.rgba().iter().all(|&b| b == 0));
-        // Top-right red unread badge should contain solid coral-red pixels.
+        let unread = build_tray_unread_icon(&normal);
+        assert_eq!(unread.width(), normal.width());
+        assert_eq!(unread.height(), normal.height());
+        // Neither alternating frame may be an all-zero transparent buffer (avoids Windows black HICON mask bug).
+        assert!(normal.rgba().iter().any(|&b| b != 0));
+        assert!(unread.rgba().iter().any(|&b| b != 0));
+
+        let w = normal.width() as usize;
+        let h = normal.height() as usize;
+        let mut top_right_diff_pixels = 0usize;
+        let mut top_right_has_coral = false;
+        for y in 0..(h / 2) {
+            for x in (w / 2)..w {
+                let idx = (y * w + x) * 4;
+                let n = &normal.rgba()[idx..idx + 4];
+                let u = &unread.rgba()[idx..idx + 4];
+                if n != u {
+                    top_right_diff_pixels += 1;
+                }
+                if u == [245, 74, 69, 255] {
+                    top_right_has_coral = true;
+                }
+            }
+        }
         assert!(
-            unread
-                .rgba()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|px| px[0] == 245 && px[1] == 74 && px[2] == 69 && px[3] == 255)
+            top_right_has_coral,
+            "unread frame must contain solid coral-red badge pixels in top-right corner"
+        );
+        assert!(
+            top_right_diff_pixels >= 4,
+            "top-right unread badge must differ visibly from normal icon (got {top_right_diff_pixels} pixels)"
         );
     }
 }

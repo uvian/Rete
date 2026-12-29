@@ -862,7 +862,7 @@ export function GroupManageModal({
                         className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-[var(--lm-brand-text)] transition hover:bg-[var(--lm-brand-soft)]"
                       >
                         <AtSign size={11} strokeWidth={1.75} />
-                        @TA
+                        提及 TA
                       </button>
                     ) : null}
                     {isOwner && m.user_id !== selfUserId ? (

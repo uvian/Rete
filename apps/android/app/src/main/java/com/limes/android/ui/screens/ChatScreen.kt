@@ -977,6 +977,7 @@ fun ChatScreen(
                             }
                         }
                         burnNowMs = System.currentTimeMillis()
+                        ReteEngineHolder.refreshConversationsAsync()
                         requestReload(markRead = false)
                     }
                     .onFailure { err ->
@@ -1023,6 +1024,7 @@ fun ChatScreen(
                             m
                         }
                     }
+                    ReteEngineHolder.refreshConversationsAsync()
                     val parsed = BurnMeta.parse(revealed.extraJson)
                     if (parsed == null || parsed.isEffectivelyBurnedAt(System.currentTimeMillis())) {
                         Toast.makeText(context, "该阅后即焚图片已销毁", Toast.LENGTH_SHORT).show()
@@ -2238,7 +2240,7 @@ fun ChatScreen(
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("@TA", maxLines = 1)
+                                Text("提及 TA", maxLines = 1)
                             }
                         }
                     } else if (peer.isOnline && !peer.isBlocked) {

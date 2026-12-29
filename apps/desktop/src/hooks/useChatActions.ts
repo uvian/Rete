@@ -314,6 +314,7 @@ export function useChatActions({
     }
     try {
       await limesApi.revealBurnMessage(msgId);
+      await refreshSnapshot();
       if (activeConvIdRef.current) {
         await loadConversationMessages(activeConvIdRef.current, false);
       }

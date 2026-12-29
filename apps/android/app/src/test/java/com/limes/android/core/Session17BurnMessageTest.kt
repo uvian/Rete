@@ -21,6 +21,18 @@ class Session17BurnMessageTest {
         assertNull(BurnMeta.parse("""{"limes_burn":{"ttl_secs":4000,"burned":false}}"""))
         assertNull(BurnMeta.parse("{malformed"))
 
+        val custom3s = BurnMeta.parse(
+            """{"limes_burn":{"ttl_secs":3,"revealed_at_ms":null,"expires_at_ms":null,"burned":false}}""",
+        )
+        assertNotNull(custom3s)
+        assertEquals(3, custom3s!!.ttlSecs)
+
+        val custom45s = BurnMeta.parse(
+            """{"limes_burn":{"ttl_secs":45,"revealed_at_ms":null,"expires_at_ms":null,"burned":false}}""",
+        )
+        assertNotNull(custom45s)
+        assertEquals(45, custom45s!!.ttlSecs)
+
         val unrevealedText = BurnMeta.parse(
             """{"limes_burn":{"ttl_secs":30,"revealed_at_ms":null,"expires_at_ms":null,"burned":false}}""",
         )
@@ -83,10 +95,17 @@ class Session17BurnMessageTest {
         assertTrue(active.isEffectivelyBurnedAt(40_000L))
         assertEquals(0, active.remainingSecondsAt(40_000L))
 
+        assertEquals(listOf(3, 5, 10, 30, 60, 300), BurnMeta.TTL_OPTIONS_SECONDS)
+        assertEquals(3, BurnMeta.TTL_MIN_SECS)
+        assertEquals("3秒", BurnMeta.formatTtlLabel(3))
+        assertEquals("5秒", BurnMeta.formatTtlLabel(5))
         assertEquals("10秒", BurnMeta.formatTtlLabel(10))
         assertEquals("30秒", BurnMeta.formatTtlLabel(30))
+        assertEquals("45秒", BurnMeta.formatTtlLabel(45))
         assertEquals("1分钟", BurnMeta.formatTtlLabel(60))
+        assertEquals("1分30秒", BurnMeta.formatTtlLabel(90))
         assertEquals("5分钟", BurnMeta.formatTtlLabel(300))
+        assertEquals("60分钟", BurnMeta.formatTtlLabel(3600))
 
         assertTrue(BurnMeta.canRecallAt(createdAtMs = 10_000L, nowMs = 10_000L))
         assertTrue(BurnMeta.canRecallAt(createdAtMs = 10_000L, nowMs = 130_000L))

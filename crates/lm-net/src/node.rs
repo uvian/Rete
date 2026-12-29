@@ -564,6 +564,11 @@ impl DirectNetNode {
         Ok(peer_info)
     }
 
+    /// Registers or updates a verified peer entry directly in discovery & route state.
+    pub fn register_manual_peer(&self, peer: DiscoveredPeer) {
+        self.discovery.register_manual_peer(peer);
+    }
+
     /// Removes a peer from discovery routes and evicts any pooled QUIC connection.
     pub async fn evict_peer(&self, device_id: &DeviceId) {
         self.discovery.remove_peer(device_id);

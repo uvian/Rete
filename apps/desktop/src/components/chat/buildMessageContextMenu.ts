@@ -128,7 +128,7 @@ export function buildMessageContextMenuGroups({
     ) {
       primaryItems.push({
         id: "mention-sender",
-        label: "@TA",
+        label: "提及 TA",
         icon: AtSign,
         onSelect: () => onMentionMember(msg.sender_uid, msg.sender_name),
       });

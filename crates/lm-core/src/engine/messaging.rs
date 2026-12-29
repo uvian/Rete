@@ -2244,7 +2244,7 @@ impl LimesCore {
         if clean_text.is_empty() {
             return Err(CoreError::InvalidArgument("消息内容不能为空".to_string()));
         }
-        check_burn_target_capability(&self.state, &target_user_id)?;
+        check_burn_target_capability(&self.state, &target_user_id, ttl_secs)?;
 
         let now_ms = now_unix_ms();
         let local_did = self.device_id();
@@ -2348,7 +2348,7 @@ impl LimesCore {
                 "阅后即焚图片压缩后仍超过传输上限（2.5 MB），请选择更小的图片".to_string(),
             ));
         }
-        check_burn_target_capability(&self.state, &target_user_id)?;
+        check_burn_target_capability(&self.state, &target_user_id, ttl_secs)?;
 
         let now_ms = now_unix_ms();
         let local_did = self.device_id();
@@ -2585,6 +2585,12 @@ impl LimesCore {
             let burned_json = burn_message_now(&self.state, &msg.msg_id)
                 .await?
                 .unwrap_or(updated_json);
+            if let Err(err) = self
+                .mark_messages_read(msg.conv_id.clone(), vec![msg.msg_id.clone()])
+                .await
+            {
+                warn!(%err, msg_id = %msg.msg_id, "failed marking expired burn message as read");
+            }
             let sync = BurnRevealSync {
                 msg_id: msg.msg_id,
                 conv_id: msg.conv_id,
@@ -2607,6 +2613,23 @@ impl LimesCore {
                 msg_id: msg.msg_id.clone(),
                 extra_json: updated_json.clone(),
             });
+        }
+
+        let should_mark_read = newly_revealed
+            || self
+                .state
+                .storage
+                .get_conversation(msg.conv_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.unread_count > 0);
+        if should_mark_read
+            && let Err(err) = self
+                .mark_messages_read(msg.conv_id.clone(), vec![msg.msg_id.clone()])
+                .await
+        {
+            warn!(%err, msg_id = %msg.msg_id, "failed marking revealed burn message as read");
         }
 
         let sync = BurnRevealSync {
@@ -2672,26 +2695,44 @@ impl LimesCore {
 fn check_burn_target_capability(
     state: &SharedCoreState,
     target_user_id: &UserId,
+    ttl_secs: u32,
 ) -> Result<(), CoreError> {
     let target_devices = state.online_devices_for_user(target_user_id);
     if target_devices.is_empty() {
         return Ok(());
     }
     let net = state.net()?;
-    let caps_by_did: HashMap<DeviceId, u32> = net
+    let peers_by_did: HashMap<DeviceId, (u32, String)> = net
         .peers()
         .into_iter()
-        .map(|p| (p.device_id, p.capability_flags))
+        .map(|p| (p.device_id, (p.capability_flags, p.app_version)))
         .collect();
     let has_capable_or_unknown = target_devices.iter().any(|did| {
-        caps_by_did
+        peers_by_did
             .get(did)
-            .is_none_or(|&caps| has_capability(caps, CAP_BURN_MESSAGE))
+            .is_none_or(|(caps, _)| has_capability(*caps, CAP_BURN_MESSAGE))
     });
     if !has_capable_or_unknown {
         return Err(CoreError::InvalidArgument(
             BURN_PEER_UNSUPPORTED_ERR.to_string(),
         ));
+    }
+    if ttl_secs < 5
+        && let Ok(min_sub5_ver) = lm_proto::parse_semver("0.1.11")
+    {
+        let has_legacy_burn_device = target_devices.iter().any(|did| {
+            let Some((caps, app_version)) = peers_by_did.get(did) else {
+                return false;
+            };
+            has_capability(*caps, CAP_BURN_MESSAGE)
+                && lm_proto::parse_semver(app_version).is_ok_and(|ver| ver < min_sub5_ver)
+        });
+        if has_legacy_burn_device {
+            return Err(CoreError::InvalidArgument(
+                "对方客户端版本较旧，暂仅支持 5 秒及以上阅后即焚，请调整时长或提醒对方升级"
+                    .to_string(),
+            ));
+        }
     }
     Ok(())
 }

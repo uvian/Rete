@@ -24,12 +24,14 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -39,10 +41,16 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -80,6 +88,9 @@ internal fun ChatComposerBar(
     onSelectMention: (MentionCandidate) -> Unit = {},
 ) {
     val activeBurn = burnSupported && burnModeEnabled
+    var showCustomBurnDialog by remember { mutableStateOf(false) }
+    var customBurnInput by remember { mutableStateOf("") }
+    val isCustomBurnTtl = burnTtlSecs !in BurnMeta.TTL_OPTIONS_SECONDS
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -250,6 +261,39 @@ internal fun ChatComposerBar(
                                 )
                             }
                         }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (isCustomBurnTtl) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            },
+                            border = if (isCustomBurnTtl) {
+                                null
+                            } else {
+                                BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+                            },
+                            modifier = Modifier.clickable {
+                                customBurnInput = burnTtlSecs.toString()
+                                showCustomBurnDialog = true
+                            },
+                        ) {
+                            Text(
+                                text = if (isCustomBurnTtl) {
+                                    "自定义 · ${BurnMeta.formatTtlLabel(burnTtlSecs)}"
+                                } else {
+                                    "自定义"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isCustomBurnTtl) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
                     }
                     IconButton(
                         onClick = onToggleBurnMode,
@@ -377,6 +421,65 @@ internal fun ChatComposerBar(
                 }
             }
         }
+    }
+
+    if (showCustomBurnDialog) {
+        val trimmed = customBurnInput.trim()
+        val parsed = trimmed.toIntOrNull()
+        val isValid = parsed != null && parsed in BurnMeta.TTL_MIN_SECS..BurnMeta.TTL_MAX_SECS
+        val isError = trimmed.isNotEmpty() && !isValid
+        AlertDialog(
+            onDismissRequest = { showCustomBurnDialog = false },
+            title = {
+                Text(
+                    text = "自定义阅后即焚时长",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            },
+            text = {
+                OutlinedTextField(
+                    value = customBurnInput,
+                    onValueChange = { next ->
+                        if (next.length <= 4 && next.all { it.isDigit() }) {
+                            customBurnInput = next
+                        }
+                    },
+                    singleLine = true,
+                    isError = isError,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    label = { Text("销毁倒计时") },
+                    suffix = { Text("秒") },
+                    supportingText = {
+                        Text(
+                            text = if (isError) {
+                                "请输入 ${BurnMeta.TTL_MIN_SECS}–${BurnMeta.TTL_MAX_SECS} 秒之间的整数"
+                            } else {
+                                "范围：${BurnMeta.TTL_MIN_SECS}–${BurnMeta.TTL_MAX_SECS} 秒"
+                            },
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showCustomBurnDialog = false }) {
+                    Text("取消")
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = isValid,
+                    onClick = {
+                        if (parsed != null && isValid) {
+                            onSelectBurnTtl(parsed)
+                            showCustomBurnDialog = false
+                        }
+                    },
+                ) {
+                    Text("确定")
+                }
+            },
+        )
     }
 }
 

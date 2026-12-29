@@ -2470,7 +2470,7 @@ mod review1_tests {
         .unwrap();
         let bad_ttl_json = serde_json::json!({
             "limes_kind": "burn_text",
-            "ttl_secs": 3,
+            "ttl_secs": 2,
             "text": "BAD_TTL_SECRET"
         })
         .to_string();

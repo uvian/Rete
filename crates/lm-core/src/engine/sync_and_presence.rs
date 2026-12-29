@@ -715,6 +715,9 @@ impl LimesCore {
                 p.status_text = updated_snap.status_text.clone();
                 p.profile_version = updated_snap.profile_version;
             });
+            if net.nic_snapshot().is_bridge {
+                net.trigger_gossip();
+            }
         }
 
         self.state.emit(CoreEvent::SelfProfileUpdated {
@@ -727,7 +730,42 @@ impl LimesCore {
             updated_at_ms: updated_snap.updated_at_ms,
         });
 
-        push_profile_to_online_peers(&self.state, include_avatar_bytes).await;
+        let failed_devices = push_profile_to_online_peers(&self.state, include_avatar_bytes).await;
+        if !failed_devices.is_empty() {
+            let retry_state = Arc::clone(&self.state);
+            let mut pending = failed_devices;
+            tokio::spawn(async move {
+                for delay_secs in PROFILE_PUSH_RETRY_DELAYS_SECS {
+                    if pending.is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                    let Ok(net) = retry_state.net() else {
+                        break;
+                    };
+                    let online_routes: HashMap<DeviceId, UserId> = net
+                        .routes()
+                        .into_iter()
+                        .map(|r| (r.device_id, r.user_id))
+                        .collect();
+                    let still_online: Vec<DeviceId> = pending
+                        .into_iter()
+                        .filter(|did| {
+                            online_routes.get(did).is_some_and(|uid| {
+                                !retry_state.is_user_blocked(uid)
+                                    && !retry_state.is_device_revoked(did)
+                            })
+                        })
+                        .collect();
+                    if still_online.is_empty() {
+                        break;
+                    }
+                    pending =
+                        push_profile_to_targets(&retry_state, still_online, include_avatar_bytes)
+                            .await;
+                }
+            });
+        }
         Ok(sync_frame)
     }
 
@@ -1472,28 +1510,80 @@ pub(crate) async fn pull_peer_profile_inner(
     Ok(profile)
 }
 
+const PROFILE_PUSH_MAX_CONCURRENCY: usize = 16;
+const PROFILE_PUSH_TIMEOUT_MS: u64 = 2_500;
+const PROFILE_PUSH_RETRY_DELAYS_SECS: [u64; 2] = [2, 8];
+
+async fn push_profile_to_targets(
+    state: &Arc<SharedCoreState>,
+    targets: Vec<DeviceId>,
+    include_avatar: bool,
+) -> Vec<DeviceId> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let Ok(net) = state.net() else {
+        return Vec::new();
+    };
+    let profile = state.build_profile_sync(include_avatar).await;
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(PROFILE_PUSH_MAX_CONCURRENCY));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for did in targets {
+        let net = Arc::clone(&net);
+        let profile = profile.clone();
+        let sem = Arc::clone(&semaphore);
+        join_set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return Some(did);
+            };
+            let res = tokio::time::timeout(
+                Duration::from_millis(PROFILE_PUSH_TIMEOUT_MS),
+                net.send_control_frame_to_peer(did, ControlFrame::ProfileSync(profile), false),
+            )
+            .await;
+            match res {
+                Ok(Ok(_)) => None,
+                Ok(Err(err)) => {
+                    debug!(%err, device_id = %id_to_hex(&did), "profile push failed");
+                    Some(did)
+                }
+                Err(_) => {
+                    debug!(device_id = %id_to_hex(&did), "profile push timed out");
+                    Some(did)
+                }
+            }
+        });
+    }
+
+    let mut failed = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(Some(did)) = joined {
+            failed.push(did);
+        }
+    }
+    failed
+}
+
 pub(super) async fn push_profile_to_online_peers(
     state: &Arc<SharedCoreState>,
     include_avatar: bool,
-) {
+) -> Vec<DeviceId> {
     let Ok(net) = state.net() else {
-        return;
+        return Vec::new();
     };
-    let profile = state.build_profile_sync(include_avatar).await;
     let local_did = state.local_device_id();
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
     for route in net.routes() {
         if route.device_id == local_did
+            || !seen.insert(route.device_id)
             || state.is_user_blocked(&route.user_id)
             || state.is_device_revoked(&route.device_id)
         {
             continue;
         }
-        let _ = net
-            .send_control_frame_to_peer(
-                route.device_id,
-                ControlFrame::ProfileSync(profile.clone()),
-                false,
-            )
-            .await;
+        targets.push(route.device_id);
     }
+    push_profile_to_targets(state, targets, include_avatar).await
 }

@@ -8793,7 +8793,7 @@ async fn session11_dm_burn_text_and_image_end_to_end_and_restart_reap() {
     );
     assert!(
         alice
-            .send_burn_text_to_user(bob.user_id(), "bad ttl".to_string(), 4, None)
+            .send_burn_text_to_user(bob.user_id(), "bad ttl".to_string(), 2, None)
             .await
             .is_err()
     );
@@ -9738,4 +9738,329 @@ async fn session12_rescan_sweeps_burn_media_and_deletes_cleanup_part_files() {
     assert!(!p4.exists(), "remove_contact(true) must clean .part file");
 
     core2.shutdown().await;
+}
+
+#[tokio::test]
+async fn session22_update_profile_concurrent_push_bypasses_unreachable_route() {
+    let dir_a = TempDir::new("s22-prof-alice");
+    let dir_b = TempDir::new("s22-prof-bob");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "AliceOld",
+            "Alice-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            dir_b.path(),
+            "Bob",
+            "Bob-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    wait_for_user_online(&alice, bob.user_id(), Duration::from_secs(10)).await;
+    wait_for_user_online(&bob, alice.user_id(), Duration::from_secs(10)).await;
+
+    // Inject two unreachable TEST-NET routes simulating sleeping/firewall-blocked colleagues.
+    // A serial push would block behind both timeouts; concurrent push with a 2.5s cap must still
+    // deliver the new name and avatar to Bob immediately and finish promptly.
+    let alice_net = alice.net().unwrap();
+    for (idx, ip) in [
+        (1u8, Ipv4Addr::new(192, 0, 2, 1)),
+        (2u8, Ipv4Addr::new(198, 51, 100, 1)),
+    ] {
+        alice_net.register_manual_peer(lm_net::DiscoveredPeer {
+            user_id: [0xD0 + idx; 32],
+            device_id: [0xE0 + idx; 32],
+            dev_pk: [0xF0 + idx; 32],
+            display_name: format!("DeadPeer{idx}"),
+            department: String::new(),
+            device_name: format!("Dead-PC-{idx}"),
+            device_type: DeviceType::Desktop,
+            presence: PresenceStatus::Online,
+            status_text: String::new(),
+            profile_version: 1,
+            app_version: "0.1.11".to_string(),
+            quic_addr: SocketAddr::new(IpAddr::V4(ip), 49999),
+            nic_name: None,
+            subnet: None,
+            is_bridge: false,
+            bridge_load: 0,
+            capability_flags: lm_proto::CAP_DEFAULT_DESKTOP,
+            last_seen: std::time::Instant::now(),
+        });
+    }
+
+    let avatar = b"\x89PNG\r\n\x1a\nsession22-avatar-bytes".to_vec();
+    let avatar_hash_hex = id_to_hex(&blake3_hash(&avatar));
+
+    let bob_clone_uid = alice.user_id();
+    let start = Instant::now();
+    let update_task = {
+        let avatar_clone = avatar.clone();
+        async move {
+            alice
+                .update_profile(
+                    Some("AliceNew".to_string()),
+                    None,
+                    None,
+                    None,
+                    Some(avatar_clone),
+                )
+                .await
+                .expect("alice update_profile");
+            alice
+        }
+    };
+
+    let bob_wait = async {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(Some(rec)) = bob.storage().get_peer(id_to_hex(&bob_clone_uid)).await
+                && rec.display_name == "AliceNew"
+                && rec.avatar_hash.as_deref() == Some(avatar_hash_hex.as_str())
+            {
+                return start.elapsed();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "bob did not receive updated profile and avatar within 2s despite unreachable peers"
+            );
+            sleep(Duration::from_millis(25)).await;
+        }
+    };
+
+    let (alice, bob_elapsed) = tokio::join!(update_task, bob_wait);
+    let total_elapsed = start.elapsed();
+    assert!(
+        bob_elapsed < Duration::from_secs(2),
+        "bob should sync in <2s, took {bob_elapsed:?}"
+    );
+    assert!(
+        total_elapsed < Duration::from_millis(3200),
+        "update_profile should complete near the 2.5s timeout cap even with 2 dead routes, took {total_elapsed:?}"
+    );
+    assert!(
+        lm_storage::cas_object_path(&dir_b.path().join("cas"), &avatar_hash_hex)
+            .unwrap()
+            .is_file(),
+        "bob must cache Alice's new avatar bytes in CAS"
+    );
+
+    alice.shutdown().await;
+    bob.shutdown().await;
+}
+
+#[tokio::test]
+async fn session22_burn_ttl_3s_custom_compat_and_reveal_clears_unread() {
+    let dir_a = TempDir::new("s22-burn-alice");
+    let dir_b = TempDir::new("s22-burn-bob");
+
+    // Use long beacon interval so test-injected app_version overrides are not raced by beacons.
+    let mut nodes = start_lan_cluster(vec![
+        (
+            dir_a.path(),
+            "Alice",
+            "Alice-PC",
+            DeviceType::Desktop,
+            Box::new(|cfg| {
+                cfg.beacon_interval = Duration::from_secs(30);
+                cfg.peer_offline_timeout = Duration::from_secs(60);
+                cfg.gossip_peer_timeout = Duration::from_secs(60);
+            }),
+        ),
+        (
+            dir_b.path(),
+            "Bob",
+            "Bob-PC",
+            DeviceType::Desktop,
+            Box::new(|cfg| {
+                cfg.beacon_interval = Duration::from_secs(30);
+                cfg.peer_offline_timeout = Duration::from_secs(60);
+                cfg.gossip_peer_timeout = Duration::from_secs(60);
+            }),
+        ),
+    ])
+    .await;
+    let bob = nodes.pop().unwrap();
+    let alice = nodes.pop().unwrap();
+
+    wait_for_user_online(&alice, bob.user_id(), Duration::from_secs(10)).await;
+    wait_for_user_online(&bob, alice.user_id(), Duration::from_secs(10)).await;
+
+    // 1. Range validation: reject 2s and 3601s.
+    let err_low = alice
+        .send_burn_text_to_user(bob.user_id(), "too short".to_string(), 2, None)
+        .await
+        .expect_err("2s burn ttl must be rejected");
+    assert!(err_low.to_string().contains("3 秒至 3600 秒"));
+    assert!(
+        alice
+            .send_burn_text_to_user(bob.user_id(), "too long".to_string(), 3601, None)
+            .await
+            .is_err()
+    );
+
+    // 2. Legacy compatibility guard: online peer advertising < 0.1.11 rejects < 5s burn sends.
+    let mut bob_peer = alice
+        .net()
+        .unwrap()
+        .get_peer(&bob.device_id())
+        .expect("bob peer on alice");
+    bob_peer.app_version = "0.1.10".to_string();
+    bob_peer.capability_flags |= lm_proto::CAP_BURN_MESSAGE;
+    alice.net().unwrap().register_manual_peer(bob_peer.clone());
+
+    let err_legacy = alice
+        .send_burn_text_to_user(bob.user_id(), "sub5 legacy".to_string(), 3, None)
+        .await
+        .expect_err("3s burn send to 0.1.10 peer must be rejected");
+    assert!(
+        err_legacy
+            .to_string()
+            .contains("对方客户端版本较旧，暂仅支持 5 秒及以上阅后即焚"),
+        "unexpected legacy error: {err_legacy}"
+    );
+    assert!(
+        alice
+            .send_burn_text_to_user(bob.user_id(), "sub5 legacy 4".to_string(), 4, None)
+            .await
+            .is_err()
+    );
+
+    // 3. Peer upgraded to 0.1.11 accepts both 3s and custom 45s burn messages.
+    bob_peer.app_version = "0.1.11".to_string();
+    alice.net().unwrap().register_manual_peer(bob_peer);
+
+    let rep_3s = alice
+        .send_burn_text_to_user(bob.user_id(), "SECRET_3S".to_string(), 3, None)
+        .await
+        .expect("send 3s burn text");
+    let rep_45s = alice
+        .send_burn_text_to_user(bob.user_id(), "SECRET_45S".to_string(), 45, None)
+        .await
+        .expect("send 45s custom burn text");
+
+    let dm_on_bob = dm_conv_id(&alice.user_id());
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let m1 = bob
+            .storage()
+            .get_message(rep_3s.msg_id.clone())
+            .await
+            .unwrap()
+            .is_some();
+        let m2 = bob
+            .storage()
+            .get_message(rep_45s.msg_id.clone())
+            .await
+            .unwrap()
+            .is_some();
+        if m1 && m2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bob did not receive both 3s and 45s burn messages"
+        );
+        sleep(Duration::from_millis(30)).await;
+    }
+
+    let conv_before = bob
+        .storage()
+        .get_conversation(dm_on_bob.clone())
+        .await
+        .unwrap()
+        .expect("bob dm conv");
+    assert_eq!(
+        conv_before.unread_count, 2,
+        "expected 2 unread burn messages before reveal"
+    );
+
+    // 4. Revealing the 3s burn message must clear conversation unread_count immediately and
+    //    record a read receipt ONLY for rep_3s (not the unrevealed rep_45s).
+    let revealed_json = bob
+        .reveal_burn_message(rep_3s.msg_id.clone())
+        .await
+        .expect("reveal 3s burn msg");
+    let revealed_extra = lm_core::BurnExtra::parse(&revealed_json).expect("parse revealed extra");
+    assert_eq!(revealed_extra.ttl_secs, 3);
+    assert!(revealed_extra.revealed_at_ms.is_some());
+
+    let conv_after = bob
+        .storage()
+        .get_conversation(dm_on_bob)
+        .await
+        .unwrap()
+        .expect("bob dm conv after reveal");
+    assert_eq!(
+        conv_after.unread_count, 0,
+        "reveal_burn_message must immediately clear unread_count"
+    );
+
+    let rcpt_3s = bob
+        .storage()
+        .list_read_receipts(rep_3s.msg_id.clone())
+        .await
+        .unwrap();
+    let rcpt_45s = bob
+        .storage()
+        .list_read_receipts(rep_45s.msg_id.clone())
+        .await
+        .unwrap();
+    assert!(
+        !rcpt_3s.is_empty(),
+        "revealed 3s message must have a read receipt"
+    );
+    assert!(
+        rcpt_45s.is_empty(),
+        "unrevealed 45s message must not receive a read receipt yet"
+    );
+
+    // 5. Verify 3s message actually burns automatically after expiry while 45s remains unrevealed.
+    let burn_deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let m = bob
+            .storage()
+            .get_message(rep_3s.msg_id.clone())
+            .await
+            .unwrap()
+            .expect("3s msg row");
+        if m.extra_json
+            .as_deref()
+            .and_then(lm_core::BurnExtra::parse)
+            .is_some_and(|b| b.burned)
+        {
+            assert!(m.content.is_empty(), "burned message content must be wiped");
+            break;
+        }
+        assert!(
+            Instant::now() < burn_deadline,
+            "3s burn message did not auto-burn within 6s"
+        );
+        sleep(Duration::from_millis(80)).await;
+    }
+
+    let m_45s = bob
+        .storage()
+        .get_message(rep_45s.msg_id)
+        .await
+        .unwrap()
+        .expect("45s msg row");
+    let extra_45s = m_45s
+        .extra_json
+        .as_deref()
+        .and_then(lm_core::BurnExtra::parse)
+        .expect("45s extra");
+    assert!(!extra_45s.burned && extra_45s.revealed_at_ms.is_none());
+
+    alice.shutdown().await;
+    bob.shutdown().await;
 }
