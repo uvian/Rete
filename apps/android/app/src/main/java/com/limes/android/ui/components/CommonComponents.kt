@@ -247,7 +247,7 @@ fun AvatarBadge(
     }
 
     LaunchedEffect(normalizedHash, isSelfDeviceChat, isGroup) {
-        if (isSelfDeviceChat || isGroup || normalizedHash == null) {
+        if (isSelfDeviceChat || normalizedHash == null) {
             avatarBitmap = null
             return@LaunchedEffect
         }

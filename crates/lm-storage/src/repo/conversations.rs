@@ -171,15 +171,18 @@ pub fn upsert_group_with_members(
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO groups (
-            group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at,
+            avatar_hash, description
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         ON CONFLICT(group_id) DO UPDATE SET
             conv_id = excluded.conv_id,
             owner_uid = excluded.owner_uid,
             member_version = excluded.member_version,
             announcement = excluded.announcement,
             announcement_at = excluded.announcement_at,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            avatar_hash = excluded.avatar_hash,
+            description = excluded.description",
         params![
             group.group_id,
             group.conv_id,
@@ -188,6 +191,8 @@ pub fn upsert_group_with_members(
             group.announcement,
             group.announcement_at,
             group.updated_at,
+            group.avatar_hash,
+            group.description,
         ],
     )?;
 
@@ -213,9 +218,141 @@ pub fn upsert_group_with_members(
     Ok(())
 }
 
+/// Atomically applies a group metadata snapshot inside a single serialized SQLite transaction,
+/// enforcing ownership immutability, monotonic `(member_version, updated_at)` LWW, announcement
+/// preservation, optional V2 profile field preservation (`preserve_v2_profile`), and optional
+/// `conversations.title` update. Returns `Ok(Some(applied))` when applied, or `Ok(None)` when
+/// skipped as stale/hijack.
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_group_with_members_monotonic(
+    conn: &mut Connection,
+    group: &GroupRecord,
+    members: &[GroupMemberRecord],
+    conv_title: Option<&str>,
+    preserve_v2_profile: bool,
+    allow_equal_version_ts: bool,
+) -> Result<Option<GroupRecord>, StorageError> {
+    let tx = conn.transaction()?;
+    let existing = {
+        let mut stmt = tx.prepare(
+            "SELECT group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at,
+                    avatar_hash, description
+             FROM groups WHERE group_id = ?1",
+        )?;
+        let mut rows = stmt.query(params![group.group_id])?;
+        match rows.next()? {
+            Some(row) => Some(map_group(row)?),
+            None => None,
+        }
+    };
+
+    let (merged_ann, merged_ann_at, merged_avatar, merged_desc) = if let Some(ex) = existing {
+        if ex.owner_uid != group.owner_uid {
+            return Ok(None);
+        }
+        let is_older = group.member_version < ex.member_version
+            || (group.member_version == ex.member_version && group.updated_at < ex.updated_at);
+        let is_equal =
+            group.member_version == ex.member_version && group.updated_at == ex.updated_at;
+        if is_older || (is_equal && !allow_equal_version_ts) {
+            return Ok(None);
+        }
+        let (ann, ann_at) = if ex.announcement_at > group.announcement_at {
+            (ex.announcement, ex.announcement_at)
+        } else {
+            (group.announcement.clone(), group.announcement_at)
+        };
+        let (avatar, desc) = if preserve_v2_profile {
+            (ex.avatar_hash, ex.description)
+        } else {
+            (group.avatar_hash.clone(), group.description.clone())
+        };
+        (ann, ann_at, avatar, desc)
+    } else {
+        (
+            group.announcement.clone(),
+            group.announcement_at,
+            group.avatar_hash.clone(),
+            group.description.clone(),
+        )
+    };
+
+    let applied = GroupRecord {
+        group_id: group.group_id.clone(),
+        conv_id: group.conv_id.clone(),
+        owner_uid: group.owner_uid.clone(),
+        member_version: group.member_version,
+        announcement: merged_ann,
+        announcement_at: merged_ann_at,
+        updated_at: group.updated_at,
+        avatar_hash: merged_avatar,
+        description: merged_desc,
+    };
+
+    if let Some(title) = conv_title {
+        tx.execute(
+            "INSERT INTO conversations (
+                conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at, is_hidden
+            ) VALUES (?1, 'group', ?2, 0, 0, 0, NULL, ?3, 0)
+            ON CONFLICT(conv_id) DO UPDATE SET
+                title = excluded.title",
+            params![applied.conv_id, title, applied.updated_at],
+        )?;
+    }
+
+    tx.execute(
+        "INSERT INTO groups (
+            group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at,
+            avatar_hash, description
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        ON CONFLICT(group_id) DO UPDATE SET
+            conv_id = excluded.conv_id,
+            owner_uid = excluded.owner_uid,
+            member_version = excluded.member_version,
+            announcement = excluded.announcement,
+            announcement_at = excluded.announcement_at,
+            updated_at = excluded.updated_at,
+            avatar_hash = excluded.avatar_hash,
+            description = excluded.description",
+        params![
+            applied.group_id,
+            applied.conv_id,
+            applied.owner_uid,
+            applied.member_version,
+            applied.announcement,
+            applied.announcement_at,
+            applied.updated_at,
+            applied.avatar_hash,
+            applied.description,
+        ],
+    )?;
+
+    tx.execute(
+        "DELETE FROM group_members WHERE group_id = ?1",
+        params![applied.group_id],
+    )?;
+
+    for member in members {
+        tx.execute(
+            "INSERT INTO group_members (group_id, user_id, role, joined_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                applied.group_id,
+                member.user_id,
+                member.role.as_str(),
+                member.joined_at,
+            ],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(Some(applied))
+}
+
 pub fn get_group(conn: &Connection, group_id: &str) -> Result<Option<GroupRecord>, StorageError> {
     let mut stmt = conn.prepare(
-        "SELECT group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at
+        "SELECT group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at,
+                avatar_hash, description
          FROM groups WHERE group_id = ?1",
     )?;
     let mut rows = stmt.query(params![group_id])?;
@@ -230,7 +367,8 @@ pub fn get_group_by_conv(
     conv_id: &str,
 ) -> Result<Option<GroupRecord>, StorageError> {
     let mut stmt = conn.prepare(
-        "SELECT group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at
+        "SELECT group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at,
+                avatar_hash, description
          FROM groups WHERE conv_id = ?1",
     )?;
     let mut rows = stmt.query(params![conv_id])?;
@@ -242,7 +380,8 @@ pub fn get_group_by_conv(
 
 pub fn list_groups(conn: &Connection) -> Result<Vec<GroupRecord>, StorageError> {
     let stmt = conn.prepare(
-        "SELECT group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at
+        "SELECT group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at,
+                avatar_hash, description
          FROM groups ORDER BY updated_at DESC",
     )?;
     collect_rows(stmt, [], map_group)
@@ -261,16 +400,16 @@ pub fn search_groups(
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let stmt = conn.prepare(
         "SELECT g.group_id, g.conv_id, g.owner_uid, g.member_version, g.announcement,
-                g.announcement_at, g.updated_at, c.title
+                g.announcement_at, g.updated_at, g.avatar_hash, g.description, c.title
          FROM groups g
          INNER JOIN conversations c ON c.conv_id = g.conv_id
-         WHERE c.title LIKE ?1 OR g.announcement LIKE ?1
+         WHERE c.title LIKE ?1 OR g.announcement LIKE ?1 OR g.description LIKE ?1
          ORDER BY c.last_msg_at DESC, g.updated_at DESC
          LIMIT ?2",
     )?;
     collect_rows(stmt, params![pattern, limit_i64], |row| {
         let group = map_group(row)?;
-        let title: String = row.get(7)?;
+        let title: String = row.get(9)?;
         Ok((group, title))
     })
 }
@@ -330,6 +469,55 @@ pub fn update_group_announcement(
         params![announcement, announcement_at, updated_at, group_id],
     )?;
     Ok(changed > 0)
+}
+
+/// Atomically updates a group's conversation title and profile columns (`avatar_hash`,
+/// `description`, `member_version`, `updated_at`) inside a single SQLite transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn update_group_profile(
+    conn: &mut Connection,
+    group_id: &str,
+    conv_id: &str,
+    title: &str,
+    description: &str,
+    avatar_hash: Option<&str>,
+    member_version: i64,
+    updated_at: i64,
+) -> Result<Option<GroupRecord>, StorageError> {
+    let tx = conn.transaction()?;
+    let changed = tx.execute(
+        "UPDATE groups
+         SET avatar_hash = ?1, description = ?2, member_version = ?3, updated_at = ?4
+         WHERE group_id = ?5",
+        params![
+            avatar_hash,
+            description,
+            member_version,
+            updated_at,
+            group_id
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    tx.execute(
+        "UPDATE conversations SET title = ?1 WHERE conv_id = ?2",
+        params![title, conv_id],
+    )?;
+    let rec = {
+        let mut stmt = tx.prepare(
+            "SELECT group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at,
+                    avatar_hash, description
+             FROM groups WHERE group_id = ?1",
+        )?;
+        let mut rows = stmt.query(params![group_id])?;
+        match rows.next()? {
+            Some(row) => Some(map_group(row)?),
+            None => None,
+        }
+    };
+    tx.commit()?;
+    Ok(rec)
 }
 
 pub fn delete_group(conn: &Connection, group_id: &str) -> Result<bool, StorageError> {

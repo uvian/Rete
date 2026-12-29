@@ -248,6 +248,7 @@ pub fn run() {
             commands::groups::remove_contact,
             commands::groups::create_group,
             commands::groups::update_group_members,
+            commands::groups::update_group_profile,
             commands::groups::publish_group_announcement,
             commands::groups::sync_group,
             commands::groups::broadcast_text,

@@ -43,7 +43,10 @@ use self::file_sync::{
     handle_incoming_share_meta_request, handle_incoming_share_pull_request,
     handle_incoming_share_search_request,
 };
-use self::group::{handle_incoming_group_announcement, handle_incoming_group_meta};
+use self::group::{
+    handle_incoming_group_announcement, handle_incoming_group_avatar_request,
+    handle_incoming_group_meta, handle_incoming_group_meta_v2,
+};
 use self::sync::{
     handle_incoming_device_revocation, handle_incoming_profile_sync, handle_incoming_sync_request,
     handle_incoming_update_announce, handle_incoming_update_package_request,
@@ -150,6 +153,15 @@ pub(super) async fn handle_control_frame(
         ControlFrame::GroupMetaSync(meta) => {
             handle_incoming_group_meta(state, peer, meta).await;
             None
+        }
+        ControlFrame::GroupMetaSyncV2(meta) => {
+            handle_incoming_group_meta_v2(state, peer, *meta).await;
+            None
+        }
+        ControlFrame::GroupAvatarRequest(req) => {
+            handle_incoming_group_avatar_request(state, peer, req)
+                .await
+                .map(|m| ControlFrame::GroupMetaSyncV2(Box::new(m)))
         }
         ControlFrame::GroupAnnouncement(ann) => {
             handle_incoming_group_announcement(state, peer, ann).await;

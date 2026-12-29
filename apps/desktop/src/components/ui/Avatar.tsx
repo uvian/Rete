@@ -138,8 +138,9 @@ export function Avatar({
   online = true,
   showPresenceDot = false,
 }: AvatarProps) {
-  const cachedSrc = useAvatarSrc(variant === "user" ? avatarHash : null);
-  const effectiveSrc = variant === "user" ? (avatarSrc ?? cachedSrc) : null;
+  const canHaveAvatar = variant === "user" || variant === "group";
+  const cachedSrc = useAvatarSrc(canHaveAvatar ? avatarHash : null);
+  const effectiveSrc = canHaveAvatar ? (avatarSrc ?? cachedSrc) : null;
   const [broken, setBroken] = useState(false);
 
   useEffect(() => {

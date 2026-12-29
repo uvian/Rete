@@ -286,7 +286,7 @@ export function MultiDeviceSettingsSection({
                 className="mt-0.5 shrink-0 text-[var(--lm-text-muted)]"
               />
               <p className="text-xs leading-relaxed text-[var(--lm-text-secondary)]">
-                {`当前仅绑定 ${activeOwnDevices.length} 台设备，文件默认点对点直发；绑定 3 台及以上设备后可配置主设备与接收方式`}
+                {`当前仅绑定 ${activeOwnDevices.length} 台设备，文件默认点对点直发；绑定 3 台及以上设备后可配置默认接收主设备与接收方式`}
               </p>
             </div>
             <button
@@ -308,7 +308,7 @@ export function MultiDeviceSettingsSection({
                 [
                   {
                     id: "primary_device" as const,
-                    label: "默认主设备接收",
+                    label: "默认接收主设备",
                   },
                   {
                     id: "ask_all" as const,
@@ -352,14 +352,17 @@ export function MultiDeviceSettingsSection({
             ) : (
               <div className="space-y-4">
                 <div>
-                  <div className="mb-2 flex items-center justify-between gap-2">
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
                     <span className="text-xs font-medium text-[var(--lm-text-primary)]">
-                      主设备
+                      默认接收主设备
                     </span>
                     <span className="text-[11px] text-[var(--lm-text-muted)]">
                       默认选择首个加入的桌面端
                     </span>
                   </div>
+                  <p className="mb-2 text-[11px] leading-relaxed text-[var(--lm-text-muted)]">
+                    仅决定文件默认落盘设备，任意已配对设备均可建群与聊天
+                  </p>
                   <div className="space-y-1.5">
                     {activeOwnDevices.map((dev) => {
                       const isPrimary =
@@ -424,7 +427,7 @@ export function MultiDeviceSettingsSection({
                           </div>
                           {isPrimary ? (
                             <span className="shrink-0 whitespace-nowrap rounded bg-[var(--lm-brand-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--lm-brand-text)]">
-                              主设备
+                              默认接收主设备
                             </span>
                           ) : null}
                         </button>

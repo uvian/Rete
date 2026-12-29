@@ -29,10 +29,11 @@ pub const MIGRATIONS: &[(i64, &str)] = &[
         6,
         include_str!("../migrations/0006_file_transfer_hidden_in_center.sql"),
     ),
+    (7, include_str!("../migrations/0007_group_profile.sql")),
 ];
 
 /// Current highest schema version bundled in `lm-storage`.
-pub const LATEST_SCHEMA_VERSION: i64 = 6;
+pub const LATEST_SCHEMA_VERSION: i64 = 7;
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StorageError> {
     let sql = format!("PRAGMA table_info({table})");
@@ -140,12 +141,32 @@ pub fn run_migrations_with_backup(
             continue;
         }
         let tx = conn.transaction()?;
-        let skip_sql = version == 6 && table_has_column(&tx, "file_transfers", "hidden_in_center")?;
-        if !skip_sql && let Err(err) = tx.execute_batch(sql) {
-            return Err(StorageError::MigrationFailed {
-                version,
-                reason: err.to_string(),
-            });
+        if version == 7 {
+            if !table_has_column(&tx, "groups", "avatar_hash")? {
+                tx.execute_batch("ALTER TABLE groups ADD COLUMN avatar_hash TEXT;")
+                    .map_err(|err| StorageError::MigrationFailed {
+                        version,
+                        reason: err.to_string(),
+                    })?;
+            }
+            if !table_has_column(&tx, "groups", "description")? {
+                tx.execute_batch(
+                    "ALTER TABLE groups ADD COLUMN description TEXT NOT NULL DEFAULT '';",
+                )
+                .map_err(|err| StorageError::MigrationFailed {
+                    version,
+                    reason: err.to_string(),
+                })?;
+            }
+        } else {
+            let skip_sql =
+                version == 6 && table_has_column(&tx, "file_transfers", "hidden_in_center")?;
+            if !skip_sql && let Err(err) = tx.execute_batch(sql) {
+                return Err(StorageError::MigrationFailed {
+                    version,
+                    reason: err.to_string(),
+                });
+            }
         }
         let applied_at = now_unix_ms();
         tx.execute(

@@ -124,6 +124,12 @@ pub async fn get_workbench_snapshot(
         peers.push(PeerDto::from_record_and_routes(rec, user_routes));
     }
 
+    let group_records = core.storage().list_groups().await.map_err(err_str)?;
+    let group_avatar_by_conv: HashMap<String, Option<String>> = group_records
+        .iter()
+        .map(|g| (g.conv_id.clone(), g.avatar_hash.clone()))
+        .collect();
+
     let all_conv_records = core
         .storage()
         .list_all_conversations()
@@ -177,13 +183,17 @@ pub async fn get_workbench_snapshot(
         }
 
         let unread_mention_type = compute_unread_mention_type(core, &conv, &self_uid_hex).await;
+        let avatar_hash = group_avatar_by_conv
+            .get(&conv.conv_id)
+            .cloned()
+            .flatten();
         conversations.push(
             ConversationDto::from_record(conv, last_msg_preview, draft_content)
+                .with_avatar_hash(avatar_hash)
                 .with_unread_mention(unread_mention_type),
         );
     }
 
-    let group_records = core.storage().list_groups().await.map_err(err_str)?;
     let mut groups = Vec::with_capacity(group_records.len());
     for g in group_records {
         let members = core
@@ -311,7 +321,8 @@ pub async fn open_group_conversation(
     group_id: String,
 ) -> Result<ConversationDto, String> {
     let core = &state.core;
-    core.storage()
+    let group = core
+        .storage()
         .get_group(group_id.clone())
         .await
         .map_err(err_str)?
@@ -357,6 +368,7 @@ pub async fn open_group_conversation(
     let unread_mention_type = compute_unread_mention_type(core, &conv, &self_uid_hex).await;
     Ok(
         ConversationDto::from_record(conv, last_msg_preview, draft_content)
+            .with_avatar_hash(group.avatar_hash)
             .with_unread_mention(unread_mention_type),
     )
 }

@@ -3,7 +3,7 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use lm_proto::{
     BridgeGossip, DeviceCert, DeviceId, DeviceRevocation, DeviceType, DiscoveryBeacon,
-    GroupMetaSync, PublicKeyBytes, SignatureBytes, UserId,
+    GroupMetaSync, GroupMetaSyncV2, PublicKeyBytes, SignatureBytes, UserId,
 };
 use rand::rngs::OsRng;
 use tracing::warn;
@@ -194,6 +194,24 @@ impl DeviceKeypair {
         gossip.signature = self.sign(&bytes);
         Ok(())
     }
+
+    /// Signs a `GroupMetaSyncV2` snapshot with this device's Ed25519 key (`dev_sk`).
+    ///
+    /// Verifies that `meta.signer_cert` is valid, certifies this device key, and belongs to
+    /// `meta.owner_uid` before producing `meta.signer_signature`.
+    pub fn sign_group_meta_v2(&self, meta: &mut GroupMetaSyncV2) -> Result<(), CryptoError> {
+        meta.validate()?;
+        let (cert_uid, cert_did) = verify_device_cert(&meta.signer_cert)?;
+        if meta.signer_cert.dev_pk != self.public_key() || cert_did != self.device_id() {
+            return Err(CryptoError::IdentityMismatch { field: "dev_pk" });
+        }
+        if cert_uid != meta.owner_uid {
+            return Err(CryptoError::IdentityMismatch { field: "owner_uid" });
+        }
+        let bytes = meta.signing_bytes()?;
+        meta.signer_signature = self.sign(&bytes);
+        Ok(())
+    }
 }
 
 /// Strictly verifies an Ed25519 signature (rejects malleable signatures and small-order keys).
@@ -314,4 +332,22 @@ pub fn verify_group_meta_sync(
     }
     let bytes = meta.signing_bytes()?;
     verify_ed25519(owner_user_pk, &bytes, &meta.owner_signature)
+}
+
+/// Verifies a `GroupMetaSyncV2` snapshot signed by an authorized device of `owner_uid`.
+///
+/// Validates wire bounds, verifies `meta.signer_cert` against `cert.user_pk`, confirms
+/// `cert_uid == meta.owner_uid`, and verifies `meta.signer_signature` using `signer_cert.dev_pk`.
+/// Returns `(owner_user_id, signer_device_id)`.
+pub fn verify_group_meta_sync_v2(
+    meta: &GroupMetaSyncV2,
+) -> Result<(UserId, DeviceId), CryptoError> {
+    meta.validate()?;
+    let (cert_uid, cert_did) = verify_device_cert(&meta.signer_cert)?;
+    if cert_uid != meta.owner_uid {
+        return Err(CryptoError::IdentityMismatch { field: "owner_uid" });
+    }
+    let bytes = meta.signing_bytes()?;
+    verify_ed25519(&meta.signer_cert.dev_pk, &bytes, &meta.signer_signature)?;
+    Ok((cert_uid, cert_did))
 }

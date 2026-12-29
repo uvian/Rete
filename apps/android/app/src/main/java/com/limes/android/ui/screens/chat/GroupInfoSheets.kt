@@ -1,6 +1,9 @@
 package com.limes.android.ui.screens.chat
 
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -19,9 +22,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PersonRemove
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -60,10 +65,13 @@ import com.limes.android.ui.components.ColleagueMultiPickerList
 import com.limes.android.ui.components.ConversationPickerItem
 import com.limes.android.ui.components.ConversationPickerList
 import com.limes.android.ui.components.ErrorHumanizer
+import com.limes.android.ui.components.SafeBitmapLoader
 import com.limes.android.ui.components.SectionCard
 import com.limes.android.ui.components.presenceLabel
 import com.limes.android.ui.theme.reteColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal data class ForwardPayload(
     val msg: FfiMessage,
@@ -176,10 +184,44 @@ internal fun GroupInfoSheet(
     val isOwner = groupDetail.ownerUid == selfUid
 
     var isBusy by remember { mutableStateOf(false) }
-    var showRenameDialog by remember { mutableStateOf(false) }
+    var showEditProfileDialog by remember { mutableStateOf(false) }
     var showAnnouncementDialog by remember { mutableStateOf(false) }
     var showInviteSheet by remember { mutableStateOf(false) }
     var removeTargetUid by remember { mutableStateOf<String?>(null) }
+
+    val groupAvatarPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri == null || isBusy || !isOwner) return@rememberLauncherForActivityResult
+        isBusy = true
+        scope.launch {
+            val encoded = withContext(Dispatchers.IO) {
+                SafeBitmapLoader.encodeAvatarBytes(context, uri)
+            }
+            encoded.onSuccess { bytes ->
+                ReteEngineHolder.updateGroupProfile(
+                    groupId = groupDetail.groupId,
+                    avatarBytes = bytes,
+                ).onSuccess { updated ->
+                    onGroupUpdated(updated)
+                    Toast.makeText(context, "群头像已更新并同步", Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        ErrorHumanizer.humanize(err, "更新群头像失败"),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }.onFailure { err ->
+                Toast.makeText(
+                    context,
+                    ErrorHumanizer.humanize(err, "读取群头像图片失败"),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+            isBusy = false
+        }
+    }
 
     val members = remember(groupDetail.memberUserIds, groupDetail.ownerUid, selfUid) {
         groupDetail.memberUserIds.sortedWith(
@@ -196,7 +238,7 @@ internal fun GroupInfoSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 580.dp)
+                .heightIn(max = 620.dp)
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
@@ -206,13 +248,14 @@ internal fun GroupInfoSheet(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 AvatarBadge(
                     name = groupDetail.title,
                     seed = groupDetail.convId,
-                    size = 48.dp,
+                    size = 56.dp,
                     isGroup = true,
+                    avatarHash = groupDetail.avatarHash,
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
@@ -222,7 +265,7 @@ internal fun GroupInfoSheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${members.size} 位成员" + if (isOwner) " · 我是群主" else "",
+                        text = "${members.size} 位成员" + if (isOwner) " · 我是群主" else " · 仅群主可修改群资料",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -230,13 +273,108 @@ internal fun GroupInfoSheet(
                 if (isOwner) {
                     IconButton(
                         enabled = !isBusy,
-                        onClick = { showRenameDialog = true },
+                        onClick = { showEditProfileDialog = true },
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Edit,
-                            contentDescription = "修改群名",
+                            contentDescription = "编辑群资料",
                             tint = MaterialTheme.colorScheme.primary,
                         )
+                    }
+                }
+            }
+
+            // Group profile card (description + owner avatar actions)
+            SectionCard {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("群描述", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = groupDetail.description.ifBlank {
+                                if (isOwner) "暂无群描述，点击编辑按钮添加群简介。" else "暂无群描述"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (groupDetail.description.isBlank()) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                        )
+                    }
+                    if (isOwner) {
+                        HorizontalDivider(
+                            color = MaterialTheme.reteColors.subtleDivider,
+                            thickness = 0.5.dp,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                enabled = !isBusy,
+                                onClick = {
+                                    groupAvatarPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.height(34.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PhotoCamera,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("更换头像", style = MaterialTheme.typography.labelMedium)
+                            }
+                            if (!groupDetail.avatarHash.isNullOrBlank()) {
+                                OutlinedButton(
+                                    enabled = !isBusy,
+                                    onClick = {
+                                        isBusy = true
+                                        scope.launch {
+                                            ReteEngineHolder.updateGroupProfile(
+                                                groupId = groupDetail.groupId,
+                                                clearAvatar = true,
+                                            ).onSuccess { updated ->
+                                                onGroupUpdated(updated)
+                                                Toast.makeText(context, "已清除群头像", Toast.LENGTH_SHORT).show()
+                                            }.onFailure { err ->
+                                                Toast.makeText(
+                                                    context,
+                                                    ErrorHumanizer.humanize(err, "清除群头像失败"),
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            }
+                                            isBusy = false
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("清除头像", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                            Spacer(modifier = Modifier.weight(1f))
+                            TextButton(
+                                enabled = !isBusy,
+                                onClick = { showEditProfileDialog = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(34.dp),
+                            ) {
+                                Text("编辑资料", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
                     }
                 }
             }
@@ -428,53 +566,74 @@ internal fun GroupInfoSheet(
         }
     }
 
-    if (showRenameDialog) {
+    if (showEditProfileDialog) {
         var nameInput by remember(groupDetail.title) { mutableStateOf(groupDetail.title) }
+        var descInput by remember(groupDetail.description) { mutableStateOf(groupDetail.description) }
+        val trimmedName = nameInput.trim()
+        val trimmedDesc = descInput.trim()
+        val nameBytes = trimmedName.toByteArray(Charsets.UTF_8).size
+        val descBytes = trimmedDesc.toByteArray(Charsets.UTF_8).size
+        val isValid = trimmedName.isNotEmpty() && nameBytes <= 64 && descBytes <= 512
         AlertDialog(
-            onDismissRequest = { if (!isBusy) showRenameDialog = false },
-            title = { Text("修改群名称") },
+            onDismissRequest = { if (!isBusy) showEditProfileDialog = false },
+            title = { Text("编辑群资料") },
             text = {
-                OutlinedTextField(
-                    value = nameInput,
-                    onValueChange = { nameInput = it.take(48) },
-                    enabled = !isBusy,
-                    label = { Text("新群名称") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = { nameInput = it },
+                        enabled = !isBusy,
+                        label = { Text("群名称（$nameBytes/64 字节）") },
+                        isError = trimmedName.isEmpty() || nameBytes > 64,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = descInput,
+                        onValueChange = { descInput = it },
+                        enabled = !isBusy,
+                        label = { Text("群描述（$descBytes/512 字节）") },
+                        isError = descBytes > 512,
+                        minLines = 3,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             },
             confirmButton = {
                 Button(
-                    enabled = !isBusy && nameInput.isNotBlank(),
+                    enabled = !isBusy && isValid,
                     onClick = {
-                        val trimmed = nameInput.trim()
-                        if (trimmed == groupDetail.title) {
-                            showRenameDialog = false
+                        val nameChanged = trimmedName != groupDetail.title
+                        val descChanged = trimmedDesc != groupDetail.description
+                        if (!nameChanged && !descChanged) {
+                            showEditProfileDialog = false
                             return@Button
                         }
                         isBusy = true
                         scope.launch {
-                            ReteEngineHolder.updateGroupMembers(
+                            ReteEngineHolder.updateGroupProfile(
                                 groupId = groupDetail.groupId,
-                                newName = trimmed,
+                                name = if (nameChanged) trimmedName else null,
+                                description = if (descChanged) trimmedDesc else null,
                             ).onSuccess { updated ->
                                 onGroupUpdated(updated)
-                                Toast.makeText(context, "群名称已更新", Toast.LENGTH_SHORT).show()
-                                showRenameDialog = false
+                                Toast.makeText(context, "群资料已更新并同步", Toast.LENGTH_SHORT).show()
+                                showEditProfileDialog = false
                             }.onFailure { err ->
                                 Toast.makeText(
                                     context,
-                                    ErrorHumanizer.humanize(err, "修改群名称失败"),
+                                    ErrorHumanizer.humanize(err, "更新群资料失败"),
                                     Toast.LENGTH_SHORT,
                                 ).show()
                             }
                             isBusy = false
                         }
                     },
-                ) { Text(if (isBusy) "保存中…" else "确认修改") }
+                ) { Text(if (isBusy) "保存中…" else "保存资料") }
             },
             dismissButton = {
-                TextButton(enabled = !isBusy, onClick = { showRenameDialog = false }) { Text("取消") }
+                TextButton(enabled = !isBusy, onClick = { showEditProfileDialog = false }) { Text("取消") }
             },
         )
     }

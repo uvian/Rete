@@ -302,6 +302,10 @@ pub struct GroupRecord {
     pub announcement: String,
     pub announcement_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
+    #[serde(default)]
+    pub description: String,
 }
 
 /// Group membership record (`group_members` table).

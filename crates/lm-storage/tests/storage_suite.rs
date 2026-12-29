@@ -537,6 +537,8 @@ async fn group_announcements_and_read_unread_member_receipts() {
         announcement: "本周五下午两点三楼会议室评审".into(),
         announcement_at: 1_700_000_100_000,
         updated_at: 1_700_000_100_000,
+        avatar_hash: None,
+        description: String::new(),
     };
     let members = vec![
         GroupMemberRecord {
@@ -1417,6 +1419,8 @@ async fn extended_limes_config_and_search_media_jump_queries() {
                 announcement: "本周五下午评审控规总图".to_string(),
                 announcement_at: 1_766_000_000_000,
                 updated_at: 1_766_000_000_000,
+                avatar_hash: None,
+                description: String::new(),
             },
             vec![],
         )
@@ -1845,7 +1849,7 @@ async fn schema_v1_to_v2_lossless_upgrade_with_auto_backup_and_v1_backup_merge()
         })
         .expect("v3 version");
     assert_eq!(ver, LATEST_SCHEMA_VERSION);
-    assert_eq!(ver, 6);
+    assert_eq!(ver, 7);
 
     let msgs = upgraded
         .list_messages("dm:u_alice".into(), None, 50)
@@ -2962,7 +2966,7 @@ async fn schema_v2_to_v3_upgrade_backup_and_has_remote_copy_mappings() {
             )
         })
         .expect("cur version");
-    assert_eq!(cur_ver, 6);
+    assert_eq!(cur_ver, 7);
     assert_eq!(cur_ver, LATEST_SCHEMA_VERSION);
 
     let send_before = upgraded
@@ -3204,7 +3208,7 @@ async fn schema_v3_to_v4_migration_and_sort_ts_ordering() {
             Ok((ver, idx_count == 1))
         })
         .expect("verify schema v4");
-    assert_eq!(ver, 6);
+    assert_eq!(ver, 7);
     assert_eq!(ver, LATEST_SCHEMA_VERSION);
     assert!(has_sort_idx, "idx_msg_conv_sort index must exist");
 
@@ -3457,7 +3461,7 @@ async fn schema_v4_to_v5_hidden_conversations_auto_unhide_and_clear_keeps_group(
             )
         })
         .expect("read schema version");
-    assert_eq!(ver, 6);
+    assert_eq!(ver, 7);
     assert_eq!(ver, LATEST_SCHEMA_VERSION);
 
     let conv_initial = storage
@@ -3776,9 +3780,147 @@ async fn schema_v6_migration_is_idempotent_with_preexisting_column() {
             )
         })
         .expect("read version");
-    assert_eq!(ver, 6);
     assert_eq!(ver, LATEST_SCHEMA_VERSION);
     assert!(storage.layout().burn_media_dir().is_dir());
+}
+
+#[tokio::test]
+async fn schema_v6_to_v7_migration_backup_and_group_profile_search() {
+    let tmp = TestDir::new("schema-v6-to-v7");
+    let db_path = tmp.path().join("limes.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw v6 db");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            );",
+        )
+        .expect("create schema_migrations");
+        for &(ver, sql) in lm_storage::MIGRATIONS {
+            if ver <= 6 {
+                conn.execute_batch(sql).expect("apply v1..v6");
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 1000)",
+                    rusqlite::params![ver],
+                )
+                .expect("record ver");
+            }
+        }
+        conn.execute(
+            "INSERT INTO conversations (conv_id, conv_type, title, is_pinned, is_muted, unread_count, last_msg_id, last_msg_at, is_hidden)
+             VALUES ('grp:legacy_g1', 'group', '旧版项目群', 0, 0, 0, NULL, 1000, 0)",
+            [],
+        )
+        .expect("seed conv");
+        conn.execute(
+            "INSERT INTO groups (group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at)
+             VALUES ('legacy_g1', 'grp:legacy_g1', 'owner_1', 2, '旧公告', 1000, 1000)",
+            [],
+        )
+        .expect("seed group");
+    }
+
+    let storage = Storage::open(tmp.path()).expect("upgrade v6 -> v7");
+    assert!(
+        lm_storage::pre_migration_backup_path(&db_path, 6).is_file(),
+        "automatic limes.db.v6.bak backup must be created"
+    );
+    let ver: i64 = storage
+        .db()
+        .with_reader(|conn| {
+            Ok(
+                conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .expect("read schema version");
+    assert_eq!(ver, 7);
+    assert_eq!(ver, LATEST_SCHEMA_VERSION);
+
+    let migrated = storage
+        .get_group("legacy_g1".into())
+        .await
+        .expect("get group")
+        .expect("group exists");
+    assert_eq!(migrated.avatar_hash, None);
+    assert_eq!(migrated.description, "");
+    assert_eq!(migrated.announcement, "旧公告");
+
+    let avatar_hex = "a".repeat(64);
+    let updated = storage
+        .update_group_profile(
+            "legacy_g1".into(),
+            "grp:legacy_g1".into(),
+            "新版总图评审群".into(),
+            "负责地下室结构施工图协同审校".into(),
+            Some(avatar_hex.clone()),
+            3,
+            2000,
+        )
+        .await
+        .expect("update_group_profile")
+        .expect("group returned");
+    assert_eq!(updated.member_version, 3);
+    assert_eq!(updated.avatar_hash.as_deref(), Some(avatar_hex.as_str()));
+    assert_eq!(updated.description, "负责地下室结构施工图协同审校");
+
+    let conv = storage
+        .get_conversation("grp:legacy_g1".into())
+        .await
+        .expect("get conv")
+        .expect("conv exists");
+    assert_eq!(conv.title, "新版总图评审群");
+
+    let hits = storage
+        .search_groups("施工图协同".into(), 10)
+        .await
+        .expect("search by description");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0.group_id, "legacy_g1");
+    assert_eq!(hits[0].1, "新版总图评审群");
+}
+
+#[tokio::test]
+async fn schema_v7_migration_is_idempotent_with_preexisting_columns() {
+    let tmp = TestDir::new("schema-v7-idempotent");
+    let db_path = tmp.path().join("limes.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw db");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            );",
+        )
+        .expect("create schema_migrations");
+        for &(ver, sql) in lm_storage::MIGRATIONS {
+            if ver <= 6 {
+                conn.execute_batch(sql).expect("apply v1..v6");
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 1000)",
+                    rusqlite::params![ver],
+                )
+                .expect("record ver");
+            }
+        }
+        conn.execute_batch("ALTER TABLE groups ADD COLUMN avatar_hash TEXT;")
+            .expect("pre-add avatar_hash");
+    }
+
+    let storage = Storage::open(tmp.path()).expect("upgrade idempotently to v7");
+    let ver: i64 = storage
+        .db()
+        .with_reader(|conn| {
+            Ok(
+                conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .expect("read version");
+    assert_eq!(ver, LATEST_SCHEMA_VERSION);
 }
 
 #[tokio::test]
@@ -4884,6 +5026,8 @@ async fn session19_count_group_read_receipts_filters_sender_outsiders_and_batche
                 announcement: String::new(),
                 announcement_at: 0,
                 updated_at: base_ts,
+                avatar_hash: None,
+                description: String::new(),
             },
             vec![
                 GroupMemberRecord {

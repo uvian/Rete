@@ -1175,9 +1175,12 @@ fun ChatScreen(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             ChatTopBar(
+                convId = convId,
                 headerTitle = headerTitle,
                 isSelfChat = isSelfChat,
                 isGroup = isGroup,
+                groupAvatarHash = groupDetail?.avatarHash ?: uiState.conversations.firstOrNull { it.convId == convId }?.avatarHash,
+                groupDescription = groupDetail?.description.orEmpty(),
                 groupMemberCount = groupDetail?.memberUserIds?.size,
                 groupDetailLoaded = groupDetail != null,
                 activePeer = activePeer,

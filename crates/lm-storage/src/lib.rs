@@ -364,6 +364,28 @@ impl Storage {
             .await
     }
 
+    pub async fn upsert_group_with_members_monotonic(
+        &self,
+        group: GroupRecord,
+        members: Vec<GroupMemberRecord>,
+        conv_title: Option<String>,
+        preserve_v2_profile: bool,
+        allow_equal_version_ts: bool,
+    ) -> Result<Option<GroupRecord>, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::upsert_group_with_members_monotonic(
+                    conn,
+                    &group,
+                    &members,
+                    conv_title.as_deref(),
+                    preserve_v2_profile,
+                    allow_equal_version_ts,
+                )
+            })
+            .await
+    }
+
     pub async fn get_group(&self, group_id: String) -> Result<Option<GroupRecord>, StorageError> {
         self.db
             .with_reader_async(move |conn| repo::get_group(conn, &group_id))
@@ -416,6 +438,33 @@ impl Storage {
                     &group_id,
                     &announcement,
                     announcement_at,
+                    updated_at,
+                )
+            })
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_group_profile(
+        &self,
+        group_id: String,
+        conv_id: String,
+        title: String,
+        description: String,
+        avatar_hash: Option<String>,
+        member_version: i64,
+        updated_at: i64,
+    ) -> Result<Option<GroupRecord>, StorageError> {
+        self.db
+            .with_writer_async(move |conn| {
+                repo::update_group_profile(
+                    conn,
+                    &group_id,
+                    &conv_id,
+                    &title,
+                    &description,
+                    avatar_hash.as_deref(),
+                    member_version,
                     updated_at,
                 )
             })

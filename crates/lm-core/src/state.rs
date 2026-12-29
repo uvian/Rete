@@ -11,8 +11,8 @@ use lm_net::{DirectNetNode, FileOfferDecision, TransferStopToken};
 use lm_proto::{
     CAP_MULTI_DEVICE_FILE_POLICY, CAP_MULTI_DEVICE_FILE_PULL, CAP_PRIMARY_DEVICE, CardAction,
     CardActionKind, ChatMessage, ClockSourceKind, ControlFrame, DeviceCert, DeviceId, DeviceType,
-    FileTransferClaimSync, FileTransferMetaItem, FileTransferMetaSync, GroupMetaSync, HashBytes,
-    MAX_CARD_TEXT_CHARS, MAX_CHUNK_SIZE, MAX_FILE_TRANSFER_META_ITEMS,
+    FileTransferClaimSync, FileTransferMetaItem, FileTransferMetaSync, GroupMetaSync,
+    GroupMetaSyncV2, HashBytes, MAX_CARD_TEXT_CHARS, MAX_CHUNK_SIZE, MAX_FILE_TRANSFER_META_ITEMS,
     MAX_MULTI_DEVICE_POLICY_ENTRIES, MAX_POLL_OPTIONS, MessageKind, MessageReaction,
     MultiDeviceFileMode, MultiDeviceFilePolicySync, PresenceStatus, ProfileSync, PublicKeyBytes,
     ReadReceipt, SyncBatch, SyncScope, UserId, has_capability,
@@ -155,6 +155,8 @@ pub struct SharedCoreState {
     pub verified_device_to_user: RwLock<HashMap<DeviceId, UserId>>,
     pub peer_user_pks: RwLock<HashMap<UserId, PublicKeyBytes>>,
     pub group_meta_cache: RwLock<HashMap<String, GroupMetaSync>>,
+    /// Cached `GroupMetaSyncV2` snapshots (always stored without `avatar_bytes`).
+    pub group_meta_v2_cache: RwLock<HashMap<String, GroupMetaSyncV2>>,
     pub active_pairing: Mutex<Option<ActivePairingSession>>,
     pub nudge_sent_cooldown: Mutex<HashMap<UserId, Instant>>,
     pub nudge_recv_cooldown: Mutex<HashMap<UserId, Instant>>,
@@ -3310,16 +3312,21 @@ pub fn msg_type_to_kind(mt: MessageType) -> MessageKind {
 
 /// Detects common image MIME types from raw magic bytes (used for avatar CAS storage).
 pub fn detect_avatar_mime(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "image/png"
+    detect_strict_image_mime(bytes).unwrap_or("image/png")
+}
+
+/// Strictly checks image magic bytes (PNG, WebP, JPEG, GIF) without falling back to a default MIME.
+pub fn detect_strict_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "image/webp"
+        Some("image/webp")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "image/jpeg"
-    } else if bytes.starts_with(b"GIF8") {
-        "image/gif"
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
     } else {
-        "image/png"
+        None
     }
 }
 

@@ -11,6 +11,7 @@ import { RotateCcw, Upload, X, ZoomIn, ZoomOut } from "lucide-react";
 
 interface AvatarCropModalProps {
   displayName: string;
+  title?: string;
   onConfirm: (bytes: number[], previewDataUrl: string) => Promise<void>;
   onClose: () => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
@@ -49,6 +50,7 @@ function blobToDataUrl(blob: Blob): Promise<string> {
  */
 export function AvatarCropModal({
   displayName,
+  title = "更换个人头像",
   onConfirm,
   onClose,
   onNotify,
@@ -239,7 +241,7 @@ export function AvatarCropModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="更换头像"
+        aria-label={title}
         className="w-full max-w-md overflow-hidden rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -254,7 +256,7 @@ export function AvatarCropModal({
         {/* Header */}
         <div className="flex h-12 items-center justify-between border-b border-[var(--lm-border)] px-4">
           <h2 className="text-sm font-semibold text-[var(--lm-text-primary)]">
-            更换个人头像
+            {title}
           </h2>
           <button
             type="button"

@@ -121,6 +121,8 @@ pub async fn global_search(
                 group_id: g.group_id,
                 conv_id: g.conv_id,
                 title,
+                description: g.description,
+                avatar_hash: g.avatar_hash,
                 announcement: g.announcement,
             })
             .collect()

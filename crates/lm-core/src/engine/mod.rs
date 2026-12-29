@@ -14,6 +14,7 @@ pub(crate) use files::{
     SendStopGuard, cancel_and_cleanup_transfers_for_conv, cancel_and_cleanup_transfers_for_message,
     request_incoming_file_auto, run_outbound_send_job_with_token,
 };
+pub(crate) use groups::build_signed_group_meta_v2_from_storage;
 pub(crate) use sync_and_presence::pull_peer_profile_inner;
 
 use files::run_outbound_send_job;
@@ -40,13 +41,15 @@ use lm_net::{
 };
 use lm_proto::{
     BurnRevealSync, CAP_ALLOW_RELAY, CAP_BURN_MESSAGE, CAP_COLLAB_CARDS, CAP_DEFAULT_ANDROID,
-    CAP_DEFAULT_DESKTOP, CAP_INTERACTIVE_RAFFLE, CAP_NUDGE, CAP_ON_DEMAND_FILE_PULL,
-    CAP_PRIMARY_DEVICE, CAP_REACTIONS, CAP_SHARE_ACTIVE, CAP_SHARE_CABINET, CAP_SIGNED_UPDATE,
-    CAP_UPDATE_SEEDER, CardAction, CardActionKind, ChatMessage, ClipboardPayload, ClipboardSync,
-    ClockSourceKind, ControlFrame, DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceCert, DeviceId,
-    DeviceRevocation, DeviceType, EphemeralFrame, FilePullRequest, FilePullResponse,
-    FileRejectReason, FileTransferClaimSync, FileTransferMetaItem, GroupAnnouncement,
-    GroupMetaSync, MAX_MULTI_DEVICE_POLICY_ENTRIES, MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS,
+    CAP_DEFAULT_DESKTOP, CAP_GROUP_PROFILE, CAP_INTERACTIVE_RAFFLE, CAP_NUDGE,
+    CAP_ON_DEMAND_FILE_PULL, CAP_PRIMARY_DEVICE, CAP_REACTIONS, CAP_SHARE_ACTIVE,
+    CAP_SHARE_CABINET, CAP_SIGNED_UPDATE, CAP_UPDATE_SEEDER, CardAction, CardActionKind,
+    ChatMessage, ClipboardPayload, ClipboardSync, ClockSourceKind, ControlFrame,
+    DEFAULT_CHUNK_SIZE, DeliveryAck, DeviceCert, DeviceId, DeviceRevocation, DeviceType,
+    EphemeralFrame, FilePullRequest, FilePullResponse, FileRejectReason, FileTransferClaimSync,
+    FileTransferMetaItem, GroupAnnouncement, GroupMetaSync, GroupMetaSyncV2,
+    MAX_GROUP_AVATAR_BYTES, MAX_GROUP_DESCRIPTION_BYTES, MAX_GROUP_NAME_BYTES,
+    MAX_MULTI_DEVICE_POLICY_ENTRIES, MAX_NUDGE_MESSAGE_CHARS, MAX_POLL_OPTIONS,
     MAX_RAFFLE_PARTICIPANTS, MAX_REACTION_EMOJI_BYTES, MAX_SHARE_CABINETS_PER_NODE, MessageKind,
     MessageReaction, MessageRecall, MultiDeviceFileMode, NudgeAck, NudgeFrame, PROTO_VERSION,
     PairingQrPayload, PairingRequest, PairingResponse, PresenceStatus, ProfileRequest, ProfileSync,
@@ -112,9 +115,9 @@ use crate::state::{
     AckNoticeExtra, ActivePairingSession, CardWireEnvelope, GroupFileEntryMeta, GroupFileExtra,
     LocalProfileState, MAX_GROUP_FILE_ENTRIES, MAX_STICKER_BYTES, MentionsExtra, PollCardExtra,
     PollMode, PollOptionItem, QueuedSendJob, SharedCoreState, StickerExtra, StickerWireEnvelope,
-    build_file_transfer_meta_item, detect_avatar_mime, device_type_to_kind, encode_base64,
-    is_device_auto_receive_enabled, is_image_file_name, is_system_transfer_msg_id,
-    merge_card_action_into_extra, normalize_multi_device_policy,
+    build_file_transfer_meta_item, detect_avatar_mime, detect_strict_image_mime,
+    device_type_to_kind, encode_base64, is_device_auto_receive_enabled, is_image_file_name,
+    is_system_transfer_msg_id, merge_card_action_into_extra, normalize_multi_device_policy,
     push_file_transfer_claim_to_own_devices, push_file_transfer_meta_to_own_devices,
     push_file_transfer_meta_to_own_devices_except, push_multi_device_file_policy_to_device,
     push_multi_device_file_policy_to_own_devices,
@@ -338,6 +341,7 @@ impl LimesCore {
             verified_device_to_user: RwLock::new(HashMap::new()),
             peer_user_pks: RwLock::new(HashMap::new()),
             group_meta_cache: RwLock::new(HashMap::new()),
+            group_meta_v2_cache: RwLock::new(HashMap::new()),
             active_pairing: Mutex::new(None),
             nudge_sent_cooldown: Mutex::new(HashMap::new()),
             nudge_recv_cooldown: Mutex::new(HashMap::new()),
@@ -1326,13 +1330,14 @@ pub(super) fn on_peer_device_online(
         });
     }
 
-    // 3. Same-account device came online -> trigger automatic incremental history, profile & policy sync!
+    // 3. Same-account device came online -> trigger automatic incremental history, profile, group meta & policy sync!
     if peer_uid == state.local_user_id() && peer_did != state.local_device_id() {
         let st = Arc::clone(state);
         tokio::spawn(async move {
             let _ = pull_peer_profile_inner(&st, peer_did, false).await;
             let _ = sync_with_own_device_inner(&st, peer_did).await;
-            push_multi_device_file_policy_to_device(st, peer_did).await;
+            push_multi_device_file_policy_to_device(st.clone(), peer_did).await;
+            push_known_groups_to_device(&st, peer_uid, peer_did).await;
         });
         return;
     }
@@ -1340,11 +1345,9 @@ pub(super) fn on_peer_device_online(
     // 4. Colleague came online -> push any cached group meta & catch up shared groups!
     let st = Arc::clone(state);
     tokio::spawn(async move {
+        push_known_groups_to_device(&st, peer_uid, peer_did).await;
         let peer_uid_hex = id_to_hex(&peer_uid);
         let Ok(groups) = st.storage.list_groups().await else {
-            return;
-        };
-        let Ok(net) = st.net() else {
             return;
         };
         for group in groups {
@@ -1354,21 +1357,86 @@ pub(super) fn on_peer_device_online(
             if !members.iter().any(|m| m.user_id == peer_uid_hex) {
                 continue;
             }
-            // If we hold signed GroupMetaSync, push it so rejoining peers stay consistent.
-            let cached_meta = st
-                .group_meta_cache
-                .read()
-                .ok()
-                .and_then(|c| c.get(&group.group_id).cloned());
-            if let Some(meta) = cached_meta {
-                let _ = net
-                    .send_control_frame_to_peer(peer_did, ControlFrame::GroupMetaSync(meta), false)
-                    .await;
-            }
             // Catch up any messages we missed while offline!
             let _ = sync_group_from_device_inner(&st, &group.group_id, peer_did).await;
         }
     });
+}
+
+async fn push_known_groups_to_device(
+    state: &Arc<SharedCoreState>,
+    peer_uid: UserId,
+    peer_did: DeviceId,
+) {
+    let Ok(net) = state.net() else {
+        return;
+    };
+    let Ok(groups) = state.storage.list_groups().await else {
+        return;
+    };
+    let local_uid = state.local_user_id();
+    let is_same_account = peer_uid == local_uid;
+    let peer_uid_hex = id_to_hex(&peer_uid);
+    let peer_cap_v2 = net
+        .get_peer(&peer_did)
+        .map(|p| has_capability(p.capability_flags, CAP_GROUP_PROFILE));
+
+    for group in groups {
+        if !is_same_account {
+            let Ok(members) = state
+                .storage
+                .list_group_members(group.group_id.clone())
+                .await
+            else {
+                continue;
+            };
+            if !members.iter().any(|m| m.user_id == peer_uid_hex) {
+                continue;
+            }
+        }
+
+        let cached_v2 = state
+            .group_meta_v2_cache
+            .read()
+            .ok()
+            .and_then(|c| c.get(&group.group_id).cloned());
+        let meta_v2 = match cached_v2 {
+            Some(m) => Some(m),
+            None if group.owner_uid == id_to_hex(&local_uid) => {
+                groups::build_signed_group_meta_v2_from_storage(state, &group.group_id, false).await
+            }
+            None => None,
+        };
+        let cached_v1 = state
+            .group_meta_cache
+            .read()
+            .ok()
+            .and_then(|c| c.get(&group.group_id).cloned());
+
+        if let Some(v2) = meta_v2
+            && peer_cap_v2 != Some(false)
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(2500),
+                net.send_control_frame_to_peer_if_capable(
+                    peer_did,
+                    CAP_GROUP_PROFILE,
+                    ControlFrame::GroupMetaSyncV2(Box::new(v2)),
+                    false,
+                ),
+            )
+            .await;
+        }
+        if peer_cap_v2 != Some(true)
+            && let Some(v1) = cached_v1
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(2500),
+                net.send_control_frame_to_peer(peer_did, ControlFrame::GroupMetaSync(v1), false),
+            )
+            .await;
+        }
+    }
 }
 
 pub(super) fn spawn_outbox_worker(

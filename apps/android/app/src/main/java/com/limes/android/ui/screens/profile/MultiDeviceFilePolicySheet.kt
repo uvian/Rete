@@ -155,7 +155,7 @@ internal fun MultiDeviceFilePolicySheet(
                                         .size(18.dp),
                                 )
                                 Text(
-                                    text = "当前仅绑定 ${activeDevices.size} 台设备，文件默认点对点直发；绑定 3 台及以上设备后可配置主设备与接收方式",
+                                    text = "当前仅绑定 ${activeDevices.size} 台设备，文件默认点对点直发；绑定 3 台及以上设备后可配置默认接收主设备与接收方式",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -186,7 +186,7 @@ internal fun MultiDeviceFilePolicySheet(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             listOf(
-                                FfiMultiDeviceFileMode.PRIMARY_DEVICE to "默认主设备接收",
+                                FfiMultiDeviceFileMode.PRIMARY_DEVICE to "默认接收主设备",
                                 FfiMultiDeviceFileMode.ASK_ALL to "所有设备均询问接收",
                             ).forEach { (mode, label) ->
                                 val selected = currentMode == mode
@@ -248,17 +248,24 @@ internal fun MultiDeviceFilePolicySheet(
                         }
                     } else {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "默认接收主设备",
+                                        style = MaterialTheme.typography.titleSmall,
+                                    )
+                                    Text(
+                                        text = "默认首个加入的桌面端",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                                 Text(
-                                    text = "主设备",
-                                    style = MaterialTheme.typography.titleSmall,
-                                )
-                                Text(
-                                    text = "默认首个加入的桌面端",
+                                    text = "仅决定文件默认落盘设备，任意已配对设备均可建群与聊天",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -393,7 +400,7 @@ internal fun MultiDeviceFilePolicySheet(
                                                 color = MaterialTheme.colorScheme.primaryContainer,
                                             ) {
                                                 Text(
-                                                    text = "主设备",
+                                                    text = "默认接收主设备",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.reteColors.brandText,
                                                     fontWeight = FontWeight.Medium,

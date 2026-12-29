@@ -125,7 +125,9 @@ pub fn humanize_core_error(err: &CoreError) -> String {
                 humanize_error_msg(detail)
             }
         }
-        CoreError::NotPrimaryDevice => "当前为辅助设备，此操作需在主设备上执行".to_string(),
+        CoreError::NotPrimaryDevice => {
+            "此安全操作需在持有主身份密钥的设备（初始电脑）上执行".to_string()
+        }
         CoreError::PeerBlocked => "已本地屏蔽该联系人，解除屏蔽后再试".to_string(),
         CoreError::PeerOffline => "对方当前不在线，无法立即发送".to_string(),
         CoreError::NudgeRateLimited { retry_after_secs } => {
@@ -176,7 +178,7 @@ pub fn humanize_error_msg(raw: impl std::fmt::Display) -> String {
         return "提醒发送过于频繁，请稍后再试".to_string();
     }
     if lower.contains("not primary") || lower.contains("primary account master key") {
-        return "当前为辅助设备，此操作需在主设备上执行".to_string();
+        return "此安全操作需在持有主身份密钥的设备（初始电脑）上执行".to_string();
     }
     if lower.contains("group owner") {
         return "仅群主可执行此操作".to_string();

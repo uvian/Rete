@@ -12,10 +12,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -44,6 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.limes.android.ffi.FfiPeerInfo
 import com.limes.android.ffi.FfiRouteKind
+import com.limes.android.ui.components.AvatarBadge
 import com.limes.android.ui.components.RouteChip
 import com.limes.android.ui.components.presenceLabel
 import com.limes.android.ui.screens.UnreadMentionTarget
@@ -57,9 +60,12 @@ import com.limes.android.ui.theme.reteColors
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChatTopBar(
+    convId: String,
     headerTitle: String,
     isSelfChat: Boolean,
     isGroup: Boolean,
+    groupAvatarHash: String? = null,
+    groupDescription: String = "",
     groupMemberCount: Int?,
     groupDetailLoaded: Boolean,
     activePeer: FfiPeerInfo?,
@@ -83,39 +89,61 @@ internal fun ChatTopBar(
                 }
             },
             title = {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    if (isGroup) {
+                        AvatarBadge(
+                            name = headerTitle,
+                            seed = convId,
+                            size = 34.dp,
+                            isGroup = true,
+                            avatarHash = groupAvatarHash,
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = headerTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (activePeer != null && activePeer.routeKind != FfiRouteKind.OFFLINE) {
+                                RouteChip(routeKind = activePeer.routeKind)
+                            }
+                        }
+                        val subtitle = when {
+                            isSelfChat -> "同账号设备间离线直传"
+                            isGroup -> {
+                                val countLabel = groupMemberCount?.let { "$it 位成员" } ?: "群聊"
+                                val cleanDesc = groupDescription.trim()
+                                if (cleanDesc.isNotEmpty()) "$countLabel · $cleanDesc" else countLabel
+                            }
+                            activePeer != null -> {
+                                val st = presenceLabel(activePeer.isOnline, activePeer.presence)
+                                val sig = activePeer.statusText.takeIf { it.isNotBlank() }
+                                if (sig != null) "$st · $sig" else st
+                            }
+                            else -> "局域网会话"
+                        }
                         Text(
-                            text = headerTitle,
-                            style = MaterialTheme.typography.titleMedium,
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
                         )
-                        if (activePeer != null && activePeer.routeKind != FfiRouteKind.OFFLINE) {
-                            RouteChip(routeKind = activePeer.routeKind)
-                        }
                     }
-                    val subtitle = when {
-                        isSelfChat -> "同账号设备间离线直传"
-                        isGroup -> groupMemberCount?.let { "$it 位成员" } ?: "群聊"
-                        activePeer != null -> {
-                            val st = presenceLabel(activePeer.isOnline, activePeer.presence)
-                            val sig = activePeer.statusText.takeIf { it.isNotBlank() }
-                            if (sig != null) "$st · $sig" else st
-                        }
-                        else -> "局域网会话"
-                    }
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
             },
             actions = {

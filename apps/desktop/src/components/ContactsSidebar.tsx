@@ -78,6 +78,7 @@ export function ContactsSidebar({
         if (!q) return true;
         return (
           g.name.toLowerCase().includes(q) ||
+          g.description.toLowerCase().includes(q) ||
           g.announcement.toLowerCase().includes(q)
         );
       })
@@ -317,6 +318,7 @@ export function ContactsSidebar({
                       >
                         <Avatar
                           name={group.name}
+                          avatarHash={group.avatar_hash}
                           size="md"
                           variant="group"
                         />
@@ -340,11 +342,13 @@ export function ContactsSidebar({
                               </span>
                             ) : null}
                             <span className="min-w-0 flex-1 truncate">
-                              {group.announcement
-                                ? group.announcement
-                                : !isOwner && ownerName
-                                  ? `群主：${ownerName}`
-                                  : "点击打开群聊"}
+                              {group.description
+                                ? group.description
+                                : group.announcement
+                                  ? group.announcement
+                                  : !isOwner && ownerName
+                                    ? `群主：${ownerName}`
+                                    : "点击打开群聊"}
                             </span>
                           </div>
                         </div>

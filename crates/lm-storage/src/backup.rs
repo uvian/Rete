@@ -600,9 +600,11 @@ pub fn merge_backup_sync(
 
             let merged_groups = tx.execute(
                 "INSERT OR IGNORE INTO main.groups (
-                    group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at
+                    group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at,
+                    avatar_hash, description
                  )
-                 SELECT group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at
+                 SELECT group_id, conv_id, owner_uid, member_version, announcement, announcement_at, updated_at,
+                        avatar_hash, description
                  FROM src.groups",
                 [],
             )?;

@@ -151,7 +151,7 @@ export function App() {
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [groupManageState, setGroupManageState] = useState<{
     groupId: string;
-    tab: "announcement" | "members";
+    tab: "profile" | "announcement" | "members";
   } | null>(null);
   const [forwardMsg, setForwardMsg] = useState<MessageDto | null>(null);
   const [searchModalState, setSearchModalState] = useState<{
@@ -1223,6 +1223,7 @@ export function App() {
         onSaveAvatar={convData.handleSaveAvatar}
         onCloseAvatarCrop={() => setAvatarCropOpen(false)}
         avatarPreviewTarget={avatarPreviewTarget}
+        onPreviewAvatar={setAvatarPreviewTarget}
         onCloseAvatarPreview={() => setAvatarPreviewTarget(null)}
         workbenchOcrTarget={workbenchOcrTarget}
         onCloseOcrTarget={() => setWorkbenchOcrTarget(null)}

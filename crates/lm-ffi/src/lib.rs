@@ -627,6 +627,14 @@ impl ReteMobileEngine {
         self.block_on(async move {
             let self_uid_hex = id_to_hex(&core.user_id());
             let list = core.storage().list_conversations().await?;
+            let group_avatar_by_conv: HashMap<String, Option<String>> = core
+                .storage()
+                .list_groups()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|g| (g.conv_id, g.avatar_hash))
+                .collect();
             let last_msg_ids: Vec<String> = list
                 .iter()
                 .filter_map(|conv| conv.last_msg_id.clone())
@@ -642,7 +650,9 @@ impl ReteMobileEngine {
                     .map(summarize_message_preview);
                 let unread_mention_type =
                     compute_unread_mention_type(&core, &conv, &self_uid_hex).await;
+                let avatar_hash = group_avatar_by_conv.get(&conv.conv_id).cloned().flatten();
                 let mut item: FfiConversation = conv.into();
+                item.avatar_hash = avatar_hash;
                 item.last_msg_preview = preview;
                 item.unread_mention_type = unread_mention_type;
                 out.push(item);
@@ -954,6 +964,49 @@ impl ReteMobileEngine {
                 .await?
                 .ok_or_else(|| FfiError::Internal {
                     msg: "group updated but failed to reload detail".to_string(),
+                })
+        })
+    }
+
+    pub fn update_group_profile(
+        &self,
+        group_id: String,
+        name: Option<String>,
+        description: Option<String>,
+        avatar_bytes: Option<Vec<u8>>,
+        clear_avatar: bool,
+    ) -> Result<FfiGroupDetail, FfiError> {
+        let clean_gid = group_id.trim().to_string();
+        if clean_gid.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "group_id must not be empty".to_string(),
+            });
+        }
+        let avatar_payload = if clear_avatar {
+            Some(Vec::new())
+        } else if let Some(bytes) = avatar_bytes {
+            if bytes.is_empty() {
+                Some(Vec::new())
+            } else {
+                if bytes.len() > 512 * 1024 {
+                    return Err(FfiError::InvalidArgument {
+                        msg: "群头像图片超过 512 KB 限制，请重新裁剪".to_string(),
+                    });
+                }
+                Some(bytes)
+            }
+        } else {
+            None
+        };
+        let core = self.core_handle()?;
+        self.block_on(async move {
+            let _ = core
+                .update_group_profile(clean_gid.clone(), name, description, avatar_payload)
+                .await?;
+            load_group_detail(&core, &clean_gid)
+                .await?
+                .ok_or_else(|| FfiError::Internal {
+                    msg: "group profile updated but failed to reload detail".to_string(),
                 })
         })
     }
@@ -2421,6 +2474,8 @@ async fn load_group_detail(
         group_id: group.group_id,
         conv_id: group.conv_id,
         title,
+        description: group.description,
+        avatar_hash: group.avatar_hash,
         owner_uid: group.owner_uid,
         member_user_ids: members,
         announcement: group.announcement,
@@ -5348,6 +5403,8 @@ mod tests {
                             announcement: String::new(),
                             announcement_at: 0,
                             updated_at: base_ts,
+                            avatar_hash: None,
+                            description: String::new(),
                         },
                         vec![
                             lm_storage::GroupMemberRecord {
@@ -5472,6 +5529,120 @@ mod tests {
             .find(|c| c.conv_id == dm_conv)
             .expect("dm conv");
         assert_eq!(dm_item.last_msg_preview.as_deref(), Some("单聊预览文本"));
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_23_group_profile_update_and_conversation_avatar() {
+        let dir = temp_data_dir("rete_ffi_session_23");
+        let engine = start_isolated_test_engine(&dir, "Session23-Test").expect("start");
+
+        let created = engine
+            .create_group("初始群名".into(), vec![])
+            .expect("create group");
+        assert_eq!(created.title, "初始群名");
+        assert_eq!(created.description, "");
+        assert_eq!(created.avatar_hash, None);
+
+        let png_bytes = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4, 5, 6, 7, 8,
+        ];
+        let updated = engine
+            .update_group_profile(
+                created.group_id.clone(),
+                Some("新群名".into()),
+                Some("群职责简介".into()),
+                Some(png_bytes.clone()),
+                false,
+            )
+            .expect("update_group_profile");
+        assert_eq!(updated.title, "新群名");
+        assert_eq!(updated.description, "群职责简介");
+        let expected_hash = updated
+            .avatar_hash
+            .clone()
+            .expect("avatar_hash must be set after upload");
+        assert_eq!(expected_hash.len(), 64);
+        let core_cas = engine.core_handle().expect("core");
+        let hash_for_cas = expected_hash.clone();
+        let stored = engine
+            .block_on(async move {
+                Ok(core_cas
+                    .storage()
+                    .get_cas_object(hash_for_cas, 1)
+                    .await?
+                    .map(|(_, b)| b))
+            })
+            .expect("read cas");
+        assert_eq!(stored, Some(png_bytes));
+
+        let convs = engine.list_conversations().expect("list_conversations");
+        let grp_conv = convs
+            .iter()
+            .find(|c| c.conv_id == created.conv_id)
+            .expect("group conv present");
+        assert_eq!(grp_conv.title, "新群名");
+        assert_eq!(
+            grp_conv.avatar_hash.as_deref(),
+            Some(expected_hash.as_str())
+        );
+
+        let cleared = engine
+            .update_group_profile(created.group_id.clone(), None, None, None, true)
+            .expect("clear avatar");
+        assert_eq!(cleared.avatar_hash, None);
+        assert_eq!(cleared.description, "群职责简介");
+        let conv_after_clear = engine
+            .list_conversations()
+            .expect("list_conversations after clear")
+            .into_iter()
+            .find(|c| c.conv_id == created.conv_id)
+            .expect("group conv after clear");
+        assert_eq!(conv_after_clear.avatar_hash, None);
+
+        // Non-owner group update must fail with NotGroupOwner wording.
+        let core = engine.core_handle().expect("core");
+        engine
+            .block_on(async move {
+                core.storage()
+                    .upsert_conversation(ConversationRecord {
+                        conv_id: "grp:foreign_s23".into(),
+                        conv_type: ConversationType::Group,
+                        title: "外部群".into(),
+                        is_pinned: false,
+                        is_muted: false,
+                        unread_count: 0,
+                        last_msg_id: None,
+                        last_msg_at: 1000,
+                        is_hidden: false,
+                    })
+                    .await?;
+                core.storage()
+                    .upsert_group_with_members(
+                        lm_storage::GroupRecord {
+                            group_id: "foreign_s23".into(),
+                            conv_id: "grp:foreign_s23".into(),
+                            owner_uid: "f".repeat(64),
+                            member_version: 1,
+                            announcement: String::new(),
+                            announcement_at: 0,
+                            updated_at: 1000,
+                            avatar_hash: None,
+                            description: String::new(),
+                        },
+                        vec![],
+                    )
+                    .await?;
+                Ok(())
+            })
+            .expect("seed foreign group");
+
+        let err = engine
+            .update_group_profile("foreign_s23".into(), Some("越权".into()), None, None, false)
+            .expect_err("non-owner must fail");
+        assert!(format!("{err}").contains("仅群主") || format!("{err}").contains("owner"));
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

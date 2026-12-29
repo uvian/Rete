@@ -292,7 +292,11 @@ export function ConversationSidebar({
                 >
                   <Avatar
                     name={conv.title}
-                    avatarHash={peer?.avatar_hash ?? null}
+                    avatarHash={
+                      conv.conv_type === "group"
+                        ? (conv.avatar_hash ?? null)
+                        : (peer?.avatar_hash ?? null)
+                    }
                     size="md"
                     variant={variant}
                     presence={peer?.presence ?? "online"}

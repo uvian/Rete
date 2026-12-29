@@ -88,6 +88,8 @@ pub(super) fn map_group(row: &Row<'_>) -> Result<GroupRecord, StorageError> {
         announcement: row.get(4)?,
         announcement_at: row.get(5)?,
         updated_at: row.get(6)?,
+        avatar_hash: row.get(7)?,
+        description: row.get(8)?,
     })
 }
 

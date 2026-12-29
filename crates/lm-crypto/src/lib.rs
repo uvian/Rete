@@ -26,7 +26,7 @@ pub use hash::{
 pub use identity::{
     DeviceKeypair, UserKeypair, verify_bridge_gossip, verify_device_cert,
     verify_device_cert_for_user, verify_device_revocation, verify_discovery_beacon, verify_ed25519,
-    verify_group_meta_sync, verify_same_account,
+    verify_group_meta_sync, verify_group_meta_sync_v2, verify_same_account,
 };
 pub use kdf::{
     BACKUP_FORMAT_VERSION, BACKUP_MAGIC, BACKUP_SALT_LEN, RECOVERY_CODE_CHARS, decrypt_backup_blob,

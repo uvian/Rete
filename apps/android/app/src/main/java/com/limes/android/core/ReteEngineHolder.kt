@@ -817,6 +817,18 @@ object ReteEngineHolder {
         detail
     }
 
+    suspend fun updateGroupProfile(
+        groupId: String,
+        name: String? = null,
+        description: String? = null,
+        avatarBytes: ByteArray? = null,
+        clearAvatar: Boolean = false,
+    ): Result<FfiGroupDetail> = ioCall {
+        val detail = it.updateGroupProfile(groupId, name, description, avatarBytes, clearAvatar)
+        refreshSnapshot()
+        detail
+    }
+
     suspend fun publishGroupAnnouncement(
         groupId: String,
         announcement: String,

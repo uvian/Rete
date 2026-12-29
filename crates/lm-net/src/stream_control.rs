@@ -368,5 +368,7 @@ fn frame_variant_name(frame: &ControlFrame) -> &'static str {
         ControlFrame::MultiDeviceFilePolicySync(_) => "MultiDeviceFilePolicySync",
         ControlFrame::FileTransferClaimSync(_) => "FileTransferClaimSync",
         ControlFrame::BurnRevealSync(_) => "BurnRevealSync",
+        ControlFrame::GroupMetaSyncV2(_) => "GroupMetaSyncV2",
+        ControlFrame::GroupAvatarRequest(_) => "GroupAvatarRequest",
     }
 }

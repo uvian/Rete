@@ -135,7 +135,7 @@ export interface ChatPaneProps {
   onDeleteMessage: (msgId: string) => Promise<void>;
   onOpenForward: (msg: MessageDto) => void;
   onOpenGroupReadStatus: (groupId: string, msgId: string) => void;
-  onOpenGroupManage: (tab: "announcement" | "members") => void;
+  onOpenGroupManage: (tab: "profile" | "announcement" | "members") => void;
   onOpenChatSearch: (initialTab?: UnifiedSearchTab) => void;
   jumpTargetMsgId?: string | null;
   isHistoryWindow?: boolean;

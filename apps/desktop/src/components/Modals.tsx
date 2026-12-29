@@ -10,6 +10,7 @@ import {
   AlertTriangle,
   AtSign,
   CalendarSearch,
+  Camera,
   Check,
   FileText,
   FileUp,
@@ -19,6 +20,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  Trash2,
   UploadCloud,
   Users,
   X,
@@ -33,6 +35,8 @@ import type {
   GroupReadStatusDto,
   PeerDto,
 } from "../types/limes";
+import { AvatarCropModal } from "./AvatarCropModal";
+import type { AvatarPreviewTarget } from "./AvatarPreviewModal";
 import { Avatar } from "./ui/Avatar";
 
 // ---------------------------------------------------------------------------
@@ -641,36 +645,96 @@ interface GroupManageModalProps {
   group: GroupDto;
   selfUserId: string;
   peers: PeerDto[];
-  initialTab?: "announcement" | "members";
+  initialTab?: "profile" | "announcement" | "members";
   onClose: () => void;
+  onPreviewAvatar?: (target: AvatarPreviewTarget) => void;
   onUpdated: () => Promise<void>;
   onMentionMember?: (userId: string, displayName: string) => void;
   onNotify: (msg: string, tone?: "info" | "error") => void;
 }
 
+const utf8Encoder = new TextEncoder();
+const MAX_GROUP_NAME_BYTES = 64;
+const MAX_GROUP_DESC_BYTES = 512;
+
 export function GroupManageModal({
   group,
   selfUserId,
   peers,
-  initialTab = "announcement",
+  initialTab = "profile",
   onClose,
+  onPreviewAvatar,
   onUpdated,
   onMentionMember,
   onNotify,
 }: GroupManageModalProps) {
-  const [tab, setTab] = useState<"announcement" | "members">(initialTab);
+  const [tab, setTab] = useState<"profile" | "announcement" | "members">(
+    initialTab,
+  );
+  const [groupName, setGroupName] = useState(group.name);
+  const [description, setDescription] = useState(group.description);
+  const [pendingAvatar, setPendingAvatar] = useState<{
+    bytes: number[];
+    previewUrl: string;
+  } | null>(null);
+  const [clearAvatarPending, setClearAvatarPending] = useState(false);
+  const [cropOpen, setCropOpen] = useState(false);
   const [announcement, setAnnouncement] = useState(group.announcement);
   const [selectedMembers, setSelectedMembers] = useState<string[]>(
     group.members.map((m) => m.user_id),
   );
   const [busy, setBusy] = useState(false);
-  useEscapeClose(true, onClose, !busy);
+  useEscapeClose(true, onClose, !busy && !cropOpen);
+
+  useEffect(() => {
+    setGroupName(group.name);
+    setDescription(group.description);
+    setPendingAvatar(null);
+    setClearAvatarPending(false);
+  }, [group.group_id, group.name, group.description, group.avatar_hash]);
 
   const isOwner = group.owner_uid === selfUserId;
   const selectablePeers = useMemo(
     () => peers.filter((p) => !p.is_self && !p.is_blocked),
     [peers],
   );
+
+  const trimmedName = groupName.trim();
+  const trimmedDesc = description.trim();
+  const nameByteLen = utf8Encoder.encode(trimmedName).length;
+  const descByteLen = utf8Encoder.encode(trimmedDesc).length;
+  const effectiveAvatarHash = clearAvatarPending ? null : group.avatar_hash;
+  const hasVisibleAvatar = Boolean(pendingAvatar || effectiveAvatarHash);
+  const profileDirty =
+    trimmedName !== group.name ||
+    trimmedDesc !== group.description ||
+    pendingAvatar !== null ||
+    (clearAvatarPending && Boolean(group.avatar_hash));
+  const profileValid =
+    trimmedName.length > 0 &&
+    nameByteLen <= MAX_GROUP_NAME_BYTES &&
+    descByteLen <= MAX_GROUP_DESC_BYTES;
+
+  const handleSaveProfile = async () => {
+    if (!isOwner || !profileDirty || !profileValid) return;
+    setBusy(true);
+    try {
+      await limesApi.updateGroupProfile({
+        groupId: group.group_id,
+        name: trimmedName !== group.name ? trimmedName : null,
+        description: trimmedDesc !== group.description ? trimmedDesc : null,
+        avatarBytes: pendingAvatar ? pendingAvatar.bytes : null,
+        clearAvatar: clearAvatarPending && !pendingAvatar ? true : null,
+      });
+      await onUpdated();
+      onNotify("群资料已更新并同步");
+      onClose();
+    } catch (err) {
+      onNotify(`保存群资料失败：${String(err)}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handlePublishAnnouncement = async () => {
     if (!announcement.trim()) return;
@@ -721,7 +785,7 @@ export function GroupManageModal({
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
       onClick={() => {
-        if (!busy) onClose();
+        if (!busy && !cropOpen) onClose();
       }}
     >
       <div
@@ -763,6 +827,7 @@ export function GroupManageModal({
         <div className="flex gap-1 border-b border-[var(--lm-border)] px-5 pt-2">
           {(
             [
+              { id: "profile", label: "群资料" },
               { id: "announcement", label: "群公告" },
               { id: "members", label: `群成员 (${group.members.length})` },
             ] as const
@@ -782,7 +847,168 @@ export function GroupManageModal({
           ))}
         </div>
 
-        {tab === "announcement" ? (
+        {tab === "profile" ? (
+          <div className="space-y-4 p-5">
+            <div className="flex items-center gap-4">
+              {effectiveAvatarHash && !pendingAvatar && onPreviewAvatar ? (
+                <button
+                  type="button"
+                  title="点击查看大图"
+                  onClick={() =>
+                    onPreviewAvatar({
+                      avatarHash: effectiveAvatarHash,
+                      displayName: group.name,
+                      subtitle: group.description || null,
+                    })
+                  }
+                  className="inline-flex shrink-0 rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/30 focus:outline-none"
+                >
+                  <Avatar
+                    name={trimmedName || group.name}
+                    avatarHash={effectiveAvatarHash}
+                    size="lg"
+                    variant="group"
+                    online
+                  />
+                </button>
+              ) : (
+                <Avatar
+                  name={trimmedName || group.name}
+                  avatarHash={effectiveAvatarHash}
+                  avatarSrc={pendingAvatar?.previewUrl ?? null}
+                  size="lg"
+                  variant="group"
+                  online
+                />
+              )}
+
+              <div className="min-w-0 flex-1 space-y-2">
+                <div className="text-xs font-medium text-[var(--lm-text-primary)]">
+                  群头像
+                </div>
+                {isOwner ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setCropOpen(true)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 text-xs font-medium text-[var(--lm-text-primary)] transition hover:bg-[var(--lm-hover)] disabled:opacity-45"
+                    >
+                      <Camera size={14} strokeWidth={1.75} />
+                      更换群头像
+                    </button>
+                    {hasVisibleAvatar ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setPendingAvatar(null);
+                          setClearAvatarPending(true);
+                        }}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--lm-border)] px-3 text-xs text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[#D83931] disabled:opacity-45"
+                      >
+                        <Trash2 size={14} strokeWidth={1.75} />
+                        清除群头像
+                      </button>
+                    ) : null}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[var(--lm-text-muted)]">
+                    {effectiveAvatarHash
+                      ? "点击群头像可查看大图"
+                      : "未设置自定义群头像"}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <label className="block space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[var(--lm-text-secondary)]">
+                  群名称
+                </span>
+                {isOwner ? (
+                  <span
+                    className={`text-[11px] tabular-nums ${
+                      nameByteLen > MAX_GROUP_NAME_BYTES
+                        ? "text-[#D83931]"
+                        : "text-[var(--lm-text-muted)]"
+                    }`}
+                  >
+                    {nameByteLen}/{MAX_GROUP_NAME_BYTES} 字节
+                  </span>
+                ) : null}
+              </div>
+              <input
+                value={groupName}
+                onChange={(e) => setGroupName(e.target.value)}
+                readOnly={!isOwner}
+                placeholder="请输入群名称"
+                className="h-9 w-full rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] px-3 text-xs text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none read-only:cursor-default"
+              />
+            </label>
+
+            <label className="block space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[var(--lm-text-secondary)]">
+                  群描述
+                </span>
+                {isOwner ? (
+                  <span
+                    className={`text-[11px] tabular-nums ${
+                      descByteLen > MAX_GROUP_DESC_BYTES
+                        ? "text-[#D83931]"
+                        : "text-[var(--lm-text-muted)]"
+                    }`}
+                  >
+                    {descByteLen}/{MAX_GROUP_DESC_BYTES} 字节
+                  </span>
+                ) : null}
+              </div>
+              <textarea
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                readOnly={!isOwner}
+                rows={4}
+                placeholder={
+                  isOwner ? "介绍一下群聊用途或协作范围..." : "暂无群描述"
+                }
+                className="w-full resize-none rounded-md border border-[var(--lm-border)] bg-[var(--lm-surface)] p-3 text-xs leading-relaxed text-[var(--lm-text-primary)] focus:border-[var(--lm-brand)] focus:bg-[var(--lm-canvas-bg)] focus:outline-none read-only:cursor-default"
+              />
+            </label>
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] text-[var(--lm-text-muted)]">
+                {isOwner
+                  ? nameByteLen > MAX_GROUP_NAME_BYTES
+                    ? "群名称超出 64 字节限制"
+                    : descByteLen > MAX_GROUP_DESC_BYTES
+                      ? "群描述超出 512 字节限制"
+                      : "修改后将自动同步给所有群成员"
+                  : "仅群主可修改群资料"}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="inline-flex h-8 items-center rounded-md border border-[var(--lm-border)] px-3.5 text-xs text-[var(--lm-text-secondary)] hover:bg-[var(--lm-hover)]"
+                >
+                  {isOwner ? "取消" : "关闭"}
+                </button>
+                {isOwner ? (
+                  <button
+                    type="button"
+                    disabled={busy || !profileDirty || !profileValid}
+                    onClick={() => void handleSaveProfile()}
+                    className="inline-flex h-8 items-center rounded-md bg-[var(--lm-brand)] px-4 text-xs font-medium text-[var(--lm-brand-fg)] hover:bg-[var(--lm-brand-hover)] disabled:opacity-45"
+                  >
+                    {busy ? "保存中..." : "保存群资料"}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        ) : tab === "announcement" ? (
           <div className="space-y-4 p-5">
             <textarea
               value={announcement}
@@ -948,6 +1174,19 @@ export function GroupManageModal({
           </div>
         )}
       </div>
+
+      {cropOpen ? (
+        <AvatarCropModal
+          title="更换群头像"
+          displayName={trimmedName || group.name}
+          onConfirm={async (bytes, previewUrl) => {
+            setPendingAvatar({ bytes, previewUrl });
+            setClearAvatarPending(false);
+          }}
+          onClose={() => setCropOpen(false)}
+          onNotify={onNotify}
+        />
+      ) : null}
     </div>
   );
 }

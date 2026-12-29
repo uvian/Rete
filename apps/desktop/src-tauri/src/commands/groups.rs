@@ -191,6 +191,63 @@ pub async fn update_group_members(
 }
 
 #[tauri::command]
+pub async fn update_group_profile(
+    state: State<'_, DesktopAppState>,
+    group_id: String,
+    name: Option<String>,
+    description: Option<String>,
+    avatar_bytes: Option<Vec<u8>>,
+    clear_avatar: Option<bool>,
+) -> Result<GroupDto, String> {
+    let avatar_payload = if clear_avatar == Some(true) {
+        Some(Vec::new())
+    } else if let Some(bytes) = avatar_bytes {
+        if bytes.is_empty() {
+            Some(Vec::new())
+        } else {
+            if bytes.len() > 512 * 1024 {
+                return Err("群头像图片超过 512 KB 限制，请重新裁剪".to_string());
+            }
+            Some(bytes)
+        }
+    } else {
+        None
+    };
+
+    let rec = state
+        .core
+        .update_group_profile(group_id.clone(), name, description, avatar_payload)
+        .await
+        .map_err(err_str)?;
+    let conv_name = state
+        .core
+        .storage()
+        .get_conversation(rec.conv_id.clone())
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.title)
+        .unwrap_or_else(|| format!("群聊 {}", &group_id[..group_id.len().min(8)]));
+    let peer_names = build_peer_name_map(&state.core).await;
+    let members = state
+        .core
+        .storage()
+        .list_group_members(group_id)
+        .await
+        .map_err(err_str)?
+        .into_iter()
+        .map(|m| {
+            let dn = peer_names
+                .get(&m.user_id)
+                .cloned()
+                .unwrap_or_else(|| m.user_id.chars().take(10).collect());
+            (m, dn)
+        })
+        .collect();
+    Ok(GroupDto::from_records(rec, conv_name, members))
+}
+
+#[tauri::command]
 pub async fn publish_group_announcement(
     state: State<'_, DesktopAppState>,
     group_id: String,

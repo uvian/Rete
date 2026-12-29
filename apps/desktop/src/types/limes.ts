@@ -112,6 +112,7 @@ export interface ConversationDto {
   title: string;
   peer_user_id: string | null;
   group_id: string | null;
+  avatar_hash: string | null;
   is_pinned: boolean;
   is_muted: boolean;
   unread_count: number;
@@ -134,6 +135,8 @@ export interface GroupDto {
   group_id: string;
   conv_id: string;
   name: string;
+  description: string;
+  avatar_hash: string | null;
   owner_uid: string;
   member_version: number;
   announcement: string;
@@ -828,6 +831,8 @@ export interface SearchGroupHitDto {
   group_id: string;
   conv_id: string;
   title: string;
+  description: string;
+  avatar_hash: string | null;
   announcement: string;
 }
 

@@ -10064,3 +10064,262 @@ async fn session22_burn_ttl_3s_custom_compat_and_reveal_clears_unread() {
     alice.shutdown().await;
     bob.shutdown().await;
 }
+
+#[tokio::test]
+async fn paired_secondary_device_group_creation_and_owner_only_profile_sync() {
+    let tmp_pc = TempDir::new("s23-pc");
+    let tmp_phone = TempDir::new("s23-phone");
+    let tmp_col = TempDir::new("s23-col");
+
+    let mut nodes = start_lan_cluster(vec![
+        (
+            tmp_pc.path(),
+            "Alice",
+            "Alice-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+        (
+            tmp_phone.path(),
+            "TempPhone",
+            "Alice-Phone",
+            DeviceType::Android,
+            Box::new(|_| {}),
+        ),
+        (
+            tmp_col.path(),
+            "Bob",
+            "Bob-PC",
+            DeviceType::Desktop,
+            Box::new(|_| {}),
+        ),
+    ])
+    .await;
+
+    let colleague = nodes.pop().expect("colleague");
+    let phone = nodes.pop().expect("phone");
+    let pc = nodes.pop().expect("pc");
+
+    let qr = pc.create_pairing_qr().await.expect("create qr");
+    phone.pair_with_qr(&qr).await.expect("pair phone");
+    assert_eq!(phone.user_id(), pc.user_id());
+    assert!(
+        !phone.has_master_user_key(),
+        "paired secondary device must NOT hold user_sk"
+    );
+
+    // Wait for mutual discovery with the phone's updated paired UserID.
+    let disc_deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < disc_deadline {
+        let phone_sees_col = !phone
+            .online_devices_for_user(colleague.user_id())
+            .is_empty();
+        let col_sees_phone = !colleague
+            .online_devices_for_user(phone.user_id())
+            .is_empty();
+        let pc_sees_col = !pc.online_devices_for_user(colleague.user_id()).is_empty();
+        if phone_sees_col && col_sees_phone && pc_sees_col {
+            break;
+        }
+        sleep(Duration::from_millis(120)).await;
+    }
+
+    // 1. Paired secondary device (NO user_sk!) creates a group and colleague receives it.
+    let created = phone
+        .create_group("移动端建群测试".into(), vec![colleague.user_id()])
+        .await
+        .expect("secondary device must be able to create group");
+    let gid = created.group_id.clone();
+
+    let wait_group = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(g) = colleague
+            .storage()
+            .get_group(gid.clone())
+            .await
+            .expect("get group")
+            && g.member_version == 1
+        {
+            assert_eq!(g.owner_uid, id_to_hex(&phone.user_id()));
+            break;
+        }
+        assert!(
+            Instant::now() < wait_group,
+            "colleague did not receive GroupMetaSyncV2 from paired device"
+        );
+        sleep(Duration::from_millis(80)).await;
+    }
+
+    // 2. Paired secondary device updates group members without user_sk.
+    let mem_updated = phone
+        .update_group_members(gid.clone(), vec![phone.user_id(), colleague.user_id()])
+        .await
+        .expect("secondary device must be able to update members");
+    assert_eq!(mem_updated.member_version, 2);
+
+    // 3. Non-owner colleague calling update_group_profile is rejected with NotGroupOwner.
+    let non_owner_err = colleague
+        .update_group_profile(gid.clone(), Some("篡改群名".into()), None, None)
+        .await
+        .expect_err("non-owner must be rejected");
+    assert!(matches!(non_owner_err, CoreError::NotGroupOwner));
+
+    // 4. Invalid image magic bytes are rejected.
+    let bad_img_err = phone
+        .update_group_profile(gid.clone(), None, None, Some(b"not-an-image".to_vec()))
+        .await
+        .expect_err("invalid image bytes must be rejected");
+    assert!(matches!(bad_img_err, CoreError::InvalidArgument(_)));
+
+    // 5. Owner (paired secondary device) updates name, description, and avatar PNG bytes.
+    let png_bytes = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+    ];
+    let expected_avatar_hash = blake3_hash(&png_bytes);
+    let expected_avatar_hex = id_to_hex(&expected_avatar_hash);
+    let prof_updated = phone
+        .update_group_profile(
+            gid.clone(),
+            Some("结构协同组 V2".into()),
+            Some("用于结构施工图与模型审查".into()),
+            Some(png_bytes.clone()),
+        )
+        .await
+        .expect("owner update_group_profile");
+    assert_eq!(
+        prof_updated.avatar_hash.as_deref(),
+        Some(expected_avatar_hex.as_str())
+    );
+    assert_eq!(prof_updated.description, "用于结构施工图与模型审查");
+
+    // Verify colleague receives new name, description, avatar_hash, AND pinned CAS bytes.
+    let wait_prof = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(g) = colleague
+            .storage()
+            .get_group(gid.clone())
+            .await
+            .expect("get col group")
+            && g.member_version >= prof_updated.member_version
+            && g.avatar_hash.as_deref() == Some(expected_avatar_hex.as_str())
+            && g.description == "用于结构施工图与模型审查"
+        {
+            let conv = colleague
+                .storage()
+                .get_conversation(group_conv_id(&gid))
+                .await
+                .expect("get col conv")
+                .expect("conv exists");
+            assert_eq!(conv.title, "结构协同组 V2");
+            let cas = colleague
+                .storage()
+                .get_cas_object(expected_avatar_hex.clone(), 1)
+                .await
+                .expect("get cas");
+            if let Some((_, got_bytes)) = cas {
+                assert_eq!(got_bytes, png_bytes);
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < wait_prof,
+            "colleague did not receive updated group profile & avatar bytes"
+        );
+        sleep(Duration::from_millis(80)).await;
+    }
+
+    // 6. On-demand GroupAvatarRequest pull (both direct RPC and automatic fetch on missing CAS).
+    let col_cas_path = lm_storage::cas_object_path(
+        &colleague.storage().layout().cas_dir(),
+        &expected_avatar_hex,
+    )
+    .expect("cas path");
+    assert!(col_cas_path.is_file());
+    let _ = std::fs::remove_file(&col_cas_path);
+    assert!(!col_cas_path.is_file());
+
+    // Push updated GroupMetaSyncV2 WITHOUT avatar_bytes -> colleague automatically pulls via GroupAvatarRequest.
+    let desc_updated = phone
+        .update_group_profile(
+            gid.clone(),
+            None,
+            Some("用于结构施工图、模型与审校".into()),
+            None,
+        )
+        .await
+        .expect("update description without resending avatar");
+    assert_eq!(
+        desc_updated.avatar_hash.as_deref(),
+        Some(expected_avatar_hex.as_str())
+    );
+    let wait_pull = Instant::now() + Duration::from_secs(8);
+    loop {
+        if col_cas_path.is_file() {
+            assert_eq!(
+                std::fs::read(&col_cas_path).expect("read pulled cas"),
+                png_bytes
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < wait_pull,
+            "colleague did not auto-pull missing group avatar via GroupAvatarRequest"
+        );
+        sleep(Duration::from_millis(80)).await;
+    }
+
+    // Also verify direct GroupAvatarRequest RPC reply signature.
+    let req = lm_proto::GroupAvatarRequest {
+        group_id: gid.clone(),
+        expected_hash: expected_avatar_hash,
+    };
+    let reply = colleague
+        .net()
+        .expect("col net")
+        .send_control_frame_to_peer_if_capable(
+            phone.device_id(),
+            lm_proto::CAP_GROUP_PROFILE,
+            ControlFrame::GroupAvatarRequest(req),
+            true,
+        )
+        .await
+        .expect("GroupAvatarRequest RPC")
+        .expect("reply frame");
+    match reply {
+        ControlFrame::GroupMetaSyncV2(v2) => {
+            assert_eq!(v2.avatar_bytes.as_deref(), Some(png_bytes.as_slice()));
+            lm_crypto::verify_group_meta_sync_v2(&v2).expect("verify reply signature");
+        }
+        other => panic!("expected GroupMetaSyncV2 reply, got {other:?}"),
+    }
+
+    // 7. Clearing group avatar propagates avatar_hash = None.
+    let cleared = phone
+        .update_group_profile(gid.clone(), None, None, Some(Vec::new()))
+        .await
+        .expect("clear group avatar");
+    assert_eq!(cleared.avatar_hash, None);
+    let wait_clear = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(g) = colleague
+            .storage()
+            .get_group(gid.clone())
+            .await
+            .expect("get col group")
+            && g.member_version >= cleared.member_version
+        {
+            assert_eq!(g.avatar_hash, None);
+            assert_eq!(g.description, "用于结构施工图、模型与审校");
+            break;
+        }
+        assert!(
+            Instant::now() < wait_clear,
+            "colleague did not receive cleared group avatar"
+        );
+        sleep(Duration::from_millis(80)).await;
+    }
+
+    phone.shutdown().await;
+    pc.shutdown().await;
+    colleague.shutdown().await;
+}

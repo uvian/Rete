@@ -20,10 +20,11 @@ pub use codec::{
 pub use control::{
     BurnRevealSync, CardAction, CardActionKind, ChatMessage, ControlFrame, ControlHello,
     ControlHelloAck, DeliveryAck, FilePullRequest, FilePullResponse, FileTransferClaimSync,
-    FileTransferMetaItem, FileTransferMetaSync, GroupAnnouncement, GroupMetaSync,
-    HandshakeRejectReason, MessageKind, MessageReaction, MessageRecall, MultiDeviceFileMode,
-    MultiDeviceFilePolicySync, NudgeAck, NudgeAckStatus, NudgeFrame, ProfileRequest, ProfileSync,
-    RaffleAction, RaffleActionKind, ReadReceipt, SyncBatch, SyncRequest, SyncScope,
+    FileTransferMetaItem, FileTransferMetaSync, GroupAnnouncement, GroupAvatarRequest,
+    GroupMetaSync, GroupMetaSyncV2, HandshakeRejectReason, MessageKind, MessageReaction,
+    MessageRecall, MultiDeviceFileMode, MultiDeviceFilePolicySync, NudgeAck, NudgeAckStatus,
+    NudgeFrame, ProfileRequest, ProfileSync, RaffleAction, RaffleActionKind, ReadReceipt,
+    SyncBatch, SyncRequest, SyncScope,
 };
 pub use discovery::{BridgeGossip, DiscoveryBeacon, RemotePeerSummary, UdpDatagram, UdpPacketType};
 pub use ephemeral::{
@@ -107,6 +108,9 @@ pub const MAX_APP_VERSION_BYTES: usize = 16;
 pub const MAX_DISPLAY_NAME_BYTES: usize = 64;
 pub const MAX_DEPARTMENT_BYTES: usize = 64;
 pub const MAX_DEVICE_NAME_BYTES: usize = 64;
+pub const MAX_GROUP_NAME_BYTES: usize = 64;
+pub const MAX_GROUP_DESCRIPTION_BYTES: usize = 512;
+pub const MAX_GROUP_AVATAR_BYTES: usize = 512 * 1024;
 pub const MAX_STATUS_TEXT_BYTES: usize = 128;
 pub const MAX_OFFLINE_NOTICE_BYTES: usize = 512;
 pub const MAX_NUDGE_MESSAGE_CHARS: usize = 200;
@@ -169,6 +173,9 @@ pub const CAP_PRIMARY_DEVICE: u32 = 1 << 13;
 pub const CAP_MULTI_DEVICE_FILE_POLICY: u32 = 1 << 14;
 /// Protocol capability bit indicating support for DM burn-after-reading countdown sync (`BurnRevealSync`).
 pub const CAP_BURN_MESSAGE: u32 = 1 << 15;
+/// Protocol capability bit indicating support for device-cert-signed group metadata V2
+/// (`GroupMetaSyncV2`, including group name/avatar/description) and `GroupAvatarRequest`.
+pub const CAP_GROUP_PROFILE: u32 = 1 << 16;
 
 /// Default capability set for desktop clients.
 pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
@@ -183,7 +190,8 @@ pub const CAP_DEFAULT_DESKTOP: u32 = CAP_ALLOW_RELAY
     | CAP_ON_DEMAND_FILE_PULL
     | CAP_MULTI_DEVICE_FILE_PULL
     | CAP_MULTI_DEVICE_FILE_POLICY
-    | CAP_BURN_MESSAGE;
+    | CAP_BURN_MESSAGE
+    | CAP_GROUP_PROFILE;
 /// Default capability set for Android clients.
 pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
     | CAP_CLIPBOARD
@@ -196,7 +204,8 @@ pub const CAP_DEFAULT_ANDROID: u32 = CAP_FOLDER_STREAM
     | CAP_ON_DEMAND_FILE_PULL
     | CAP_MULTI_DEVICE_FILE_PULL
     | CAP_MULTI_DEVICE_FILE_POLICY
-    | CAP_BURN_MESSAGE;
+    | CAP_BURN_MESSAGE
+    | CAP_GROUP_PROFILE;
 
 /// Checks whether all bits in `flag` are set in `capability_flags`.
 pub const fn has_capability(capability_flags: u32, flag: u32) -> bool {
@@ -211,6 +220,7 @@ pub const DOMAIN_BEACON_V1: &[u8] = b"limes-beacon-v1";
 pub const DOMAIN_GOSSIP_V1: &[u8] = b"limes-gossip-v1";
 pub const DOMAIN_E2EE_V1: &[u8] = b"limes-e2ee-v1";
 pub const DOMAIN_GROUP_MEMBERS_V1: &[u8] = b"limes-group-members-v1";
+pub const DOMAIN_GROUP_META_V2: &[u8] = b"limes-group-meta-v2";
 pub const DOMAIN_PAIRING_CLIENT_MAC_V1: &[u8] = b"limes-pairing-client-v1";
 pub const DOMAIN_PAIRING_SERVER_MAC_V1: &[u8] = b"limes-pairing-server-v1";
 pub const DOMAIN_RELEASE_MANIFEST_V1: &[u8] = b"limes-release-manifest-v1";

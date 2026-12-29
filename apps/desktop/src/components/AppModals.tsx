@@ -57,6 +57,7 @@ export function AppModals({
   onSaveAvatar,
   onCloseAvatarCrop,
   avatarPreviewTarget,
+  onPreviewAvatar,
   onCloseAvatarPreview,
   workbenchOcrTarget,
   onCloseOcrTarget,
@@ -78,7 +79,10 @@ export function AppModals({
   onCloseBroadcast: () => void;
   createGroupOpen: boolean;
   onCloseCreateGroup: () => void;
-  groupManageState: { groupId: string; tab: "announcement" | "members" } | null;
+  groupManageState: {
+    groupId: string;
+    tab: "profile" | "announcement" | "members";
+  } | null;
   managedGroup: GroupDto | null;
   onCloseGroupManage: () => void;
   forwardMsg: MessageDto | null;
@@ -100,6 +104,7 @@ export function AppModals({
   onSaveAvatar: (bytes: number[], previewDataUrl: string) => Promise<void>;
   onCloseAvatarCrop: () => void;
   avatarPreviewTarget: AvatarPreviewTarget | null;
+  onPreviewAvatar?: (target: AvatarPreviewTarget) => void;
   onCloseAvatarPreview: () => void;
   workbenchOcrTarget: OcrTargetRequest | null;
   onCloseOcrTarget: () => void;
@@ -163,6 +168,7 @@ export function AppModals({
           peers={snapshot.peers}
           initialTab={groupManageState.tab}
           onClose={onCloseGroupManage}
+          onPreviewAvatar={onPreviewAvatar}
           onUpdated={async () => {
             await onRefreshSnapshot();
             if (activeConvId) {

@@ -3,15 +3,16 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DOMAIN_GROUP_MEMBERS_V1, DeviceCert, DeviceId, DeviceRevocation, HashBytes,
-    MAX_ANNOUNCEMENT_BYTES, MAX_APP_VERSION_BYTES, MAX_CARD_TEXT_CHARS, MAX_CHUNK_SIZE,
+    DOMAIN_GROUP_MEMBERS_V1, DOMAIN_GROUP_META_V2, DeviceCert, DeviceId, DeviceRevocation,
+    HashBytes, MAX_ANNOUNCEMENT_BYTES, MAX_APP_VERSION_BYTES, MAX_CARD_TEXT_CHARS, MAX_CHUNK_SIZE,
     MAX_DEPARTMENT_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_FILE_TRANSFER_META_ITEMS,
+    MAX_GROUP_AVATAR_BYTES, MAX_GROUP_DESCRIPTION_BYTES, MAX_GROUP_NAME_BYTES,
     MAX_MULTI_DEVICE_POLICY_ENTRIES, MAX_NUDGE_MESSAGE_CHARS, MAX_OFFLINE_NOTICE_BYTES,
     MAX_POLL_OPTIONS, MAX_RAFFLE_ITEM_CHARS, MAX_RAFFLE_PARTICIPANTS, MAX_RAFFLE_POOL_ITEMS,
-    MAX_REACTION_EMOJI_BYTES, MAX_STATUS_TEXT_BYTES, PresenceStatus, ProtoError, ShareListRequest,
-    ShareListResponse, ShareMetaRequest, ShareMetaResponse, SharePullRequest, SharePullResponse,
-    ShareSearchRequest, ShareSearchResponse, SignatureBytes, UpdateAnnounce, UpdatePackageRequest,
-    UpdateQuery, UserId,
+    MAX_REACTION_EMOJI_BYTES, MAX_STATUS_TEXT_BYTES, PresenceStatus, ProtoError, PublicKeyBytes,
+    ShareListRequest, ShareListResponse, ShareMetaRequest, ShareMetaResponse, SharePullRequest,
+    SharePullResponse, ShareSearchRequest, ShareSearchResponse, SignatureBytes, UpdateAnnounce,
+    UpdatePackageRequest, UpdateQuery, UserId,
 };
 
 /// Top-level enum for all frames exchanged over Stream `0x01` (Control & Chat).
@@ -72,6 +73,10 @@ pub enum ControlFrame {
     FileTransferClaimSync(FileTransferClaimSync),
     /// Appended at end for backward compatibility (gated by `CAP_BURN_MESSAGE`).
     BurnRevealSync(BurnRevealSync),
+    /// Appended at end for backward compatibility (gated by `CAP_GROUP_PROFILE`).
+    GroupMetaSyncV2(Box<GroupMetaSyncV2>),
+    /// Appended at end for backward compatibility (gated by `CAP_GROUP_PROFILE`).
+    GroupAvatarRequest(GroupAvatarRequest),
 }
 
 /// Synchronizes burn-after-reading reveal countdown state between DM participants and own devices
@@ -638,6 +643,145 @@ impl GroupMetaSync {
         out.extend_from_slice(&encoded);
         Ok(out)
     }
+}
+
+/// Decentralized group metadata V2 snapshot signed by any authorized device belonging to
+/// `owner_uid` via `signer_cert` + `dev_sk` (gated by `CAP_GROUP_PROFILE`).
+///
+/// Enables paired secondary devices (without `user_sk`) to create groups and update group
+/// membership, while carrying group `description` and `avatar_hash` (plus optional `avatar_bytes`
+/// during avatar updates or in response to [`GroupAvatarRequest`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMetaSyncV2 {
+    pub group_id: String,
+    pub group_name: String,
+    pub description: String,
+    pub avatar_hash: Option<HashBytes>,
+    pub avatar_bytes: Option<Vec<u8>>,
+    pub owner_uid: UserId,
+    pub member_version: u64,
+    pub members: Vec<UserId>,
+    pub announcement: String,
+    pub announcement_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub signer_cert: DeviceCert,
+    #[serde(with = "crate::bytes64")]
+    pub signer_signature: SignatureBytes,
+}
+
+#[derive(Serialize)]
+struct GroupMetaV2SigningPayload<'a> {
+    group_id: &'a str,
+    group_name: &'a str,
+    description: &'a str,
+    avatar_hash: &'a Option<HashBytes>,
+    owner_uid: &'a UserId,
+    member_version: u64,
+    members: &'a [UserId],
+    announcement: &'a str,
+    announcement_at_ms: u64,
+    updated_at_ms: u64,
+    signer_dev_pk: &'a PublicKeyBytes,
+}
+
+impl GroupMetaSyncV2 {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        validate_group_id(&self.group_id)?;
+        let trimmed_name = self.group_name.trim();
+        if trimmed_name.is_empty() {
+            return Err(ProtoError::InvalidField {
+                field: "group_name",
+                reason: "must not be empty",
+            });
+        }
+        if self.group_name.len() > MAX_GROUP_NAME_BYTES {
+            return Err(ProtoError::FieldTooLong {
+                field: "group_name",
+                actual: self.group_name.len(),
+                max: MAX_GROUP_NAME_BYTES,
+            });
+        }
+        if self.description.len() > MAX_GROUP_DESCRIPTION_BYTES {
+            return Err(ProtoError::FieldTooLong {
+                field: "description",
+                actual: self.description.len(),
+                max: MAX_GROUP_DESCRIPTION_BYTES,
+            });
+        }
+        if self.announcement.len() > MAX_ANNOUNCEMENT_BYTES {
+            return Err(ProtoError::FieldTooLong {
+                field: "announcement",
+                actual: self.announcement.len(),
+                max: MAX_ANNOUNCEMENT_BYTES,
+            });
+        }
+        if let Some(bytes) = &self.avatar_bytes
+            && bytes.len() > MAX_GROUP_AVATAR_BYTES
+        {
+            return Err(ProtoError::FieldTooLong {
+                field: "avatar_bytes",
+                actual: bytes.len(),
+                max: MAX_GROUP_AVATAR_BYTES,
+            });
+        }
+        self.signer_cert.validate()?;
+        Ok(())
+    }
+
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, ProtoError> {
+        let payload = GroupMetaV2SigningPayload {
+            group_id: &self.group_id,
+            group_name: &self.group_name,
+            description: &self.description,
+            avatar_hash: &self.avatar_hash,
+            owner_uid: &self.owner_uid,
+            member_version: self.member_version,
+            members: &self.members,
+            announcement: &self.announcement,
+            announcement_at_ms: self.announcement_at_ms,
+            updated_at_ms: self.updated_at_ms,
+            signer_dev_pk: &self.signer_cert.dev_pk,
+        };
+        let encoded = postcard::to_allocvec(&payload)?;
+        let mut out = Vec::with_capacity(DOMAIN_GROUP_META_V2.len() + encoded.len());
+        out.extend_from_slice(DOMAIN_GROUP_META_V2);
+        out.extend_from_slice(&encoded);
+        Ok(out)
+    }
+
+    /// Returns a clone without `avatar_bytes` for lightweight in-memory caching and metadata sync.
+    pub fn without_avatar_bytes(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.avatar_bytes = None;
+        cloned
+    }
+}
+
+/// On-demand pull request for a group's avatar CAS blob (gated by `CAP_GROUP_PROFILE`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupAvatarRequest {
+    pub group_id: String,
+    pub expected_hash: HashBytes,
+}
+
+impl GroupAvatarRequest {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        validate_group_id(&self.group_id)
+    }
+}
+
+fn validate_group_id(group_id: &str) -> Result<(), ProtoError> {
+    if group_id.is_empty()
+        || group_id.len() > 128
+        || group_id.trim() != group_id
+        || group_id.contains('\0')
+    {
+        return Err(ProtoError::InvalidField {
+            field: "group_id",
+            reason: "must be trimmed, contain no NUL, and be 1..=128 bytes",
+        });
+    }
+    Ok(())
 }
 
 /// Scope for clock-skew-tolerant incremental message catch-up.

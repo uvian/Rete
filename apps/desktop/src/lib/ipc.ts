@@ -318,6 +318,22 @@ export const limesApi = {
     return invoke<GroupDto>("update_group_members", { groupId, memberUserIds });
   },
 
+  updateGroupProfile(payload: {
+    groupId: string;
+    name?: string | null;
+    description?: string | null;
+    avatarBytes?: number[] | null;
+    clearAvatar?: boolean | null;
+  }): Promise<GroupDto> {
+    return invoke<GroupDto>("update_group_profile", {
+      groupId: payload.groupId,
+      name: payload.name ?? null,
+      description: payload.description ?? null,
+      avatarBytes: payload.avatarBytes ?? null,
+      clearAvatar: payload.clearAvatar ?? null,
+    });
+  },
+
   publishGroupAnnouncement(
     groupId: string,
     announcement: string,

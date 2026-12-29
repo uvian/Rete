@@ -411,12 +411,15 @@ export function UnifiedSearchModal({
                 .filter(
                   (g) =>
                     g.name.toLowerCase().includes(q) ||
+                    g.description.toLowerCase().includes(q) ||
                     g.announcement.toLowerCase().includes(q),
                 )
                 .map((g) => ({
                   group_id: g.group_id,
                   conv_id: g.conv_id,
                   title: g.name,
+                  description: g.description,
+                  avatar_hash: g.avatar_hash,
                   announcement: g.announcement,
                 }));
         const matchedMessages = Object.entries(messagesByConv)
@@ -1704,14 +1707,23 @@ export function UnifiedSearchModal({
                     }}
                     className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--lm-surface)]"
                   >
-                    <Avatar name={g.name} size="sm" variant="group" />
+                    <Avatar
+                      name={g.name}
+                      avatarHash={g.avatar_hash}
+                      size="sm"
+                      variant="group"
+                    />
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-xs font-medium text-[var(--lm-text-primary)]">
                         {g.name}
                       </div>
                       <div className="truncate text-[11px] text-[var(--lm-text-muted)]">
                         {g.members.length} 名成员
-                        {g.announcement ? ` · ${g.announcement}` : ""}
+                        {g.description
+                          ? ` · ${g.description}`
+                          : g.announcement
+                            ? ` · ${g.announcement}`
+                            : ""}
                       </div>
                     </div>
                   </button>
@@ -1914,12 +1926,21 @@ export function UnifiedSearchModal({
                         }}
                         className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--lm-surface)]"
                       >
-                        <Avatar name={g.title} size="sm" variant="group" />
+                        <Avatar
+                          name={g.title}
+                          avatarHash={g.avatar_hash}
+                          size="sm"
+                          variant="group"
+                        />
                         <div className="min-w-0 flex-1">
                           <div className="truncate text-xs font-medium text-[var(--lm-text-primary)]">
                             {highlightText(g.title, query)}
                           </div>
-                          {g.announcement ? (
+                          {g.description ? (
+                            <div className="truncate text-[11px] text-[var(--lm-text-muted)]">
+                              {highlightText(g.description, query)}
+                            </div>
+                          ) : g.announcement ? (
                             <div className="truncate text-[11px] text-[var(--lm-text-muted)]">
                               群公告：{highlightText(g.announcement, query)}
                             </div>

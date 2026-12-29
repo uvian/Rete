@@ -933,6 +933,8 @@ internal open class UniffiVTableCallbackInterfaceCoreEventListener(
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1144,6 +1146,8 @@ internal interface UniffiLib : Library {
     fun uniffi_lm_ffi_fn_method_retemobileengine_update_avatar(`ptr`: Pointer,`avatarBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_lm_ffi_fn_method_retemobileengine_update_group_members(`ptr`: Pointer,`groupId`: RustBuffer.ByValue,`addUserIds`: RustBuffer.ByValue,`removeUserIds`: RustBuffer.ByValue,`newName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_lm_ffi_fn_method_retemobileengine_update_group_profile(`ptr`: Pointer,`groupId`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`description`: RustBuffer.ByValue,`avatarBytes`: RustBuffer.ByValue,`clearAvatar`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_lm_ffi_fn_method_retemobileengine_update_multi_device_file_policy(`ptr`: Pointer,`mode`: RustBuffer.ByValue,`primaryDeviceId`: RustBuffer.ByValue,`perDeviceAutoReceive`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1461,6 +1465,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_update_group_members(
     ): Short
+    fun uniffi_lm_ffi_checksum_method_retemobileengine_update_group_profile(
+    ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_update_multi_device_file_policy(
     ): Short
     fun uniffi_lm_ffi_checksum_method_retemobileengine_update_profile(
@@ -1772,6 +1778,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_update_group_members() != 3421.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_update_group_profile() != 28963.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_lm_ffi_checksum_method_retemobileengine_update_multi_device_file_policy() != 60695.toShort()) {
@@ -2515,6 +2524,8 @@ public interface ReteMobileEngineInterface {
     fun `updateAvatar`(`avatarBytes`: kotlin.ByteArray)
     
     fun `updateGroupMembers`(`groupId`: kotlin.String, `addUserIds`: List<kotlin.String>, `removeUserIds`: List<kotlin.String>, `newName`: kotlin.String?): FfiGroupDetail
+    
+    fun `updateGroupProfile`(`groupId`: kotlin.String, `name`: kotlin.String?, `description`: kotlin.String?, `avatarBytes`: kotlin.ByteArray?, `clearAvatar`: kotlin.Boolean): FfiGroupDetail
     
     fun `updateMultiDeviceFilePolicy`(`mode`: FfiMultiDeviceFileMode, `primaryDeviceId`: kotlin.String?, `perDeviceAutoReceive`: List<FfiDeviceAutoReceiveRule>): FfiMultiDeviceFilePolicy
     
@@ -3904,6 +3915,19 @@ open class ReteMobileEngine: Disposable, AutoCloseable, ReteMobileEngineInterfac
     
 
     
+    @Throws(FfiException::class)override fun `updateGroupProfile`(`groupId`: kotlin.String, `name`: kotlin.String?, `description`: kotlin.String?, `avatarBytes`: kotlin.ByteArray?, `clearAvatar`: kotlin.Boolean): FfiGroupDetail {
+            return FfiConverterTypeFfiGroupDetail.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_lm_ffi_fn_method_retemobileengine_update_group_profile(
+        it, FfiConverterString.lower(`groupId`),FfiConverterOptionalString.lower(`name`),FfiConverterOptionalString.lower(`description`),FfiConverterOptionalByteArray.lower(`avatarBytes`),FfiConverterBoolean.lower(`clearAvatar`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `updateMultiDeviceFilePolicy`(`mode`: FfiMultiDeviceFileMode, `primaryDeviceId`: kotlin.String?, `perDeviceAutoReceive`: List<FfiDeviceAutoReceiveRule>): FfiMultiDeviceFilePolicy {
             return FfiConverterTypeFfiMultiDeviceFilePolicy.lift(
     callWithPointer {
@@ -4143,6 +4167,7 @@ data class FfiConversation (
     var `convId`: kotlin.String, 
     var `convType`: FfiConversationType, 
     var `title`: kotlin.String, 
+    var `avatarHash`: kotlin.String?, 
     var `isPinned`: kotlin.Boolean, 
     var `isMuted`: kotlin.Boolean, 
     var `unreadCount`: kotlin.Long, 
@@ -4164,6 +4189,7 @@ public object FfiConverterTypeFfiConversation: FfiConverterRustBuffer<FfiConvers
             FfiConverterString.read(buf),
             FfiConverterTypeFfiConversationType.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterLong.read(buf),
@@ -4178,6 +4204,7 @@ public object FfiConverterTypeFfiConversation: FfiConverterRustBuffer<FfiConvers
             FfiConverterString.allocationSize(value.`convId`) +
             FfiConverterTypeFfiConversationType.allocationSize(value.`convType`) +
             FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterOptionalString.allocationSize(value.`avatarHash`) +
             FfiConverterBoolean.allocationSize(value.`isPinned`) +
             FfiConverterBoolean.allocationSize(value.`isMuted`) +
             FfiConverterLong.allocationSize(value.`unreadCount`) +
@@ -4191,6 +4218,7 @@ public object FfiConverterTypeFfiConversation: FfiConverterRustBuffer<FfiConvers
             FfiConverterString.write(value.`convId`, buf)
             FfiConverterTypeFfiConversationType.write(value.`convType`, buf)
             FfiConverterString.write(value.`title`, buf)
+            FfiConverterOptionalString.write(value.`avatarHash`, buf)
             FfiConverterBoolean.write(value.`isPinned`, buf)
             FfiConverterBoolean.write(value.`isMuted`, buf)
             FfiConverterLong.write(value.`unreadCount`, buf)
@@ -4279,6 +4307,8 @@ data class FfiGroupDetail (
     var `groupId`: kotlin.String, 
     var `convId`: kotlin.String, 
     var `title`: kotlin.String, 
+    var `description`: kotlin.String, 
+    var `avatarHash`: kotlin.String?, 
     var `ownerUid`: kotlin.String, 
     var `memberUserIds`: List<kotlin.String>, 
     var `announcement`: kotlin.String, 
@@ -4298,6 +4328,8 @@ public object FfiConverterTypeFfiGroupDetail: FfiConverterRustBuffer<FfiGroupDet
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
             FfiConverterSequenceString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterLong.read(buf),
@@ -4308,6 +4340,8 @@ public object FfiConverterTypeFfiGroupDetail: FfiConverterRustBuffer<FfiGroupDet
             FfiConverterString.allocationSize(value.`groupId`) +
             FfiConverterString.allocationSize(value.`convId`) +
             FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterString.allocationSize(value.`description`) +
+            FfiConverterOptionalString.allocationSize(value.`avatarHash`) +
             FfiConverterString.allocationSize(value.`ownerUid`) +
             FfiConverterSequenceString.allocationSize(value.`memberUserIds`) +
             FfiConverterString.allocationSize(value.`announcement`) +
@@ -4318,6 +4352,8 @@ public object FfiConverterTypeFfiGroupDetail: FfiConverterRustBuffer<FfiGroupDet
             FfiConverterString.write(value.`groupId`, buf)
             FfiConverterString.write(value.`convId`, buf)
             FfiConverterString.write(value.`title`, buf)
+            FfiConverterString.write(value.`description`, buf)
+            FfiConverterOptionalString.write(value.`avatarHash`, buf)
             FfiConverterString.write(value.`ownerUid`, buf)
             FfiConverterSequenceString.write(value.`memberUserIds`, buf)
             FfiConverterString.write(value.`announcement`, buf)

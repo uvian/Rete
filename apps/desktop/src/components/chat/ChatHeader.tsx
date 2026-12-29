@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   FolderOpen,
   Image as ImageIcon,
+  Info,
   Pin,
   RotateCcw,
   Search,
@@ -62,7 +63,7 @@ interface ChatHeaderProps {
     wallpaperRef: string | null,
   ) => Promise<boolean>;
   onPickConvWallpaperImage: () => Promise<void>;
-  onOpenGroupManage: (tab: "announcement" | "members") => void;
+  onOpenGroupManage: (tab: "profile" | "announcement" | "members") => void;
   onOpenGroupReadStatus: (groupId: string, msgId: string) => void;
   onOpenChatSearch: (initialTab?: UnifiedSearchTab) => void;
   onPreviewAvatar?: (target: AvatarPreviewTarget) => void;
@@ -170,46 +171,89 @@ export function ChatHeader({
               </AnchoredPopover>
             </div>
           ) : (
-            <Avatar
-              name={conversation.title}
-              avatarHash={null}
-              size="sm"
-              variant={
-                conversation.conv_type === "self_chat" ? "self" : "group"
-              }
-              online={conversation.conv_type === "self_chat"}
-            />
+            conversation.conv_type === "group" &&
+            (group?.avatar_hash ?? conversation.avatar_hash) &&
+            onPreviewAvatar ? (
+              <Tooltip label="查看群头像" side="bottom">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onPreviewAvatar({
+                      avatarHash: (group?.avatar_hash ?? conversation.avatar_hash)!,
+                      displayName: conversation.title,
+                      subtitle: group?.description || null,
+                    })
+                  }
+                  aria-label="查看群头像"
+                  className="inline-flex shrink-0 rounded-full transition hover:ring-2 hover:ring-[var(--lm-brand)]/25 focus:outline-none"
+                >
+                  <Avatar
+                    name={conversation.title}
+                    avatarHash={group?.avatar_hash ?? conversation.avatar_hash ?? null}
+                    size="sm"
+                    variant="group"
+                    online
+                  />
+                </button>
+              </Tooltip>
+            ) : (
+              <Avatar
+                name={conversation.title}
+                avatarHash={
+                  conversation.conv_type === "group"
+                    ? (group?.avatar_hash ?? conversation.avatar_hash ?? null)
+                    : null
+                }
+                size="sm"
+                variant={
+                  conversation.conv_type === "self_chat" ? "self" : "group"
+                }
+                online={conversation.conv_type === "self_chat"}
+              />
+            )
           )}
 
-          <div className="flex h-6 min-w-0 flex-1 items-center gap-2 select-none">
-            <h1 className="truncate text-[14px] leading-6 font-semibold text-[var(--lm-text-primary)]">
-              {conversation.title}
-            </h1>
+          <div className="flex min-w-0 flex-1 flex-col justify-center select-none">
+            <div className="flex h-5 min-w-0 items-center gap-2">
+              <h1 className="truncate text-[14px] leading-5 font-semibold text-[var(--lm-text-primary)]">
+                {conversation.title}
+              </h1>
 
-            {headerTypingLabel ? (
-              <span
-                aria-live="polite"
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--lm-brand-soft)] px-2 py-0.5 text-[11px] leading-4 font-medium text-[var(--lm-brand-text)]"
+              {headerTypingLabel ? (
+                <span
+                  aria-live="polite"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--lm-brand-soft)] px-2 py-0.5 text-[11px] leading-4 font-medium text-[var(--lm-brand-text)]"
+                >
+                  <TypingDots />
+                  <span className="max-w-[160px] truncate">{headerTypingLabel}</span>
+                </span>
+              ) : conversation.conv_type === "group" && group ? (
+                <span className="shrink-0 text-xs text-[var(--lm-text-muted)] tabular-nums">
+                  ({group.members.length})
+                </span>
+              ) : conversation.conv_type === "dm" && peer ? (
+                <span
+                  className={`shrink-0 rounded px-1.5 py-0.5 text-[10.5px] leading-4 font-medium ${
+                    peer.is_online
+                      ? PRESENCE_META[peer.presence].badgeClass
+                      : "bg-[var(--lm-surface)] text-[var(--lm-text-muted)]"
+                  }`}
+                >
+                  {peer.is_online
+                    ? PRESENCE_META[peer.presence].label
+                    : "离线"}
+                </span>
+              ) : null}
+            </div>
+            {conversation.conv_type === "group" && group?.description ? (
+              <button
+                type="button"
+                onClick={() => onOpenGroupManage("profile")}
+                title={group.description}
+                className="truncate text-left text-[11px] leading-3.5 text-[var(--lm-text-muted)] transition hover:text-[var(--lm-text-secondary)]"
               >
-                <TypingDots />
-                <span className="max-w-[160px] truncate">{headerTypingLabel}</span>
-              </span>
-            ) : conversation.conv_type === "group" && group ? (
-              <span className="shrink-0 text-xs text-[var(--lm-text-muted)] tabular-nums">
-                ({group.members.length})
-              </span>
-            ) : conversation.conv_type === "dm" && peer ? (
-              <span
-                className={`shrink-0 rounded px-1.5 py-0.5 text-[10.5px] leading-4 font-medium ${
-                  peer.is_online
-                    ? PRESENCE_META[peer.presence].badgeClass
-                    : "bg-[var(--lm-surface)] text-[var(--lm-text-muted)]"
-                }`}
-              >
-                {peer.is_online
-                  ? PRESENCE_META[peer.presence].label
-                  : "离线"}
-              </span>
+                {group.description}
+              </button>
             ) : null}
           </div>
         </div>
@@ -218,6 +262,16 @@ export function ChatHeader({
         <div className="flex h-full shrink-0 items-center gap-0.5">
           {conversation.conv_type === "group" && group ? (
             <>
+              <Tooltip label="群资料" side="bottom">
+                <button
+                  type="button"
+                  onClick={() => onOpenGroupManage("profile")}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--lm-text-secondary)] transition hover:bg-[var(--lm-hover)] hover:text-[var(--lm-text-primary)]"
+                  aria-label="群资料"
+                >
+                  <Info size={16} strokeWidth={1.75} />
+                </button>
+              </Tooltip>
               <Tooltip label="群公告" side="bottom">
                 <button
                   type="button"

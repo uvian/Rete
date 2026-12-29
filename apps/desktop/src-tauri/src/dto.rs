@@ -231,6 +231,7 @@ pub struct ConversationDto {
     pub title: String,
     pub peer_user_id: Option<String>,
     pub group_id: Option<String>,
+    pub avatar_hash: Option<String>,
     pub is_pinned: bool,
     pub is_muted: bool,
     pub unread_count: i64,
@@ -256,6 +257,7 @@ impl ConversationDto {
             title: rec.title,
             peer_user_id,
             group_id,
+            avatar_hash: None,
             is_pinned: rec.is_pinned,
             is_muted: rec.is_muted,
             unread_count: rec.unread_count,
@@ -266,6 +268,11 @@ impl ConversationDto {
             has_unread_mention: false,
             unread_mention_type: None,
         }
+    }
+
+    pub fn with_avatar_hash(mut self, avatar_hash: Option<String>) -> Self {
+        self.avatar_hash = avatar_hash;
+        self
     }
 
     pub fn with_unread_mention(mut self, mention_type: Option<String>) -> Self {
@@ -295,6 +302,8 @@ pub struct GroupDto {
     pub group_id: String,
     pub conv_id: String,
     pub name: String,
+    pub description: String,
+    pub avatar_hash: Option<String>,
     pub owner_uid: String,
     pub member_version: i64,
     pub announcement: String,
@@ -313,6 +322,8 @@ impl GroupDto {
             group_id: group.group_id,
             conv_id: group.conv_id,
             name,
+            description: group.description,
+            avatar_hash: group.avatar_hash,
             owner_uid: group.owner_uid,
             member_version: group.member_version,
             announcement: group.announcement,
@@ -987,6 +998,8 @@ pub struct SearchGroupHitDto {
     pub group_id: String,
     pub conv_id: String,
     pub title: String,
+    pub description: String,
+    pub avatar_hash: Option<String>,
     pub announcement: String,
 }
 
