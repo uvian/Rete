@@ -48,12 +48,26 @@ export function ProfileSettingsSection({
   const [savingProfile, setSavingProfile] = useState(false);
   const [resettingAvatar, setResettingAvatar] = useState(false);
 
-  useEffect(() => {
+  const syncDraftFromProfile = () => {
     setDisplayName(selfProfile.display_name);
     setDepartment(selfProfile.department);
     setStatusText(selfProfile.status_text);
     setOfflineNotice(selfProfile.offline_notice);
-  }, [selfProfile]);
+  };
+
+  useEffect(() => {
+    if (editingProfile) return;
+    setDisplayName(selfProfile.display_name);
+    setDepartment(selfProfile.department);
+    setStatusText(selfProfile.status_text);
+    setOfflineNotice(selfProfile.offline_notice);
+  }, [
+    editingProfile,
+    selfProfile.display_name,
+    selfProfile.department,
+    selfProfile.status_text,
+    selfProfile.offline_notice,
+  ]);
 
   const handleSaveProfile = async () => {
     const trimmedName = displayName.trim();
@@ -177,12 +191,7 @@ export function ProfileSettingsSection({
               <button
                 type="button"
                 onClick={() => {
-                  if (editingProfile) {
-                    setDisplayName(selfProfile.display_name);
-                    setDepartment(selfProfile.department);
-                    setStatusText(selfProfile.status_text);
-                    setOfflineNotice(selfProfile.offline_notice);
-                  }
+                  syncDraftFromProfile();
                   setEditingProfile((v) => !v);
                 }}
                 className={ACTION_BUTTON_CLASS}
@@ -247,10 +256,7 @@ export function ProfileSettingsSection({
                 <button
                   type="button"
                   onClick={() => {
-                    setDisplayName(selfProfile.display_name);
-                    setDepartment(selfProfile.department);
-                    setStatusText(selfProfile.status_text);
-                    setOfflineNotice(selfProfile.offline_notice);
+                    syncDraftFromProfile();
                     setEditingProfile(false);
                   }}
                   className={ACTION_BUTTON_CLASS}

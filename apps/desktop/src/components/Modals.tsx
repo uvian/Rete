@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDropZone, useDropZoneSuspended } from "../contexts/DropZoneContext";
 import {
   isNoClipboardImageError,
@@ -684,13 +684,49 @@ export function GroupManageModal({
     group.members.map((m) => m.user_id),
   );
   const [busy, setBusy] = useState(false);
+  const lastSyncedProfileRef = useRef({
+    groupId: group.group_id,
+    name: group.name,
+    description: group.description,
+  });
+  const profileDraftRef = useRef({
+    groupName,
+    description,
+    pendingAvatar,
+    clearAvatarPending,
+  });
   useEscapeClose(true, onClose, !busy && !cropOpen);
 
   useEffect(() => {
-    setGroupName(group.name);
-    setDescription(group.description);
-    setPendingAvatar(null);
-    setClearAvatarPending(false);
+    profileDraftRef.current = {
+      groupName,
+      description,
+      pendingAvatar,
+      clearAvatarPending,
+    };
+  }, [groupName, description, pendingAvatar, clearAvatarPending]);
+
+  useEffect(() => {
+    const prev = lastSyncedProfileRef.current;
+    const isGroupSwitch = prev.groupId !== group.group_id;
+    const draft = profileDraftRef.current;
+    const hasUnsavedChanges =
+      draft.groupName !== prev.name ||
+      draft.description !== prev.description ||
+      draft.pendingAvatar !== null ||
+      draft.clearAvatarPending;
+
+    if (isGroupSwitch || !hasUnsavedChanges) {
+      setGroupName(group.name);
+      setDescription(group.description);
+      setPendingAvatar(null);
+      setClearAvatarPending(false);
+      lastSyncedProfileRef.current = {
+        groupId: group.group_id,
+        name: group.name,
+        description: group.description,
+      };
+    }
   }, [group.group_id, group.name, group.description, group.avatar_hash]);
 
   const isOwner = group.owner_uid === selfUserId;

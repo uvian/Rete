@@ -88,14 +88,25 @@ export function NavRail({
   const [resettingAvatar, setResettingAvatar] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const avatarBtnRef = useRef<HTMLButtonElement>(null);
+  const prevProfileOpenRef = useRef(profileOpen);
 
   useEffect(() => {
-    setDisplayName(selfProfile.display_name);
-    setDepartment(selfProfile.department);
-    setStatusText(selfProfile.status_text);
-    setOfflineNotice(selfProfile.offline_notice);
-    setNameError(null);
-  }, [selfProfile, profileOpen]);
+    const justOpened = profileOpen && !prevProfileOpenRef.current;
+    prevProfileOpenRef.current = profileOpen;
+    if (!profileOpen || justOpened) {
+      setDisplayName(selfProfile.display_name);
+      setDepartment(selfProfile.department);
+      setStatusText(selfProfile.status_text);
+      setOfflineNotice(selfProfile.offline_notice);
+      setNameError(null);
+    }
+  }, [
+    profileOpen,
+    selfProfile.display_name,
+    selfProfile.department,
+    selfProfile.status_text,
+    selfProfile.offline_notice,
+  ]);
 
   const handleSaveProfile = async () => {
     if (saving) return;
