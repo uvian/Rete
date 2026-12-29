@@ -1,10 +1,12 @@
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { isTauriRuntime, limesApi } from "../lib/ipc";
+import {
+  clearTransferProgress,
+} from "../stores/liveTransferStore";
 import type {
   ConversationDto,
   DraftDto,
   GroupReadStatusDto,
-  LiveTransferProgress,
   MessageDto,
   TransferCleanupScope,
   WorkbenchSnapshotDto,
@@ -26,12 +28,10 @@ export function useChatActions({
   setJumpTargetMsgId,
   setActiveConvId,
   setCompactView,
-  setLiveProgress,
   setOfflineNoticesByUser,
   setGroupReadModal,
   markedReadIdsRef,
   draftLocalEditAtRef,
-  progressBufferRef,
   groupReadSeqRef,
   runWithGuard,
   refreshSnapshot,
@@ -52,9 +52,6 @@ export function useChatActions({
   setJumpTargetMsgId: Dispatch<SetStateAction<string | null>>;
   setActiveConvId: Dispatch<SetStateAction<string | null>>;
   setCompactView: Dispatch<SetStateAction<"list" | "detail">>;
-  setLiveProgress: Dispatch<
-    SetStateAction<Record<string, LiveTransferProgress>>
-  >;
   setOfflineNoticesByUser: Dispatch<SetStateAction<Record<string, string>>>;
   setGroupReadModal: Dispatch<
     SetStateAction<{
@@ -64,7 +61,6 @@ export function useChatActions({
   >;
   markedReadIdsRef: { current: Map<string, Set<string>> };
   draftLocalEditAtRef: { current: Map<string, number> };
-  progressBufferRef: { current: Map<string, LiveTransferProgress> };
   groupReadSeqRef: { current: number };
   runWithGuard: <T>(
     key: string,
@@ -536,13 +532,7 @@ export function useChatActions({
     await runWithGuard(`cancel-transfer:${tid}`, async () => {
       try {
         await limesApi.cancelTransfer(tid);
-        progressBufferRef.current.delete(tid);
-        setLiveProgress((prev) => {
-          if (!(tid in prev)) return prev;
-          const copy = { ...prev };
-          delete copy[tid];
-          return copy;
-        });
+        clearTransferProgress(tid);
         notify("已取消传输");
         await refreshSnapshot();
       } catch (err) {

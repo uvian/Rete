@@ -426,6 +426,15 @@ pub fn list_group_members(
     collect_rows(stmt, params![group_id], map_group_member)
 }
 
+pub fn list_all_group_members(conn: &Connection) -> Result<Vec<GroupMemberRecord>, StorageError> {
+    let stmt = conn.prepare(
+        "SELECT group_id, user_id, role, joined_at
+         FROM group_members
+         ORDER BY group_id ASC, CASE role WHEN 'owner' THEN 0 ELSE 1 END, joined_at ASC, user_id ASC",
+    )?;
+    collect_rows(stmt, [], map_group_member)
+}
+
 pub fn add_group_member(conn: &Connection, member: &GroupMemberRecord) -> Result<(), StorageError> {
     conn.execute(
         "INSERT INTO group_members (group_id, user_id, role, joined_at)

@@ -72,9 +72,7 @@ export const ChatPane = memo(function ChatPane({
   onPreviewAvatar,
   messages,
   draft,
-  liveProgress,
   offlineNoticeOverride,
-  typingUsers = [],
   sendMode,
   isDark,
   fontSize,
@@ -1153,7 +1151,6 @@ export const ChatPane = memo(function ChatPane({
           conversation={conversation}
           peer={peer}
           group={group}
-          typingUsers={typingUsers}
           offlineBannerText={offlineBannerText}
           latestAnnouncementMsg={latestAnnouncementMsg}
           announcementExpanded={announcementExpanded}
@@ -1215,7 +1212,7 @@ export const ChatPane = memo(function ChatPane({
           >
             {messages.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center text-center">
-                <p className="rounded-full bg-[var(--lm-surface)]/80 px-3.5 py-1.5 text-xs text-[var(--lm-text-muted)] backdrop-blur-xs">
+                <p className="rounded-full border border-[var(--lm-border)]/70 bg-[var(--lm-surface)]/95 px-3.5 py-1.5 text-xs text-[var(--lm-text-muted)]">
                   暂无消息记录，可直接输入文字、Ctrl+V 粘贴图片或拖入文件
                 </p>
               </div>
@@ -1280,10 +1277,10 @@ export const ChatPane = memo(function ChatPane({
                           className="flex justify-center py-2.5"
                         >
                           <span
-                            className={`rounded-full bg-[var(--lm-surface)]/90 px-3 py-0.5 text-[11px] font-medium text-[var(--lm-text-muted)] shadow-2xs backdrop-blur-xs ${
+                            className={`rounded-full bg-[var(--lm-surface)]/95 px-3 py-0.5 text-[11px] font-medium text-[var(--lm-text-muted)] shadow-2xs ${
                               hasActiveWallpaper
                                 ? "border border-black/[0.06] dark:border-white/[0.08]"
-                                : ""
+                                : "border border-[var(--lm-border)]/70"
                             }`}
                           >
                             {item.label}
@@ -1344,7 +1341,6 @@ export const ChatPane = memo(function ChatPane({
                           }
                           hasActiveWallpaper={hasActiveWallpaper}
                           isDark={isDark}
-                          liveProgress={liveProgress}
                           promptedTransferIds={promptedTransferIds}
                           dismissedTransferIds={dismissedTransferIds}
                           busyTransferIds={busyTransferIds}

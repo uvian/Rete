@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderShared
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -53,6 +54,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -77,7 +79,9 @@ import com.limes.android.ui.components.RouteChip
 import com.limes.android.ui.components.SectionCard
 import com.limes.android.ui.components.formatBytes
 import com.limes.android.ui.theme.reteColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -102,6 +106,7 @@ fun SharedCabinetScreen(
     var passcodeVerifying by remember { mutableStateOf(false) }
 
     var enqueueingPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var savingPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
     var transferIdByCabinetPath by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     val transfersById = remember(uiState.transfers) { uiState.transfers.associateBy { it.transferId } }
 
@@ -407,6 +412,22 @@ fun SharedCabinetScreen(
                                 val itemKey = "${cab.peerDeviceId}:${cab.shareId}:${entry.relPath}"
                                 val linkedTransfer = transferIdByCabinetPath[itemKey]?.let { transfersById[it] }
                                 val isEnqueueing = itemKey in enqueueingPaths
+                                val localExists by produceState(
+                                    initialValue = linkedTransfer?.let { uiState.transferLocalExists[it.transferId] } == true,
+                                    linkedTransfer?.transferId,
+                                    linkedTransfer?.localPath,
+                                    linkedTransfer?.state,
+                                ) {
+                                    value = if (linkedTransfer?.state == FfiTransferState.DONE &&
+                                        linkedTransfer.localPath.isNotBlank()
+                                    ) {
+                                        withContext(Dispatchers.IO) {
+                                            FileUriHelper.localFileExists(linkedTransfer.localPath)
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
 
                                 fun triggerPull() {
                                     if (isEnqueueing) return
@@ -521,21 +542,71 @@ fun SharedCabinetScreen(
 
                                                     linkedTransfer?.state == FfiTransferState.DONE &&
                                                         linkedTransfer.localPath.isNotBlank() -> {
-                                                        IconButton(onClick = {
-                                                            FileUriHelper.openFileWithSystemApp(context, linkedTransfer.localPath)
-                                                                .onFailure { err ->
-                                                                    Toast.makeText(
-                                                                        context,
-                                                                        ErrorHumanizer.humanize(err, "无法打开文件"),
-                                                                        Toast.LENGTH_SHORT,
-                                                                    ).show()
+                                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                                            if (localExists) {
+                                                                val isSaving = linkedTransfer.localPath in savingPaths
+                                                                IconButton(
+                                                                    enabled = !isSaving,
+                                                                    onClick = {
+                                                                        val path = linkedTransfer.localPath
+                                                                        if (path !in savingPaths) {
+                                                                            savingPaths = savingPaths + path
+                                                                            scope.launch {
+                                                                                try {
+                                                                                    val res = withContext(Dispatchers.IO) {
+                                                                                        FileUriHelper.saveFileToDownloads(
+                                                                                            context = context,
+                                                                                            filePath = path,
+                                                                                            preferredFileName = entry.name.ifBlank { linkedTransfer.fileName },
+                                                                                        )
+                                                                                    }
+                                                                                    res.onSuccess { msg ->
+                                                                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                                                                    }.onFailure { err ->
+                                                                                        Toast.makeText(
+                                                                                            context,
+                                                                                            ErrorHumanizer.humanize(err, "保存到本地失败"),
+                                                                                            Toast.LENGTH_LONG,
+                                                                                        ).show()
+                                                                                    }
+                                                                                } finally {
+                                                                                    savingPaths = savingPaths - path
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                ) {
+                                                                    if (isSaving) {
+                                                                        CircularProgressIndicator(
+                                                                            modifier = Modifier.size(16.dp),
+                                                                            strokeWidth = 2.dp,
+                                                                            color = MaterialTheme.colorScheme.primary,
+                                                                        )
+                                                                    } else {
+                                                                        Icon(
+                                                                            imageVector = Icons.Rounded.SaveAlt,
+                                                                            contentDescription = "保存到本地",
+                                                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                                        )
+                                                                    }
                                                                 }
-                                                        }) {
-                                                            Icon(
-                                                                imageVector = Icons.Rounded.FolderOpen,
-                                                                contentDescription = "打开文件",
-                                                                tint = MaterialTheme.reteColors.statusOnlineText,
-                                                            )
+                                                            }
+                                                            IconButton(onClick = {
+                                                                FileUriHelper.openFileWithSystemApp(context, linkedTransfer.localPath)
+                                                                    .onFailure { err ->
+                                                                        Toast.makeText(
+                                                                            context,
+                                                                            ErrorHumanizer.humanize(err, "无法打开文件"),
+                                                                            Toast.LENGTH_SHORT,
+                                                                        ).show()
+                                                                    }
+                                                            }) {
+                                                                Icon(
+                                                                    imageVector = Icons.Rounded.FolderOpen,
+                                                                    contentDescription = "打开文件",
+                                                                    tint = MaterialTheme.reteColors.statusOnlineText,
+                                                                )
+                                                            }
                                                         }
                                                     }
 

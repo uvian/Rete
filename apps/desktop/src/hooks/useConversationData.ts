@@ -69,6 +69,17 @@ export function useConversationData({
   const refreshSnapshotInFlightRef = useRef<Promise<void> | null>(null);
   const refreshSnapshotDirtyRef = useRef(false);
   const refreshSnapshotTimerRef = useRef<number | null>(null);
+  const msgLoadInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const msgLoadPendingRef = useRef<
+    Map<
+      string,
+      {
+        markRead: boolean;
+        allowDuringHistoryWindow: boolean;
+        specificUnreadIds: Set<string> | null;
+      }
+    >
+  >(new Map());
   const discoveryTimerRef = useRef<number | null>(null);
   const jumpReqSeqRef = useRef(0);
 
@@ -196,90 +207,184 @@ export function useConversationData({
       opts?: { allowDuringHistoryWindow?: boolean; specificUnreadIds?: string[] },
     ) => {
       if (!isTauriRuntime()) return;
-      if (
-        !opts?.allowDuringHistoryWindow &&
-        historyWindowConvIdRef.current === convId
-      ) {
+      const allowDuringHistory = Boolean(opts?.allowDuringHistoryWindow);
+      if (!allowDuringHistory && historyWindowConvIdRef.current === convId) {
         return;
       }
-      try {
-        const pageSize = 100;
-        const fresh = await limesApi.listMessages(convId, null, pageSize);
-        if (
-          !opts?.allowDuringHistoryWindow &&
-          historyWindowConvIdRef.current === convId
-        ) {
-          return;
-        }
-        setMessagesByConv((prev) => {
-          const existing = prev[convId] ?? [];
-          if (existing.length === 0 || fresh.length === 0) {
-            return { ...prev, [convId]: fresh };
-          }
-          // Preserve any already-paginated older history before the fresh tail window
-          const freshIds = new Set(fresh.map((m) => m.msg_id));
-          const oldestFreshTs = fresh[0].created_at;
-          const preservedOlder = existing.filter(
-            (m) => m.created_at < oldestFreshTs && !freshIds.has(m.msg_id),
-          );
-          if (preservedOlder.length === 0) {
-            return { ...prev, [convId]: fresh };
-          }
-          return { ...prev, [convId]: [...preservedOlder, ...fresh] };
-        });
-        setHasMoreOlderByConv((prev) => {
-          if (convId in prev) return prev;
-          return { ...prev, [convId]: fresh.length >= pageSize };
-        });
 
-        if (markRead) {
-          const selfUid = selfUidRef.current;
-          if (selfUid) {
-            let markedSet = markedReadIdsRef.current.get(convId);
-            if (!markedSet) {
-              markedSet = new Set<string>();
-              markedReadIdsRef.current.set(convId, markedSet);
-            }
-            const specificSet =
-              opts?.specificUnreadIds && opts.specificUnreadIds.length > 0
-                ? new Set(opts.specificUnreadIds)
+      const existingInFlight = msgLoadInFlightRef.current.get(convId);
+      if (existingInFlight) {
+        const prev = msgLoadPendingRef.current.get(convId);
+        const incomingSpecific =
+          opts?.specificUnreadIds && opts.specificUnreadIds.length > 0
+            ? opts.specificUnreadIds
+            : null;
+        if (!prev) {
+          msgLoadPendingRef.current.set(convId, {
+            markRead,
+            allowDuringHistoryWindow: allowDuringHistory,
+            specificUnreadIds:
+              markRead && incomingSpecific ? new Set(incomingSpecific) : null,
+          });
+        } else {
+          let mergedSpecific = prev.specificUnreadIds;
+          if (markRead) {
+            if (!prev.markRead) {
+              mergedSpecific = incomingSpecific
+                ? new Set(incomingSpecific)
                 : null;
-            const incomingMessages = fresh.filter(
-              (m) =>
-                m.sender_uid !== selfUid &&
-                m.status !== "recalled" &&
-                m.msg_type !== "system" &&
-                !(
-                  m.burn_card &&
-                  !m.burn_card.burned &&
-                  m.burn_card.revealed_at_ms === null
-                ),
-            );
-            const conv = snapshotRef.current?.conversations.find(
-              (c) => c.conv_id === convId,
-            );
-            const hasConvUnread = (conv?.unread_count ?? 0) > 0;
-            const candidateIds = specificSet
-              ? incomingMessages
-                  .filter((m) => specificSet.has(m.msg_id))
-                  .map((m) => m.msg_id)
-              : incomingMessages.slice(-50).map((m) => m.msg_id);
-            const toMark = candidateIds.filter((id) => !markedSet!.has(id));
-            if (toMark.length > 0 || (hasConvUnread && !specificSet)) {
-              for (const id of toMark) markedSet.add(id);
-              void limesApi
-                .markConversationRead(convId, toMark)
-                .then(() => refreshSnapshot())
-                .catch((err) => {
-                  for (const id of toMark) markedSet?.delete(id);
-                  console.warn("Failed to mark conversation read:", err);
-                });
+            } else if (mergedSpecific !== null) {
+              if (incomingSpecific === null) {
+                mergedSpecific = null;
+              } else {
+                for (const id of incomingSpecific) mergedSpecific.add(id);
+              }
             }
           }
+          msgLoadPendingRef.current.set(convId, {
+            markRead: prev.markRead || markRead,
+            allowDuringHistoryWindow:
+              prev.allowDuringHistoryWindow || allowDuringHistory,
+            specificUnreadIds: mergedSpecific,
+          });
         }
-      } catch (err) {
-        notify(`加载聊天记录失败：${String(err)}`, "error");
+        return existingInFlight;
       }
+
+      const run = async () => {
+        let nextParams: {
+          markRead: boolean;
+          allowDuringHistoryWindow: boolean;
+          specificUnreadIds: string[] | undefined;
+        } | null = {
+          markRead,
+          allowDuringHistoryWindow: allowDuringHistory,
+          specificUnreadIds: opts?.specificUnreadIds,
+        };
+
+        try {
+          while (nextParams) {
+            const current = nextParams;
+            nextParams = null;
+
+            if (
+              current.allowDuringHistoryWindow ||
+              historyWindowConvIdRef.current !== convId
+            ) {
+              try {
+                const pageSize = 100;
+                const fresh = await limesApi.listMessages(
+                  convId,
+                  null,
+                  pageSize,
+                );
+                if (
+                  current.allowDuringHistoryWindow ||
+                  historyWindowConvIdRef.current !== convId
+                ) {
+                  setMessagesByConv((prev) => {
+                    const existing = prev[convId] ?? [];
+                    if (existing.length === 0 || fresh.length === 0) {
+                      return { ...prev, [convId]: fresh };
+                    }
+                    // Preserve any already-paginated older history before the fresh tail window
+                    const freshIds = new Set(fresh.map((m) => m.msg_id));
+                    const oldestFreshTs = fresh[0].created_at;
+                    const preservedOlder = existing.filter(
+                      (m) =>
+                        m.created_at < oldestFreshTs && !freshIds.has(m.msg_id),
+                    );
+                    if (preservedOlder.length === 0) {
+                      return { ...prev, [convId]: fresh };
+                    }
+                    return { ...prev, [convId]: [...preservedOlder, ...fresh] };
+                  });
+                  setHasMoreOlderByConv((prev) => {
+                    if (convId in prev) return prev;
+                    return { ...prev, [convId]: fresh.length >= pageSize };
+                  });
+
+                  if (current.markRead) {
+                    const selfUid = selfUidRef.current;
+                    if (selfUid) {
+                      let markedSet = markedReadIdsRef.current.get(convId);
+                      if (!markedSet) {
+                        markedSet = new Set<string>();
+                        markedReadIdsRef.current.set(convId, markedSet);
+                      }
+                      const specificSet =
+                        current.specificUnreadIds &&
+                        current.specificUnreadIds.length > 0
+                          ? new Set(current.specificUnreadIds)
+                          : null;
+                      const incomingMessages = fresh.filter(
+                        (m) =>
+                          m.sender_uid !== selfUid &&
+                          m.status !== "recalled" &&
+                          m.msg_type !== "system" &&
+                          !(
+                            m.burn_card &&
+                            !m.burn_card.burned &&
+                            m.burn_card.revealed_at_ms === null
+                          ),
+                      );
+                      const conv = snapshotRef.current?.conversations.find(
+                        (c) => c.conv_id === convId,
+                      );
+                      const hasConvUnread = (conv?.unread_count ?? 0) > 0;
+                      const candidateIds = specificSet
+                        ? incomingMessages
+                            .filter((m) => specificSet.has(m.msg_id))
+                            .map((m) => m.msg_id)
+                        : incomingMessages.slice(-50).map((m) => m.msg_id);
+                      const toMark = candidateIds.filter(
+                        (id) => !markedSet!.has(id),
+                      );
+                      if (
+                        toMark.length > 0 ||
+                        (hasConvUnread && !specificSet)
+                      ) {
+                        for (const id of toMark) markedSet.add(id);
+                        void limesApi
+                          .markConversationRead(convId, toMark)
+                          .then(() => refreshSnapshot())
+                          .catch((err) => {
+                            for (const id of toMark) markedSet?.delete(id);
+                            console.warn(
+                              "Failed to mark conversation read:",
+                              err,
+                            );
+                          });
+                      }
+                    }
+                  }
+                }
+              } catch (err) {
+                notify(`加载聊天记录失败：${String(err)}`, "error");
+              }
+            }
+
+            const pending = msgLoadPendingRef.current.get(convId);
+            if (pending) {
+              msgLoadPendingRef.current.delete(convId);
+              nextParams = {
+                markRead: pending.markRead,
+                allowDuringHistoryWindow: pending.allowDuringHistoryWindow,
+                specificUnreadIds: pending.specificUnreadIds
+                  ? Array.from(pending.specificUnreadIds)
+                  : undefined,
+              };
+            }
+          }
+        } finally {
+          msgLoadPendingRef.current.delete(convId);
+          msgLoadInFlightRef.current.delete(convId);
+        }
+      };
+
+      const promise = run();
+      msgLoadInFlightRef.current.set(convId, promise);
+      return promise;
     },
     [
       historyWindowConvIdRef,

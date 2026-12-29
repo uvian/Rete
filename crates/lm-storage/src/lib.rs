@@ -424,6 +424,12 @@ impl Storage {
             .await
     }
 
+    pub async fn list_all_group_members(&self) -> Result<Vec<GroupMemberRecord>, StorageError> {
+        self.db
+            .with_reader_async(repo::list_all_group_members)
+            .await
+    }
+
     pub async fn update_group_announcement(
         &self,
         group_id: String,

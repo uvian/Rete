@@ -46,14 +46,12 @@ import {
 } from "./hooks/useSidebarWidth";
 import { useThemeAndAppearance } from "./hooks/useThemeAndAppearance";
 import { useToasts } from "./hooks/useToasts";
-import { EMPTY_TYPING_USERS, useTypingState } from "./hooks/useTypingState";
 import { useWorkbenchData } from "./hooks/useWorkbenchData";
 import { isTauriRuntime, limesApi } from "./lib/ipc";
 import type {
   ConversationDto,
   DraftDto,
   GroupReadStatusDto,
-  LiveTransferProgress,
   MessageDto,
   NavTab,
   PeerDto,
@@ -94,8 +92,6 @@ export function App() {
     handleChangeSendMode,
     handleUpdateConvWallpaper,
   } = useThemeAndAppearance(notify);
-  const { typingByConv, clearTypingEntry, recordTypingEntry } =
-    useTypingState();
 
   const [promptedTransferIds, setPromptedTransferIds] = useState<Set<string>>(
     () => new Set(),
@@ -131,9 +127,6 @@ export function App() {
   const [draftsByConv, setDraftsByConv] = useState<Record<string, DraftDto>>(
     {},
   );
-  const [liveProgress, setLiveProgress] = useState<
-    Record<string, LiveTransferProgress>
-  >({});
   const [offlineNoticesByUser, setOfflineNoticesByUser] = useState<
     Record<string, string>
   >({});
@@ -205,8 +198,6 @@ export function App() {
   const draftLocalEditAtRef = useRef<Map<string, number>>(new Map());
   const groupReadSeqRef = useRef(0);
   const inFlightActionsRef = useRef<Set<string>>(new Set());
-  const progressBufferRef = useRef<Map<string, LiveTransferProgress>>(new Map());
-  const progressFlushTimerRef = useRef<number | null>(null);
   const updateProgressBufferRef = useRef<{
     downloaded_bytes: number;
     total_bytes: number;
@@ -363,12 +354,10 @@ export function App() {
     setJumpTargetMsgId,
     setActiveConvId,
     setCompactView,
-    setLiveProgress,
     setOfflineNoticesByUser,
     setGroupReadModal,
     markedReadIdsRef,
     draftLocalEditAtRef,
-    progressBufferRef,
     groupReadSeqRef,
     runWithGuard,
     refreshSnapshot: convData.refreshSnapshot,
@@ -608,13 +597,8 @@ export function App() {
     appSettingsRef,
     markedReadIdsRef,
     draftLocalEditAtRef,
-    progressBufferRef,
-    progressFlushTimerRef,
     updateProgressBufferRef,
     updateProgressFlushTimerRef,
-    clearTypingEntry,
-    recordTypingEntry,
-    setLiveProgress,
     setMessagesByConv,
     setDraftsByConv,
     setHasMoreOlderByConv,
@@ -805,7 +789,6 @@ export function App() {
                   conversations={snapshot.conversations}
                   peersById={peersById}
                   activeConvId={activeConvId}
-                  typingByConv={typingByConv}
                   onSelectConversation={(cid) => {
                     selectConversation(
                       !isCompact && cid === activeConvId ? null : cid,
@@ -849,16 +832,10 @@ export function App() {
                     activeConvId ? (messagesByConv[activeConvId] ?? []) : []
                   }
                   draft={activeConvId ? draftsByConv[activeConvId] : undefined}
-                  liveProgress={liveProgress}
                   offlineNoticeOverride={
                     activePeer
                       ? (offlineNoticesByUser[activePeer.user_id] ?? null)
                       : null
-                  }
-                  typingUsers={
-                    activeConvId
-                      ? (typingByConv[activeConvId] ?? EMPTY_TYPING_USERS)
-                      : EMPTY_TYPING_USERS
                   }
                   sendMode={sendMode}
                   isDark={isDark}
@@ -1041,7 +1018,6 @@ export function App() {
               <TransferCenterPane
                 isCompact={isCompact}
                 transfers={snapshot.transfers}
-                liveProgress={liveProgress}
                 promptedTransferIds={promptedTransferIds}
                 dismissedTransferIds={dismissedTransferIds}
                 onRefreshTransfers={convData.refreshSnapshot}
@@ -1074,7 +1050,6 @@ export function App() {
                 clipboardStatus={workbench.clipboardStatus}
                 quickPhrases={workbench.quickPhrases}
                 transfers={snapshot.transfers}
-                liveProgress={liveProgress}
                 shareRefreshSignal={shareRefreshSignal}
                 networkStatus={snapshot.network_status}
                 onRefreshTransfers={convData.refreshSnapshot}

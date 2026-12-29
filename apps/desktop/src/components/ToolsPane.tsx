@@ -21,7 +21,6 @@ import type {
   ClockProbeResponseDto,
   ConversationDto,
   GroupDto,
-  LiveTransferProgress,
   NetworkStatusDto,
   PeerDto,
   QuickPhraseDto,
@@ -60,7 +59,6 @@ interface ToolsPaneProps {
   clipboardStatus: ClipboardMonitorStatusDto;
   quickPhrases: QuickPhraseDto[];
   transfers: TransferDto[];
-  liveProgress: Record<string, LiveTransferProgress>;
   shareRefreshSignal: number;
   networkStatus: NetworkStatusDto;
   onRefreshTransfers: () => Promise<void>;
@@ -124,7 +122,6 @@ export function ToolsPane({
   clipboardStatus,
   quickPhrases,
   transfers,
-  liveProgress,
   shareRefreshSignal,
   networkStatus,
   onRefreshTransfers,
@@ -335,7 +332,6 @@ export function ToolsPane({
         peers={peers}
         groups={groups}
         transfers={transfers}
-        liveProgress={liveProgress}
         refreshSignal={shareRefreshSignal}
         onRefreshTransfers={onRefreshTransfers}
         onOpenTransferCenter={onOpenTransferCenter}

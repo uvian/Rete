@@ -173,7 +173,7 @@ export function BurnMessageCard({
           setRevealing(true);
           void onRevealBurn(msg.msg_id).finally(() => setRevealing(false));
         }}
-        className="group/burn relative flex w-full min-w-[216px] max-w-[300px] items-center gap-2.5 overflow-hidden rounded-xl border border-amber-500/30 bg-amber-50/75 px-3.5 py-2.5 text-left shadow-2xs backdrop-blur-xs transition hover:border-amber-500/50 hover:bg-amber-50/95 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/40 disabled:opacity-70 dark:border-amber-400/25 dark:bg-amber-950/35 dark:hover:border-amber-400/45 dark:hover:bg-amber-950/50"
+        className="group/burn relative flex w-full min-w-[216px] max-w-[300px] items-center gap-2.5 overflow-hidden rounded-xl border border-amber-500/30 bg-amber-50/95 px-3.5 py-2.5 text-left shadow-2xs transition hover:border-amber-500/50 hover:bg-amber-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/40 disabled:opacity-70 dark:border-amber-400/25 dark:bg-amber-950/65 dark:hover:border-amber-400/45 dark:hover:bg-amber-950/80"
       >
         <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-600 dark:bg-amber-400/15 dark:text-amber-300">
           {revealing ? (

@@ -29,9 +29,11 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.HowToVote
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.TaskAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -83,11 +85,15 @@ internal fun MessageActionSheet(
     target: FfiMessage,
     selfUid: String,
     nowMs: Long = System.currentTimeMillis(),
+    canSaveLocal: Boolean = false,
+    isSavingLocal: Boolean = false,
     onDismiss: () -> Unit,
     onToggleReaction: (String) -> Unit,
     onRetryEdit: () -> Unit,
     onReply: () -> Unit,
     onForward: () -> Unit,
+    onSaveToDownloads: () -> Unit = {},
+    onSaveAs: () -> Unit = {},
     onCopy: () -> Unit,
     onRecall: () -> Unit,
     onBurnNow: () -> Unit = {},
@@ -153,6 +159,18 @@ internal fun MessageActionSheet(
                 }
                 SheetActionRow(Icons.AutoMirrored.Rounded.Reply, "引用回复", onClick = onReply)
                 SheetActionRow(Icons.AutoMirrored.Rounded.Forward, "转发", onClick = onForward)
+                if (canSaveLocal && !isBurnMessage) {
+                    SheetActionRow(
+                        icon = Icons.Rounded.SaveAlt,
+                        label = if (isSavingLocal) "正在保存…" else "保存到本地（Download/Rete）",
+                        onClick = { if (!isSavingLocal) onSaveToDownloads() },
+                    )
+                    SheetActionRow(
+                        icon = Icons.Rounded.FolderOpen,
+                        label = "另存为…",
+                        onClick = { if (!isSavingLocal) onSaveAs() },
+                    )
+                }
                 if (target.content.isNotBlank()) {
                     SheetActionRow(Icons.Rounded.ContentCopy, "复制", onClick = onCopy)
                 }

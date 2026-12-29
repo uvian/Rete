@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Whatshot
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -133,6 +134,8 @@ internal fun ChatMessageRow(
     onLongPress: () -> Unit,
     onOpenImage: (path: String, title: String) -> Unit,
     onOpenFile: (path: String) -> Unit,
+    onSaveFile: ((path: String, fileName: String) -> Unit)? = null,
+    isSavingFile: Boolean = false,
     onPullTransfer: (transferId: String) -> Unit,
     onPauseTransfer: (transferId: String) -> Unit,
     onResumeTransfer: (transferId: String) -> Unit,
@@ -430,7 +433,9 @@ internal fun ChatMessageRow(
                                     groupFileMeta = groupFileMeta,
                                     autoLimitBytes = autoLimitBytes,
                                     busy = isTransferBusy,
+                                    isSaving = isSavingFile,
                                     onOpen = onOpenFile,
+                                    onSaveToDownloads = if (!isBurnMessage) onSaveFile else null,
                                     onPull = onPullTransfer,
                                     onPause = onPauseTransfer,
                                     onResume = onResumeTransfer,
@@ -665,7 +670,9 @@ private fun FileBubbleCard(
     groupFileMeta: GroupFileMeta?,
     autoLimitBytes: Long,
     busy: Boolean,
+    isSaving: Boolean = false,
     onOpen: (String) -> Unit,
+    onSaveToDownloads: ((path: String, fileName: String) -> Unit)? = null,
     onPull: (String) -> Unit,
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
@@ -750,21 +757,53 @@ private fun FileBubbleCard(
             transfer == null || effectiveState == null -> Unit
 
             cardKind == AndroidTransferCardKind.LOCAL_READY -> {
+                val localPath = transfer.localPath
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.FolderOpen,
-                        contentDescription = null,
-                        tint = colors.statusOnlineText,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = "已完成 · 点击打开",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.statusOnlineText,
-                    )
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            tint = colors.statusOnlineText,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "已完成 · 点击打开",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.statusOnlineText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (onSaveToDownloads != null) {
+                        IconButton(
+                            enabled = !isSaving,
+                            onClick = { onSaveToDownloads(localPath, fileName) },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            if (isSaving) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 1.75.dp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.SaveAlt,
+                                    contentDescription = "保存到本地",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

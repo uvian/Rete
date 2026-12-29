@@ -22,6 +22,8 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.max
@@ -59,6 +61,111 @@ internal enum class AndroidTransferCardKind {
 }
 
 internal const val DEFAULT_CACHE_FREE_RESERVE_BYTES = 64L * 1024L * 1024L // 64 MiB
+
+private val EXPORT_INVALID_FILENAME_CHARS = Regex("""[\\/:*?"<>|\u0000-\u001F]""")
+private val BURN_PROTECTED_PATH_SEGMENTS = setOf("burn_staging", "burn_media")
+private val FALLBACK_MIME_TO_EXT = mapOf(
+    "application/pdf" to "pdf",
+    "text/plain" to "txt",
+    "application/msword" to "doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document" to "docx",
+    "application/vnd.ms-excel" to "xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" to "xlsx",
+    "application/vnd.ms-powerpoint" to "ppt",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation" to "pptx",
+    "application/zip" to "zip",
+    "image/png" to "png",
+    "image/jpeg" to "jpg",
+    "image/webp" to "webp",
+    "image/gif" to "gif",
+    "image/bmp" to "bmp",
+)
+
+/**
+ * Pure security check detecting any file path located inside `burn_staging` or `burn_media`.
+ * Handles both Unix `/` and Windows `\` separators case-insensitively and avoids partial-name
+ * false positives such as `burn_media_notes.pdf`.
+ */
+internal fun isBurnProtectedLocalPath(filePath: String): Boolean {
+    if (filePath.isBlank()) return false
+    return filePath
+        .replace('\\', '/')
+        .split('/')
+        .any { segment ->
+            val normalized = segment.trim().lowercase(Locale.ROOT)
+            normalized in BURN_PROTECTED_PATH_SEGMENTS
+        }
+}
+
+/**
+ * Pure filename & MIME resolver for exporting local files to Downloads or SAF destinations.
+ * Sanitizes illegal characters, keeps/derives extension when available, and falls back wildcard
+ * or blank MIME types to `application/octet-stream`.
+ */
+internal fun resolveExportFileNameAndMime(
+    preferredFileName: String?,
+    fallbackFileName: String,
+    guessedMime: String,
+    mimeToExtLookup: (String) -> String? = { mime -> FALLBACK_MIME_TO_EXT[mime.lowercase(Locale.ROOT)] },
+): Pair<String, String> {
+    val safeMime = guessedMime
+        .trim()
+        .takeIf { it.isNotEmpty() && it != "*/*" }
+        ?: "application/octet-stream"
+    val rawName = preferredFileName?.takeIf { it.isNotBlank() } ?: fallbackFileName
+    val displayName = sanitizeFilenamePure(
+        raw = rawName,
+        mime = safeMime.takeIf { it != "application/octet-stream" },
+        mimeToExtLookup = mimeToExtLookup,
+    )
+    return displayName to safeMime
+}
+
+internal fun sanitizeFilenamePure(
+    raw: String,
+    mime: String?,
+    mimeToExtLookup: (String) -> String? = { m -> FALLBACK_MIME_TO_EXT[m.lowercase(Locale.ROOT)] },
+): String {
+    val cleaned = raw
+        .replace(EXPORT_INVALID_FILENAME_CHARS, "_")
+        .trim()
+        .trimStart('.')
+        .take(120)
+        .ifBlank { "file_${System.currentTimeMillis()}" }
+    val hasExt = cleaned.contains('.') && cleaned.substringAfterLast('.').length in 1..10
+    if (hasExt || mime.isNullOrBlank()) return cleaned
+    val ext = mimeToExtLookup(mime)?.trim()?.trimStart('.')
+    return if (!ext.isNullOrBlank()) "$cleaned.$ext" else cleaned
+}
+
+/**
+ * Pure source-file validation before exporting a local file. Rejects blank paths, any path
+ * residing in `burn_staging` / `burn_media` (raw or canonical), and non-existent or non-file paths.
+ */
+internal fun validateExportSourceFile(filePath: String): Result<File> = runCatching {
+    require(filePath.isNotBlank()) { "文件路径为空" }
+    require(!isBurnProtectedLocalPath(filePath)) { "阅后即焚文件禁止保存到本地" }
+    val file = File(filePath)
+    val canonical = runCatching { file.canonicalPath }.getOrNull()
+    if (canonical != null) {
+        require(!isBurnProtectedLocalPath(canonical)) { "阅后即焚文件禁止保存到本地" }
+    }
+    require(file.exists() && file.isFile) { "文件不存在或已被移动" }
+    file
+}
+
+internal fun copyStreamWithCancel(input: InputStream, output: OutputStream) {
+    val buffer = ByteArray(64 * 1024)
+    while (true) {
+        if (Thread.currentThread().isInterrupted) {
+            throw InterruptedException("文件复制已取消")
+        }
+        val read = input.read(buffer)
+        if (read < 0) break
+        if (read > 0) output.write(buffer, 0, read)
+    }
+    output.flush()
+}
 
 /**
  * Pure overflow-safe precheck deciding whether [availableBytes] has room to copy [fileSizeBytes]
@@ -114,7 +221,6 @@ object FileUriHelper {
     const val DEFAULT_OUTGOING_MIN_GRACE_MS = 60L * 60L * 1000L // 1 hour
     const val DEFAULT_OUTGOING_MAX_TOTAL_BYTES = 512L * 1024L * 1024L // 512 MB
 
-    private val INVALID_FILENAME_CHARS = Regex("""[\\/:*?"<>|\u0000-\u001F]""")
     private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
 
     fun peekDisplayName(context: Context, uri: Uri): String {
@@ -533,6 +639,94 @@ object FileUriHelper {
         context.startActivity(Intent.createChooser(intent, "分享文件"))
     }
 
+    /**
+     * Exports a non-burn local file into `Download/Rete` using a 64KB streaming copy.
+     * On Android 10+ uses `MediaStore.Downloads` with `IS_PENDING` atomic commit and cleans up
+     * partial entries on failure. On Android 8–9 writes under app-scoped `Downloads/Rete` after
+     * a disk-space precheck.
+     */
+    fun saveFileToDownloads(
+        context: Context,
+        filePath: String,
+        preferredFileName: String? = null,
+    ): Result<String> = runCatching {
+        val file = validateExportSourceFile(filePath).getOrThrow()
+        val rawCandidate = preferredFileName?.takeIf { it.isNotBlank() } ?: file.name
+        val guessed = guessMimeType(rawCandidate).let { m ->
+            if (m == "*/*") guessMimeType(file.name) else m
+        }
+        val (displayName, mime) = resolveExportFileNameAndMime(
+            preferredFileName = preferredFileName,
+            fallbackFileName = file.name,
+            guessedMime = guessed,
+            mimeToExtLookup = ::lookupExtensionForMime,
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Rete")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val destUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("无法创建下载目录条目")
+            try {
+                resolver.openOutputStream(destUri)?.use { output ->
+                    file.inputStream().use { input ->
+                        copyStreamWithCancel(input, output)
+                    }
+                } ?: error("无法写入下载目录")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(destUri, values, null, null)
+            } catch (t: Throwable) {
+                runCatching { resolver.delete(destUri, null, null) }
+                throw t
+            }
+            val finalName = queryDisplayName(context, destUri)?.takeIf { it.isNotBlank() } ?: displayName
+            "已保存至下载目录 Download/Rete/$finalName"
+        } else {
+            val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?: error("无法访问下载目录")
+            val dir = File(baseDir, "Rete").apply { mkdirs() }
+            val fileSizeBytes = file.length().coerceAtLeast(0L)
+            val availableBytes = runCatching { StatFs(dir.absolutePath).availableBytes }.getOrNull()
+            if (availableBytes != null && !hasEnoughCacheSpace(fileSizeBytes, availableBytes)) {
+                val neededMb = (fileSizeBytes.coerceAtMost(Long.MAX_VALUE - DEFAULT_CACHE_FREE_RESERVE_BYTES) +
+                    DEFAULT_CACHE_FREE_RESERVE_BYTES) / (1024L * 1024L)
+                val availMb = availableBytes.coerceAtLeast(0L) / (1024L * 1024L)
+                error("本地存储空间不足（需至少 ${neededMb} MB 可用空间，当前仅剩 ${availMb} MB）")
+            }
+            val dst = uniqueChildFile(dir, displayName)
+            try {
+                file.inputStream().use { input ->
+                    FileOutputStream(dst).use { output ->
+                        copyStreamWithCancel(input, output)
+                    }
+                }
+            } catch (t: Throwable) {
+                runCatching { if (dst.exists()) dst.delete() }
+                throw t
+            }
+            "已保存至 ${dst.absolutePath}"
+        }
+    }
+
+    /**
+     * Streams a non-burn local file into a user-selected SAF destination [destUri]
+     * (for `ActivityResultContracts.CreateDocument` "另存为…").
+     */
+    fun copyFileToUri(context: Context, filePath: String, destUri: Uri): Result<Unit> = runCatching {
+        val file = validateExportSourceFile(filePath).getOrThrow()
+        context.contentResolver.openOutputStream(destUri, "w")?.use { output ->
+            file.inputStream().use { input ->
+                copyStreamWithCancel(input, output)
+            }
+        } ?: error("无法写入所选位置")
+    }
+
     fun saveImageToGallery(context: Context, filePath: String): Result<String> = runCatching {
         val file = File(filePath)
         require(file.exists() && file.isFile) { "图片文件不存在" }
@@ -640,18 +834,12 @@ object FileUriHelper {
         }.getOrNull()?.takeIf { it >= 0L }
     }
 
-    private fun sanitizeFilename(raw: String, mime: String?): String {
-        val cleaned = raw
-            .replace(INVALID_FILENAME_CHARS, "_")
-            .trim()
-            .trimStart('.')
-            .take(120)
-            .ifBlank { "file_${System.currentTimeMillis()}" }
-        val hasExt = cleaned.contains('.') && cleaned.substringAfterLast('.').length in 1..10
-        if (hasExt || mime.isNullOrBlank()) return cleaned
-        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
-        return if (!ext.isNullOrBlank()) "$cleaned.$ext" else cleaned
-    }
+    private fun lookupExtensionForMime(mime: String): String? =
+        runCatching { MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) }.getOrNull()
+            ?: FALLBACK_MIME_TO_EXT[mime.lowercase(Locale.ROOT)]
+
+    private fun sanitizeFilename(raw: String, mime: String?): String =
+        sanitizeFilenamePure(raw, mime, ::lookupExtensionForMime)
 
     private fun uniqueChildFile(dir: File, safeName: String): File {
         var candidate = File(dir, safeName)

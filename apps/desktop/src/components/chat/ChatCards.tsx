@@ -13,6 +13,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { useCasMediaSrc } from "../../lib/casMediaCache";
+import { useTransferProgress } from "../../stores/liveTransferStore";
 import {
   classifyTransferCard,
   formatBytes,
@@ -24,7 +25,6 @@ import {
 } from "../../lib/format";
 import type {
   ConversationDto,
-  LiveTransferProgress,
   MessageDto,
   ReplyPreviewDto,
   StickerMetaDto,
@@ -105,7 +105,7 @@ export function BubbleMetaFooter({
   const showReceipt = isSelf && convType !== "self_chat";
 
   const wrapperClass = isOverlay
-    ? "inline-flex items-end gap-[3px] rounded-full bg-black/50 px-1.5 py-0.5 text-white shadow-2xs backdrop-blur-xs select-none"
+    ? "inline-flex items-end gap-[3px] rounded-full bg-black/65 px-1.5 py-0.5 text-white shadow-2xs select-none"
     : isSticker
       ? "inline-flex items-end gap-[3px] rounded-full border border-black/[0.06] bg-[#EEF0F3] px-1.5 py-0.5 text-[#5F6672] shadow-2xs select-none dark:border-white/[0.1] dark:bg-[#2C2F36] dark:text-[#C5CAD3]"
       : "inline-flex items-end gap-[3px] text-[var(--lm-text-secondary)]/80 select-none";
@@ -500,7 +500,7 @@ export function ImageTransferCard({
               void onRevealFile(transfer.local_path);
             }}
             aria-label="在文件夹中显示"
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-black/55 text-white backdrop-blur-xs transition hover:bg-black/75 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+            className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-black/70 text-white transition hover:bg-black/80 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
           >
             <FolderSearch size={13} strokeWidth={1.75} />
           </button>
@@ -522,7 +522,6 @@ export function FileTransferCard({
   cardRadiusClass,
   canOpenLocal,
   canRevealLocal,
-  live,
   busyTransferIds,
   promptedTransferIds,
   dismissedTransferIds,
@@ -543,7 +542,6 @@ export function FileTransferCard({
   cardRadiusClass: string;
   canOpenLocal: boolean;
   canRevealLocal: boolean;
-  live: LiveTransferProgress | undefined;
   busyTransferIds: ReadonlySet<string>;
   promptedTransferIds?: ReadonlySet<string>;
   dismissedTransferIds?: ReadonlySet<string>;
@@ -567,6 +565,7 @@ export function FileTransferCard({
   onOpenFile: (path: string) => Promise<void>;
   onRevealFile: (path: string) => Promise<void>;
 }) {
+  const live = useTransferProgress(ft.transfer_id);
   const cardKind = classifyTransferCard(
     ft,
     promptedTransferIds,

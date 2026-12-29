@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -34,17 +35,66 @@ import {
 } from "../lib/format";
 import { limesApi } from "../lib/ipc";
 import { useEscapeClose } from "../lib/useEscapeClose";
+import { useTransferProgress } from "../stores/liveTransferStore";
 import type {
-  LiveTransferProgress,
   TransferCleanupScope,
   TransferDto,
 } from "../types/limes";
 import { Tooltip } from "./ui/Tooltip";
 
+const TransferRowLiveStats = memo(function TransferRowLiveStats({
+  transfer,
+}: {
+  transfer: TransferDto;
+}) {
+  const live = useTransferProgress(transfer.transfer_id);
+  const transferred =
+    transfer.state === "done"
+      ? transfer.total_size
+      : (live?.transferred_bytes ?? transfer.transferred);
+  const total = live?.total_bytes ?? transfer.total_size;
+  return (
+    <>
+      <span className="whitespace-nowrap">
+        {formatBytes(transferred)} / {formatBytes(total)}
+      </span>
+      {live?.speed_bytes_per_sec && transfer.state === "transferring" ? (
+        <span className="whitespace-nowrap font-medium text-[var(--lm-brand-text)]">
+          {formatSpeed(live.speed_bytes_per_sec)}
+        </span>
+      ) : null}
+    </>
+  );
+});
+
+const TransferRowLiveProgressBar = memo(function TransferRowLiveProgressBar({
+  transfer,
+}: {
+  transfer: TransferDto;
+}) {
+  const live = useTransferProgress(transfer.transfer_id);
+  const transferred = live?.transferred_bytes ?? transfer.transferred;
+  const total = live?.total_bytes ?? transfer.total_size;
+  const pct =
+    total > 0 ? Math.min(100, Math.round((transferred / total) * 100)) : 0;
+  return (
+    <div className="mt-2.5 flex items-center gap-3 pl-11">
+      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--lm-surface)]">
+        <div
+          className="h-full rounded-full bg-[var(--lm-brand)] transition-all duration-200"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+      <span className="w-9 text-right text-[11px] text-[var(--lm-text-muted)] tabular-nums">
+        {pct}%
+      </span>
+    </div>
+  );
+});
+
 interface TransferCenterPaneProps {
   isCompact?: boolean;
   transfers: TransferDto[];
-  liveProgress: Record<string, LiveTransferProgress>;
   promptedTransferIds?: ReadonlySet<string>;
   dismissedTransferIds?: ReadonlySet<string>;
   onRefreshTransfers: () => Promise<void>;
@@ -92,7 +142,6 @@ const CLEANUP_META: Record<
 export function TransferCenterPane({
   isCompact = false,
   transfers,
-  liveProgress,
   promptedTransferIds,
   dismissedTransferIds,
   onRefreshTransfers,
@@ -395,18 +444,6 @@ export function TransferCenterPane({
       ) : (
         <div className="divide-y divide-[var(--lm-border-subtle)] rounded-xl border border-[var(--lm-border)] bg-[var(--lm-surface-elevated)]">
           {filtered.map((t) => {
-            const live = liveProgress[t.transfer_id];
-            const transferred =
-              t.state === "done"
-                ? t.total_size
-                : (live?.transferred_bytes ?? t.transferred);
-            const total = live?.total_bytes ?? t.total_size;
-            const pct =
-              total > 0
-                ? Math.min(100, Math.round((transferred / total) * 100))
-                : t.state === "done"
-                  ? 100
-                  : 0;
             const cardKind = classifyTransferCard(
               t,
               promptedTransferIds,
@@ -472,15 +509,7 @@ export function TransferCenterPane({
                           {t.direction === "send" ? "发给" : "来自"}{" "}
                           {t.peer_name}
                         </span>
-                        <span className="whitespace-nowrap">
-                          {formatBytes(transferred)} / {formatBytes(total)}
-                        </span>
-                        {live?.speed_bytes_per_sec &&
-                        t.state === "transferring" ? (
-                          <span className="whitespace-nowrap font-medium text-[var(--lm-brand-text)]">
-                            {formatSpeed(live.speed_bytes_per_sec)}
-                          </span>
-                        ) : null}
+                        <TransferRowLiveStats transfer={t} />
                         {t.rel_path ? (
                           <span className="max-w-full truncate font-mono text-[11px]">
                             {t.rel_path}
@@ -653,17 +682,7 @@ export function TransferCenterPane({
                 {t.state === "transferring" ||
                 t.state === "queued" ||
                 t.state === "paused" ? (
-                  <div className="mt-2.5 flex items-center gap-3 pl-11">
-                    <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--lm-surface)]">
-                      <div
-                        className="h-full rounded-full bg-[var(--lm-brand)] transition-all duration-200"
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                    <span className="w-9 text-right text-[11px] text-[var(--lm-text-muted)] tabular-nums">
-                      {pct}%
-                    </span>
-                  </div>
+                  <TransferRowLiveProgressBar transfer={t} />
                 ) : null}
               </div>
             );

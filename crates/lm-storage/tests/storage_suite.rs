@@ -5700,3 +5700,102 @@ async fn migrate_recv_dir_with_delete_source_and_overlap_guard() {
     let saved_cfg = storage.load_config().expect("load cfg");
     assert_eq!(saved_cfg.storage.recv_dir, Some(report.new_recv_dir));
 }
+
+#[tokio::test]
+async fn list_all_group_members_orders_by_group_owner_joined_and_user() {
+    let tmp = TestDir::new("list-all-group-members");
+    let storage = Storage::open(tmp.path()).expect("open storage");
+
+    for (cid, title) in [("grp:g_alpha", "Alpha 群"), ("grp:g_beta", "Beta 群")] {
+        storage
+            .upsert_conversation(make_conv(cid, ConversationType::Group, title))
+            .await
+            .expect("upsert group conv");
+    }
+
+    let make_group = |gid: &str, owner: &str| GroupRecord {
+        group_id: gid.into(),
+        conv_id: format!("grp:{gid}"),
+        owner_uid: owner.into(),
+        member_version: 1,
+        announcement: String::new(),
+        announcement_at: 0,
+        updated_at: 1_700_000_000_000,
+        avatar_hash: None,
+        description: String::new(),
+    };
+
+    storage
+        .upsert_group_with_members(
+            make_group("g_beta", "u_beta_owner"),
+            vec![
+                GroupMemberRecord {
+                    group_id: "g_beta".into(),
+                    user_id: "u_z".into(),
+                    role: GroupRole::Member,
+                    joined_at: 200,
+                },
+                GroupMemberRecord {
+                    group_id: "g_beta".into(),
+                    user_id: "u_beta_owner".into(),
+                    role: GroupRole::Owner,
+                    joined_at: 999,
+                },
+                GroupMemberRecord {
+                    group_id: "g_beta".into(),
+                    user_id: "u_a".into(),
+                    role: GroupRole::Member,
+                    joined_at: 200,
+                },
+            ],
+        )
+        .await
+        .expect("upsert g_beta");
+
+    storage
+        .upsert_group_with_members(
+            make_group("g_alpha", "u_alpha_owner"),
+            vec![
+                GroupMemberRecord {
+                    group_id: "g_alpha".into(),
+                    user_id: "u_late".into(),
+                    role: GroupRole::Member,
+                    joined_at: 500,
+                },
+                GroupMemberRecord {
+                    group_id: "g_alpha".into(),
+                    user_id: "u_early".into(),
+                    role: GroupRole::Member,
+                    joined_at: 100,
+                },
+                GroupMemberRecord {
+                    group_id: "g_alpha".into(),
+                    user_id: "u_alpha_owner".into(),
+                    role: GroupRole::Owner,
+                    joined_at: 800,
+                },
+            ],
+        )
+        .await
+        .expect("upsert g_alpha");
+
+    let all = storage
+        .list_all_group_members()
+        .await
+        .expect("list_all_group_members");
+    let got: Vec<(&str, &str, GroupRole)> = all
+        .iter()
+        .map(|m| (m.group_id.as_str(), m.user_id.as_str(), m.role))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("g_alpha", "u_alpha_owner", GroupRole::Owner),
+            ("g_alpha", "u_early", GroupRole::Member),
+            ("g_alpha", "u_late", GroupRole::Member),
+            ("g_beta", "u_beta_owner", GroupRole::Owner),
+            ("g_beta", "u_a", GroupRole::Member),
+            ("g_beta", "u_z", GroupRole::Member),
+        ]
+    );
+}

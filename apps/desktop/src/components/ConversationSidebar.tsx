@@ -14,6 +14,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { CONNECTION_META, formatTimestamp } from "../lib/format";
+import { useTypingByConvMap } from "../stores/typingStore";
 import type {
   ConversationDto,
   PeerDto,
@@ -22,17 +23,12 @@ import { Avatar } from "./ui/Avatar";
 import { ContextMenu, type ContextMenuGroup } from "./ui/ContextMenu";
 import { EmojiText } from "./ui/EmojiGlyph";
 import { Tooltip } from "./ui/Tooltip";
-import {
-  formatTypingLabel,
-  TypingDots,
-  type TypingUserEntry,
-} from "./ui/TypingDots";
+import { formatTypingLabel, TypingDots } from "./ui/TypingDots";
 
 interface ConversationSidebarProps {
   conversations: ConversationDto[];
   peersById: Map<string, PeerDto>;
   activeConvId: string | null;
-  typingByConv?: Record<string, TypingUserEntry[]>;
   width?: number;
   onSelectConversation: (convId: string) => void;
   onTogglePin: (convId: string, pinned: boolean) => void;
@@ -50,7 +46,6 @@ export function ConversationSidebar({
   conversations,
   peersById,
   activeConvId,
-  typingByConv,
   width = 280,
   onSelectConversation,
   onTogglePin,
@@ -63,6 +58,7 @@ export function ConversationSidebar({
   onOpenGlobalSearch,
   fullWidth = false,
 }: ConversationSidebarProps) {
+  const typingByConv = useTypingByConvMap();
   const [query, setQuery] = useState("");
   const [contextMenu, setContextMenu] = useState<{
     convId: string;
@@ -255,7 +251,7 @@ export function ConversationSidebar({
                 peer && peer.is_online
                   ? CONNECTION_META[peer.connection_kind]
                   : null;
-              const typingList = typingByConv?.[conv.conv_id];
+              const typingList = typingByConv[conv.conv_id];
               const typingLabel =
                 typingList && typingList.length > 0
                   ? formatTypingLabel(typingList, conv.conv_type === "group")

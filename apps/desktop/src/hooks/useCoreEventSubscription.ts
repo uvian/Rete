@@ -2,10 +2,19 @@ import { useEffect, useRef, type Dispatch, type RefObject, type SetStateAction }
 import type { OcrTargetRequest } from "../components/OcrResultModal";
 import { peerLabel } from "../lib/format";
 import { isTauriRuntime, limesApi } from "../lib/ipc";
+import {
+  cancelPendingTransferProgressFlush,
+  clearTransferProgress,
+  scheduleTransferProgressUpdate,
+} from "../stores/liveTransferStore";
+import {
+  clearAllTypingEntries,
+  clearTypingEntry,
+  recordTypingEntry,
+} from "../stores/typingStore";
 import type {
   AppSettingsDto,
   DraftDto,
-  LiveTransferProgress,
   MessageDto,
   NavTab,
   PeerDto,
@@ -48,13 +57,8 @@ export function useCoreEventSubscription({
   appSettingsRef,
   markedReadIdsRef,
   draftLocalEditAtRef,
-  progressBufferRef,
-  progressFlushTimerRef,
   updateProgressBufferRef,
   updateProgressFlushTimerRef,
-  clearTypingEntry,
-  recordTypingEntry,
-  setLiveProgress,
   setMessagesByConv,
   setDraftsByConv,
   setHasMoreOlderByConv,
@@ -87,17 +91,10 @@ export function useCoreEventSubscription({
   appSettingsRef: RefObject<AppSettingsDto>;
   markedReadIdsRef: { current: Map<string, Set<string>> };
   draftLocalEditAtRef: { current: Map<string, number> };
-  progressBufferRef: { current: Map<string, LiveTransferProgress> };
-  progressFlushTimerRef: { current: number | null };
   updateProgressBufferRef: {
     current: { downloaded_bytes: number; total_bytes: number } | null;
   };
   updateProgressFlushTimerRef: { current: number | null };
-  clearTypingEntry: (convId: string | null, uid: string) => void;
-  recordTypingEntry: (convId: string, uid: string, name: string) => void;
-  setLiveProgress: Dispatch<
-    SetStateAction<Record<string, LiveTransferProgress>>
-  >;
   setMessagesByConv: Dispatch<SetStateAction<Record<string, MessageDto[]>>>;
   setDraftsByConv: Dispatch<SetStateAction<Record<string, DraftDto>>>;
   setHasMoreOlderByConv: Dispatch<SetStateAction<Record<string, boolean>>>;
@@ -131,13 +128,8 @@ export function useCoreEventSubscription({
     appSettingsRef,
     markedReadIdsRef,
     draftLocalEditAtRef,
-    progressBufferRef,
-    progressFlushTimerRef,
     updateProgressBufferRef,
     updateProgressFlushTimerRef,
-    clearTypingEntry,
-    recordTypingEntry,
-    setLiveProgress,
     setMessagesByConv,
     setDraftsByConv,
     setHasMoreOlderByConv,
@@ -171,13 +163,8 @@ export function useCoreEventSubscription({
     appSettingsRef,
     markedReadIdsRef,
     draftLocalEditAtRef,
-    progressBufferRef,
-    progressFlushTimerRef,
     updateProgressBufferRef,
     updateProgressFlushTimerRef,
-    clearTypingEntry,
-    recordTypingEntry,
-    setLiveProgress,
     setMessagesByConv,
     setDraftsByConv,
     setHasMoreOlderByConv,
@@ -205,45 +192,6 @@ export function useCoreEventSubscription({
     let active = true;
     let unlisten: (() => void) | null = null;
     let retryTimer: number | null = null;
-
-    const clearTransferProgress = (transferId: string) => {
-      refsRef.current.progressBufferRef.current.delete(transferId);
-      refsRef.current.setLiveProgress((prev) => {
-        if (!(transferId in prev)) return prev;
-        const copy = { ...prev };
-        delete copy[transferId];
-        return copy;
-      });
-    };
-
-    const scheduleProgressFlush = () => {
-      if (refsRef.current.progressFlushTimerRef.current !== null) return;
-      refsRef.current.progressFlushTimerRef.current = window.setTimeout(() => {
-        refsRef.current.progressFlushTimerRef.current = null;
-        if (!active || refsRef.current.progressBufferRef.current.size === 0) return;
-        const batch = Array.from(refsRef.current.progressBufferRef.current.values());
-        refsRef.current.progressBufferRef.current.clear();
-        refsRef.current.setLiveProgress((prev) => {
-          const next = { ...prev };
-          for (const item of batch) {
-            const old = next[item.transfer_id];
-            let speed = old?.speed_bytes_per_sec ?? 0;
-            if (old && item.updated_at > old.updated_at) {
-              const dtSec = (item.updated_at - old.updated_at) / 1000;
-              const delta = Math.max(
-                0,
-                item.transferred_bytes - old.transferred_bytes,
-              );
-              if (dtSec >= 0.15) {
-                speed = Math.round(delta / dtSec);
-              }
-            }
-            next[item.transfer_id] = { ...item, speed_bytes_per_sec: speed };
-          }
-          return next;
-        });
-      }, 150);
-    };
 
     const scheduleUpdateProgressFlush = () => {
       if (refsRef.current.updateProgressFlushTimerRef.current !== null) return;
@@ -277,18 +225,17 @@ export function useCoreEventSubscription({
 
       switch (ev.type) {
         case "file_transfer_progress": {
-          ctx.progressBufferRef.current.set(ev.transfer_id, {
+          scheduleTransferProgressUpdate({
             transfer_id: ev.transfer_id,
             transferred_bytes: ev.transferred_bytes,
             total_bytes: ev.total_bytes,
             speed_bytes_per_sec: 0,
             updated_at: Date.now(),
           });
-          scheduleProgressFlush();
           break;
         }
         case "message_received": {
-          ctx.clearTypingEntry(ev.message.conv_id, ev.message.sender_uid);
+          clearTypingEntry(ev.message.conv_id, ev.message.sender_uid);
           h.scheduleSnapshotRefresh();
           if (ev.message.conv_id === ctx.activeConvIdRef.current) {
             const isIncoming =
@@ -307,9 +254,9 @@ export function useCoreEventSubscription({
           if (ev.is_typing) {
             const matchedPeer = ctx.peersByIdRef.current.get(ev.sender_uid);
             const resolvedName = matchedPeer ? peerLabel(matchedPeer) : "对方";
-            ctx.recordTypingEntry(ev.conv_id, ev.sender_uid, resolvedName);
+            recordTypingEntry(ev.conv_id, ev.sender_uid, resolvedName);
           } else {
-            ctx.clearTypingEntry(ev.conv_id, ev.sender_uid);
+            clearTypingEntry(ev.conv_id, ev.sender_uid);
           }
           break;
         }
@@ -337,7 +284,48 @@ export function useCoreEventSubscription({
         }
         case "message_recalled": {
           h.scheduleSnapshotRefresh();
-          if (ev.conv_id === ctx.activeConvIdRef.current) {
+          const curList = ctx.messagesByConvRef.current[ev.conv_id];
+          const hit = curList?.some((m) => m.msg_id === ev.msg_id) ?? false;
+          if (hit) {
+            ctx.setMessagesByConv((prev) => {
+              const list = prev[ev.conv_id];
+              if (!list) return prev;
+              let changed = false;
+              const next = list.map((m) => {
+                if (m.msg_id === ev.msg_id) {
+                  if (
+                    m.status === "recalled" &&
+                    m.content === "" &&
+                    m.burn_card === null
+                  ) {
+                    return m;
+                  }
+                  changed = true;
+                  return {
+                    ...m,
+                    status: "recalled" as const,
+                    content: "",
+                    burn_card: null,
+                  };
+                }
+                if (m.reply_to_id === ev.msg_id && m.reply_preview && !m.reply_preview.is_recalled) {
+                  changed = true;
+                  return {
+                    ...m,
+                    reply_preview: {
+                      ...m.reply_preview,
+                      summary: "原消息已撤回",
+                      image_path: null,
+                      file_name: null,
+                      is_recalled: true,
+                    },
+                  };
+                }
+                return m;
+              });
+              return changed ? { ...prev, [ev.conv_id]: next } : prev;
+            });
+          } else if (ev.conv_id === ctx.activeConvIdRef.current) {
             void h.loadConversationMessages(ev.conv_id, false);
           }
           break;
@@ -562,7 +550,98 @@ export function useCoreEventSubscription({
           break;
         }
         case "message_reaction_updated": {
-          if (ctx.activeConvIdRef.current === ev.conv_id) {
+          const curList = ctx.messagesByConvRef.current[ev.conv_id];
+          const hit = curList?.some((m) => m.msg_id === ev.msg_id) ?? false;
+          if (hit) {
+            const selfUid = ctx.selfUidRef.current;
+            const isMe = ev.user_id === selfUid;
+            const matchedPeer = isMe
+              ? null
+              : ctx.peersByIdRef.current.get(ev.user_id);
+            const reactorName = isMe
+              ? "我"
+              : matchedPeer
+                ? peerLabel(matchedPeer)
+                : ev.user_id.slice(0, 10);
+            ctx.setMessagesByConv((prev) => {
+              const list = prev[ev.conv_id];
+              if (!list) return prev;
+              let changed = false;
+              const next = list.map((m) => {
+                if (m.msg_id !== ev.msg_id) return m;
+                const existingIdx = m.reactions.findIndex(
+                  (r) => r.emoji === ev.emoji,
+                );
+                if (ev.removed) {
+                  if (existingIdx < 0) return m;
+                  const existing = m.reactions[existingIdx];
+                  const uidIdx = existing.reactor_uids.indexOf(ev.user_id);
+                  if (uidIdx < 0) return m;
+                  changed = true;
+                  const nextUids = existing.reactor_uids.filter(
+                    (_, i) => i !== uidIdx,
+                  );
+                  const nextNames = existing.reactor_names.filter(
+                    (_, i) => i !== uidIdx,
+                  );
+                  if (nextUids.length === 0) {
+                    return {
+                      ...m,
+                      reactions: m.reactions.filter((_, i) => i !== existingIdx),
+                    };
+                  }
+                  const updated = {
+                    ...existing,
+                    count: nextUids.length,
+                    reacted_by_me: nextUids.includes(selfUid),
+                    reactor_uids: nextUids,
+                    reactor_names: nextNames,
+                  };
+                  return {
+                    ...m,
+                    reactions: m.reactions.map((r, i) =>
+                      i === existingIdx ? updated : r,
+                    ),
+                  };
+                }
+                if (existingIdx < 0) {
+                  changed = true;
+                  return {
+                    ...m,
+                    reactions: [
+                      ...m.reactions,
+                      {
+                        emoji: ev.emoji,
+                        count: 1,
+                        reacted_by_me: isMe,
+                        reactor_names: [reactorName],
+                        reactor_uids: [ev.user_id],
+                      },
+                    ],
+                  };
+                }
+                const existing = m.reactions[existingIdx];
+                if (existing.reactor_uids.includes(ev.user_id)) return m;
+                changed = true;
+                const nextUids = [...existing.reactor_uids, ev.user_id];
+                const nextNames = [...existing.reactor_names, reactorName];
+                const updated = {
+                  ...existing,
+                  count: nextUids.length,
+                  reacted_by_me: nextUids.includes(selfUid),
+                  reactor_uids: nextUids,
+                  reactor_names: nextNames,
+                };
+                return {
+                  ...m,
+                  reactions: m.reactions.map((r, i) =>
+                    i === existingIdx ? updated : r,
+                  ),
+                };
+              });
+              return changed ? { ...prev, [ev.conv_id]: next } : prev;
+            });
+          } else if (ctx.activeConvIdRef.current === ev.conv_id) {
             void h.loadConversationMessages(ev.conv_id, false);
           }
           break;
@@ -574,6 +653,10 @@ export function useCoreEventSubscription({
           break;
         }
         case "burn_state_updated": {
+          const curList = ctx.messagesByConvRef.current[ev.conv_id];
+          const existingMsg = curList?.find((m) => m.msg_id === ev.msg_id);
+          let parsedOk = false;
+          let needsReload = !existingMsg;
           try {
             const parsed = JSON.parse(ev.extra_json) as {
               limes_burn?: {
@@ -587,11 +670,29 @@ export function useCoreEventSubscription({
             };
             const b = parsed?.limes_burn;
             if (b && typeof b.ttl_secs === "number") {
+              parsedOk = true;
               const nowMs = Date.now();
               const expired =
                 !b.burned &&
                 typeof b.expires_at_ms === "number" &&
                 nowMs >= b.expires_at_ms;
+              if (existingMsg) {
+                const nextBurned = Boolean(
+                  existingMsg.burn_card?.burned || b.burned || expired,
+                );
+                const isImage =
+                  existingMsg.burn_card?.is_image ??
+                  existingMsg.msg_type === "image";
+                const revealedNow =
+                  (b.revealed_at_ms ??
+                    existingMsg.burn_card?.revealed_at_ms ??
+                    null) !== null;
+                needsReload =
+                  !nextBurned &&
+                  !isImage &&
+                  revealedNow &&
+                  existingMsg.content.length === 0;
+              }
               ctx.setMessagesByConv((prev) => {
                 const list = prev[ev.conv_id];
                 if (!list) return prev;
@@ -629,14 +730,19 @@ export function useCoreEventSubscription({
           } catch {
             // Ignore malformed burn metadata and rely on DB refresh below.
           }
+          if (!parsedOk) {
+            needsReload = true;
+          }
           h.scheduleSnapshotRefresh();
-          if (ctx.activeConvIdRef.current === ev.conv_id) {
+          if (needsReload && ctx.activeConvIdRef.current === ev.conv_id) {
             void h.loadConversationMessages(ev.conv_id, false);
           }
           break;
         }
         case "message_burned": {
-          // Immediately scrub plaintext & mark burned in memory before the async DB refresh returns.
+          const curList = ctx.messagesByConvRef.current[ev.conv_id];
+          const hit = curList?.some((m) => m.msg_id === ev.msg_id) ?? false;
+          // Immediately scrub plaintext & mark burned in memory without redundant DB reload when present.
           ctx.setMessagesByConv((prev) => {
             const list = prev[ev.conv_id];
             if (!list) return prev;
@@ -656,7 +762,7 @@ export function useCoreEventSubscription({
             return changed ? { ...prev, [ev.conv_id]: next } : prev;
           });
           h.scheduleSnapshotRefresh();
-          if (ctx.activeConvIdRef.current === ev.conv_id) {
+          if (!hit && ctx.activeConvIdRef.current === ev.conv_id) {
             void h.loadConversationMessages(ev.conv_id, false);
           }
           break;
@@ -796,7 +902,7 @@ export function useCoreEventSubscription({
           break;
         }
         case "peer_offline": {
-          ctx.clearTypingEntry(null, ev.user_id);
+          clearTypingEntry(null, ev.user_id);
           h.scheduleSnapshotRefresh();
           break;
         }
@@ -844,10 +950,8 @@ export function useCoreEventSubscription({
     return () => {
       active = false;
       if (retryTimer !== null) window.clearTimeout(retryTimer);
-      if (refsRef.current.progressFlushTimerRef.current !== null) {
-        window.clearTimeout(refsRef.current.progressFlushTimerRef.current);
-        refsRef.current.progressFlushTimerRef.current = null;
-      }
+      cancelPendingTransferProgressFlush();
+      clearAllTypingEntries();
       if (refsRef.current.updateProgressFlushTimerRef.current !== null) {
         window.clearTimeout(refsRef.current.updateProgressFlushTimerRef.current);
         refsRef.current.updateProgressFlushTimerRef.current = null;

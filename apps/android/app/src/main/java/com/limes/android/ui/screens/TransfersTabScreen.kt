@@ -2,6 +2,8 @@ package com.limes.android.ui.screens
 
 import android.os.SystemClock
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,12 +31,16 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -80,7 +86,9 @@ import com.limes.android.ui.components.SectionCard
 import com.limes.android.ui.components.formatBytes
 import com.limes.android.ui.components.formatShortTime
 import com.limes.android.ui.theme.reteColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class TransferFilter(val label: String) {
     All("全部"),
@@ -159,11 +167,42 @@ fun TransfersTabScreen(uiState: ReteUiState) {
     var confirmDeleteTransfer by remember { mutableStateOf<FfiTransfer?>(null) }
     var clearingBusy by remember { mutableStateOf(false) }
     var busyIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var savingPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingSaveAsTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     val speedEstimator = remember { TransferSpeedEstimator() }
     var speedById by remember { mutableStateOf<Map<String, Double>>(emptyMap()) }
     val progressById by ReteEngineHolder.transferProgressById.collectAsStateWithLifecycle()
     val effectiveTransfers = remember(uiState.transfers, progressById) {
         applyLiveTransferProgress(uiState.transfers, progressById)
+    }
+
+    val saveAsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*"),
+    ) { destUri ->
+        val target = pendingSaveAsTarget
+        pendingSaveAsTarget = null
+        if (destUri == null || target == null) return@rememberLauncherForActivityResult
+        val (sourcePath, _) = target
+        if (sourcePath in savingPaths) return@rememberLauncherForActivityResult
+        savingPaths = savingPaths + sourcePath
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    FileUriHelper.copyFileToUri(context, sourcePath, destUri)
+                }
+                res.onSuccess {
+                    Toast.makeText(context, "已另存为所选位置", Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        ErrorHumanizer.humanize(err, "另存为失败，请重试"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } finally {
+                savingPaths = savingPaths - sourcePath
+            }
+        }
     }
 
     LaunchedEffect(effectiveTransfers) {
@@ -398,6 +437,7 @@ fun TransfersTabScreen(uiState: ReteUiState) {
                         isDismissed = transfer.transferId in uiState.dismissedTransferIds,
                         speedBps = speedById[transfer.transferId],
                         isBusy = busy,
+                        isSaving = transfer.localPath in savingPaths,
                         onAcceptPull = {
                             runGuarded(transfer.transferId) {
                                 ReteEngineHolder.acceptIncomingFile(transfer.transferId)
@@ -471,6 +511,56 @@ fun TransfersTabScreen(uiState: ReteUiState) {
                                     Toast.makeText(
                                         context,
                                         ErrorHumanizer.humanize(err, "无法打开文件"),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                        },
+                        onSaveToDownloads = {
+                            val path = transfer.localPath
+                            if (path !in savingPaths) {
+                                savingPaths = savingPaths + path
+                                scope.launch {
+                                    try {
+                                        val res = withContext(Dispatchers.IO) {
+                                            FileUriHelper.saveFileToDownloads(context, path, transfer.fileName)
+                                        }
+                                        res.onSuccess { msg ->
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                        }.onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                ErrorHumanizer.humanize(err, "保存到本地失败"),
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                        }
+                                    } finally {
+                                        savingPaths = savingPaths - path
+                                    }
+                                }
+                            }
+                        },
+                        onSaveAs = {
+                            val path = transfer.localPath
+                            if (path !in savingPaths) {
+                                val fallbackName = java.io.File(path).name
+                                val guessedMime = FileUriHelper.guessMimeType(transfer.fileName).let { mime ->
+                                    if (mime == "*/*") FileUriHelper.guessMimeType(fallbackName) else mime
+                                }
+                                val (displayName, _) = com.limes.android.core.resolveExportFileNameAndMime(
+                                    preferredFileName = transfer.fileName,
+                                    fallbackFileName = fallbackName,
+                                    guessedMime = guessedMime,
+                                )
+                                pendingSaveAsTarget = path to displayName
+                                saveAsLauncher.launch(displayName)
+                            }
+                        },
+                        onShare = {
+                            FileUriHelper.shareFileWithSystemSheet(context, transfer.localPath)
+                                .onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        ErrorHumanizer.humanize(err, "无法分享文件"),
                                         Toast.LENGTH_SHORT,
                                     ).show()
                                 }
@@ -575,14 +665,19 @@ private fun TransferRecordCard(
     isDismissed: Boolean,
     speedBps: Double?,
     isBusy: Boolean,
+    isSaving: Boolean,
     onAcceptPull: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onReject: () -> Unit,
     onCancel: () -> Unit,
     onOpen: () -> Unit,
+    onSaveToDownloads: () -> Unit,
+    onSaveAs: () -> Unit,
+    onShare: () -> Unit,
     onDeleteRecord: () -> Unit,
 ) {
+    var showMoreMenu by remember { mutableStateOf(false) }
     val colors = MaterialTheme.reteColors
     val isSend = transfer.direction == FfiTransferDirection.SEND
     val total = transfer.totalSize.toLong().coerceAtLeast(0L)
@@ -876,10 +971,86 @@ private fun TransferRecordCard(
                                 }
                             }
                             if (localExists && transfer.localPath.isNotBlank()) {
-                                TextButton(onClick = onOpen) {
+                                Box {
+                                    IconButton(
+                                        enabled = !isBusy && !isSaving,
+                                        onClick = { showMoreMenu = true },
+                                        modifier = Modifier.size(36.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.MoreVert,
+                                            contentDescription = "更多操作",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = showMoreMenu,
+                                        onDismissRequest = { showMoreMenu = false },
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("另存为…") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.SaveAlt,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                showMoreMenu = false
+                                                onSaveAs()
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("分享") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Share,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                showMoreMenu = false
+                                                onShare()
+                                            },
+                                        )
+                                    }
+                                }
+                                TextButton(
+                                    enabled = !isBusy && !isSaving,
+                                    onClick = onSaveToDownloads,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    if (isSaving) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 1.75.dp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SaveAlt,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isSaving) "保存中" else "保存本地",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                    )
+                                }
+                                TextButton(
+                                    onClick = onOpen,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
                                     Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
-                                    Text("打开文件")
+                                    Text("打开文件", maxLines = 1)
                                 }
                             }
                         }

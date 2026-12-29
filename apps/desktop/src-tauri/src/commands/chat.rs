@@ -135,8 +135,7 @@ pub async fn get_workbench_snapshot(
         .list_all_conversations()
         .await
         .map_err(err_str)?;
-    let mut conversations = Vec::with_capacity(all_conv_records.len());
-    let mut drafts = Vec::new();
+    let mut visible_convs = Vec::with_capacity(all_conv_records.len());
     let mut conv_titles: HashMap<String, String> = HashMap::new();
 
     for mut conv in all_conv_records {
@@ -153,25 +152,38 @@ pub async fn get_workbench_snapshot(
         if conv.is_hidden {
             continue;
         }
+        visible_convs.push(conv);
+    }
 
-        let last_msg_preview = if let Some(mid) = &conv.last_msg_id {
-            core.storage()
-                .get_message(mid.clone())
-                .await
-                .ok()
-                .flatten()
-                .map(|m| message_preview_text(&m))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+    let last_msg_ids: Vec<String> = visible_convs
+        .iter()
+        .filter_map(|c| c.last_msg_id.clone())
+        .collect();
+    let last_msgs_by_id = core
+        .storage()
+        .get_messages_by_ids(last_msg_ids)
+        .await
+        .map_err(err_str)?;
+    let mut drafts_by_conv: HashMap<String, DraftRecord> = core
+        .storage()
+        .list_all_drafts()
+        .await
+        .map_err(err_str)?
+        .into_iter()
+        .map(|d| (d.conv_id.clone(), d))
+        .collect();
 
-        let draft = core
-            .storage()
-            .get_draft(conv.conv_id.clone())
-            .await
-            .ok()
-            .flatten();
+    let mut conversations = Vec::with_capacity(visible_convs.len());
+    let mut drafts = Vec::new();
+    for conv in visible_convs {
+        let last_msg_preview = conv
+            .last_msg_id
+            .as_deref()
+            .and_then(|mid| last_msgs_by_id.get(mid))
+            .map(message_preview_text)
+            .unwrap_or_default();
+
+        let draft = drafts_by_conv.remove(&conv.conv_id);
         let draft_content = draft.as_ref().map(|d| d.content.clone());
         if let Some(d) = draft {
             drafts.push(DraftDto {
@@ -182,7 +194,12 @@ pub async fn get_workbench_snapshot(
             });
         }
 
-        let unread_mention_type = compute_unread_mention_type(core, &conv, &self_uid_hex).await;
+        let unread_mention_type =
+            if conv.unread_count > 0 && conv.conv_type == ConversationType::Group {
+                compute_unread_mention_type(core, &conv, &self_uid_hex).await
+            } else {
+                None
+            };
         let avatar_hash = group_avatar_by_conv
             .get(&conv.conv_id)
             .cloned()
@@ -194,13 +211,22 @@ pub async fn get_workbench_snapshot(
         );
     }
 
+    let mut members_by_group: HashMap<String, Vec<lm_storage::GroupMemberRecord>> = HashMap::new();
+    for m in core
+        .storage()
+        .list_all_group_members()
+        .await
+        .map_err(err_str)?
+    {
+        members_by_group
+            .entry(m.group_id.clone())
+            .or_default()
+            .push(m);
+    }
+
     let mut groups = Vec::with_capacity(group_records.len());
     for g in group_records {
-        let members = core
-            .storage()
-            .list_group_members(g.group_id.clone())
-            .await
-            .map_err(err_str)?;
+        let members = members_by_group.remove(&g.group_id).unwrap_or_default();
         let named_members = members
             .into_iter()
             .map(|m| {

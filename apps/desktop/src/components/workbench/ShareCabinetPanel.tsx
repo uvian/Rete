@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowLeft,
@@ -40,9 +40,9 @@ import {
   formatTimestamp,
 } from "../../lib/format";
 import { isTauriRuntime, limesApi } from "../../lib/ipc";
+import { useTransferProgress } from "../../stores/liveTransferStore";
 import type {
   GroupDto,
-  LiveTransferProgress,
   LocalShareCabinetDto,
   PeerDto,
   RemoteShareCabinetDto,
@@ -62,11 +62,42 @@ function utf8ByteLen(value: string): number {
   return UTF8_ENCODER.encode(value).length;
 }
 
+const ShareRowProgress = memo(function ShareRowProgress({
+  transferId,
+  transfer,
+}: {
+  transferId: string | undefined;
+  transfer: TransferDto | undefined;
+}) {
+  const live = useTransferProgress(transferId);
+  const pct =
+    live && live.total_bytes > 0
+      ? Math.min(100, Math.round((live.transferred_bytes / live.total_bytes) * 100))
+      : transfer && transfer.total_size > 0
+        ? Math.min(
+            100,
+            Math.round((transfer.transferred / transfer.total_size) * 100),
+          )
+        : 0;
+  return (
+    <div className="flex items-center gap-2">
+      <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[var(--lm-surface)]">
+        <div
+          className="h-full rounded-full bg-[var(--lm-brand)] transition-all duration-200"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+      <span className="w-8 text-right text-[11px] font-medium text-[var(--lm-brand-text)] tabular-nums">
+        {pct}%
+      </span>
+    </div>
+  );
+});
+
 interface ShareCabinetPanelProps {
   peers: PeerDto[];
   groups: GroupDto[];
   transfers: TransferDto[];
-  liveProgress: Record<string, LiveTransferProgress>;
   refreshSignal: number;
   onRefreshTransfers: () => Promise<void>;
   onOpenTransferCenter: () => void;
@@ -110,7 +141,6 @@ export function ShareCabinetPanel({
   peers,
   groups,
   transfers,
-  liveProgress,
   refreshSignal,
   onRefreshTransfers,
   onOpenTransferCenter,
@@ -1238,30 +1268,12 @@ export function ShareCabinetPanel({
                   const rowKey = `${cacheKey}:${entry.rel_path}`;
                   const tid = sessionTransfers[rowKey];
                   const transfer = tid ? transferById.get(tid) : undefined;
-                  const live = tid ? liveProgress[tid] : undefined;
                   const isPulling = pullingPaths.has(entry.rel_path);
                   const isTransferring =
                     transfer?.state === "queued" ||
                     transfer?.state === "transferring" ||
                     transfer?.state === "paused";
                   const isDone = transfer?.state === "done";
-                  const pct =
-                    live && live.total_bytes > 0
-                      ? Math.min(
-                          100,
-                          Math.round(
-                            (live.transferred_bytes / live.total_bytes) * 100,
-                          ),
-                        )
-                      : transfer && transfer.total_size > 0
-                        ? Math.min(
-                            100,
-                            Math.round(
-                              (transfer.transferred / transfer.total_size) *
-                                100,
-                            ),
-                          )
-                        : 0;
 
                   return (
                     <div
@@ -1379,17 +1391,7 @@ export function ShareCabinetPanel({
                             </button>
                           </>
                         ) : isTransferring ? (
-                          <div className="flex items-center gap-2">
-                            <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[var(--lm-surface)]">
-                              <div
-                                className="h-full rounded-full bg-[var(--lm-brand)] transition-all duration-200"
-                                style={{ width: `${pct}%` }}
-                              />
-                            </div>
-                            <span className="w-8 text-right text-[11px] font-medium text-[var(--lm-brand-text)] tabular-nums">
-                              {pct}%
-                            </span>
-                          </div>
+                          <ShareRowProgress transferId={tid} transfer={transfer} />
                         ) : (
                           <button
                             type="button"

@@ -4,7 +4,6 @@ import type {
   DraftDto,
   FontSizePreset,
   GroupDto,
-  LiveTransferProgress,
   MessageDto,
   PeerDto,
   PollMode,
@@ -13,7 +12,6 @@ import type {
 } from "../../types/limes";
 import type { AvatarPreviewTarget } from "../AvatarPreviewModal";
 import type { CreateRaffleSubmitPayload } from "../CollabCards";
-import type { TypingUserEntry } from "../ui/TypingDots";
 import type { UnifiedSearchTab } from "../UnifiedSearchModal";
 
 export interface ChatPaneProps {
@@ -29,9 +27,7 @@ export interface ChatPaneProps {
   onPreviewAvatar?: (target: AvatarPreviewTarget) => void;
   messages: MessageDto[];
   draft: DraftDto | undefined;
-  liveProgress: Record<string, LiveTransferProgress>;
   offlineNoticeOverride: string | null;
-  typingUsers?: TypingUserEntry[];
   sendMode: "enter" | "ctrl_enter";
   isDark: boolean;
   fontSize: FontSizePreset;

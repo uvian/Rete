@@ -81,7 +81,9 @@ import com.limes.android.core.MentionsMeta
 import com.limes.android.core.ReteEngineHolder
 import com.limes.android.core.ReteUiState
 import com.limes.android.core.applyLiveTransferProgress
+import com.limes.android.core.isBurnProtectedLocalPath
 import com.limes.android.core.mergeConversationTransfers
+import com.limes.android.core.resolveExportFileNameAndMime
 import com.limes.android.core.resolveMessageTransferView
 import com.limes.android.core.selectForwardableTransfer
 import com.limes.android.ffi.FfiCoreEvent
@@ -308,6 +310,8 @@ fun ChatScreen(
     var highlightedMsgId by remember(convId) { mutableStateOf<String?>(null) }
     var pendingCardMsgIds by remember(convId) { mutableStateOf<Set<String>>(emptySet()) }
     var busyTransferIds by remember(convId) { mutableStateOf<Set<String>>(emptySet()) }
+    var savingLocalPaths by remember(convId) { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingSaveAsTarget by remember(convId) { mutableStateOf<Pair<String, String>?>(null) }
     var pickingFile by remember(convId) { mutableStateOf(false) }
 
     fun setNormalInput(text: String, cursor: Int = text.length) {
@@ -1164,6 +1168,79 @@ fun ChatScreen(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri -> uri?.let(::handlePickedUri) }
 
+    val saveAsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*"),
+    ) { destUri ->
+        val target = pendingSaveAsTarget
+        pendingSaveAsTarget = null
+        if (destUri == null || target == null) return@rememberLauncherForActivityResult
+        val (sourcePath, _) = target
+        if (sourcePath in savingLocalPaths) return@rememberLauncherForActivityResult
+        savingLocalPaths = savingLocalPaths + sourcePath
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    FileUriHelper.copyFileToUri(context, sourcePath, destUri)
+                }
+                res.onSuccess {
+                    Toast.makeText(context, "已另存为所选位置", Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        ErrorHumanizer.humanize(err, "另存为失败，请重试"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } finally {
+                savingLocalPaths = savingLocalPaths - sourcePath
+            }
+        }
+    }
+
+    fun saveFileToDownloads(path: String, preferredFileName: String) {
+        if (path.isBlank() || path in savingLocalPaths) return
+        savingLocalPaths = savingLocalPaths + path
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    FileUriHelper.saveFileToDownloads(context, path, preferredFileName)
+                }
+                res.onSuccess { msg ->
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        ErrorHumanizer.humanize(err, "保存到本地失败"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } finally {
+                savingLocalPaths = savingLocalPaths - path
+            }
+        }
+    }
+
+    fun resolveSaveableLocalFile(msg: FfiMessage): Pair<String, String>? {
+        if (msg.status == FfiMessageStatus.RECALLED) return null
+        if (BurnMeta.parse(msg.extraJson) != null || BurnMeta.hasBurnMarker(msg.extraJson)) return null
+        if (msg.msgType != FfiMessageType.FILE &&
+            msg.msgType != FfiMessageType.IMAGE &&
+            msg.msgType != FfiMessageType.FOLDER
+        ) {
+            return null
+        }
+        val groupMeta = GroupFileMeta.parse(msg.extraJson)
+        val doneCandidates = transfersByMsgId[msg.msgId].orEmpty().filter { tr ->
+            tr.state == FfiTransferState.DONE &&
+                tr.localPath.isNotBlank() &&
+                !isBurnProtectedLocalPath(tr.localPath)
+        }
+        val selected = selectForwardableTransfer(doneCandidates, transferLocalExistsById, groupMeta)
+            ?: return null
+        val displayName = selected.fileName.ifBlank { msg.content }
+        return selected.localPath to displayName
+    }
+
     val headerTitle = when {
         isSelfChat -> "我的设备（文件传输助手）"
         isGroup -> groupDetail?.title?.ifBlank { initialTitle } ?: initialTitle
@@ -1532,6 +1609,12 @@ fun ChatScreen(
                                         ).show()
                                     }
                             },
+                            onSaveFile = if (BurnMeta.parse(msg.extraJson) == null && !BurnMeta.hasBurnMarker(msg.extraJson)) {
+                                { path, fileName -> saveFileToDownloads(path, fileName) }
+                            } else {
+                                null
+                            },
+                            isSavingFile = transferView?.primary?.localPath?.let { it in savingLocalPaths } == true,
                             onPullTransfer = { tid ->
                                 runTransferAction(tid) {
                                     ReteEngineHolder.acceptIncomingFile(tid)
@@ -1767,10 +1850,15 @@ fun ChatScreen(
         val actionNowMs = remember(target.msgId, burnNowMs) {
             maxOf(burnNowMs, System.currentTimeMillis())
         }
+        val saveableLocal = remember(target.msgId, transfersByMsgId, transferLocalExistsById) {
+            resolveSaveableLocalFile(target)
+        }
         MessageActionSheet(
             target = target,
             selfUid = selfUid,
             nowMs = actionNowMs,
+            canSaveLocal = saveableLocal != null,
+            isSavingLocal = saveableLocal?.first?.let { it in savingLocalPaths } == true,
             onDismiss = { actionTarget = null },
             onToggleReaction = { emoji ->
                 actionTarget = null
@@ -1800,6 +1888,35 @@ fun ChatScreen(
                     pendingReplyId = null
                 }
                 actionTarget = null
+            },
+            onSaveToDownloads = {
+                actionTarget = null
+                if (BurnMeta.hasBurnMarker(target.extraJson) || BurnMeta.parse(target.extraJson) != null) {
+                    Toast.makeText(context, "阅后即焚文件禁止保存到本地", Toast.LENGTH_SHORT).show()
+                    return@MessageActionSheet
+                }
+                val fileToSave = saveableLocal ?: return@MessageActionSheet
+                saveFileToDownloads(fileToSave.first, fileToSave.second)
+            },
+            onSaveAs = {
+                actionTarget = null
+                if (BurnMeta.hasBurnMarker(target.extraJson) || BurnMeta.parse(target.extraJson) != null) {
+                    Toast.makeText(context, "阅后即焚文件禁止另存为", Toast.LENGTH_SHORT).show()
+                    return@MessageActionSheet
+                }
+                val fileToSave = saveableLocal ?: return@MessageActionSheet
+                if (fileToSave.first in savingLocalPaths) return@MessageActionSheet
+                val fallbackName = File(fileToSave.first).name
+                val guessedMime = FileUriHelper.guessMimeType(fileToSave.second).let { mime ->
+                    if (mime == "*/*") FileUriHelper.guessMimeType(fallbackName) else mime
+                }
+                val (displayName, _) = resolveExportFileNameAndMime(
+                    preferredFileName = fileToSave.second,
+                    fallbackFileName = fallbackName,
+                    guessedMime = guessedMime,
+                )
+                pendingSaveAsTarget = fileToSave.first to displayName
+                saveAsLauncher.launch(displayName)
             },
             onForward = {
                 actionTarget = null

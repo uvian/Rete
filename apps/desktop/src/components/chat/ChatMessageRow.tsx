@@ -4,7 +4,6 @@ import { isImageName } from "../../lib/format";
 import type {
   ConversationDto,
   GroupDto,
-  LiveTransferProgress,
   MessageDto,
   PeerDto,
   ReplyPreviewDto,
@@ -51,7 +50,6 @@ interface ChatMessageRowProps {
   isContextSelected: boolean;
   hasActiveWallpaper: boolean;
   isDark: boolean;
-  liveProgress: Record<string, LiveTransferProgress>;
   promptedTransferIds?: ReadonlySet<string>;
   dismissedTransferIds?: ReadonlySet<string>;
   busyTransferIds: ReadonlySet<string>;
@@ -123,7 +121,6 @@ export function ChatMessageRow({
   isContextSelected,
   hasActiveWallpaper,
   isDark,
-  liveProgress,
   promptedTransferIds,
   dismissedTransferIds,
   busyTransferIds,
@@ -590,7 +587,6 @@ export function ChatMessageRow({
                       cardRadiusClass={cardRadiusClass}
                       canOpenLocal={canOpenLocal}
                       canRevealLocal={canRevealLocal}
-                      live={liveProgress[ft.transfer_id]}
                       busyTransferIds={busyTransferIds}
                       promptedTransferIds={promptedTransferIds}
                       dismissedTransferIds={dismissedTransferIds}

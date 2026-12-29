@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { WALLPAPER_PRESETS } from "../../lib/appearance";
 import { PRESENCE_META } from "../../lib/format";
+import { useConversationTyping } from "../../stores/typingStore";
 import type {
   ConversationDto,
   GroupDto,
@@ -23,11 +24,7 @@ import { Avatar } from "../ui/Avatar";
 import type { AvatarPreviewTarget } from "../AvatarPreviewModal";
 import { EmojiText } from "../ui/EmojiGlyph";
 import { Tooltip } from "../ui/Tooltip";
-import {
-  formatTypingLabel,
-  TypingDots,
-  type TypingUserEntry,
-} from "../ui/TypingDots";
+import { formatTypingLabel, TypingDots } from "../ui/TypingDots";
 import type { UnifiedSearchTab } from "../UnifiedSearchModal";
 import {
   USER_PROFILE_POPOVER_CLASS,
@@ -38,7 +35,6 @@ interface ChatHeaderProps {
   conversation: ConversationDto;
   peer: PeerDto | null;
   group: GroupDto | null;
-  typingUsers: TypingUserEntry[];
   offlineBannerText: string | null;
   latestAnnouncementMsg: MessageDto | null;
   announcementExpanded: boolean;
@@ -74,7 +70,6 @@ export function ChatHeader({
   conversation,
   peer,
   group,
-  typingUsers,
   offlineBannerText,
   latestAnnouncementMsg,
   announcementExpanded,
@@ -102,6 +97,7 @@ export function ChatHeader({
   onPreviewAvatar,
   onReturnToLatest,
 }: ChatHeaderProps) {
+  const typingUsers = useConversationTyping(conversation.conv_id);
   const headerTypingLabel = formatTypingLabel(
     typingUsers,
     conversation.conv_type === "group",
