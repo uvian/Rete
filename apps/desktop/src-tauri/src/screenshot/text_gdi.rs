@@ -100,7 +100,7 @@ pub fn measure_text(text: &str, font_px: i32, bold: bool, max_width: Option<i32>
 
 /// Measures multiline annotation text with uniform line spacing and trailing `\n` line height
 /// matching both the live canvas editor and committed `Annotation::Text` rendering.
-#[cfg(target_os = "windows")]
+#[cfg(all(test, target_os = "windows"))]
 pub fn measure_text_edit_control_styled(
     text: &str,
     font_px: i32,
@@ -118,7 +118,7 @@ pub fn measure_text(text: &str, font_px: i32, _bold: bool, _max_width: Option<i3
     ((max_chars * font_px * 6 / 10).max(1), lines * font_px)
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(test, not(target_os = "windows")))]
 pub fn measure_text_edit_control_styled(
     text: &str,
     font_px: i32,

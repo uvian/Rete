@@ -1338,11 +1338,11 @@ unsafe fn draw_inline_text_d2d(
         let inner_clip = d2d_rect(lx, ly, lx + w, ly + h);
         dc.PushAxisAlignedClip(&inner_clip, D2D1_ANTIALIAS_MODE_ALIASED);
 
-        // 1. Selection highlight.
+        // 1. Neutral slate selection highlight (zero high-saturation blue).
         if ed.preedit_range.is_none()
             && let Some((sel_lo, sel_hi)) = ed.draft.selection_range()
         {
-            brush.SetColor(&rgba8_f(51, 112, 255, 66.0 / 255.0));
+            brush.SetColor(&rgba8_f(15, 23, 42, 0.18));
             for (rx, ry, rw, rh) in ed.layout.selection_rects(sel_lo, sel_hi) {
                 if let Some((cy, ch)) = clip_y_range(ry, rh) {
                     dc.FillRectangle(
@@ -1383,11 +1383,11 @@ unsafe fn draw_inline_text_d2d(
             draw_text_layout_with_outline_d2d(dc, brush, layout, tx, ty, fg, outline, light_shadow);
         }
 
-        // 3. Active IME composition underline.
+        // 3. Active IME composition underline (neutral thin dark stroke).
         if let Some((pre_lo, pre_hi)) = ed.preedit_range {
             let ul_h = (1.0 * s).max(1.0);
             let ul_hi_i = ul_h.ceil() as i32;
-            brush.SetColor(&rgba8_f(51, 112, 255, 199.0 / 255.0));
+            brush.SetColor(&rgba8_f(0, 0, 0, 0.78));
             for (rx, ry, rw, rh) in ed.layout.selection_rects(pre_lo, pre_hi) {
                 let ul_y = ry + rh - 2 - scroll_y;
                 if ul_y >= 0 && ul_y.saturating_add(ul_hi_i) <= inner_h {
@@ -1404,7 +1404,7 @@ unsafe fn draw_inline_text_d2d(
             }
         }
 
-        // 4. Crisp 1.5px caret with subtle contrast guard when outlined or light-colored.
+        // 4. Crisp 1.5px pure-black caret with subtle 0.8px white halo for dark-background legibility.
         if ed.caret_visible {
             let (cx, cy) = ed.layout.caret_point(ed.visual_caret);
             let raw_h = (ed.line_h - 2).max(12);
@@ -1413,28 +1413,17 @@ unsafe fn draw_inline_text_d2d(
                 let caret_x = tx + cx as f32 - 0.75;
                 let caret_y = ty + vis_y as f32;
                 let caret_h = vis_h as f32;
-                if ed.outline || ed.color.is_very_light() {
-                    if ed.color.is_very_light() {
-                        brush.SetColor(&rgba8_f(15, 23, 42, 190.0 / 255.0));
-                    } else {
-                        brush.SetColor(&rgba8_f(255, 255, 255, 200.0 / 255.0));
-                    }
-                    dc.FillRectangle(
-                        &d2d_rect(
-                            caret_x - 1.0,
-                            caret_y - 0.5,
-                            caret_x + caret_w + 1.0,
-                            caret_y + caret_h + 0.5,
-                        ),
-                        brush,
-                    );
-                }
-                brush.SetColor(&rgba8_f(
-                    ed.color.r,
-                    ed.color.g,
-                    ed.color.b,
-                    f32::from(ed.color.a) / 255.0,
-                ));
+                brush.SetColor(&rgba8_f(255, 255, 255, 0.55));
+                dc.FillRectangle(
+                    &d2d_rect(
+                        caret_x - 0.8,
+                        caret_y - 0.4,
+                        caret_x + caret_w + 0.8,
+                        caret_y + caret_h + 0.4,
+                    ),
+                    brush,
+                );
+                brush.SetColor(&rgba8_f(0, 0, 0, 1.0));
                 dc.FillRectangle(
                     &d2d_rect(caret_x, caret_y, caret_x + caret_w, caret_y + caret_h),
                     brush,
@@ -1444,17 +1433,8 @@ unsafe fn draw_inline_text_d2d(
 
         dc.PopAxisAlignedClip();
 
-        // 5. Minimal 1px solid soft blue outer border (zero dashes).
-        brush.SetColor(&rgba8_f(
-            51,
-            112,
-            255,
-            if drag_active {
-                230.0 / 255.0
-            } else {
-                133.0 / 255.0
-            },
-        ));
+        // 5. Crisp 1px thin black outer border matching the screenshot selection frame.
+        brush.SetColor(&rgba8_f(0, 0, 0, if drag_active { 0.95 } else { 0.72 }));
         dc.DrawRoundedRectangle(
             &d2d_rrect(lx - 0.5, ly - 0.5, w + 1.0, h + 1.0, radius),
             brush,
@@ -1494,7 +1474,7 @@ unsafe fn draw_hovered_text_hint_d2d(
     let (lx0, ly0) = state.ann_to_local_f32(bounds.left as f32, bounds.top as f32);
     let (lx1, ly1) = state.ann_to_local_f32(bounds.right as f32, bounds.bottom as f32);
     unsafe {
-        brush.SetColor(&rgba8_f(15, 23, 42, 64.0 / 255.0));
+        brush.SetColor(&rgba8_f(0, 0, 0, 0.35));
         dc.DrawRoundedRectangle(
             &d2d_rrect(
                 lx0 - 0.5,
@@ -1749,20 +1729,47 @@ unsafe fn draw_selected_annotation_overlay_d2d(
                 let (lx1, ly1) = state.ann_to_local_f32(bounds.right as f32, bounds.bottom as f32);
                 let bw = (lx1 - lx0).max(12.0);
                 let bh = (ly1 - ly0).max(12.0);
-                brush.SetColor(&sel_border);
+                let text_sel_border = rgba8_f(0, 0, 0, 0.85);
+                brush.SetColor(&text_sel_border);
                 dc.DrawRoundedRectangle(
                     &d2d_rrect(lx0 - 0.5, ly0 - 0.5, bw + 1.0, bh + 1.0, 2.0 * s),
                     brush,
                     sel_border_w,
                     None,
                 );
+                let sz = 6.0 * s;
+                let hr = 1.5 * s;
                 for (dx, dy) in [
                     (lx0, ly0),
                     (lx0 + bw, ly0),
                     (lx0 + bw, ly0 + bh),
                     (lx0, ly0 + bh),
                 ] {
-                    draw_square(dx, dy);
+                    if !vp_local.contains(dx.round() as i32, dy.round() as i32) {
+                        continue;
+                    }
+                    let hx0 = dx - sz * 0.5;
+                    let hy0 = dy - sz * 0.5;
+                    brush.SetColor(&shadow);
+                    dc.FillRoundedRectangle(
+                        &d2d_rrect(
+                            hx0 - 0.4 * s,
+                            hy0 + 0.75 * s,
+                            sz + 0.8 * s,
+                            sz + 0.8 * s,
+                            hr + 0.4 * s,
+                        ),
+                        brush,
+                    );
+                    brush.SetColor(&rgba8_f(255, 255, 255, 1.0));
+                    dc.FillRoundedRectangle(&d2d_rrect(hx0, hy0, sz, sz, hr), brush);
+                    brush.SetColor(&text_sel_border);
+                    dc.DrawRoundedRectangle(
+                        &d2d_rrect(hx0, hy0, sz, sz, hr),
+                        brush,
+                        handle_stroke_w,
+                        None,
+                    );
                 }
             }
             Annotation::NumberBadge { center, radius, .. } => {

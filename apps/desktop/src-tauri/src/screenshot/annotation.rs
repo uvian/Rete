@@ -20,7 +20,6 @@ use super::text_gdi::{
     MAX_FONT_SIZE_PX, PaintQuality, TextColor, draw_edit_text_onto_pixmap_styled,
     draw_edit_text_scaled_preview_onto_pixmap, draw_text_onto_pixmap,
     measure_font_line_height_styled, measure_line_char_offsets_styled,
-    measure_text_edit_control_styled,
 };
 
 /// Source glyph metadata used by `PaintQuality::Transform` to scale an already-cached mask
@@ -31,13 +30,15 @@ pub struct TextTransformHint {
     pub orig_max_width: Option<i32>,
 }
 
-/// Shared horizontal wrap-width cap and inline EDIT padding constants ensuring live editing
-/// and committed `Annotation::Text` rendering wrap identically with zero layout jump on commit.
+/// Shared inline text padding and unbounded wrap-width constants ensuring live editing
+/// and committed `Annotation::Text` rendering never auto-wrap and match pixel-for-pixel.
 pub const TEXT_EDIT_EDGE_PAD_PX: i32 = 4;
 pub const TEXT_EDIT_MARGIN_X_PX: i32 = 6;
 pub const TEXT_EDIT_PAD_Y_PX: i32 = 4;
+pub const TEXT_MIN_BOX_WIDTH_PX: i32 = 48;
 pub const TEXT_MIN_WRAP_WIDTH_PX: i32 = 60;
 pub const TEXT_MAX_WRAP_WIDTH_PX: i32 = 480;
+pub const TEXT_UNBOUNDED_WRAP_WIDTH_PX: i32 = i32::MAX / 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnotationTool {
@@ -1168,9 +1169,12 @@ fn find_single_changed_index(before: &[Annotation], after: &[Annotation]) -> Opt
     found
 }
 
-/// Wraps `content` using the exact same `WrappedTextLayout` algorithm used by the live inline
-/// canvas editor, returning `(explicitly_wrapped_text, width_px, height_px)` so edit mode and
-/// committed `Annotation::Text` rendering match pixel-for-pixel with zero commit jump.
+/// Lays out `content` using the exact same `WrappedTextLayout` algorithm used by the live inline
+/// canvas editor, returning `(layout_text, width_px, height_px)` so edit mode and committed
+/// `Annotation::Text` rendering match pixel-for-pixel with zero commit jump.
+///
+/// Passing `max_width = None` disables automatic soft-wrapping completely (lines break only on
+/// explicit user `\n`).
 pub(crate) fn wrap_text_for_annotation(
     content: &str,
     fpx: i32,
@@ -1178,27 +1182,24 @@ pub(crate) fn wrap_text_for_annotation(
     italic: bool,
     max_width: Option<i32>,
 ) -> (String, i32, i32) {
-    if let Some(max_w) = max_width {
-        let line_h = measure_font_line_height_styled(fpx, bold, italic);
-        let layout = WrappedTextLayout::build(content, max_w, line_h, |seg| {
-            measure_line_char_offsets_styled(seg, fpx, bold, italic)
-                .into_iter()
-                .map(|(_, x)| x)
-                .collect()
-        });
-        let (mut tw, th) = layout.content_size();
-        if italic && !content.is_empty() {
-            tw = tw.saturating_add((fpx / 5).max(3));
-        }
-        (
-            layout.wrapped_text(content),
-            tw.max(1),
-            th.max(line_h),
-        )
-    } else {
-        let (tw, th) = measure_text_edit_control_styled(content, fpx, bold, italic, None);
-        (content.to_string(), tw, th)
+    let wrap_limit = max_width.unwrap_or(TEXT_UNBOUNDED_WRAP_WIDTH_PX);
+    let line_h = measure_font_line_height_styled(fpx, bold, italic);
+    let layout = WrappedTextLayout::build(content, wrap_limit, line_h, |seg| {
+        measure_line_char_offsets_styled(seg, fpx, bold, italic)
+            .into_iter()
+            .map(|(_, x)| x)
+            .collect()
+    });
+    let (mut tw, th) = layout.content_size();
+    if italic && !content.is_empty() {
+        tw = tw.saturating_add((fpx / 5).max(3));
     }
+    let out_text = if max_width.is_some() {
+        layout.wrapped_text(content)
+    } else {
+        content.to_string()
+    };
+    (out_text, tw.max(1), th.max(line_h))
 }
 
 /// Computes the padded bounding box of a `Text` annotation in annotation space using the shared
@@ -1232,21 +1233,10 @@ pub fn text_annotation_bounds(
     )
 }
 
-/// Shared text wrap-width calculation matching the live inline `EDIT` control's inner width
-/// (`clip.right - edge_pad - margin_x - origin.x`), capped at `TEXT_MAX_WRAP_WIDTH_PX`.
-pub fn text_max_width_for_clip(origin: (f32, f32), clip_rect: Option<ScreenRect>) -> Option<i32> {
-    Some(
-        clip_rect
-            .map(|clip| {
-                clip.right
-                    .saturating_sub(TEXT_EDIT_EDGE_PAD_PX)
-                    .saturating_sub(TEXT_EDIT_MARGIN_X_PX)
-                    .saturating_sub(origin.0.round() as i32)
-                    .max(TEXT_MIN_WRAP_WIDTH_PX)
-            })
-            .unwrap_or(TEXT_MAX_WRAP_WIDTH_PX)
-            .min(TEXT_MAX_WRAP_WIDTH_PX),
-    )
+/// Returns `None` so screenshot text never enforces automatic horizontal wrapping or a right-edge
+/// width cap; lines expand freely until the user presses Enter (`\n`).
+pub fn text_max_width_for_clip(_origin: (f32, f32), _clip_rect: Option<ScreenRect>) -> Option<i32> {
+    None
 }
 
 /// Snaps the vector from `anchor` to `moving` to the nearest 15° angle increment (used when holding `Shift`).
@@ -1425,18 +1415,8 @@ pub fn scale_text_annotation_with_corner(
         (min_left, max_right, min_top, max_bottom)
     });
 
-    // Pass 1: measure with anchor-aware wrap budget.
-    let pass1_max_w = match (corner, clip_limits) {
-        (ResizeHandle::NorthWest | ResizeHandle::SouthWest, Some((min_left, _, _, _))) => {
-            let from_min_left = anchor_x
-                .saturating_sub(min_left)
-                .saturating_sub(TEXT_EDIT_MARGIN_X_PX * 2)
-                .clamp(TEXT_MIN_WRAP_WIDTH_PX, TEXT_MAX_WRAP_WIDTH_PX);
-            Some(from_min_left)
-        }
-        _ => max_w,
-    };
-    let b1 = text_annotation_bounds(orig_origin, content, next_fs, bold, italic, pass1_max_w);
+    // Pass 1: measure unbounded layout (no automatic soft-wrap at any position).
+    let b1 = text_annotation_bounds(orig_origin, content, next_fs, bold, italic, None);
     let raw_left = match corner {
         ResizeHandle::NorthWest | ResizeHandle::SouthWest => anchor_x.saturating_sub(b1.width()),
         _ => anchor_x,
@@ -1447,17 +1427,15 @@ pub fn scale_text_annotation_with_corner(
         raw_left
     };
 
-    // Pass 2: re-measure using the exact final clamped X's clip wrap width so multi-line height
-    // matches the committed next-frame layout with zero jump on release.
+    // Pass 2: keep identical unbounded metrics after clamping X.
     let origin_x_2 = clamped_left_1.saturating_add(TEXT_EDIT_MARGIN_X_PX) as f32;
-    let final_max_w = text_max_width_for_clip((origin_x_2, orig_origin.1), clip_rect);
     let b2 = text_annotation_bounds(
         (origin_x_2, orig_origin.1),
         content,
         next_fs,
         bold,
         italic,
-        final_max_w,
+        None,
     );
     let final_left = match corner {
         ResizeHandle::NorthWest | ResizeHandle::SouthWest => {
@@ -2147,12 +2125,6 @@ pub fn render_annotation_with_quality(
             let fpx = font_size
                 .round()
                 .clamp(FONT_SIZE_MIN_DP, MAX_FONT_SIZE_PX as f32) as i32;
-            let max_w = clip_local
-                .right
-                .saturating_sub(TEXT_EDIT_EDGE_PAD_PX)
-                .saturating_sub(TEXT_EDIT_MARGIN_X_PX)
-                .saturating_sub(x)
-                .clamp(TEXT_MIN_WRAP_WIDTH_PX, TEXT_MAX_WRAP_WIDTH_PX);
 
             if text_quality == PaintQuality::Transform
                 && let Some(hint) = transform_hint
@@ -2220,7 +2192,7 @@ pub fn render_annotation_with_quality(
             }
 
             let (wrapped_content, _, _) =
-                wrap_text_for_annotation(content, fpx, *bold, *italic, Some(max_w));
+                wrap_text_for_annotation(content, fpx, *bold, *italic, None);
             let outline_opt = if *outline {
                 let radius = if fpx >= 30 { 2 } else { 1 };
                 let halo_color = if color.is_very_light() {
@@ -3563,9 +3535,10 @@ mod tests {
         assert!((scaled_origin.1 - 280.0).abs() < 1.0);
         assert!(scaled_fs > 36.0 && scaled_dp <= FONT_SIZE_MAX_DP);
 
-        // NW corner scaling near top-left edge strictly clamps inside clip_rect and stays height-stable.
+        // NW corner scaling near top-left edge stays unbounded horizontally (no auto-wrap)
+        // while clamping left/top/bottom inside clip_rect.
         let near_edge_origin = (clip.left as f32 + 24.0, clip.top as f32 + 20.0);
-        let long_text = "这是一段会在选区边界附近缩放自动折行的多行文本测试内容";
+        let long_text = "这是一段会在选区边界附近缩放且不再自动折行的单行文本测试内容";
         let (nw_origin, nw_fs, _) = scale_text_annotation_with_corner(
             near_edge_origin,
             long_text,
@@ -3594,13 +3567,23 @@ mod tests {
             "NW scaling must clamp top inside clip: {nw_bounds:?} vs {clip:?}"
         );
         assert!(
-            nw_bounds.right <= clip.right - TEXT_EDIT_EDGE_PAD_PX,
-            "NW scaling must clamp right inside clip: {nw_bounds:?} vs {clip:?}"
-        );
-        assert!(
             nw_bounds.bottom <= clip.bottom - TEXT_EDIT_EDGE_PAD_PX,
             "NW scaling must clamp bottom inside clip: {nw_bounds:?} vs {clip:?}"
         );
+        let (unwrapped, _, _) = wrap_text_for_annotation(
+            long_text,
+            nw_fs.round() as i32,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(unwrapped, long_text);
+        if nw_bounds.width() <= clip.width() - TEXT_EDIT_EDGE_PAD_PX * 2 {
+            assert!(
+                nw_bounds.right <= clip.right - TEXT_EDIT_EDGE_PAD_PX,
+                "NW scaling must clamp right inside clip when narrower than selection: {nw_bounds:?} vs {clip:?}"
+            );
+        }
         assert_eq!(
             hit_test_annotation(
                 &items,

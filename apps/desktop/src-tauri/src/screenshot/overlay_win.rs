@@ -103,38 +103,19 @@ struct InlineTextBounds {
     height: i32,
 }
 
-/// Computes the exact available inner wrap width for the inline text editor so live typing
-/// and committed `Annotation::Text` rendering wrap identically with zero layout jump.
+/// Unbounded inner layout width for screenshot inline text editing so lines expand horizontally
+/// without automatic wrapping and break only on explicit user `\n`.
 fn compute_inline_text_wrap_width(
-    anchor_x: i32,
-    selection: Option<ScreenRect>,
-    max_wrap_cap: i32,
+    _anchor_x: i32,
+    _selection: Option<ScreenRect>,
+    _max_wrap_cap: i32,
 ) -> i32 {
-    let cap = max_wrap_cap.max(TEXT_MIN_WRAP_WIDTH_PX);
-    let Some(sel) = selection else {
-        return cap;
-    };
-    let sel_max_inner = sel
-        .width()
-        .saturating_sub(TEXT_EDIT_EDGE_PAD_PX * 2)
-        .saturating_sub(TEXT_EDIT_MARGIN_X_PX * 2)
-        .max(TEXT_MIN_WRAP_WIDTH_PX)
-        .min(cap);
-    let from_anchor = sel
-        .right
-        .saturating_sub(TEXT_EDIT_EDGE_PAD_PX)
-        .saturating_sub(TEXT_EDIT_MARGIN_X_PX * 2)
-        .saturating_sub(anchor_x);
-    if from_anchor < 120 {
-        sel_max_inner.min(from_anchor.max(120))
-    } else {
-        from_anchor.clamp(TEXT_MIN_WRAP_WIDTH_PX, sel_max_inner)
-    }
+    crate::screenshot::annotation::TEXT_UNBOUNDED_WRAP_WIDTH_PX
 }
 
 /// Pure layout calculator for inline text editor card bounds.
-/// Guarantees `min <= max` across all DPI scales (100% / 150% / 200%+) and extreme edge positions,
-/// expanding smoothly up to selection height as font size grows from 14px to 72px without clipping.
+/// Horizontal width grows freely to match the longest explicit line (even beyond `selection.right`)
+/// with zero soft-wrapping; vertical height expands smoothly up to selection height.
 #[allow(clippy::too_many_arguments)]
 fn compute_inline_text_bounds(
     anchor_x: i32,
@@ -144,7 +125,7 @@ fn compute_inline_text_bounds(
     font_size: f32,
     line_height: i32,
     selection: Option<ScreenRect>,
-    max_wrap_cap: i32,
+    _max_wrap_cap: i32,
     dpi_scale: f32,
 ) -> InlineTextBounds {
     let safe_scale = if dpi_scale.is_finite() {
@@ -163,36 +144,23 @@ fn compute_inline_text_bounds(
     let caret_pad = (safe_font * 0.45).round().clamp(12.0, 28.0) as i32;
     let edge_pad = TEXT_EDIT_EDGE_PAD_PX;
 
-    let min_w = (44.0 * safe_scale).round() as i32;
+    let min_w = (crate::screenshot::annotation::TEXT_MIN_BOX_WIDTH_PX as f32 * safe_scale)
+        .round() as i32;
     let min_h = safe_line_h
         .saturating_add(pad_y * 2)
         .saturating_add(2)
         .max(28);
-    let max_inner_w = compute_inline_text_wrap_width(anchor_x, selection, max_wrap_cap);
-
-    let (max_w, max_h) = if let Some(sel) = selection {
-        let avail_w = sel.width().saturating_sub(edge_pad * 2).max(min_w);
-        let avail_h = sel.height().saturating_sub(edge_pad * 2).max(min_h);
-        (
-            max_inner_w
-                .saturating_add(pad_x * 2)
-                .max(min_w)
-                .min(avail_w.max(min_w)),
-            avail_h,
-        )
+    let max_h = if let Some(sel) = selection {
+        sel.height().saturating_sub(edge_pad * 2).max(min_h)
     } else {
-        (
-            max_inner_w.saturating_add(pad_x * 2).max(min_w),
-            600.max(min_h),
-        )
+        600.max(min_h)
     };
 
-    let inner_hi = max_inner_w.max(24);
-    let inner_lo = min_w.saturating_sub(pad_x * 2).max(24).min(inner_hi);
-    let desired_inner_w = text_w.saturating_add(caret_pad).clamp(inner_lo, inner_hi);
-    let width = desired_inner_w
+    let width = text_w
+        .max(0)
+        .saturating_add(caret_pad)
         .saturating_add(pad_x * 2)
-        .clamp(min_w, max_w.max(min_w));
+        .max(min_w);
     let height = text_h
         .saturating_add(pad_y * 2)
         .saturating_add(4)
@@ -200,10 +168,12 @@ fn compute_inline_text_bounds(
 
     let (origin_x, origin_y) = if let Some(sel) = selection {
         let min_x = sel.left.saturating_add(edge_pad);
+        // Anchor left edge using `min_w` (not growing `width`) so typing past `sel.right`
+        // extends freely to the right instead of shifting the textbox leftwards.
         let max_x = sel
             .right
             .saturating_sub(edge_pad)
-            .saturating_sub(width)
+            .saturating_sub(min_w)
             .max(min_x);
         let min_y = sel.top.saturating_add(edge_pad);
         let max_y = sel
@@ -624,53 +594,38 @@ impl InlineTextEditor {
         self.draft.text().trim_end_matches('\n').to_string()
     }
 
-    /// Recomputes `WrappedTextLayout`, explicit wrapped display text, and outer box bounds.
+    /// Recomputes unbounded `WrappedTextLayout` (explicit `\n` only) and outer box bounds.
     fn relayout(&mut self, selection: Option<ScreenRect>, max_wrap_cap: i32, dpi_scale: f32) {
         let fpx = self.font_px();
         let line_h = measure_font_line_height_styled(fpx, self.bold, self.italic);
         let (display_text, preedit_range, visual_caret) = self.draft.display_text_with_preedit();
-        let compute_pass = |wrap_origin_x: i32| {
-            let avail_inner_w =
-                compute_inline_text_wrap_width(wrap_origin_x, selection, max_wrap_cap);
-            let layout = WrappedTextLayout::build(&display_text, avail_inner_w, line_h, |seg| {
-                measure_line_char_offsets_styled(seg, fpx, self.bold, self.italic)
-                    .into_iter()
-                    .map(|(_, x)| x)
-                    .collect()
-            });
-            let (mut tw, th) = layout.content_size();
-            if display_text.is_empty() {
-                tw = (52.0 * dpi_scale).round() as i32;
-            } else if self.italic {
-                tw = tw.saturating_add((fpx / 5).max(3));
-            }
-            let bounds = compute_inline_text_bounds(
-                wrap_origin_x,
-                self.anchor_y,
-                tw,
-                th,
-                self.font_size,
-                line_h,
-                selection,
-                max_wrap_cap,
-                dpi_scale,
-            );
-            (avail_inner_w, layout, bounds)
-        };
-
-        let (avail_inner_w, mut layout, mut bounds) = compute_pass(self.anchor_x);
-        if bounds.origin_x < self.anchor_x && layout.lines.len() > 1 {
-            let aligned_inner_w =
-                compute_inline_text_wrap_width(bounds.origin_x, selection, max_wrap_cap);
-            if aligned_inner_w != avail_inner_w {
-                let (_, aligned_layout, aligned_bounds) = compute_pass(bounds.origin_x);
-                layout = aligned_layout;
-                bounds = aligned_bounds;
-            }
+        let avail_inner_w =
+            compute_inline_text_wrap_width(self.anchor_x, selection, max_wrap_cap);
+        let layout = WrappedTextLayout::build(&display_text, avail_inner_w, line_h, |seg| {
+            measure_line_char_offsets_styled(seg, fpx, self.bold, self.italic)
+                .into_iter()
+                .map(|(_, x)| x)
+                .collect()
+        });
+        let (mut tw, th) = layout.content_size();
+        if display_text.is_empty() {
+            tw = 0;
+        } else if self.italic {
+            tw = tw.saturating_add((fpx / 5).max(3));
         }
-        let wrapped_display = layout.wrapped_text(&display_text);
-        self.display_text = display_text;
-        self.wrapped_display = wrapped_display;
+        let bounds = compute_inline_text_bounds(
+            self.anchor_x,
+            self.anchor_y,
+            tw,
+            th,
+            self.font_size,
+            line_h,
+            selection,
+            max_wrap_cap,
+            dpi_scale,
+        );
+        self.display_text = display_text.clone();
+        self.wrapped_display = display_text;
         self.preedit_range = preedit_range;
         self.visual_caret = visual_caret;
         self.layout = layout;
@@ -4068,9 +4023,9 @@ impl OverlayState {
     /// Renders the canvas-native inline text editor in exact WYSIWYG order:
     /// 1) Selection highlight (`rgba(51,112,255,0.26)`),
     /// 2) Text glyphs with live bold/italic/color/outline halo (shared `TextAlphaMaskCache`),
-    /// 3) Active IME preedit underline (`rgba(51,112,255,0.78)`),
-    /// 4) `1.5px` crisp caret (with subtle contrast guard when outlined or light-colored),
-    /// 5) Minimal `1px` soft solid blue border (`0.52` idle / `0.90` hover or drag, zero dashes).
+    /// 3) Active IME preedit underline (`rgba(0,0,0,0.78)`),
+    /// 4) `1.5px` crisp pure-black caret with subtle white halo (`rgba(255,255,255,0.55)`),
+    /// 5) Crisp `1px` solid thin black border (`0.72` idle / `0.95` hover or drag, zero dashes).
     #[cfg(test)]
     fn render_inline_text_chrome(&mut self, mon: MonitorInfo) {
         let Some(ed) = &self.inline_text else {
@@ -4103,7 +4058,7 @@ impl OverlayState {
             && let Some((sel_lo, sel_hi)) = ed.draft.selection_range()
         {
             let mut sel_paint = Paint::default();
-            sel_paint.set_color(Color::from_rgba8(51, 112, 255, 66));
+            sel_paint.set_color(Color::from_rgba8(15, 23, 42, 46));
             for (rx, ry, rw, rh) in ed.layout.selection_rects(sel_lo, sel_hi) {
                 if let Some((cy, ch)) = clip_y_range(ry, rh)
                     && let Some(rect) = tiny_skia::Rect::from_xywh(
@@ -4203,7 +4158,7 @@ impl OverlayState {
             let ul_h = (1.0 * s).max(1.0);
             let ul_hi_i = ul_h.ceil() as i32;
             let mut ul_paint = Paint::default();
-            ul_paint.set_color(Color::from_rgba8(51, 112, 255, 199));
+            ul_paint.set_color(Color::from_rgba8(0, 0, 0, 199));
             for (rx, ry, rw, rh) in ed.layout.selection_rects(pre_lo, pre_hi) {
                 let ul_y = ry + rh - 2 - scroll_y;
                 if ul_y >= 0
@@ -4217,7 +4172,7 @@ impl OverlayState {
             }
         }
 
-        // 4. Crisp 1.5px caret with subtle contrast guard when outlined or light-colored.
+        // 4. Crisp 1.5px pure-black caret with subtle 0.8px white halo for dark-background legibility.
         if ed.caret_visible {
             let (cx, cy) = ed.layout.caret_point(ed.visual_caret);
             let raw_h = (ed.line_h - 2).max(12);
@@ -4226,28 +4181,22 @@ impl OverlayState {
                 let caret_x = tx + cx as f32 - 0.75;
                 let caret_y = ty + vis_y as f32;
                 let caret_h = vis_h as f32;
-                if ed.outline || ed.color.is_very_light() {
-                    let mut guard_paint = Paint::default();
-                    guard_paint.set_color(if ed.color.is_very_light() {
-                        Color::from_rgba8(15, 23, 42, 190)
-                    } else {
-                        Color::from_rgba8(255, 255, 255, 200)
-                    });
-                    if let Some(g_rect) = tiny_skia::Rect::from_xywh(
-                        caret_x - 1.0,
-                        caret_y - 0.5,
-                        caret_w + 2.0,
-                        caret_h + 1.0,
-                    ) {
-                        self.frame_pixmap
-                            .fill_rect(g_rect, &guard_paint, Transform::identity(), None);
-                    }
+                let mut guard_paint = Paint::default();
+                guard_paint.set_color(Color::from_rgba8(255, 255, 255, 140));
+                if let Some(g_rect) = tiny_skia::Rect::from_xywh(
+                    caret_x - 0.8,
+                    caret_y - 0.4,
+                    caret_w + 1.6,
+                    caret_h + 0.8,
+                ) {
+                    self.frame_pixmap
+                        .fill_rect(g_rect, &guard_paint, Transform::identity(), None);
                 }
                 let mut caret_paint = Paint {
                     anti_alias: true,
                     ..Paint::default()
                 };
-                caret_paint.set_color(ed.color.to_skia());
+                caret_paint.set_color(Color::from_rgba8(0, 0, 0, 255));
                 if let Some(c_rect) = tiny_skia::Rect::from_xywh(caret_x, caret_y, caret_w, caret_h)
                 {
                     self.frame_pixmap
@@ -4256,7 +4205,7 @@ impl OverlayState {
             }
         }
 
-        // 5. Minimal 1px solid soft blue outer border (zero dashed stroke, zero opaque fill).
+        // 5. Crisp 1px thin black outer border matching the screenshot selection frame.
         let drag_active = self.hovered_inline_border
             || matches!(self.mode, InteractionMode::DraggingInlineText { .. });
 
@@ -4268,7 +4217,7 @@ impl OverlayState {
             h + 1.0,
             radius,
             (1.0 * s).max(1.0),
-            Color::from_rgba8(51, 112, 255, if drag_active { 230 } else { 133 }),
+            Color::from_rgba8(0, 0, 0, if drag_active { 242 } else { 184 }),
         );
     }
 
@@ -4308,7 +4257,7 @@ impl OverlayState {
             (ly1 - ly0).max(12.0) + 1.0,
             3.0 * s,
             (1.0 * s).max(1.0),
-            Color::from_rgba8(15, 23, 42, 64),
+            Color::from_rgba8(0, 0, 0, 89),
         );
     }
 
@@ -4587,6 +4536,7 @@ impl OverlayState {
                 let (lx1, ly1) = self.ann_to_local_f32(bounds.right as f32, bounds.bottom as f32);
                 let bw = (lx1 - lx0).max(12.0);
                 let bh = (ly1 - ly0).max(12.0);
+                let text_sel_border = Color::from_rgba8(0, 0, 0, 217);
                 stroke_rounded_rect(
                     &mut self.frame_pixmap,
                     lx0 - 0.5,
@@ -4595,15 +4545,41 @@ impl OverlayState {
                     bh + 1.0,
                     2.0 * s,
                     sel_border_w,
-                    sel_border_color,
+                    text_sel_border,
                 );
+                let sz = 6.0 * s;
+                let hr = 1.5 * s;
                 for (dx, dy) in [
                     (lx0, ly0),
                     (lx0 + bw, ly0),
                     (lx0 + bw, ly0 + bh),
                     (lx0, ly0 + bh),
                 ] {
-                    draw_square_handle(&mut self.frame_pixmap, dx, dy);
+                    if !vp_local.contains(dx.round() as i32, dy.round() as i32) {
+                        continue;
+                    }
+                    let hx0 = dx - sz * 0.5;
+                    let hy0 = dy - sz * 0.5;
+                    fill_rounded_rect(
+                        &mut self.frame_pixmap,
+                        hx0 - 0.4 * s,
+                        hy0 + 0.75 * s,
+                        sz + 0.8 * s,
+                        sz + 0.8 * s,
+                        hr + 0.4 * s,
+                        shadow_color,
+                    );
+                    fill_rounded_rect(&mut self.frame_pixmap, hx0, hy0, sz, sz, hr, Color::WHITE);
+                    stroke_rounded_rect(
+                        &mut self.frame_pixmap,
+                        hx0,
+                        hy0,
+                        sz,
+                        sz,
+                        hr,
+                        handle_stroke_w,
+                        text_sel_border,
+                    );
                 }
             }
             Annotation::NumberBadge { center, radius, .. } => {
@@ -8475,12 +8451,13 @@ mod tests {
                             TEXT_MAX_WRAP_WIDTH_PX,
                             scale,
                         );
-                        let min_w = (44.0 * scale).round() as i32;
+                        let min_w = (crate::screenshot::annotation::TEXT_MIN_BOX_WIDTH_PX as f32
+                            * scale)
+                            .round() as i32;
                         assert!(b.width >= min_w);
                         assert!(b.height >= line_h + TEXT_EDIT_PAD_Y_PX * 2 + 2);
                         assert!(b.origin_x >= sel.left + TEXT_EDIT_EDGE_PAD_PX);
                         assert!(b.origin_y >= sel.top + TEXT_EDIT_EDGE_PAD_PX);
-                        assert!(b.origin_x + b.width <= sel.right - TEXT_EDIT_EDGE_PAD_PX);
                         assert!(b.origin_y + b.height <= sel.bottom - TEXT_EDIT_EDGE_PAD_PX);
                     }
                 }
@@ -8500,7 +8477,7 @@ mod tests {
             TEXT_MAX_WRAP_WIDTH_PX,
             1.0,
         );
-        assert!(b.width >= 44);
+        assert!(b.width >= 48);
         assert!(b.height >= 28);
     }
 
@@ -8509,31 +8486,33 @@ mod tests {
         let sel = ScreenRect::new(60, 40, 860, 760);
         let anchor_x = 180;
         let anchor_y = 220;
-        let sample = "这是一段用于验证滚轮从14px连续放大至72px自动换行的多行办公标注文本 123456";
+        let sample = "这是一段用于验证滚轮从14px连续放大至72px不自动折行的单行办公标注文本 123456";
         let avail_inner_w =
             compute_inline_text_wrap_width(anchor_x, Some(sel), TEXT_MAX_WRAP_WIDTH_PX);
-        assert_eq!(avail_inner_w, TEXT_MAX_WRAP_WIDTH_PX);
+        assert_eq!(
+            avail_inner_w,
+            crate::screenshot::annotation::TEXT_UNBOUNDED_WRAP_WIDTH_PX
+        );
 
-        // Verify exact wrap-width parity with committed `Annotation::Text` rendering!
+        // Verify exact unbounded parity with committed `Annotation::Text` rendering!
         let committed_origin = (
             (anchor_x + TEXT_EDIT_MARGIN_X_PX) as f32,
             (anchor_y + TEXT_EDIT_PAD_Y_PX) as f32,
         );
-        assert_eq!(
-            text_max_width_for_clip(committed_origin, Some(sel)),
-            Some(avail_inner_w)
-        );
+        assert_eq!(text_max_width_for_clip(committed_origin, Some(sel)), None);
 
+        let mut prev_w = 0;
         let mut prev_h = 0;
         for fpx in (14..=72).step_by(2) {
             let line_h = measure_font_line_height_styled(fpx, false, false);
-            let (_, tw, th) = crate::screenshot::annotation::wrap_text_for_annotation(
+            let (out_text, tw, th) = crate::screenshot::annotation::wrap_text_for_annotation(
                 sample,
                 fpx,
                 false,
                 false,
-                Some(avail_inner_w),
+                None,
             );
+            assert_eq!(out_text, sample, "single-line text must never auto-wrap");
             let b = compute_inline_text_bounds(
                 anchor_x,
                 anchor_y,
@@ -8546,20 +8525,131 @@ mod tests {
                 1.0,
             );
             assert!(
+                b.width >= prev_w,
+                "editor width must grow monotonically without wrapping: fpx={fpx}, prev_w={prev_w}, w={}",
+                b.width
+            );
+            assert!(
                 b.height >= prev_h,
                 "editor height must grow monotonically from 14px to 72px: fpx={fpx}, prev_h={prev_h}, h={}",
                 b.height
             );
-            assert!(b.origin_x >= sel.left + TEXT_EDIT_EDGE_PAD_PX);
+            assert_eq!(b.origin_x, anchor_x);
             assert!(b.origin_y >= sel.top + TEXT_EDIT_EDGE_PAD_PX);
-            assert!(b.origin_x + b.width <= sel.right - TEXT_EDIT_EDGE_PAD_PX);
             assert!(b.origin_y + b.height <= sel.bottom - TEXT_EDIT_EDGE_PAD_PX);
-            assert!(
-                b.height >= th + TEXT_EDIT_PAD_Y_PX * 2 + 2
-                    || b.height == sel.height() - TEXT_EDIT_EDGE_PAD_PX * 2
-            );
+            prev_w = b.width;
             prev_h = b.height;
         }
+    }
+
+    #[test]
+    fn inline_text_unbounded_width_extends_past_selection_and_uses_black_chrome_and_caret() {
+        let mut state = make_synthetic_overlay(vec![]);
+        let sel = ScreenRect::new(60, 60, 500, 320);
+        state.selection = Some(sel);
+        state.mode = InteractionMode::Ready;
+        state.active_tool = Some(AnnotationTool::Text);
+        state.recompute_bars();
+
+        let anchor_x = 120;
+        let anchor_y = 120;
+        let long_single_line = "超长单行文本测试-绝不触发480像素或选区右边界自动软换行-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-超长单行文本继续延展";
+        let ed = InlineTextEditor::new(
+            None,
+            anchor_x,
+            anchor_y,
+            long_single_line,
+            ANNOTATION_PALETTE[0], // red text must still render black caret & thin black border
+            22.0,
+            22.0,
+            false,
+            false,
+            false,
+            Some(sel),
+            TEXT_MAX_WRAP_WIDTH_PX,
+            1.0,
+        );
+        assert_eq!(ed.layout.lines.len(), 1, "must stay strictly on 1 line");
+        assert_eq!(ed.wrapped_display, long_single_line);
+        assert_eq!(
+            ed.origin_x, anchor_x,
+            "left edge must remain anchored instead of shifting left when exceeding selection"
+        );
+        assert!(
+            ed.width > 800,
+            "expected >800px unbounded textbox width, got {}",
+            ed.width
+        );
+        assert!(
+            ed.origin_x + ed.width > sel.right,
+            "textbox should freely extend past selection right edge"
+        );
+
+        // Manual Enter splits into 2 explicit lines with no extra soft wrapping.
+        let manual_two_line = format!("{long_single_line}\n手动第二行");
+        let ed2 = InlineTextEditor::new(
+            None,
+            anchor_x,
+            anchor_y,
+            &manual_two_line,
+            ANNOTATION_PALETTE[0],
+            22.0,
+            22.0,
+            false,
+            false,
+            false,
+            Some(sel),
+            TEXT_MAX_WRAP_WIDTH_PX,
+            1.0,
+        );
+        assert_eq!(ed2.layout.lines.len(), 2, "only manual \\n may split lines");
+        assert_eq!(ed2.wrapped_display, manual_two_line);
+
+        // Render empty red-text editor with visible caret -> assert thin black border & black caret.
+        let mut ed_caret = InlineTextEditor::new(
+            None,
+            anchor_x,
+            anchor_y,
+            "",
+            ANNOTATION_PALETTE[0],
+            22.0,
+            22.0,
+            false,
+            false,
+            false,
+            Some(sel),
+            TEXT_MAX_WRAP_WIDTH_PX,
+            1.0,
+        );
+        ed_caret.caret_visible = true;
+        let bx = ed_caret.origin_x;
+        let by = ed_caret.origin_y;
+        let bw = ed_caret.width;
+        let (cx, cy) = ed_caret.layout.caret_point(ed_caret.visual_caret);
+        let caret_px_x = bx + TEXT_EDIT_MARGIN_X_PX + cx;
+        let caret_px_y = by + TEXT_EDIT_PAD_Y_PX + cy + ed_caret.line_h / 2;
+        state.inline_text = Some(ed_caret);
+        state.dirty = true;
+        state.render_frame();
+        let fw = state.frame_pixmap.width() as usize;
+        let data = state.frame_pixmap.data();
+        // Top border center pixel must be neutral dark (no high-saturation blue).
+        let top_off = (by as usize * fw + (bx + bw / 2) as usize) * 4;
+        assert!(
+            data[top_off + 2] <= data[top_off].saturating_add(15),
+            "inline textbox border must not be blue: rgba={:?}",
+            &data[top_off..top_off + 4]
+        );
+        // Caret center pixel must be dark black (never red from ANNOTATION_PALETTE[0]).
+        let caret_off = (caret_px_y as usize * fw + caret_px_x as usize) * 4;
+        let cr = data[caret_off];
+        let cg = data[caret_off + 1];
+        let cb = data[caret_off + 2];
+        assert!(
+            cr < 40 && cg < 40 && cb < 40,
+            "inline textbox caret must be black even for red text: rgb=({cr}, {cg}, {cb})"
+        );
+        state.inline_text = None;
     }
 
     #[test]
@@ -9564,10 +9654,14 @@ mod tests {
         state.render_frame();
         let committed_frame = state.frame_pixmap.data();
 
-        // Strictly interior region (excluding the 1px live blue border) must be pixel-identical.
+        // Strictly interior region inside the selection (excluding the 1px thin black textbox
+        // border and the selection border where committed annotations are cropped to `sel`) must
+        // be pixel-identical.
         let fw = state.frame_pixmap.width() as usize;
-        for y in (ed_origin_y + 2)..(ed_origin_y + ed_h - 2) {
-            for x in (ed_origin_x + 2)..(ed_origin_x + ed_w - 2) {
+        let x_end = (ed_origin_x + ed_w - 2).min(sel.right - 2);
+        let y_end = (ed_origin_y + ed_h - 2).min(sel.bottom - 2);
+        for y in (ed_origin_y + 2)..y_end {
+            for x in (ed_origin_x + 2)..x_end {
                 let off = (y as usize * fw + x as usize) * 4;
                 assert_eq!(
                     &live_frame[off..off + 4],

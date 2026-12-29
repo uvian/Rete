@@ -1140,6 +1140,21 @@ mod tests {
     }
 
     #[test]
+    fn unbounded_wrap_keeps_over_800px_single_line_and_only_breaks_on_newline() {
+        let single = "A".repeat(100); // 100 * 10px = 1000px (> 800px)
+        let two_lines = format!("{single}\n第二行");
+        let single_layout = WrappedTextLayout::build(&single, i32::MAX / 4, 24, mono_measure);
+        assert_eq!(single_layout.lines.len(), 1);
+        assert_eq!(single_layout.content_size(), (1000, 24));
+        assert_eq!(single_layout.wrapped_text(&single), single);
+
+        let two_layout = WrappedTextLayout::build(&two_lines, i32::MAX / 4, 24, mono_measure);
+        assert_eq!(two_layout.lines.len(), 2);
+        assert_eq!(two_layout.content_size().0, 1000);
+        assert_eq!(two_layout.wrapped_text(&two_lines), two_lines);
+    }
+
+    #[test]
     fn soft_wrap_prefers_word_and_cjk_boundaries_without_infinite_loop() {
         let latin = "one two three";
         // "one two " = 80px fits in 90px; "three" wraps cleanly to line 1.
