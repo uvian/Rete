@@ -154,10 +154,12 @@ export function useChatComposer({
     caret: number;
   } | null>(null);
   const draftTimerRef = useRef<number | null>(null);
+  const draftSeqByConvRef = useRef<Map<string, number>>(new Map());
   const pendingDraftRef = useRef<{
     convId: string;
     content: string;
     replyId: string | null;
+    seq: number;
   } | null>(null);
   const pendingReplyDraftIdRef = useRef<string | null>(null);
   const typingActiveConvRef = useRef<string | null>(null);
@@ -167,22 +169,26 @@ export function useChatComposer({
   const sendingStickerRef = useRef(false);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
 
+  const bumpDraftSeq = useCallback((convId: string): number => {
+    const next = (draftSeqByConvRef.current.get(convId) ?? 0) + 1;
+    draftSeqByConvRef.current.set(convId, next);
+    return next;
+  }, []);
+
   const flushPendingDraft = useCallback(() => {
-    if (burnModeRef.current) {
-      if (draftTimerRef.current !== null) {
-        window.clearTimeout(draftTimerRef.current);
-        draftTimerRef.current = null;
-      }
-      pendingDraftRef.current = null;
-      return;
-    }
     if (draftTimerRef.current !== null) {
       window.clearTimeout(draftTimerRef.current);
       draftTimerRef.current = null;
     }
     const pending = pendingDraftRef.current;
     pendingDraftRef.current = null;
-    if (pending && isTauriRuntime()) {
+    if (burnModeRef.current || !pending) {
+      return;
+    }
+    if (draftSeqByConvRef.current.get(pending.convId) !== pending.seq) {
+      return;
+    }
+    if (isTauriRuntime()) {
       void limesApi
         .saveDraft(pending.convId, pending.content, pending.replyId)
         .catch((err) => {
@@ -288,7 +294,8 @@ export function useChatComposer({
   const persistDraftDebounced = useCallback(
     (convId: string, content: string, replyId: string | null) => {
       if (burnModeRef.current) return;
-      pendingDraftRef.current = { convId, content, replyId };
+      const seq = bumpDraftSeq(convId);
+      pendingDraftRef.current = { convId, content, replyId, seq };
       onSaveDraftLocal(convId, content, replyId);
       if (draftTimerRef.current !== null) {
         window.clearTimeout(draftTimerRef.current);
@@ -300,7 +307,13 @@ export function useChatComposer({
           return;
         }
         const pending = pendingDraftRef.current;
-        if (!pending || pending.convId !== convId) return;
+        if (!pending || pending.convId !== convId || pending.seq !== seq) {
+          return;
+        }
+        if (draftSeqByConvRef.current.get(convId) !== seq) {
+          pendingDraftRef.current = null;
+          return;
+        }
         pendingDraftRef.current = null;
         if (isTauriRuntime()) {
           void limesApi.saveDraft(convId, content, replyId).catch((err) => {
@@ -309,7 +322,7 @@ export function useChatComposer({
         }
       }, 300);
     },
-    [onSaveDraftLocal],
+    [bumpDraftSeq, onSaveDraftLocal],
   );
 
   // Insert text pushed from Workbench (Clipboard History / Quick Phrases) into the composer
@@ -534,66 +547,128 @@ export function useChatComposer({
     if (!conversation) return;
     const targetConvId = conversation.conv_id;
     const isBurnSubmit = burnModeRef.current && conversation.conv_type === "dm";
-    const trimmed = (
-      isBurnSubmit ? burnInputTextRef.current : normalInputTextRef.current
-    ).trim();
+    const rawDraft = isBurnSubmit
+      ? burnInputTextRef.current
+      : normalInputTextRef.current;
+    const trimmed = rawDraft.trim();
     if (!trimmed || sending) return;
     setSending(true);
-    let ok = false;
-    try {
-      if (isBurnSubmit) {
+
+    if (isBurnSubmit) {
+      let ok = false;
+      try {
         ok = await onSendBurnText(targetConvId, trimmed, burnTtlSecs, null);
-      } else if (ackMode) {
+        if (ok && activeConvIdRef.current === targetConvId) {
+          stopTypingNow();
+          // Keep the conversation's normal draft and reply target completely intact.
+          burnInputTextRef.current = "";
+          setBurnInputText("");
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        }
+      } catch {
+        // Caller already notified the user; keep burn draft intact.
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
+    // Normal text / ack notice submission:
+    // 1. Cancel any pending 300ms draft debounce timer so it cannot persist mid-send.
+    if (draftTimerRef.current !== null) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    pendingDraftRef.current = null;
+
+    // 2. Bump per-conversation draft version so late results detect newer user input.
+    const submitSeq = bumpDraftSeq(targetConvId);
+
+    // 3. Snapshot draft, reply, mentions, and ack state before optimistic clear.
+    const replySnapshot = replyTo;
+    const replyIdSnapshot = replySnapshot?.msg_id ?? null;
+    const trackedMentionsSnapshot = trackedMentionsRef.current;
+    const ackModeSnapshot = ackMode;
+    const ackTitleSnapshot = ackTitle;
+    const { mentions, mentionAll } =
+      !ackModeSnapshot && conversation.conv_type === "group"
+        ? extractActiveMentions(trimmed, trackedMentionsSnapshot, selfUserId)
+        : { mentions: [], mentionAll: false };
+
+    // 4. Optimistically clear composer, reply, mentions, ack state, local draft, and typing indicator.
+    pendingReplyDraftIdRef.current = null;
+    resetMentionState();
+    setNormalInputText("");
+    setReplyTo(null);
+    if (ackModeSnapshot) {
+      setAckMode(false);
+      setAckTitle("");
+    }
+    onSaveDraftLocal(targetConvId, "", null);
+    stopTypingNow();
+
+    const restoreSubmittedDraft = () => {
+      if (draftSeqByConvRef.current.get(targetConvId) !== submitSeq) return;
+      onSaveDraftLocal(targetConvId, rawDraft, replyIdSnapshot);
+      if (isTauriRuntime()) {
+        void limesApi
+          .saveDraft(targetConvId, rawDraft, replyIdSnapshot)
+          .catch((err) => {
+            console.warn("Failed to restore draft after send failure:", err);
+          });
+      }
+      if (activeConvIdRef.current === targetConvId) {
+        trackedMentionsRef.current = trackedMentionsSnapshot;
+        setNormalInputText(rawDraft);
+        setReplyTo(replySnapshot);
+        if (ackModeSnapshot) {
+          setAckMode(true);
+          setAckTitle(ackTitleSnapshot);
+        }
+        requestAnimationFrame(() => textareaRef.current?.focus());
+      }
+    };
+
+    try {
+      let ok = false;
+      if (ackModeSnapshot) {
         await onSendAckNotice(
           targetConvId,
-          ackTitle.trim(),
+          ackTitleSnapshot.trim(),
           trimmed,
-          replyTo?.msg_id ?? null,
+          replyIdSnapshot,
         );
         ok = true;
-        if (activeConvIdRef.current === targetConvId) {
-          setAckMode(false);
-          setAckTitle("");
-        }
       } else {
-        const { mentions, mentionAll } =
-          conversation.conv_type === "group"
-            ? extractActiveMentions(
-                trimmed,
-                trackedMentionsRef.current,
-                selfUserId,
-              )
-            : { mentions: [], mentionAll: false };
         ok = await onSendText(
           targetConvId,
           trimmed,
-          replyTo?.msg_id ?? null,
+          replyIdSnapshot,
           mentions,
           mentionAll,
         );
       }
-      if (ok && activeConvIdRef.current === targetConvId) {
-        stopTypingNow();
-        if (isBurnSubmit) {
-          // Keep the conversation's normal draft and reply target completely intact.
-          burnInputTextRef.current = "";
-          setBurnInputText("");
-        } else {
-          if (draftTimerRef.current !== null) {
-            window.clearTimeout(draftTimerRef.current);
-            draftTimerRef.current = null;
-          }
-          pendingDraftRef.current = null;
-          pendingReplyDraftIdRef.current = null;
-          resetMentionState();
-          setNormalInputText("");
-          setReplyTo(null);
+
+      if (ok) {
+        if (draftSeqByConvRef.current.get(targetConvId) === submitSeq) {
+          // Ensure local draft stays cleared even after switching conversations, and
+          // issue deleteDraft to overwrite any pre-submit saveDraft IPC still in flight.
           onSaveDraftLocal(targetConvId, "", null);
+          if (isTauriRuntime()) {
+            void limesApi.deleteDraft(targetConvId).catch(() => {
+              // Best-effort cleanup; backend send command already clears the draft.
+            });
+          }
         }
-        requestAnimationFrame(() => textareaRef.current?.focus());
+        if (activeConvIdRef.current === targetConvId) {
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        }
+      } else {
+        restoreSubmittedDraft();
       }
     } catch {
-      // Caller already notified the user; keep draft & reply intact.
+      // Caller already notified the user; restore draft & reply only if untouched since submit.
+      restoreSubmittedDraft();
     } finally {
       setSending(false);
     }

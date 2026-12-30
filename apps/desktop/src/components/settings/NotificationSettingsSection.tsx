@@ -90,6 +90,13 @@ export function NotificationSettingsSection({
                   if (isTauriRuntime()) {
                     void limesApi
                       .previewDesktopNotification(effectiveStyle)
+                      .then(() => {
+                        if (effectiveStyle === "taskbar_only") {
+                          onNotify(
+                            "已触发任务栏闪烁测试（Windows 对前台活动窗口可能弱化闪烁，最小化或切到其他窗口可观察持续高亮；关闭到托盘时自动转为托盘闪烁）",
+                          );
+                        }
+                      })
                       .catch((e) => onNotify(String(e), "error"));
                   } else {
                     onNotify("桌面通知预览需在客户端中运行");

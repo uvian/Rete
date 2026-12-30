@@ -129,8 +129,10 @@ export function useConversationData({
             const map: Record<string, DraftDto> = {};
             for (const d of snap.drafts) {
               const localTs = draftLocalEditAtRef.current.get(d.conv_id);
-              if (localTs && now - localTs < 1500 && prev[d.conv_id]) {
-                map[d.conv_id] = prev[d.conv_id];
+              if (localTs && now - localTs < 1500) {
+                if (prev[d.conv_id]) {
+                  map[d.conv_id] = prev[d.conv_id];
+                }
               } else {
                 map[d.conv_id] = d;
               }

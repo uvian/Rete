@@ -13,7 +13,7 @@ use lm_proto::PresenceStatus;
 use lm_storage::ShortcutsConfig;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::events::{CORE_EVENT_CHANNEL, UiCoreEvent};
 use crate::state::DesktopAppState;
@@ -702,54 +702,89 @@ pub fn play_message_sound() {}
 // Taskbar Flash (Win32 FlashWindowEx)
 // ---------------------------------------------------------------------------
 
+/// Computes Win32 `FlashWindowEx` `(dwFlags, uCount)` parameters from intent and real-time
+/// foreground state. `flash = Some(false)` stops flashing, `flash = Some(true)` flashes
+/// continuously when backgrounded/minimized or briefly when already foregrounded, and
+/// `flash = None` runs a short non-sticky preview flash.
+#[cfg(any(target_os = "windows", test))]
+fn resolve_flash_window_params(
+    flash: Option<bool>,
+    is_foreground: bool,
+    flag_stop: u32,
+    flag_all: u32,
+    flag_timernofg: u32,
+) -> (u32, u32) {
+    match flash {
+        Some(false) => (flag_stop, 0),
+        Some(true) if !is_foreground => (flag_all | flag_timernofg, 0),
+        Some(true) | None => (flag_all, 3),
+    }
+}
+
 #[cfg(target_os = "windows")]
-fn run_flash_window_ex(window: &tauri::WebviewWindow, flags: u32, count: u32) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FLASHWINFO, FlashWindowEx};
-
-    let Ok(hwnd) = window.hwnd() else {
-        return;
+fn dispatch_flash_window_ex(
+    window: &tauri::WebviewWindow,
+    action: &'static str,
+    flash: Option<bool>,
+) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GetForegroundWindow,
+        IsIconic, IsWindowVisible,
     };
 
-    let info = FLASHWINFO {
-        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
-        hwnd: hwnd.0 as _,
-        dwFlags: flags,
-        uCount: count,
-        dwTimeout: 0,
-    };
+    let win = window.clone();
+    if let Err(err) = window.run_on_main_thread(move || {
+        let Ok(hwnd) = win.hwnd() else {
+            return;
+        };
+        let hwnd_raw: HWND = hwnd.0 as _;
+        // SAFETY: `hwnd_raw` is queried from the live `WebviewWindow` on its owning UI thread,
+        // and these Win32 calls inspect window state without writing to any caller buffers.
+        let is_foreground = unsafe {
+            IsWindowVisible(hwnd_raw) != 0
+                && IsIconic(hwnd_raw) == 0
+                && GetForegroundWindow() == hwnd_raw
+        };
+        let (flags, count) = resolve_flash_window_params(
+            flash,
+            is_foreground,
+            FLASHW_STOP,
+            FLASHW_ALL,
+            FLASHW_TIMERNOFG,
+        );
 
-    // SAFETY: `info.cbSize` is initialized to the exact struct size and `hwnd` is a valid
-    // live window handle obtained from Tauri's `WebviewWindow::hwnd()`.
-    unsafe {
-        FlashWindowEx(&info);
+        let info = FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd: hwnd_raw,
+            dwFlags: flags,
+            uCount: count,
+            dwTimeout: 0,
+        };
+
+        // SAFETY: `info.cbSize` is initialized to the exact struct size and `hwnd_raw` is a valid
+        // live window handle accessed on its owning UI thread.
+        let prev_state = unsafe { FlashWindowEx(&info) } != 0;
+        debug!(
+            action,
+            flags, count, is_foreground, prev_state, "FlashWindowEx executed on main thread"
+        );
+    }) {
+        warn!(%err, action, "failed dispatching FlashWindowEx onto main thread");
     }
 }
 
 #[cfg(target_os = "windows")]
 pub fn flash_window_taskbar(window: &tauri::WebviewWindow, flash: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY};
-
-    if !flash {
-        run_flash_window_ex(window, FLASHW_STOP, 0);
-        return;
-    }
-
-    if crate::tray::is_window_foreground(window) {
-        // Main window is already foregrounded (user is viewing another conversation):
-        // do a brief 3-pulse flash without sticky `FLASHW_TIMERNOFG` highlight.
-        run_flash_window_ex(window, FLASHW_TRAY, 3);
-    } else {
-        // Main window is unfocused or minimized: keep highlighted until returned to foreground.
-        run_flash_window_ex(window, FLASHW_TRAY | FLASHW_TIMERNOFG, 5);
-    }
+    let action = if flash { "start" } else { "stop" };
+    dispatch_flash_window_ex(window, action, Some(flash));
 }
 
 /// Triggers a short non-sticky taskbar flash so clicking "测试提醒" in Settings visibly
 /// flashes orange even when the main window is currently focused.
 #[cfg(target_os = "windows")]
 pub fn flash_window_taskbar_preview(window: &tauri::WebviewWindow) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::FLASHW_TRAY;
-    run_flash_window_ex(window, FLASHW_TRAY, 3);
+    dispatch_flash_window_ex(window, "preview", None);
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -4232,5 +4267,40 @@ Source: dc01.corp.local\n";
 
         let (k7, _, _) = parse_w32tm_status_output("");
         assert_eq!(k7, lm_proto::ClockSourceKind::LocalCmos);
+    }
+
+    #[test]
+    fn flash_window_params_match_stop_background_foreground_and_preview() {
+        const STOP: u32 = 0;
+        const ALL: u32 = 3;
+        const TIMERNOFG: u32 = 12;
+
+        // Explicit stop always uses FLASHW_STOP with count 0 regardless of foreground state.
+        assert_eq!(
+            resolve_flash_window_params(Some(false), true, STOP, ALL, TIMERNOFG),
+            (STOP, 0)
+        );
+        assert_eq!(
+            resolve_flash_window_params(Some(false), false, STOP, ALL, TIMERNOFG),
+            (STOP, 0)
+        );
+        // Background/minimized start uses continuous FLASHW_ALL | FLASHW_TIMERNOFG until focused.
+        assert_eq!(
+            resolve_flash_window_params(Some(true), false, STOP, ALL, TIMERNOFG),
+            (ALL | TIMERNOFG, 0)
+        );
+        // Foreground start and Settings preview use non-sticky 3-pulse FLASHW_ALL.
+        assert_eq!(
+            resolve_flash_window_params(Some(true), true, STOP, ALL, TIMERNOFG),
+            (ALL, 3)
+        );
+        assert_eq!(
+            resolve_flash_window_params(None, false, STOP, ALL, TIMERNOFG),
+            (ALL, 3)
+        );
+        assert_eq!(
+            resolve_flash_window_params(None, true, STOP, ALL, TIMERNOFG),
+            (ALL, 3)
+        );
     }
 }

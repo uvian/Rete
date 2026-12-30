@@ -61,6 +61,54 @@ pub fn should_blink_tray(
     }
 }
 
+/// Pure reconciliation plan produced by `sync_tray_unread_state`.
+///
+/// Explicitly separates tray icon management from taskbar flashing:
+/// `clear_taskbar_flash` is ALWAYS `false` so unread syncs never extinguish a taskbar flash
+/// triggered by `@me` mention overrides, file alerts, or Settings previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraySyncPlan {
+    pub active_unread: bool,
+    pub start_blink: bool,
+    pub stop_blink: bool,
+    pub show_unread_badge: bool,
+    pub clear_taskbar_flash: bool,
+}
+
+pub fn resolve_tray_sync_plan(
+    unmuted_unread: i64,
+    effective_style: &str,
+    main_exists: bool,
+    main_focused: bool,
+) -> TraySyncPlan {
+    let active_unread = unmuted_unread > 0 && effective_style != "silent";
+    if should_blink_tray(unmuted_unread, effective_style, main_exists, main_focused) {
+        TraySyncPlan {
+            active_unread,
+            start_blink: true,
+            stop_blink: false,
+            show_unread_badge: true,
+            clear_taskbar_flash: false,
+        }
+    } else if active_unread {
+        TraySyncPlan {
+            active_unread: true,
+            start_blink: false,
+            stop_blink: false,
+            show_unread_badge: true,
+            clear_taskbar_flash: false,
+        }
+    } else {
+        TraySyncPlan {
+            active_unread: false,
+            start_blink: false,
+            stop_blink: true,
+            show_unread_badge: false,
+            clear_taskbar_flash: false,
+        }
+    }
+}
+
 /// Loads the embedded 3D folded ribbon "R" application window icon so the main window,
 /// rebuilt tray window, taskbar, and popups always display the latest brand icon.
 pub fn load_app_window_icon() -> Option<tauri::image::Image<'static>> {
@@ -263,21 +311,22 @@ pub fn start_tray_blink(app: &AppHandle) {
     });
 }
 
-/// Stops tray icon blinking, restores the appropriate idle icon (static unread badge if
-/// unmuted unread messages remain), and clears any taskbar flash.
+/// Stops tray icon blinking and restores the appropriate idle icon (static unread badge if
+/// unmuted unread messages remain).
+///
+/// Intentionally does NOT clear taskbar flashing; callers handling explicit user focus or
+/// window restoration must invoke `flash_window_taskbar(..., false)` directly.
 pub fn stop_tray_blink(app: &AppHandle) {
     let state = app.state::<DesktopAppState>();
     state.tray_blinking.store(false, Ordering::Release);
     let show_badge = state.tray_has_unread.load(Ordering::Acquire);
     apply_idle_tray_icon(app, show_badge);
-
-    if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        crate::system_win::flash_window_taskbar(&main_win, false);
-    }
 }
 
-/// Reconciles tray tooltip, unread icon badge, tray blinking, and taskbar flash against the
-/// persisted SQLite unread totals, notification policy, presence status, and window focus state.
+/// Reconciles tray tooltip, unread icon badge, and tray blinking against the persisted SQLite
+/// unread totals, notification policy, presence status, and window focus state.
+///
+/// Never clears taskbar flashing (`resolve_tray_sync_plan(...).clear_taskbar_flash == false`).
 pub async fn sync_tray_unread_state(app: AppHandle) {
     let state = app.state::<DesktopAppState>();
     let seq = state
@@ -307,29 +356,29 @@ pub async fn sync_tray_unread_state(app: AppHandle) {
         presence,
     );
 
-    let active_unread = unmuted_unread > 0 && effective_style != "silent";
+    let main_win = app.get_webview_window(MAIN_WINDOW_LABEL);
+    let main_exists = main_win.is_some();
+    let main_focused = main_win.as_ref().is_some_and(is_window_foreground);
+    let plan = resolve_tray_sync_plan(unmuted_unread, effective_style, main_exists, main_focused);
+
     state
         .tray_has_unread
-        .store(active_unread, Ordering::Release);
+        .store(plan.active_unread, Ordering::Release);
 
-    let tooltip = if active_unread {
+    let tooltip = if plan.active_unread {
         format_tray_tooltip(unmuted_unread)
     } else {
         DEFAULT_TRAY_TOOLTIP.to_string()
     };
     apply_tray_tooltip(&app, &tooltip);
 
-    let main_win = app.get_webview_window(MAIN_WINDOW_LABEL);
-    let main_exists = main_win.is_some();
-    let main_focused = main_win.as_ref().is_some_and(is_window_foreground);
-
-    if should_blink_tray(unmuted_unread, effective_style, main_exists, main_focused) {
+    if plan.start_blink {
         start_tray_blink(&app);
-    } else if active_unread {
-        state.tray_blinking.store(false, Ordering::Release);
-        apply_idle_tray_icon(&app, true);
-    } else {
+    } else if plan.stop_blink {
         stop_tray_blink(&app);
+    } else {
+        state.tray_blinking.store(false, Ordering::Release);
+        apply_idle_tray_icon(&app, plan.show_unread_badge);
     }
 }
 
@@ -446,6 +495,7 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         .theme_mode;
 
     if let Some(existing) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        crate::system_win::flash_window_taskbar(&existing, false);
         focus_existing_main_window(&existing, &theme_mode);
         return Ok(existing);
     }
@@ -468,6 +518,7 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         Err(err) => {
             // Handle concurrent rebuild race (e.g. rapid tray click + hotkey + single-instance).
             if let Some(existing) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                crate::system_win::flash_window_taskbar(&existing, false);
                 focus_existing_main_window(&existing, &theme_mode);
                 return Ok(existing);
             }
@@ -768,6 +819,75 @@ mod tests {
         assert!(
             top_right_diff_pixels >= 4,
             "top-right unread badge must differ visibly from normal icon (got {top_right_diff_pixels} pixels)"
+        );
+    }
+
+    #[test]
+    fn tray_sync_plan_never_clears_taskbar_flash_across_mode_matrix() {
+        let styles = ["popup", "taskbar_only", "tray_only", "silent"];
+        for style in styles {
+            for unread in [0_i64, 1, 5] {
+                for main_exists in [false, true] {
+                    for main_focused in [false, true] {
+                        let plan = resolve_tray_sync_plan(unread, style, main_exists, main_focused);
+                        assert!(
+                            !plan.clear_taskbar_flash,
+                            "sync plan must never clear taskbar flash for ({unread}, {style}, {main_exists}, {main_focused})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Muted group @me in taskbar_only (unmuted_unread == 0, main exists & backgrounded):
+        // tray blink stops without touching taskbar flash.
+        assert_eq!(
+            resolve_tray_sync_plan(0, "taskbar_only", true, false),
+            TraySyncPlan {
+                active_unread: false,
+                start_blink: false,
+                stop_blink: true,
+                show_unread_badge: false,
+                clear_taskbar_flash: false,
+            }
+        );
+
+        // Unmuted unread in taskbar_only + main exists -> keep static badge, do not blink tray.
+        assert_eq!(
+            resolve_tray_sync_plan(2, "taskbar_only", true, false),
+            TraySyncPlan {
+                active_unread: true,
+                start_blink: false,
+                stop_blink: false,
+                show_unread_badge: true,
+                clear_taskbar_flash: false,
+            }
+        );
+
+        // Unmuted unread in taskbar_only + closed to tray -> blink tray.
+        assert_eq!(
+            resolve_tray_sync_plan(2, "taskbar_only", false, false),
+            TraySyncPlan {
+                active_unread: true,
+                start_blink: true,
+                stop_blink: false,
+                show_unread_badge: true,
+                clear_taskbar_flash: false,
+            }
+        );
+
+        // popup / tray_only blink when unfocused; silent stays idle with no badge.
+        assert!(resolve_tray_sync_plan(1, "popup", true, false).start_blink);
+        assert!(resolve_tray_sync_plan(1, "tray_only", true, false).start_blink);
+        assert_eq!(
+            resolve_tray_sync_plan(3, "silent", true, false),
+            TraySyncPlan {
+                active_unread: false,
+                start_blink: false,
+                stop_blink: true,
+                show_unread_badge: false,
+                clear_taskbar_flash: false,
+            }
         );
     }
 }

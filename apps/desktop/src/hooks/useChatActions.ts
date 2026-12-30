@@ -159,13 +159,25 @@ export function useChatActions({
         const gid = convId.slice(4);
         await limesApi.sendGroupMessage(gid, text, replyToId, mentions, mentionAll);
       }
-      await refreshSnapshot();
-      await loadConversationMessages(convId, false);
-      return true;
     } catch (err) {
       notify(`发送消息失败：${String(err)}`, "error");
       return false;
     }
+
+    // Isolate post-send snapshot/message refreshes so a refresh error never rolls back
+    // an already-delivered message into the composer as a draft.
+    try {
+      await refreshSnapshot();
+    } catch (err) {
+      console.warn("Failed refreshing snapshot after send:", err);
+      notify("消息已发送，但刷新会话列表失败", "error");
+    }
+    try {
+      await loadConversationMessages(convId, false);
+    } catch (err) {
+      console.warn("Failed reloading messages after send:", err);
+    }
+    return true;
   };
 
   const handleSendBurnText = async (
