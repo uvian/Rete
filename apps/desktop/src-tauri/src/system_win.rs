@@ -704,19 +704,20 @@ pub fn play_message_sound() {}
 
 /// Computes Win32 `FlashWindowEx` `(dwFlags, uCount)` parameters from intent and real-time
 /// foreground state. `flash = Some(false)` stops flashing, `flash = Some(true)` flashes
-/// continuously when backgrounded/minimized or briefly when already foregrounded, and
-/// `flash = None` runs a short non-sticky preview flash.
+/// 5 times (`FLASHW_ALL`) so Windows holds the orange taskbar highlight steady when
+/// backgrounded/minimized or briefly pulses when already foregrounded, and `flash = None`
+/// runs a short non-sticky preview flash.
 #[cfg(any(target_os = "windows", test))]
 fn resolve_flash_window_params(
     flash: Option<bool>,
     is_foreground: bool,
     flag_stop: u32,
     flag_all: u32,
-    flag_timernofg: u32,
+    _flag_timernofg: u32,
 ) -> (u32, u32) {
     match flash {
         Some(false) => (flag_stop, 0),
-        Some(true) if !is_foreground => (flag_all | flag_timernofg, 0),
+        Some(true) if !is_foreground => (flag_all, 5),
         Some(true) | None => (flag_all, 3),
     }
 }
@@ -4284,10 +4285,11 @@ Source: dc01.corp.local\n";
             resolve_flash_window_params(Some(false), false, STOP, ALL, TIMERNOFG),
             (STOP, 0)
         );
-        // Background/minimized start uses continuous FLASHW_ALL | FLASHW_TIMERNOFG until focused.
+        // Background/minimized start flashes 5 times with FLASHW_ALL (no TIMER/TIMERNOFG)
+        // so Windows keeps the taskbar icon steadily highlighted orange until focused/stopped.
         assert_eq!(
             resolve_flash_window_params(Some(true), false, STOP, ALL, TIMERNOFG),
-            (ALL | TIMERNOFG, 0)
+            (ALL, 5)
         );
         // Foreground start and Settings preview use non-sticky 3-pulse FLASHW_ALL.
         assert_eq!(

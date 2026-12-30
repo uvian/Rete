@@ -4,8 +4,8 @@
 //! - `popup` (default): Compact bottom-right theme-synced card (`label = "notify"`), never steals
 //!   keyboard focus, coalesces burst messages, respects anti-peep/AppLock masking, and calls
 //!   `window.destroy()` on dismiss so zero WebView2 RAM remains resident.
-//! - `taskbar_only`: Win32 `FlashWindowEx` taskbar highlight (falls back to subtle tray icon blink
-//!   if the main window has been torn down to the system tray).
+//! - `taskbar_only`: Win32 `FlashWindowEx` taskbar highlight on the main window, or an on-demand
+//!   pure-Win32 zero-WebView2 taskbar sentinel window when the main window is closed to tray.
 //! - `tray_only`: Periodic gentle system tray icon blink until restored.
 //! - `silent`: In-app unread badges only.
 
@@ -194,6 +194,10 @@ pub fn dispatch_desktop_notification(app: &AppHandle, input: NotificationDispatc
         return;
     };
 
+    if input.is_mention_override && effective_style != "silent" {
+        state.mention_alert_pending.store(true, Ordering::Release);
+    }
+
     if should_play_sound {
         crate::system_win::play_message_sound();
     }
@@ -224,7 +228,7 @@ pub fn dispatch_desktop_notification(app: &AppHandle, input: NotificationDispatc
 pub struct NotificationVisualPlan {
     pub show_popup: bool,
     pub flash_taskbar: bool,
-    pub start_tray_blink: bool,
+    pub use_taskbar_sentinel: bool,
     pub sync_tray: bool,
 }
 
@@ -235,27 +239,25 @@ pub fn resolve_notification_visual_plan(style: &str, main_exists: bool) -> Notif
         "popup" => NotificationVisualPlan {
             show_popup: true,
             flash_taskbar: main_exists,
-            start_tray_blink: false,
+            use_taskbar_sentinel: !main_exists,
             sync_tray: true,
         },
         "taskbar_only" => NotificationVisualPlan {
             show_popup: false,
             flash_taskbar: main_exists,
-            // Main window is destroyed to tray, so no taskbar button exists —
-            // fall back gracefully to tray icon blink.
-            start_tray_blink: !main_exists,
+            use_taskbar_sentinel: !main_exists,
             sync_tray: true,
         },
         "tray_only" | "silent" => NotificationVisualPlan {
             show_popup: false,
             flash_taskbar: false,
-            start_tray_blink: false,
+            use_taskbar_sentinel: false,
             sync_tray: true,
         },
         _ => NotificationVisualPlan {
             show_popup: false,
             flash_taskbar: false,
-            start_tray_blink: false,
+            use_taskbar_sentinel: false,
             sync_tray: true,
         },
     }
@@ -265,6 +267,7 @@ pub fn resolve_notification_visual_plan(style: &str, main_exists: bool) -> Notif
 pub fn execute_notification_style(app: &AppHandle, style: &str, payload: DesktopNotificationDto) {
     let main_win = app.get_webview_window(MAIN_WINDOW_LABEL);
     let plan = resolve_notification_visual_plan(style, main_win.is_some());
+    let conv_id = payload.conv_id.clone();
     if plan.show_popup {
         show_desktop_notification_popup(app, payload);
     }
@@ -273,8 +276,8 @@ pub fn execute_notification_style(app: &AppHandle, style: &str, payload: Desktop
     {
         crate::system_win::flash_window_taskbar(win, true);
     }
-    if plan.start_tray_blink {
-        start_tray_blink(app);
+    if plan.use_taskbar_sentinel {
+        crate::taskbar_sentinel::trigger_taskbar_sentinel(app, Some(conv_id));
     }
     if plan.sync_tray {
         spawn_sync_tray_unread_state(app);
@@ -330,6 +333,7 @@ pub fn show_desktop_notification_popup(app: &AppHandle, mut payload: DesktopNoti
         cfg.notifications.hide_preview,
     );
     let existing_window = app.get_webview_window(NOTIFY_WINDOW_LABEL);
+    let is_new_window = existing_window.is_none();
 
     // Coalesce rapid-fire messages into one calm card instead of stacking popups.
     if existing_window.is_some()
@@ -341,7 +345,11 @@ pub fn show_desktop_notification_popup(app: &AppHandle, mut payload: DesktopNoti
     }
 
     state.set_active_notification(Some(payload.clone()));
-    state.notify_hovered.store(false, Ordering::Release);
+    // Preserve hover state when coalescing into an open popup so hovering past 25s is never
+    // killed by the orphan safety watchdog.
+    if is_new_window {
+        state.notify_hovered.store(false, Ordering::Release);
+    }
     let generation = state
         .notify_generation
         .fetch_add(1, Ordering::AcqRel)
@@ -642,14 +650,7 @@ mod tests {
 
         // @me / @all in muted group bypasses conversation mute when Online.
         assert_eq!(
-            evaluate_notification_dispatch(
-                true,
-                true,
-                true,
-                "popup",
-                true,
-                PresenceStatus::Online
-            ),
+            evaluate_notification_dispatch(true, true, true, "popup", true, PresenceStatus::Online),
             Some(("popup", true))
         );
 
@@ -691,30 +692,32 @@ mod tests {
     fn taskbar_only_and_all_modes_visual_plan_matrix() {
         use crate::tray::resolve_tray_sync_plan;
 
-        // taskbar_only + main window exists (background/minimized) -> taskbar flash only, no tray blink.
+        // taskbar_only + main window exists (background/minimized) -> taskbar flash only, no sentinel or tray blink.
         assert_eq!(
             resolve_notification_visual_plan("taskbar_only", true),
             NotificationVisualPlan {
                 show_popup: false,
                 flash_taskbar: true,
-                start_tray_blink: false,
+                use_taskbar_sentinel: false,
                 sync_tray: true,
             }
         );
 
-        // taskbar_only + main window destroyed to tray -> graceful fallback to tray blink.
+        // taskbar_only + main window destroyed to tray -> pure-Win32 sentinel, no tray blink.
         assert_eq!(
             resolve_notification_visual_plan("taskbar_only", false),
             NotificationVisualPlan {
                 show_popup: false,
                 flash_taskbar: false,
-                start_tray_blink: true,
+                use_taskbar_sentinel: true,
                 sync_tray: true,
             }
         );
+        assert!(!resolve_tray_sync_plan(2, "taskbar_only", true, false, false).start_blink);
+        assert!(!resolve_tray_sync_plan(2, "taskbar_only", false, false, false).start_blink);
 
         // taskbar_only + muted group @me override followed immediately by sync_tray_unread_state
-        // (unmuted_unread == 0): notify layer flashes taskbar, tray sync MUST NEVER clear it.
+        // (unmuted_unread == 0, mention_alert_pending == true): never clears flash and never dismisses sentinel.
         let (effective, play_sound) = evaluate_notification_dispatch(
             true,
             true,
@@ -726,21 +729,37 @@ mod tests {
         .expect("muted group @me override must pierce mute");
         assert_eq!(effective, "taskbar_only");
         assert!(play_sound);
-        let visual = resolve_notification_visual_plan(effective, true);
-        assert!(visual.flash_taskbar);
-        assert!(!visual.show_popup);
-        assert!(!visual.start_tray_blink);
-        let tray_sync = resolve_tray_sync_plan(0, effective, true, false);
-        assert!(!tray_sync.clear_taskbar_flash);
-        assert!(tray_sync.stop_blink);
+        let visual_main = resolve_notification_visual_plan(effective, true);
+        assert!(visual_main.flash_taskbar);
+        assert!(!visual_main.show_popup);
+        assert!(!visual_main.use_taskbar_sentinel);
+        let tray_sync_main = resolve_tray_sync_plan(0, effective, true, false, true);
+        assert!(tray_sync_main.active_unread);
+        assert!(!tray_sync_main.start_blink);
+        assert!(!tray_sync_main.clear_taskbar_flash);
+        assert!(!tray_sync_main.dismiss_taskbar_sentinel);
 
-        // popup mode keeps popup + taskbar flash (when main exists) + tray sync.
+        let visual_tray = resolve_notification_visual_plan(effective, false);
+        assert!(!visual_tray.flash_taskbar);
+        assert!(visual_tray.use_taskbar_sentinel);
+        let tray_sync_tray = resolve_tray_sync_plan(0, effective, false, false, true);
+        assert!(tray_sync_tray.active_unread);
+        assert!(!tray_sync_tray.start_blink);
+        assert!(!tray_sync_tray.clear_taskbar_flash);
+        assert!(!tray_sync_tray.dismiss_taskbar_sentinel);
+
+        // taskbar_only + read on another device (no unmuted unread and no pending @mention): sentinel dismissed.
+        let tray_sync_cleared = resolve_tray_sync_plan(0, "taskbar_only", false, false, false);
+        assert!(!tray_sync_cleared.active_unread);
+        assert!(tray_sync_cleared.dismiss_taskbar_sentinel);
+
+        // popup mode keeps popup + taskbar flash (when main exists) or sentinel (when closed to tray).
         assert_eq!(
             resolve_notification_visual_plan("popup", true),
             NotificationVisualPlan {
                 show_popup: true,
                 flash_taskbar: true,
-                start_tray_blink: false,
+                use_taskbar_sentinel: false,
                 sync_tray: true,
             }
         );
@@ -749,39 +768,48 @@ mod tests {
             NotificationVisualPlan {
                 show_popup: true,
                 flash_taskbar: false,
-                start_tray_blink: false,
+                use_taskbar_sentinel: true,
                 sync_tray: true,
             }
         );
 
-        // tray_only never pops up or flashes taskbar.
-        assert_eq!(
-            resolve_notification_visual_plan("tray_only", true),
-            NotificationVisualPlan {
-                show_popup: false,
-                flash_taskbar: false,
-                start_tray_blink: false,
-                sync_tray: true,
-            }
-        );
-        let tray_only_sync = resolve_tray_sync_plan(2, "tray_only", true, false);
+        // tray_only never pops up, flashes taskbar, or launches sentinel; muted @me blinks tray.
+        for main_exists in [true, false] {
+            assert_eq!(
+                resolve_notification_visual_plan("tray_only", main_exists),
+                NotificationVisualPlan {
+                    show_popup: false,
+                    flash_taskbar: false,
+                    use_taskbar_sentinel: false,
+                    sync_tray: true,
+                }
+            );
+        }
+        let tray_only_sync = resolve_tray_sync_plan(2, "tray_only", true, false, false);
         assert!(tray_only_sync.start_blink);
         assert!(!tray_only_sync.clear_taskbar_flash);
+        let tray_only_mention_sync = resolve_tray_sync_plan(0, "tray_only", false, false, true);
+        assert!(tray_only_mention_sync.start_blink);
+        assert!(tray_only_mention_sync.active_unread);
+        assert!(tray_only_mention_sync.dismiss_taskbar_sentinel);
 
-        // silent never pops up, flashes taskbar, or blinks tray.
-        assert_eq!(
-            resolve_notification_visual_plan("silent", true),
-            NotificationVisualPlan {
-                show_popup: false,
-                flash_taskbar: false,
-                start_tray_blink: false,
-                sync_tray: true,
-            }
-        );
-        let silent_sync = resolve_tray_sync_plan(5, "silent", true, false);
+        // silent never pops up, flashes taskbar, launches sentinel, or blinks tray.
+        for main_exists in [true, false] {
+            assert_eq!(
+                resolve_notification_visual_plan("silent", main_exists),
+                NotificationVisualPlan {
+                    show_popup: false,
+                    flash_taskbar: false,
+                    use_taskbar_sentinel: false,
+                    sync_tray: true,
+                }
+            );
+        }
+        let silent_sync = resolve_tray_sync_plan(5, "silent", false, false, true);
         assert!(!silent_sync.start_blink);
         assert!(!silent_sync.active_unread);
         assert!(!silent_sync.clear_taskbar_flash);
+        assert!(silent_sync.dismiss_taskbar_sentinel);
 
         // Busy downgrades popup -> taskbar_only (muted sound); DoNotDisturb forces silent (muted).
         let (busy_style, busy_sound) =
@@ -792,7 +820,16 @@ mod tests {
             NotificationVisualPlan {
                 show_popup: false,
                 flash_taskbar: true,
-                start_tray_blink: false,
+                use_taskbar_sentinel: false,
+                sync_tray: true,
+            }
+        );
+        assert_eq!(
+            resolve_notification_visual_plan(busy_style, false),
+            NotificationVisualPlan {
+                show_popup: false,
+                flash_taskbar: false,
+                use_taskbar_sentinel: true,
                 sync_tray: true,
             }
         );
@@ -809,7 +846,16 @@ mod tests {
             NotificationVisualPlan {
                 show_popup: false,
                 flash_taskbar: false,
-                start_tray_blink: false,
+                use_taskbar_sentinel: false,
+                sync_tray: true,
+            }
+        );
+        assert_eq!(
+            resolve_notification_visual_plan(dnd_style, false),
+            NotificationVisualPlan {
+                show_popup: false,
+                flash_taskbar: false,
+                use_taskbar_sentinel: false,
                 sync_tray: true,
             }
         );

@@ -127,6 +127,7 @@ pub struct DesktopAppState {
     pub tray_blinking: Arc<AtomicBool>,
     pub tray_blink_running: Arc<AtomicBool>,
     pub tray_has_unread: Arc<AtomicBool>,
+    pub mention_alert_pending: AtomicBool,
     pub tray_sync_seq: Arc<AtomicU64>,
     pub pending_nav_conv: Mutex<PendingSlot<String>>,
     pub pending_ocr_target: Mutex<PendingSlot<PendingOcrTargetDto>>,
@@ -258,6 +259,7 @@ impl DesktopAppState {
             tray_blinking: Arc::new(AtomicBool::new(false)),
             tray_blink_running: Arc::new(AtomicBool::new(false)),
             tray_has_unread: Arc::new(AtomicBool::new(false)),
+            mention_alert_pending: AtomicBool::new(false),
             tray_sync_seq: Arc::new(AtomicU64::new(0)),
             pending_nav_conv: Mutex::new(PendingSlot::default()),
             pending_ocr_target: Mutex::new(PendingSlot::default()),
@@ -334,10 +336,11 @@ impl DesktopAppState {
         }
     }
 
-    /// Idempotently releases non-core native host resources (pin windows, web-share HTTP
-    /// listener, lazy OCR sessions, and global Win32 hotkey thread). Non-blocking and safe
-    /// to invoke from either tray quit, updater handoff, restart, or `RunEvent::Exit`.
+    /// Idempotently releases non-core native host resources (pin windows, taskbar sentinel,
+    /// web-share HTTP listener, lazy OCR sessions, and global Win32 hotkey thread). Non-blocking
+    /// and safe to invoke from tray quit, updater handoff, restart, or `RunEvent::Exit`.
     pub fn shutdown_host_resources(&self) {
+        crate::taskbar_sentinel::dismiss_taskbar_sentinel();
         crate::screenshot::close_all_pins();
         let _ = self.web_share.stop();
         let _ = self.ocr_engine.unload_now();

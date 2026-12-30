@@ -44,28 +44,30 @@ pub fn format_tray_tooltip(unmuted_unread: i64) -> String {
 }
 
 /// Determines whether the tray icon should actively blink for the current unread/policy state.
+///
+/// Only `"popup"` and `"tray_only"` blink the tray icon (`"taskbar_only"` uses the dedicated
+/// taskbar button / sentinel instead, and `"silent"` suppresses all tray alerts).
 pub fn should_blink_tray(
     unmuted_unread: i64,
     effective_style: &str,
-    main_exists: bool,
+    _main_exists: bool,
     main_focused: bool,
+    mention_alert_pending: bool,
 ) -> bool {
-    if unmuted_unread <= 0 || effective_style == "silent" || main_focused {
+    let has_alert_unread = unmuted_unread > 0 || mention_alert_pending;
+    if !has_alert_unread || effective_style == "silent" || main_focused {
         return false;
     }
-    match effective_style {
-        "popup" | "tray_only" => true,
-        // In `taskbar_only`, blink the tray only when the main window has been closed to tray.
-        "taskbar_only" => !main_exists,
-        _ => false,
-    }
+    matches!(effective_style, "popup" | "tray_only")
 }
 
 /// Pure reconciliation plan produced by `sync_tray_unread_state`.
 ///
 /// Explicitly separates tray icon management from taskbar flashing:
-/// `clear_taskbar_flash` is ALWAYS `false` so unread syncs never extinguish a taskbar flash
-/// triggered by `@me` mention overrides, file alerts, or Settings previews.
+/// `clear_taskbar_flash` is ALWAYS `false` so unread syncs never extinguish a main-window
+/// taskbar flash triggered by `@me` mention overrides, file alerts, or Settings previews.
+/// `dismiss_taskbar_sentinel` only fires when the main window is closed to tray and either
+/// no alert remains (e.g., read on another device) or the policy no longer uses the taskbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraySyncPlan {
     pub active_unread: bool,
@@ -73,6 +75,7 @@ pub struct TraySyncPlan {
     pub stop_blink: bool,
     pub show_unread_badge: bool,
     pub clear_taskbar_flash: bool,
+    pub dismiss_taskbar_sentinel: bool,
 }
 
 pub fn resolve_tray_sync_plan(
@@ -80,15 +83,26 @@ pub fn resolve_tray_sync_plan(
     effective_style: &str,
     main_exists: bool,
     main_focused: bool,
+    mention_alert_pending: bool,
 ) -> TraySyncPlan {
-    let active_unread = unmuted_unread > 0 && effective_style != "silent";
-    if should_blink_tray(unmuted_unread, effective_style, main_exists, main_focused) {
+    let has_alert_unread = unmuted_unread > 0 || mention_alert_pending;
+    let active_unread = has_alert_unread && effective_style != "silent";
+    let dismiss_taskbar_sentinel =
+        !main_exists && (!active_unread || matches!(effective_style, "tray_only" | "silent"));
+    if should_blink_tray(
+        unmuted_unread,
+        effective_style,
+        main_exists,
+        main_focused,
+        mention_alert_pending,
+    ) {
         TraySyncPlan {
             active_unread,
             start_blink: true,
             stop_blink: false,
             show_unread_badge: true,
             clear_taskbar_flash: false,
+            dismiss_taskbar_sentinel,
         }
     } else if active_unread {
         TraySyncPlan {
@@ -97,6 +111,7 @@ pub fn resolve_tray_sync_plan(
             stop_blink: false,
             show_unread_badge: true,
             clear_taskbar_flash: false,
+            dismiss_taskbar_sentinel,
         }
     } else {
         TraySyncPlan {
@@ -105,6 +120,7 @@ pub fn resolve_tray_sync_plan(
             stop_blink: true,
             show_unread_badge: false,
             clear_taskbar_flash: false,
+            dismiss_taskbar_sentinel,
         }
     }
 }
@@ -359,7 +375,18 @@ pub async fn sync_tray_unread_state(app: AppHandle) {
     let main_win = app.get_webview_window(MAIN_WINDOW_LABEL);
     let main_exists = main_win.is_some();
     let main_focused = main_win.as_ref().is_some_and(is_window_foreground);
-    let plan = resolve_tray_sync_plan(unmuted_unread, effective_style, main_exists, main_focused);
+    let mention_alert_pending = state.mention_alert_pending.load(Ordering::Acquire);
+    let plan = resolve_tray_sync_plan(
+        unmuted_unread,
+        effective_style,
+        main_exists,
+        main_focused,
+        mention_alert_pending,
+    );
+
+    if plan.dismiss_taskbar_sentinel {
+        crate::taskbar_sentinel::dismiss_taskbar_sentinel();
+    }
 
     state
         .tray_has_unread
@@ -456,9 +483,14 @@ pub fn attach_close_to_tray_handler(window: &WebviewWindow) {
             }
         }
         WindowEvent::Focused(true) => {
+            let app = win_clone.app_handle();
+            app.state::<DesktopAppState>()
+                .mention_alert_pending
+                .store(false, Ordering::Release);
+            crate::taskbar_sentinel::dismiss_taskbar_sentinel();
             crate::system_win::flash_window_taskbar(&win_clone, false);
-            stop_tray_blink(win_clone.app_handle());
-            spawn_sync_tray_unread_state(win_clone.app_handle());
+            stop_tray_blink(app);
+            spawn_sync_tray_unread_state(app);
         }
         WindowEvent::Focused(false) => {
             spawn_sync_tray_unread_state(win_clone.app_handle());
@@ -486,13 +518,12 @@ fn focus_existing_main_window(window: &WebviewWindow, theme_mode: &str) {
 /// Once rebuilt, the React frontend hydrates its complete workbench snapshot via
 /// `get_workbench_snapshot` and resumes listening to `limes://core-event`.
 pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    let state = app.state::<DesktopAppState>();
+    state.mention_alert_pending.store(false, Ordering::Release);
+    crate::taskbar_sentinel::dismiss_taskbar_sentinel();
     stop_tray_blink(app);
 
-    let theme_mode = app
-        .state::<DesktopAppState>()
-        .config_snapshot()
-        .general
-        .theme_mode;
+    let theme_mode = state.config_snapshot().general.theme_mode;
 
     if let Some(existing) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         crate::system_win::flash_window_taskbar(&existing, false);
@@ -643,6 +674,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
                         return;
                     }
                     info!("Tray quit requested: shutting down Limes cleanly");
+                    crate::taskbar_sentinel::dismiss_taskbar_sentinel();
                     state.shutdown_host_resources();
                     let app_clone = app.clone();
                     let core = std::sync::Arc::clone(&state.core);
@@ -769,19 +801,22 @@ mod tests {
         assert_eq!(format_tray_tooltip(0), DEFAULT_TRAY_TOOLTIP);
         assert_eq!(format_tray_tooltip(6), "Rete — 6 条未读消息");
 
-        assert!(should_blink_tray(2, "popup", true, false));
-        assert!(should_blink_tray(2, "popup", false, false));
-        assert!(!should_blink_tray(2, "popup", true, true));
+        assert!(should_blink_tray(2, "popup", true, false, false));
+        assert!(should_blink_tray(2, "popup", false, false, false));
+        assert!(!should_blink_tray(2, "popup", true, true, false));
 
-        assert!(!should_blink_tray(2, "taskbar_only", true, false));
-        assert!(should_blink_tray(2, "taskbar_only", false, false));
+        assert!(!should_blink_tray(2, "taskbar_only", true, false, false));
+        assert!(!should_blink_tray(2, "taskbar_only", false, false, false));
+        assert!(!should_blink_tray(0, "taskbar_only", false, false, true));
 
-        assert!(should_blink_tray(2, "tray_only", true, false));
-        assert!(should_blink_tray(2, "tray_only", false, false));
-        assert!(!should_blink_tray(2, "tray_only", true, true));
+        assert!(should_blink_tray(2, "tray_only", true, false, false));
+        assert!(should_blink_tray(2, "tray_only", false, false, false));
+        assert!(should_blink_tray(0, "tray_only", true, false, true));
+        assert!(should_blink_tray(0, "tray_only", false, false, true));
+        assert!(!should_blink_tray(2, "tray_only", true, true, true));
 
-        assert!(!should_blink_tray(2, "silent", false, false));
-        assert!(!should_blink_tray(0, "popup", false, false));
+        assert!(!should_blink_tray(2, "silent", false, false, true));
+        assert!(!should_blink_tray(0, "popup", false, false, false));
     }
 
     #[test]
@@ -829,64 +864,123 @@ mod tests {
             for unread in [0_i64, 1, 5] {
                 for main_exists in [false, true] {
                     for main_focused in [false, true] {
-                        let plan = resolve_tray_sync_plan(unread, style, main_exists, main_focused);
-                        assert!(
-                            !plan.clear_taskbar_flash,
-                            "sync plan must never clear taskbar flash for ({unread}, {style}, {main_exists}, {main_focused})"
-                        );
+                        for mention_pending in [false, true] {
+                            let plan = resolve_tray_sync_plan(
+                                unread,
+                                style,
+                                main_exists,
+                                main_focused,
+                                mention_pending,
+                            );
+                            assert!(
+                                !plan.clear_taskbar_flash,
+                                "sync plan must never clear taskbar flash for ({unread}, {style}, {main_exists}, {main_focused}, {mention_pending})"
+                            );
+                            if main_exists {
+                                assert!(
+                                    !plan.dismiss_taskbar_sentinel,
+                                    "must not dismiss sentinel when main window exists for ({unread}, {style}, {main_focused}, {mention_pending})"
+                                );
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Muted group @me in taskbar_only (unmuted_unread == 0, main exists & backgrounded):
-        // tray blink stops without touching taskbar flash.
+        // Muted group @me in taskbar_only (unmuted_unread == 0, mention_alert_pending == true):
+        // keeps alert active without blinking tray or dismissing sentinel.
         assert_eq!(
-            resolve_tray_sync_plan(0, "taskbar_only", true, false),
-            TraySyncPlan {
-                active_unread: false,
-                start_blink: false,
-                stop_blink: true,
-                show_unread_badge: false,
-                clear_taskbar_flash: false,
-            }
-        );
-
-        // Unmuted unread in taskbar_only + main exists -> keep static badge, do not blink tray.
-        assert_eq!(
-            resolve_tray_sync_plan(2, "taskbar_only", true, false),
+            resolve_tray_sync_plan(0, "taskbar_only", true, false, true),
             TraySyncPlan {
                 active_unread: true,
                 start_blink: false,
                 stop_blink: false,
                 show_unread_badge: true,
                 clear_taskbar_flash: false,
+                dismiss_taskbar_sentinel: false,
+            }
+        );
+        assert_eq!(
+            resolve_tray_sync_plan(0, "taskbar_only", false, false, true),
+            TraySyncPlan {
+                active_unread: true,
+                start_blink: false,
+                stop_blink: false,
+                show_unread_badge: true,
+                clear_taskbar_flash: false,
+                dismiss_taskbar_sentinel: false,
             }
         );
 
-        // Unmuted unread in taskbar_only + closed to tray -> blink tray.
+        // Cross-device read in taskbar_only (no unmuted unread, no pending @mention):
+        // tray stops and sentinel is automatically dismissed.
         assert_eq!(
-            resolve_tray_sync_plan(2, "taskbar_only", false, false),
+            resolve_tray_sync_plan(0, "taskbar_only", false, false, false),
+            TraySyncPlan {
+                active_unread: false,
+                start_blink: false,
+                stop_blink: true,
+                show_unread_badge: false,
+                clear_taskbar_flash: false,
+                dismiss_taskbar_sentinel: true,
+            }
+        );
+
+        // Unmuted unread in taskbar_only (main open OR closed to tray): static badge, no tray blink, keep sentinel.
+        for main_exists in [true, false] {
+            assert_eq!(
+                resolve_tray_sync_plan(2, "taskbar_only", main_exists, false, false),
+                TraySyncPlan {
+                    active_unread: true,
+                    start_blink: false,
+                    stop_blink: false,
+                    show_unread_badge: true,
+                    clear_taskbar_flash: false,
+                    dismiss_taskbar_sentinel: false,
+                }
+            );
+        }
+
+        // tray_only + muted group @me MUST blink tray; when closed to tray, any stale sentinel is dismissed.
+        assert_eq!(
+            resolve_tray_sync_plan(0, "tray_only", true, false, true),
             TraySyncPlan {
                 active_unread: true,
                 start_blink: true,
                 stop_blink: false,
                 show_unread_badge: true,
                 clear_taskbar_flash: false,
+                dismiss_taskbar_sentinel: false,
+            }
+        );
+        assert_eq!(
+            resolve_tray_sync_plan(0, "tray_only", false, false, true),
+            TraySyncPlan {
+                active_unread: true,
+                start_blink: true,
+                stop_blink: false,
+                show_unread_badge: true,
+                clear_taskbar_flash: false,
+                dismiss_taskbar_sentinel: true,
             }
         );
 
-        // popup / tray_only blink when unfocused; silent stays idle with no badge.
-        assert!(resolve_tray_sync_plan(1, "popup", true, false).start_blink);
-        assert!(resolve_tray_sync_plan(1, "tray_only", true, false).start_blink);
+        // popup blinks when unfocused (open or closed to tray); silent suppresses everything and dismisses sentinel.
+        assert!(resolve_tray_sync_plan(1, "popup", true, false, false).start_blink);
+        assert!(resolve_tray_sync_plan(1, "popup", false, false, false).start_blink);
+        assert!(!resolve_tray_sync_plan(1, "popup", false, false, false).dismiss_taskbar_sentinel);
+        assert!(resolve_tray_sync_plan(0, "popup", false, false, false).dismiss_taskbar_sentinel);
+        assert!(resolve_tray_sync_plan(1, "tray_only", true, false, false).start_blink);
         assert_eq!(
-            resolve_tray_sync_plan(3, "silent", true, false),
+            resolve_tray_sync_plan(3, "silent", false, false, true),
             TraySyncPlan {
                 active_unread: false,
                 start_blink: false,
                 stop_blink: true,
                 show_unread_badge: false,
                 clear_taskbar_flash: false,
+                dismiss_taskbar_sentinel: true,
             }
         );
     }

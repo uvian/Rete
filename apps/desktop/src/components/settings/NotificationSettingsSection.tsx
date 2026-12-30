@@ -48,7 +48,7 @@ export function NotificationSettingsSection({
       id: "taskbar_only",
       label: "仅任务栏闪烁",
       badge: "隐私推荐",
-      desc: "不弹桌面浮窗，仅高亮闪烁任务栏图标，点击窗口自动停止",
+      desc: "不弹桌面浮窗，无论窗口最小化还是收纳到托盘，均在任务栏闪烁几次后保持高亮，打开查看后停止",
       icon: AppWindow,
     },
     {
@@ -93,7 +93,7 @@ export function NotificationSettingsSection({
                       .then(() => {
                         if (effectiveStyle === "taskbar_only") {
                           onNotify(
-                            "已触发任务栏闪烁测试（Windows 对前台活动窗口可能弱化闪烁，最小化或切到其他窗口可观察持续高亮；关闭到托盘时自动转为托盘闪烁）",
+                            "已触发任务栏闪烁测试（Windows 对前台活动窗口可能弱化闪烁；将窗口最小化或关闭到托盘后，收到新消息会在任务栏闪烁几次并保持高亮）",
                           );
                         }
                       })

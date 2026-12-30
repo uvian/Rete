@@ -10,6 +10,7 @@ mod qr;
 mod screenshot;
 mod state;
 mod system_win;
+mod taskbar_sentinel;
 mod tray;
 
 use std::path::PathBuf;
@@ -471,6 +472,7 @@ pub fn run() {
             }
         }
         RunEvent::Exit => {
+            taskbar_sentinel::dismiss_taskbar_sentinel();
             app_handle
                 .state::<DesktopAppState>()
                 .shutdown_host_resources();
