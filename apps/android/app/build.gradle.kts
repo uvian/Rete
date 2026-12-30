@@ -12,8 +12,8 @@ android {
         applicationId = "com.limes.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.1.11"
+        versionCode = 13
+        versionName = "0.1.12"
     }
 
     val releaseKeystorePath = (project.findProperty("RETE_KEYSTORE_PATH") as String?)
